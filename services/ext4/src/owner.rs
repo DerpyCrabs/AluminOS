@@ -13,7 +13,7 @@ use crate::{
 };
 
 pub const MAX_REQUESTS: usize = 32;
-pub const MAX_PAYLOAD_BYTES: usize = 128 * crate::MAX_READ_BYTES;
+pub const MAX_PAYLOAD_BYTES: usize = 256 * crate::MAX_READ_BYTES;
 const _: () = assert!(MAX_PAYLOAD_BYTES >= crate::MAX_WRITE_BYTES);
 const MAX_CONSECUTIVE_OVERTAKES: usize = 8;
 
@@ -33,6 +33,7 @@ pub struct RequestId { owner: u64, sequence: u64 }
 pub enum WriteBytes {
     Owned(Vec<u8>),
     Shared(alloc::sync::Arc<Vec<u8>>),
+    Buffer(aluminos_block::ReadBuffer),
 }
 
 impl Default for WriteBytes {
@@ -53,6 +54,12 @@ impl From<alloc::sync::Arc<Vec<u8>>> for WriteBytes {
     }
 }
 
+impl From<aluminos_block::ReadBuffer> for WriteBytes {
+    fn from(buf: aluminos_block::ReadBuffer) -> Self {
+        Self::Buffer(buf)
+    }
+}
+
 impl core::ops::Deref for WriteBytes {
     type Target = [u8];
     #[inline]
@@ -60,6 +67,7 @@ impl core::ops::Deref for WriteBytes {
         match self {
             Self::Owned(v) => v.as_slice(),
             Self::Shared(v) => v.as_slice(),
+            Self::Buffer(b) => b.as_ref(),
         }
     }
 }
@@ -70,6 +78,7 @@ impl WriteBytes {
         match self {
             Self::Owned(v) => v.len(),
             Self::Shared(v) => v.len(),
+            Self::Buffer(b) => b.len(),
         }
     }
 
@@ -78,6 +87,7 @@ impl WriteBytes {
         match self {
             Self::Owned(v) => v.capacity(),
             Self::Shared(v) => v.len(),
+            Self::Buffer(b) => b.len(),
         }
     }
 
@@ -92,6 +102,10 @@ impl WriteBytes {
             Self::Shared(arc) => {
                 let mut buf = aluminos_block::ReadBuffer::from_shared_vec(alloc::sync::Arc::clone(arc));
                 buf.slice(range).map(Some).map_err(Error::Io)
+            }
+            Self::Buffer(rb) => {
+                let mut clone = rb.clone();
+                clone.slice(range).map(Some).map_err(Error::Io)
             }
         }
     }
@@ -109,6 +123,7 @@ impl WriteBytes {
                     Ok(out)
                 }
             },
+            Self::Buffer(rb) => rb.into_vec().map_err(Error::Io),
         }
     }
 }
@@ -296,6 +311,7 @@ impl PendingRename {
 struct PendingRemove {directory:FileId,name:String,directory_entry:bool,seconds:u64,nanos:u32,sticky_owner:Option<u32>,uid:u32}
 struct PendingExclusive {directory:FileId,name:String,options:CreateOptions,access:crate::OpenAccess}
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
+struct PendingCreateFallback {directory:FileId,name:String,access:crate::OpenAccess,follow:bool,create_error:Option<Error>}
 enum PendingPathOp {
     OpenOrCreate { name: String, create: Result<CreateOptions,Error>, access: crate::OpenAccess, follow: bool },
     Create { name: String, options: CreateOptions, access: crate::OpenAccess },
@@ -323,6 +339,7 @@ pub struct Owner<D:BlockDevice> {
     read_stats: ReadStats,
     overtake_streak: usize,
     create_open: Option<FileId>,
+    create_fallback: Option<PendingCreateFallback>,
     lookup_create: Option<PendingCreate>,
     lookup_exclusive: Option<PendingExclusive>,
     missing_create: bool,
@@ -356,6 +373,7 @@ impl<D:BlockDevice> Owner<D> {
             read_stats:ReadStats::default(),
             overtake_streak:0,
             create_open:None,
+            create_fallback:None,
             lookup_create:None,
             lookup_exclusive:None,
             missing_create:false,
@@ -386,6 +404,8 @@ impl<D:BlockDevice> Owner<D> {
         self.session.checkpoint_journal(clean)
     }
     pub fn failed(&self)->bool {self.failed}
+    pub fn device(&self)->&D {self.session.device()}
+    pub fn tx_flushes(&self)->u64 {self.session.tx_flushes()}
     pub fn read_stats(&self)->ReadStats{
         let (ra_issued_pages, ra_consumed_pages) = self.session.ra_stats();
         ReadStats { ra_issued_pages, ra_consumed_pages, ..self.read_stats }
@@ -729,10 +749,7 @@ impl<D:BlockDevice> Owner<D> {
                             self.owned_temp_dir = Some(dir_id);
                             match pending_path {
                                 PendingPathOp::OpenOrCreate { name, create, access, follow } => {
-                                    self.session.open_relative_checked(dir_id, &name, crate::OpenKind::Any, follow, access)
-                                        .map(|()| {
-                                            self.lookup_create = Some(PendingCreate { directory: dir_id, name, create, access });
-                                        })
+                                    self.begin_open_or_create(dir_id, name, create, access, follow)
                                 }
                                 PendingPathOp::Create { name, options, access } => {
                                     self.session.relative_metadata_checked(dir_id, &name, false, crate::OpenAccess { requested: 0, ..access })
@@ -742,17 +759,24 @@ impl<D:BlockDevice> Owner<D> {
                                 }
                                 PendingPathOp::Remove { name, directory_entry, seconds, nanos, access } => {
                                     self.session.authorize_directory(dir_id, crate::OpenAccess { requested: 3, ..access })
-                                        .and_then(|()| self.session.relative_metadata_checked(dir_id, &name, false, access))
-                                        .map(|()| {
-                                            self.lookup_remove = Some(PendingRemove {
-                                                directory: dir_id,
-                                                name,
-                                                directory_entry,
-                                                seconds,
-                                                nanos,
-                                                sticky_owner: if parent_stat.mode & 0o1000 != 0 { Some(parent_stat.uid) } else { None },
-                                                uid: access.uid,
-                                            });
+                                        .and_then(|()| {
+                                            if parent_stat.mode & 0o1000 != 0 {
+                                                self.session.relative_metadata_checked(dir_id, &name, false, access).map(|()| {
+                                                    self.lookup_remove = Some(PendingRemove {
+                                                        directory: dir_id,
+                                                        name,
+                                                        directory_entry,
+                                                        seconds,
+                                                        nanos,
+                                                        sticky_owner: Some(parent_stat.uid),
+                                                        uid: access.uid,
+                                                    });
+                                                })
+                                            } else if directory_entry {
+                                                self.session.rmdir(dir_id, &name, seconds, nanos)
+                                            } else {
+                                                self.session.unlink(dir_id, &name, seconds, nanos)
+                                            }
                                         })
                                 }
                             }
@@ -804,6 +828,7 @@ impl<D:BlockDevice> Owner<D> {
                     return true;
                 }
                 if let Some(parent) = self.create_open.take() {
+                    self.create_fallback = None;
                     match event {
                         SessionEvent::Created { directory, inode } if directory == parent => {
                             match self.session.open_inode(inode) {
@@ -918,6 +943,37 @@ impl<D:BlockDevice> Owner<D> {
                         true
                     }
                 }
+            }
+            Err(error) if self.create_open.is_some() && self.create_fallback.is_some() && self.session.fg_idle() => {
+                self.create_open = None;
+                let mut fb = self.create_fallback.take().unwrap();
+                fb.create_error = Some(error);
+                match self.session.open_relative_checked(
+                    fb.directory,
+                    &fb.name,
+                    crate::OpenKind::Any,
+                    fb.follow,
+                    fb.access,
+                ) {
+                    Ok(()) => {
+                        self.create_fallback = Some(fb);
+                        self.active = Some((id, charge));
+                        false
+                    }
+                    Err(e) => {
+                        self.complete(id, charge, Err(e));
+                        true
+                    }
+                }
+            }
+            Err(Error::NotFound) if self.create_open.is_none() && self.create_fallback.as_ref().is_some_and(|fb| fb.create_error.is_some()) => {
+                let fb = self.create_fallback.take().unwrap();
+                let err = match fb.create_error.unwrap_or(Error::NotFound) {
+                    Error::Exists => Error::Unsupported,
+                    other => other,
+                };
+                self.complete(id, charge, Err(err));
+                true
             }
             Err(error) => {
                 if self.coalesced_first.take().is_some() {
@@ -1106,6 +1162,7 @@ impl<D:BlockDevice> Owner<D> {
                     let bytes = match run.bytes {
                         WriteBytes::Owned(v) => v,
                         WriteBytes::Shared(arc) => arc.as_ref().clone(),
+                        WriteBytes::Buffer(rb) => rb.as_ref().to_vec(),
                     };
                     self.queued.push_front(Queued {
                         id: m.id,
@@ -1422,7 +1479,7 @@ impl<D:BlockDevice> Owner<D> {
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
         if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
         if let Some(dir_id)=self.owned_temp_dir.take(){if self.session.close(dir_id).is_err(){self.failed=true;}}
-        self.pending_path=None;self.create_open=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
+        self.pending_path=None;self.create_open=None;self.create_fallback=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
         if !self.session.fg_idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -1451,6 +1508,41 @@ impl<D:BlockDevice> Owner<D> {
             if options.mode&0xf000==0x4000{options.mode|=0o2000;}
         }
         Ok(options)
+    }
+    fn begin_open_or_create(
+        &mut self,
+        directory: FileId,
+        name: String,
+        create: Result<CreateOptions, Error>,
+        access: crate::OpenAccess,
+        follow: bool,
+    ) -> Result<(), Error> {
+        if let Ok(opts) = create {
+            if !self.session.has_cached_child(directory, &name) {
+                if let Ok(options) = Self::creation_options(&self.session, directory, opts, access) {
+                    if options.mode & 0xf000 == 0x8000 && self.session.reserve_open_slot().is_ok() {
+                        match self.session.create(directory, &name, options) {
+                            Ok(()) => {
+                                self.create_open = Some(directory);
+                                self.create_fallback = Some(PendingCreateFallback {
+                                    directory,
+                                    name,
+                                    access,
+                                    follow,
+                                    create_error: None,
+                                });
+                                return Ok(());
+                            }
+                            Err(_) if self.session.fg_idle() => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        self.session.open_relative_checked(directory, &name, crate::OpenKind::Any, follow, access)?;
+        self.lookup_create = Some(PendingCreate { directory, name, create, access });
+        Ok(())
     }
     fn begin_missing_create(&mut self,pending:PendingCreate)->Result<(),Error>{
         let options=Self::creation_options(&self.session,pending.directory,pending.create?,pending.access)?;
@@ -1482,8 +1574,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
             Request::OpenOrCreateChecked{directory,name,create,access,follow}=>{
                 crate::file::namespace::validate_name(name.as_bytes())?;
-                s.open_relative_checked(directory,&name,crate::OpenKind::Any,follow,access)?;
-                self.lookup_create=Some(PendingCreate{directory,name,create,access});
+                self.begin_open_or_create(directory,name,create,access,follow)?;
             },
             Request::OpenOrCreatePathChecked{parent,name,create,access,follow}=>{
                 crate::file::namespace::validate_name(name.as_bytes())?;
@@ -1536,9 +1627,15 @@ impl<D:BlockDevice> Owner<D> {
                 crate::file::namespace::validate_name(name.as_bytes())?;
                 s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
                 let parent=s.metadata(directory)?;
-                s.relative_metadata_checked(directory,&name,false,access)?;
-                self.lookup_remove=Some(PendingRemove{directory,name,directory_entry,seconds,nanos,
-                    sticky_owner:if parent.mode&0o1000!=0{Some(parent.uid)}else{None},uid:access.uid});
+                if parent.mode&0o1000!=0 {
+                    s.relative_metadata_checked(directory,&name,false,access)?;
+                    self.lookup_remove=Some(PendingRemove{directory,name,directory_entry,seconds,nanos,
+                        sticky_owner:Some(parent.uid),uid:access.uid});
+                } else if directory_entry {
+                    s.rmdir(directory,&name,seconds,nanos)?;
+                } else {
+                    s.unlink(directory,&name,seconds,nanos)?;
+                }
             },
             Request::RemovePathChecked{parent,name,directory_entry,seconds,nanos,access}=>{
                 crate::file::namespace::validate_name(name.as_bytes())?;

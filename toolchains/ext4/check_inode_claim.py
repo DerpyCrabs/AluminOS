@@ -15,6 +15,9 @@ def check(lib, image, crc):
     claim = library.aluminos_ext4_inode_claim
     claim.argtypes = [C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,C.c_void_p,C.c_size_t,C.c_void_p,C.c_size_t]
     claim.restype = C.c_int
+    alloc_claim = library.aluminos_ext4_inode_alloc_claim
+    alloc_claim.argtypes = [C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,C.c_void_p,C.c_size_t,C.c_void_p,C.c_size_t,C.c_int,C.POINTER(C.c_uint32)]
+    alloc_claim.restype = C.c_int
     sample = image.with_name('inode-claim.raw')
     shutil.copyfile(image, sample)
     empty = image.with_name('inode-claim-empty')
@@ -54,6 +57,13 @@ def check(lib, image, crc):
     struct.pack_into('<I',expected,16,struct.unpack_from('<I',expected,16)[0]-1)
     struct.pack_into('<I',expected,1020,crc(0xffffffff,bytes(expected[:1020]),1020))
     assert result[0] == bytes(expected)
+    # Combined single-pass alloc+claim must produce byte-identical buffers and inode number.
+    ac_bufs = [C.create_string_buffer(v, len(v)) for v in before]
+    ac_out = C.c_uint32(0xdeadbeef)
+    assert alloc_claim(ac_bufs[0], 1024, sample.stat().st_size, 0, ac_bufs[1], 64, ac_bufs[2], 4096, 0, C.byref(ac_out)) == 0
+    assert ac_out.value == number
+    assert tuple(b.raw for b in ac_bufs) == result
+    calls += 1
     invoke(result)  # double allocation
     for ino in (0,2,8,10,0xffffffff):invoke(ino=ino)
     for component,length in enumerate((1024,64,4096)):

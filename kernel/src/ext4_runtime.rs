@@ -11,7 +11,7 @@ use core::cell::Cell;
 
 /// Runs on the primary SMP home. Remote clients share only the channel;
 /// the device and local test state remain on CPU0. All clients join before return.
-pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static BootstrapHost, frames: &'static Frames, out:&mut impl core::fmt::Write) -> Result<Owner<D>, &'static str> {
+pub fn qualify<D: BlockDevice + crate::ext4_service::DiagDeviceStats + 'static>(owner: Owner<D>, host: &'static BootstrapHost, frames: &'static Frames, out:&mut impl core::fmt::Write) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
     let service:&'static crate::ext4_service::Service<'static,D>; // Outlives scheduler captures, including early-return cleanup.

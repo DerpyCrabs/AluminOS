@@ -31,7 +31,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use spin::Mutex;
+use spin::{Mutex, RwLock};
 
 /// Maximum dirty bytes retained across all cached files before LRU writeback.
 pub const PAGE_CACHE_DIRTY_LIMIT: usize = 48 * 1024 * 1024;
@@ -84,6 +84,74 @@ impl<T> AlignedMutex<T> {
         let _mask = crate::arch::runtime::LocalMask::new();
         let guard = self.0.lock();
         MaskedMutexGuard {
+            guard,
+            #[cfg(not(test))]
+            _mask,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedRwLock<T>(RwLock<T>);
+
+struct MaskedRwReadGuard<'a, T> {
+    guard: spin::RwLockReadGuard<'a, T>,
+    #[cfg(not(test))]
+    _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> core::ops::Deref for MaskedRwReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+struct MaskedRwWriteGuard<'a, T> {
+    guard: spin::RwLockWriteGuard<'a, T>,
+    #[cfg(not(test))]
+    _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> core::ops::Deref for MaskedRwWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for MaskedRwWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> AlignedRwLock<T> {
+    const fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+
+    #[inline]
+    fn read(&self) -> MaskedRwReadGuard<'_, T> {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.0.read();
+        MaskedRwReadGuard {
+            guard,
+            #[cfg(not(test))]
+            _mask,
+        }
+    }
+
+    #[inline]
+    fn write(&self) -> MaskedRwWriteGuard<'_, T> {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.0.write();
+        MaskedRwWriteGuard {
             guard,
             #[cfg(not(test))]
             _mask,
@@ -673,31 +741,31 @@ pub fn has_pending_write(path: &str) -> bool {
 
 struct CleanEntry {
     bytes: Arc<Vec<u8>>,
-    tick: u64,
+    tick: AtomicU64,
     all_gen: u64,
 }
 
 struct CleanShard {
     entries: BTreeMap<String, CleanEntry>,
-    tick: u64,
+    tick: AtomicU64,
 }
 
 impl CleanShard {
     const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            tick: 0,
+            tick: AtomicU64::new(0),
         }
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 }
 
-static CLEAN_SHARDS: [AlignedMutex<CleanShard>; NUM_SHARDS] =
-    [const { AlignedMutex::new(CleanShard::new()) }; NUM_SHARDS];
+static CLEAN_SHARDS: [AlignedRwLock<CleanShard>; NUM_SHARDS] =
+    [const { AlignedRwLock::new(CleanShard::new()) }; NUM_SHARDS];
 static CLEAN_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 static CLEAN_EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CLEAN_GEN: AtomicU64 = AtomicU64::new(1);
@@ -715,7 +783,7 @@ pub fn clean_generation() -> u64 {
 pub fn clear_clean_cache() {
     for shard in &CLEAN_SHARDS {
         let drained = {
-            let mut guard = shard.lock();
+            let mut guard = shard.write();
             core::mem::take(&mut guard.entries)
         };
         if !drained.is_empty() {
@@ -727,7 +795,7 @@ pub fn clear_clean_cache() {
 }
 
 fn remove_clean_path(path: &str) {
-    let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+    let mut shard = CLEAN_SHARDS[shard_index(path)].write();
     if let Some(old) = shard.entries.remove(path) {
         CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
     }
@@ -741,7 +809,7 @@ fn evict_clean_to_target(limit: usize, target: usize) {
     let mut empty_streak = 0usize;
     while CLEAN_TOTAL_BYTES.load(Ordering::Relaxed) > target && empty_streak < NUM_SHARDS {
         let idx = CLEAN_EVICT_CURSOR.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
-        let mut shard = CLEAN_SHARDS[idx].lock();
+        let mut shard = CLEAN_SHARDS[idx].write();
         if shard.entries.is_empty() {
             empty_streak += 1;
             continue;
@@ -751,7 +819,7 @@ fn evict_clean_to_target(limit: usize, target: usize) {
         let victim = shard
             .entries
             .iter()
-            .min_by_key(|(_, e)| (u8::from(e.all_gen == all_gen), e.tick))
+            .min_by_key(|(_, e)| (u8::from(e.all_gen == all_gen), e.tick.load(Ordering::Relaxed)))
             .map(|(k, _)| k.clone());
         if let Some(key) = victim {
             if let Some(old) = shard.entries.remove(&key) {
@@ -770,25 +838,31 @@ pub fn try_get_clean(path: &str) -> Option<(Arc<Vec<u8>>, u64)> {
     }
     let clean_epoch = CLEAN_GEN.load(Ordering::Acquire);
     let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
+    let idx = shard_index(path);
+    let mut stale = false;
     let found = {
-        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
-        let tick = shard.next_tick();
-        let stale = shard
-            .entries
-            .get(path)
-            .is_some_and(|e| e.all_gen != all_gen);
-        if stale {
-            if let Some(old) = shard.entries.remove(path) {
-                CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+        let shard = CLEAN_SHARDS[idx].read();
+        if let Some(entry) = shard.entries.get(path) {
+            if entry.all_gen != all_gen {
+                stale = true;
+                None
+            } else {
+                entry.tick.store(shard.next_tick(), Ordering::Relaxed);
+                Some(Arc::clone(&entry.bytes))
             }
-            None
-        } else if let Some(entry) = shard.entries.get_mut(path) {
-            entry.tick = tick;
-            Some(Arc::clone(&entry.bytes))
         } else {
             None
         }
     };
+    if stale {
+        let mut shard = CLEAN_SHARDS[idx].write();
+        if shard.entries.get(path).is_some_and(|e| e.all_gen != all_gen) {
+            if let Some(old) = shard.entries.remove(path) {
+                CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
+            }
+        }
+        return None;
+    }
     let bytes = found?;
     // Re-check dirty/flushing state after acquiring the Arc to close the concurrent-write window.
     if has_pending_write(path) || CLEAN_GEN.load(Ordering::Acquire) != clean_epoch {
@@ -809,7 +883,7 @@ pub fn put_clean_if_gen(path: &str, bytes: Arc<Vec<u8>>, expected_clean_gen: u64
     }
     let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
     {
-        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+        let mut shard = CLEAN_SHARDS[shard_index(path)].write();
         if CLEAN_GEN.load(Ordering::Acquire) != expected_clean_gen || has_pending_write(path) {
             return;
         }
@@ -818,7 +892,7 @@ pub fn put_clean_if_gen(path: &str, bytes: Arc<Vec<u8>>, expected_clean_gen: u64
             String::from(path),
             CleanEntry {
                 bytes,
-                tick,
+                tick: AtomicU64::new(tick),
                 all_gen,
             },
         ) {
@@ -882,7 +956,7 @@ enum StatValue {
 
 struct StatEntry {
     value: StatValue,
-    tick: u64,
+    tick: AtomicU64,
     all_gen: u64,
     neg_gen: u64,
     /// True for `NotFound` entries and mixed-case aliases (`query != resolved`).
@@ -891,20 +965,20 @@ struct StatEntry {
 
 struct StatShard {
     entries: BTreeMap<Arc<str>, StatEntry>,
-    tick: u64,
+    tick: AtomicU64,
 }
 
 impl StatShard {
     const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            tick: 0,
+            tick: AtomicU64::new(0),
         }
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
     fn insert_bounded(&mut self, key: Arc<str>, entry: StatEntry) {
@@ -912,7 +986,7 @@ impl StatShard {
             if let Some(victim) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.tick)
+                .min_by_key(|(_, e)| e.tick.load(Ordering::Relaxed))
                 .map(|(k, _)| Arc::clone(k))
             {
                 self.entries.remove(&victim);
@@ -924,26 +998,26 @@ impl StatShard {
 
 struct DirEntrySet {
     entries: Arc<Vec<CachedDirEntry>>,
-    tick: u64,
+    tick: AtomicU64,
     all_gen: u64,
 }
 
 struct DirShard {
     entries: BTreeMap<String, DirEntrySet>,
-    tick: u64,
+    tick: AtomicU64,
 }
 
 impl DirShard {
     const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
-            tick: 0,
+            tick: AtomicU64::new(0),
         }
     }
 
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
     fn insert_bounded(&mut self, key: String, entry: DirEntrySet) {
@@ -951,7 +1025,7 @@ impl DirShard {
             if let Some(victim) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, e)| e.tick)
+                .min_by_key(|(_, e)| e.tick.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&victim);
@@ -961,10 +1035,10 @@ impl DirShard {
     }
 }
 
-static STAT_SHARDS: [AlignedMutex<StatShard>; NUM_SHARDS] =
-    [const { AlignedMutex::new(StatShard::new()) }; NUM_SHARDS];
-static DIR_SHARDS: [AlignedMutex<DirShard>; NUM_SHARDS] =
-    [const { AlignedMutex::new(DirShard::new()) }; NUM_SHARDS];
+static STAT_SHARDS: [AlignedRwLock<StatShard>; NUM_SHARDS] =
+    [const { AlignedRwLock::new(StatShard::new()) }; NUM_SHARDS];
+static DIR_SHARDS: [AlignedRwLock<DirShard>; NUM_SHARDS] =
+    [const { AlignedRwLock::new(DirShard::new()) }; NUM_SHARDS];
 
 /// Monotonic generation bumped on any filesystem namespace/metadata mutation
 /// (used to reject cold ext4 lookups that raced with a concurrent mutation).
@@ -982,29 +1056,40 @@ pub fn fs_meta_generation() -> u64 {
 }
 
 fn remove_stat_path(path: &str) {
-    STAT_SHARDS[shard_index(path)].lock().entries.remove(path);
+    STAT_SHARDS[shard_index(path)].write().entries.remove(path);
 }
 
 fn remove_dir_path(path: &str) {
-    DIR_SHARDS[shard_index(path)].lock().entries.remove(path);
+    DIR_SHARDS[shard_index(path)].write().entries.remove(path);
 }
 
 /// Looks up a cached directory listing for a resolved normalized directory path.
 pub fn get_dir(dir: &str) -> Option<Arc<Vec<CachedDirEntry>>> {
     let all_gen = DIR_ALL_GEN.load(Ordering::Acquire);
-    let mut shard = DIR_SHARDS[shard_index(dir)].lock();
-    let tick = shard.next_tick();
-    let stale = shard
-        .entries
-        .get(dir)
-        .is_some_and(|e| e.all_gen != all_gen);
+    let idx = shard_index(dir);
+    let mut stale = false;
+    let found = {
+        let shard = DIR_SHARDS[idx].read();
+        if let Some(entry) = shard.entries.get(dir) {
+            if entry.all_gen != all_gen {
+                stale = true;
+                None
+            } else {
+                entry.tick.store(shard.next_tick(), Ordering::Relaxed);
+                Some(Arc::clone(&entry.entries))
+            }
+        } else {
+            None
+        }
+    };
     if stale {
-        shard.entries.remove(dir);
+        let mut shard = DIR_SHARDS[idx].write();
+        if shard.entries.get(dir).is_some_and(|e| e.all_gen != all_gen) {
+            shard.entries.remove(dir);
+        }
         return None;
     }
-    let entry = shard.entries.get_mut(dir)?;
-    entry.tick = tick;
-    Some(Arc::clone(&entry.entries))
+    found
 }
 
 /// Caches a complete directory listing AND populates child entries in the stat
@@ -1022,7 +1107,7 @@ pub fn put_dir_and_child_stats(
     let stat_all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
     let stat_neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
     {
-        let mut shard = DIR_SHARDS[shard_index(dir)].lock();
+        let mut shard = DIR_SHARDS[shard_index(dir)].write();
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
             return;
         }
@@ -1031,7 +1116,7 @@ pub fn put_dir_and_child_stats(
             String::from(dir),
             DirEntrySet {
                 entries: Arc::clone(&entries),
-                tick,
+                tick: AtomicU64::new(tick),
                 all_gen: dir_all_gen,
             },
         );
@@ -1055,7 +1140,7 @@ pub fn put_dir_and_child_stats(
             size: item.size,
             inode: item.inode,
         };
-        let mut shard = STAT_SHARDS[shard_index(&full)].lock();
+        let mut shard = STAT_SHARDS[shard_index(&full)].write();
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
             return;
         }
@@ -1064,7 +1149,7 @@ pub fn put_dir_and_child_stats(
             full,
             StatEntry {
                 value: StatValue::Exact(stat),
-                tick,
+                tick: AtomicU64::new(tick),
                 all_gen: stat_all_gen,
                 neg_gen: stat_neg_gen,
                 volatile_on_create: false,
@@ -1080,20 +1165,17 @@ pub fn put_dir_and_child_stats(
 pub fn lookup_stat(path: &str) -> Option<StatLookup> {
     let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
     let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
+    let idx = shard_index(path);
+    let mut stale = false;
     {
-        let mut shard = STAT_SHARDS[shard_index(path)].lock();
-        let valid = match shard.entries.get(path) {
-            Some(e) => e.all_gen == all_gen && (!e.volatile_on_create || e.neg_gen == neg_gen),
-            None => false,
-        };
-        if valid {
-            let tick = shard.next_tick();
-            let resolved_arc = shard.entries.get_key_value(path).map(|(k, _)| Arc::clone(k));
-            if let Some(entry) = shard.entries.get_mut(path) {
-                entry.tick = tick;
+        let shard = STAT_SHARDS[idx].read();
+        if let Some((key_arc, entry)) = shard.entries.get_key_value(path) {
+            let valid = entry.all_gen == all_gen && (!entry.volatile_on_create || entry.neg_gen == neg_gen);
+            if valid {
+                entry.tick.store(shard.next_tick(), Ordering::Relaxed);
                 return Some(match &entry.value {
                     StatValue::Exact(stat) => StatLookup::Present {
-                        resolved: resolved_arc.unwrap_or_else(|| Arc::<str>::from(path)),
+                        resolved: Arc::clone(key_arc),
                         stat: *stat,
                     },
                     StatValue::Alias { resolved, stat } => StatLookup::Present {
@@ -1102,8 +1184,17 @@ pub fn lookup_stat(path: &str) -> Option<StatLookup> {
                     },
                     StatValue::NotFound => StatLookup::NotFound,
                 });
+            } else {
+                stale = true;
             }
-        } else if shard.entries.contains_key(path) {
+        }
+    }
+    if stale {
+        let mut shard = STAT_SHARDS[idx].write();
+        let still_stale = shard.entries.get(path).is_some_and(|e| {
+            e.all_gen != all_gen || (e.volatile_on_create && e.neg_gen != neg_gen)
+        });
+        if still_stale {
             shard.entries.remove(path);
         }
     }
@@ -1146,17 +1237,15 @@ fn lookup_stat_meta_inner(path: &str, apply_effective: bool) -> Option<StatMetaL
     let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
     let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
     let dirty_active = apply_effective && has_dirty_files();
+    let idx = shard_index(path);
+    let mut stale = false;
     let hit = {
-        let mut shard = STAT_SHARDS[shard_index(path)].lock();
-        let valid = match shard.entries.get(path) {
-            Some(e) => e.all_gen == all_gen && (!e.volatile_on_create || e.neg_gen == neg_gen),
-            None => false,
-        };
-        if valid {
-            let tick = shard.next_tick();
-            shard.entries.get_mut(path).map(|entry| {
-                entry.tick = tick;
-                match &entry.value {
+        let shard = STAT_SHARDS[idx].read();
+        if let Some(entry) = shard.entries.get(path) {
+            let valid = entry.all_gen == all_gen && (!entry.volatile_on_create || entry.neg_gen == neg_gen);
+            if valid {
+                entry.tick.store(shard.next_tick(), Ordering::Relaxed);
+                Some(match &entry.value {
                     StatValue::Exact(stat) => (Some((*stat, None)), false),
                     StatValue::Alias { resolved, stat } => {
                         let alias = if dirty_active && stat.kind != CachedFileKind::Directory {
@@ -1167,15 +1256,24 @@ fn lookup_stat_meta_inner(path: &str, apply_effective: bool) -> Option<StatMetaL
                         (Some((*stat, alias)), false)
                     }
                     StatValue::NotFound => (None, true),
-                }
-            })
-        } else {
-            if shard.entries.contains_key(path) {
-                shard.entries.remove(path);
+                })
+            } else {
+                stale = true;
+                None
             }
+        } else {
             None
         }
     };
+    if stale {
+        let mut shard = STAT_SHARDS[idx].write();
+        let still_stale = shard.entries.get(path).is_some_and(|e| {
+            e.all_gen != all_gen || (e.volatile_on_create && e.neg_gen != neg_gen)
+        });
+        if still_stale {
+            shard.entries.remove(path);
+        }
+    }
     if let Some((present, is_not_found)) = hit {
         if is_not_found {
             return Some(StatMetaLookup::NotFound);
@@ -1253,7 +1351,7 @@ pub fn put_stat_present(
     let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
     let resolved_arc = Arc::<str>::from(resolved);
     {
-        let mut shard = STAT_SHARDS[shard_index(resolved)].lock();
+        let mut shard = STAT_SHARDS[shard_index(resolved)].write();
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
             return;
         }
@@ -1262,7 +1360,7 @@ pub fn put_stat_present(
             Arc::clone(&resolved_arc),
             StatEntry {
                 value: StatValue::Exact(stat),
-                tick,
+                tick: AtomicU64::new(tick),
                 all_gen,
                 neg_gen,
                 volatile_on_create: false,
@@ -1270,7 +1368,7 @@ pub fn put_stat_present(
         );
     }
     if query != resolved {
-        let mut shard = STAT_SHARDS[shard_index(query)].lock();
+        let mut shard = STAT_SHARDS[shard_index(query)].write();
         if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
             return;
         }
@@ -1282,7 +1380,7 @@ pub fn put_stat_present(
                     resolved: resolved_arc,
                     stat,
                 },
-                tick,
+                tick: AtomicU64::new(tick),
                 all_gen,
                 neg_gen,
                 volatile_on_create: true,
@@ -1298,7 +1396,7 @@ pub fn put_stat_not_found(query: &str, expected_meta_gen: u64) {
     }
     let all_gen = STAT_ALL_GEN.load(Ordering::Acquire);
     let neg_gen = STAT_NEG_GEN.load(Ordering::Acquire);
-    let mut shard = STAT_SHARDS[shard_index(query)].lock();
+    let mut shard = STAT_SHARDS[shard_index(query)].write();
     if FS_META_GEN.load(Ordering::Acquire) != expected_meta_gen {
         return;
     }
@@ -1307,7 +1405,7 @@ pub fn put_stat_not_found(query: &str, expected_meta_gen: u64) {
         Arc::<str>::from(query),
         StatEntry {
             value: StatValue::NotFound,
-            tick,
+            tick: AtomicU64::new(tick),
             all_gen,
             neg_gen,
             volatile_on_create: true,
@@ -1348,13 +1446,12 @@ pub fn try_read_dirty_from_clean_base(path: &str, offset: u64, dst: &mut [u8]) -
     }
     let all_gen = CLEAN_ALL_GEN.load(Ordering::Acquire);
     let base = {
-        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
-        let tick = shard.next_tick();
-        let entry = shard.entries.get_mut(path)?;
+        let shard = CLEAN_SHARDS[shard_index(path)].read();
+        let entry = shard.entries.get(path)?;
         if entry.all_gen != all_gen {
             return None;
         }
-        entry.tick = tick;
+        entry.tick.store(shard.next_tick(), Ordering::Relaxed);
         Arc::clone(&entry.bytes)
     };
     let dirty_shard = DIRTY_SHARDS[shard_index(path)].lock();
@@ -1388,9 +1485,14 @@ pub fn try_read_dirty_from_clean_base(path: &str, offset: u64, dst: &mut [u8]) -
 /// Commits a flushed `FlushPlan` into the clean cache if the file's clean base
 /// was already cached or the plan covers `0..final_disk_size` contiguously,
 /// avoiding redundant NVMe re-reads after `FlushFileBuffers`.
-pub fn on_file_flushed_with_plan(path: &str, mut plan: FlushPlan, final_disk_size: u64) {
+pub fn on_file_flushed_with_plan(
+    path: &str,
+    mut plan: FlushPlan,
+    final_disk_size: u64,
+    inode: u32,
+) {
     let existing = {
-        let mut shard = CLEAN_SHARDS[shard_index(path)].lock();
+        let mut shard = CLEAN_SHARDS[shard_index(path)].write();
         shard.entries.remove(path).map(|old| {
             CLEAN_TOTAL_BYTES.fetch_sub(old.bytes.len(), Ordering::Relaxed);
             old
@@ -1454,7 +1556,7 @@ pub fn on_file_flushed_with_plan(path: &str, mut plan: FlushPlan, final_disk_siz
             CachedStat {
                 kind: CachedFileKind::Regular,
                 size: final_disk_size,
-                inode: 0,
+                inode,
             },
             meta_gen,
         );
@@ -1643,6 +1745,63 @@ pub fn rename_entry(src: &str, dst: &str, is_dir: bool) {
                 s_bb + d_bb,
                 src_shard.inner.total_dirty_bytes + dst_shard.inner.total_dirty_bytes,
             );
+        }
+        // When renaming a directory, relocate all dirty child files under `src/`
+        // across every dirty shard so they are never orphaned under the old prefix.
+        if is_dir {
+            let src_trim = src.trim_end_matches('/');
+            let dst_trim = dst.trim_end_matches('/');
+            let mut prefix = String::with_capacity(src_trim.len() + 1);
+            prefix.push_str(src_trim);
+            prefix.push('/');
+            let mut moved = Vec::new();
+            for shard_lock in &DIRTY_SHARDS {
+                let mut shard = shard_lock.lock();
+                let bf = shard.inner.files.len();
+                let bb = shard.inner.total_dirty_bytes;
+                let keys: Vec<String> = shard
+                    .inner
+                    .files
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                for key in keys {
+                    if let Some(entry) = shard.inner.files.remove(&key) {
+                        shard.inner.total_dirty_bytes = shard
+                            .inner
+                            .total_dirty_bytes
+                            .saturating_sub(entry.dirty_bytes);
+                        let suffix = &key[src_trim.len()..];
+                        let mut new_key = String::with_capacity(dst_trim.len() + suffix.len());
+                        new_key.push_str(dst_trim);
+                        new_key.push_str(suffix);
+                        moved.push((new_key, entry));
+                    }
+                }
+                apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+                apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+            }
+            for (new_key, mut entry) in moved {
+                let idx = shard_index(&new_key);
+                let mut shard = DIRTY_SHARDS[idx].lock();
+                let bf = shard.inner.files.len();
+                let bb = shard.inner.total_dirty_bytes;
+                if let Some(old) = shard.inner.files.remove(&new_key) {
+                    shard.inner.total_dirty_bytes = shard
+                        .inner
+                        .total_dirty_bytes
+                        .saturating_sub(old.dirty_bytes);
+                }
+                entry.lru_tick = shard.inner.next_tick();
+                shard.inner.total_dirty_bytes = shard
+                    .inner
+                    .total_dirty_bytes
+                    .saturating_add(entry.dirty_bytes);
+                shard.inner.files.insert(new_key, entry);
+                apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+                apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+            }
         }
     }
     CLEAN_GEN.fetch_add(1, Ordering::Release);
@@ -2022,10 +2181,53 @@ mod tests {
         let mut tmp = [0u8; 8];
         assert!(try_read_dirty_from_clean_base(path, 0, &mut tmp).is_none());
 
-        on_file_flushed_with_plan(path, plan, 8);
+        on_file_flushed_with_plan(path, plan, 8, 4242);
         assert!(!is_flushing_path(path));
         assert_eq!(try_get_clean(path).unwrap().0.as_slice(), b"NEW-DATA");
+        assert_eq!(
+            lookup_stat_meta(path),
+            Some(StatMetaLookup::Present(CachedStat {
+                kind: CachedFileKind::Regular,
+                size: 8,
+                inode: 4242,
+            }))
+        );
         discard(path);
+    }
+
+    #[test]
+    fn directory_rename_relocates_dirty_children_across_shards() {
+        let old_dir = "/test_dir_rename_old";
+        let new_dir = "/test_dir_rename_new";
+        let old_a = "/test_dir_rename_old/sub/a.bin";
+        let old_b = "/test_dir_rename_old/b.bin";
+        let new_a = "/test_dir_rename_new/sub/a.bin";
+        let new_b = "/test_dir_rename_new/b.bin";
+        discard(old_a);
+        discard(old_b);
+        discard(new_a);
+        discard(new_b);
+
+        let _ = stage_write(old_a, 0, b"alpha123", 0);
+        let _ = stage_write(old_b, 4, b"beta", 4);
+        assert!(has_pending_write(old_a));
+        assert!(has_pending_write(old_b));
+
+        rename_entry(old_dir, new_dir, true);
+
+        assert!(!has_pending_write(old_a));
+        assert!(!has_pending_write(old_b));
+        assert!(has_pending_write(new_a));
+        assert!(has_pending_write(new_b));
+        let mut buf_a = [0u8; 8];
+        assert!(try_read_exact(new_a, 0, &mut buf_a));
+        assert_eq!(&buf_a, b"alpha123");
+        let mut buf_b = [0u8; 4];
+        assert!(try_read_exact(new_b, 4, &mut buf_b));
+        assert_eq!(&buf_b, b"beta");
+
+        discard(new_a);
+        discard(new_b);
     }
 
     #[test]

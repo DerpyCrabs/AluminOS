@@ -58,6 +58,12 @@ impl<D:BlockDevice> Change<D> {
         let reader=InspectFile::owned_directory(device,ranges,parents[0],&journal)?;
         let mut change=Self::with_reader(reader,parents,old,new,seconds,ns)?;change.journal=Some(journal);Ok(change)
     }
+    fn owned_with_parent(device:D,ranges:ReservedRanges,parent:Inode,parents:[u32;2],old:&[u8],new:&[u8],seconds:u64,ns:u32,journal:super::JournalLease)->Result<Self,Error>{
+        let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+        let view=crate::recovery::inspection_view(&journal.superblock,capacity)?;
+        let reader=InspectFile::from_inode(device,ranges,parent,view)?;
+        let mut change=Self::with_reader(reader,parents,old,new,seconds,ns)?;change.journal=Some(journal);Ok(change)
+    }
     fn commit_owned(&mut self,device:D)->Result<(),Error>{
         let journal=self.journal.as_ref().ok_or(Error::State)?;
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
@@ -384,8 +390,9 @@ pub struct Unlink<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Unlink<D> {
     pub(crate) fn directory(mut self)->Self{self.change.kind=Kind::Rmdir;self}
 
-    pub(crate) fn owned(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>,journal:super::JournalLease)->Result<Self,Error>{
-        let mut change=Change::owned(device,ranges,[directory,directory],name,name,seconds,ns,journal)?;change.kind=Kind::Unlink;change.open_inodes=open_inodes;Ok(Self{change})
+    pub(crate) fn owned_with_parent(device:D,ranges:ReservedRanges,parent:Inode,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>,journal:super::JournalLease)->Result<Self,Error>{
+        let directory=parent.number;
+        let mut change=Change::owned_with_parent(device,ranges,parent,[directory,directory],name,name,seconds,ns,journal)?;change.kind=Kind::Unlink;change.open_inodes=open_inodes;Ok(Self{change})
     }
     pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.change.journal.take()}
 
@@ -402,5 +409,6 @@ impl<D:BlockDevice> Unlink<D> {
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{self.change.poll()}
     pub(crate) fn retained(&self)->Option<(u32,u64,u32)>{if self.change.orphaned{self.change.retain.map(|n|(n,self.change.seconds,self.change.ns))}else{None}}
     pub(crate) fn target(&self)->Result<u32,Error>{if self.change.reclaimed{Ok(0)}else{self.change.target()}}
+    pub(crate) fn removed_inode(&self)->Option<u32>{self.change.source.map(|(_,number)|number)}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}
 }

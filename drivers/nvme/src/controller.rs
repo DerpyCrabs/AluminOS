@@ -75,6 +75,25 @@ pub trait Bus {
     /// controller bus address for direct-PRP DMA.
     fn translate_direct_page(&self, phys_addr: u64) -> Result<u64> { Ok(phys_addr) }
 
+    /// Validate and translate a physically contiguous host span `[phys_addr,
+    /// phys_addr + bytes)` into a contiguous controller bus base address.
+    /// Defaults to checking each page via `translate_direct_page`.
+    fn translate_direct_contiguous(&self, phys_addr: u64, bytes: usize) -> Result<u64> {
+        let pages = bytes.div_ceil(PAGE);
+        if pages == 0 {
+            return Err(Error::Bounds);
+        }
+        let first = self.translate_direct_page(phys_addr)?;
+        for k in 1..pages {
+            let host_page = phys_addr.checked_add((k * PAGE) as u64).ok_or(Error::Bounds)?;
+            let expected = first.checked_add((k * PAGE) as u64).ok_or(Error::Bounds)?;
+            if self.translate_direct_page(host_page)? != expected {
+                return Err(Error::Unsupported);
+            }
+        }
+        Ok(first)
+    }
+
     fn dma_base(&self) -> u64;
     fn dma_bytes(&self) -> usize;
     fn bar_bytes(&self) -> u64;
@@ -99,6 +118,9 @@ struct IoQueue {
     pair: Pair<IO_SLOTS>,
     requests: [Option<io::Request>; IO_SLOTS],
     live_mask: u64,
+    pending_sq_tail: Option<u16>,
+    pending_cq_head: Option<u16>,
+    deferred_cq_count: u16,
 }
 
 impl IoQueue {
@@ -107,6 +129,9 @@ impl IoQueue {
             pair: Pair::new(hw_qid, entries)?,
             requests: core::array::from_fn(|_| None),
             live_mask: 0,
+            pending_sq_tail: None,
+            pending_cq_head: None,
+            deferred_cq_count: 0,
         })
     }
 }
@@ -123,6 +148,7 @@ pub struct Controller<B: Bus> {
     small_free: u64,
     extra_small_free: u64,
     io_class: aluminos_block::IoClass,
+    sq_batch_active: bool,
     info: Option<crate::identify::ControllerInfo>,
     apst_deepest_ps: Option<u8>,
     armed: bool,
@@ -141,7 +167,7 @@ impl<B: Bus> Controller<B> {
             admin: Pair::new(0, 2)?, io_queues: Vec::new(), requested_io_queues: desired,
             next_queue: 0, poll_cursor: 0,
             large_free: LARGE_FREE_ALL, small_free: SMALL_FREE_ALL, extra_small_free: EXTRA_SMALL_FREE_ALL,
-            io_class: aluminos_block::IoClass::Demand,
+            io_class: aluminos_block::IoClass::Demand, sq_batch_active: false,
             info: None, apst_deepest_ps: None, armed: true, failed: false, interrupts: false };
         controller.admit()?;
         Ok(controller)
@@ -397,6 +423,7 @@ impl<B: Bus> Controller<B> {
         self.failed = true;
         self.io_queues.clear();
         self.info = None;
+        self.sq_batch_active = false;
         self.apst_deepest_ps = None;
         self.large_free = LARGE_FREE_ALL;
         self.small_free = SMALL_FREE_ALL;
@@ -415,6 +442,7 @@ impl<B: Bus> Controller<B> {
     pub fn shutdown(&mut self) -> Result<()> {
         if !self.armed { return Ok(()); }
         self.failed = true;
+        self.sq_batch_active = false;
         let graceful = (|| {
             let cc = self.bus().read_reg(CC)?;
             self.bus().write_reg(CC, (cc & !(3<<14)) | (1<<14))?;

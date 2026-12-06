@@ -15,9 +15,12 @@
 
 ## Tests and generated artifacts
 
-- Run the fast source policy check locally with `python3 -B scripts/arch-check.py`.
-  Use `scripts/remote.sh host-test --filter <pattern>` for focused host tests and
-  `scripts/remote.sh system-check --machine mind` for system validation.
+- Run fast source checks, bare-metal crate compile checks, and focused host unit
+  tests locally on the desktop with `scripts/local-check.sh` (or directly via
+  `python3 -B scripts/arch-check.py` and `cargo +nightly-2026-10-26 test -p <crate>`).
+  Use `scripts/remote.sh host-test --filter <pattern>` when cross-architecture
+  (aarch64) or runner-cached suites (e.g. `aluminos-ext4`) are needed, and
+  `scripts/remote.sh system-check --machine mind` for full system validation.
   The default unsafe budget for an unlisted Rust source file is zero. Only
   `.rs` files with a positive unsafe count need entries in `unsafe_budget.toml`.
 
@@ -90,8 +93,11 @@
   Retain previous run artifacts as evidence; migrate the production entry and
   remove obsolete build paths as part of the replacement.
 
-- Desktop: edit, sync and Git only. Use the shared `scripts/remote.sh` runner
-  for builds, executable tests and VMs on Mind and the Sparks.
+- Desktop: edit, sync, Git, and fast local iteration (`scripts/local-check.sh`:
+  `arch-check`, bare-metal crate `cargo check`, and focused Rust/Python host unit
+  tests). Use the shared `scripts/remote.sh` runner for full OS image builds
+  (requiring runner-cached SDK/browser/firmware inputs), `system-check`,
+  cross-architecture verification, and VMs on Mind and spark-3.
 - Mind tests x86_64 with the available GPU, including NVIDIA passthrough when connected; the Sparks test aarch64
   with a virtual GPU. These are hardware configurations of the same system,
   not separate products or application-specific build pipelines.

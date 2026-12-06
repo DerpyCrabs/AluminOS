@@ -27,6 +27,7 @@ enum PayloadTarget {
     None,
     Bounce(BounceSlot),
     DirectPrp(Option<aluminos_block::DmaPageSpan>),
+    DirectWrite(aluminos_block::ReadBuffer),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,7 @@ impl<B: Bus> Controller<B> {
         }
         self.io_queues.clear();
         self.info = None;
+        self.sq_batch_active = false;
         self.large_free = LARGE_FREE_ALL;
         self.small_free = SMALL_FREE_ALL;
         self.extra_small_free = EXTRA_SMALL_FREE_ALL;
@@ -201,6 +203,65 @@ impl<B: Bus> Controller<B> {
         }
         Ok(earliest)
     }
+    /// Begin deferring SQ doorbell MMIO writes until `commit_submissions()`.
+    pub fn begin_submit_batch(&mut self) {
+        self.sq_batch_active = true;
+    }
+
+    /// Publish memory barriers and ring SQ doorbells once per queue for all
+    /// commands submitted since `begin_submit_batch()`.
+    pub fn commit_submissions(&mut self) -> Result<()> {
+        self.sq_batch_active = false;
+        let has_dirty = self.io_queues.iter().any(|q| q.pending_sq_tail.is_some());
+        if !has_dirty {
+            return Ok(());
+        }
+        self.io_ready()?;
+        let result = (|| {
+            self.bus().publish();
+            let bar = self.bus().bar_bytes();
+            for qid in 0..self.io_queues.len() {
+                if let Some(tail) = self.io_queues[qid].pending_sq_tail.take() {
+                    let hw_qid = (qid + 1) as u16;
+                    let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
+                    self.bus().write_reg(doorbell, u32::from(tail))?;
+                }
+            }
+            Ok(())
+        })();
+        result.map_err(|e| self.io_fault(e))
+    }
+
+    fn flush_cq_doorbells(&mut self) -> Result<()> {
+        let has_dirty = self.io_queues.iter().any(|q| q.pending_cq_head.is_some());
+        if !has_dirty {
+            return Ok(());
+        }
+        self.bus().publish();
+        let bar = self.bus().bar_bytes();
+        for qid in 0..self.io_queues.len() {
+            if let Some(cq_head) = self.io_queues[qid].pending_cq_head.take() {
+                self.io_queues[qid].deferred_cq_count = 0;
+                let hw_qid = (qid + 1) as u16;
+                let doorbell = self.caps.doorbell(hw_qid, true, bar)? as usize;
+                self.bus().write_reg(doorbell, u32::from(cq_head))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_cq_doorbell_on(&mut self, qid: usize) -> Result<()> {
+        if let Some(cq_head) = self.io_queues[qid].pending_cq_head.take() {
+            self.io_queues[qid].deferred_cq_count = 0;
+            self.bus().publish();
+            let bar = self.bus().bar_bytes();
+            let hw_qid = (qid + 1) as u16;
+            let doorbell = self.caps.doorbell(hw_qid, true, bar)? as usize;
+            self.bus().write_reg(doorbell, u32::from(cq_head))?;
+        }
+        Ok(())
+    }
+
     /// Nonconsuming check with permanently enabled CQ interrupts across all
     /// configured I/O queues. The caller snapshots its notification epoch BEFORE
     /// servicing/rechecking, and waits only while that epoch is unchanged,
@@ -208,11 +269,15 @@ impl<B: Bus> Controller<B> {
     pub fn prepare_wait(&mut self) -> Result<bool> {
         self.io_ready()?;
         if !self.interrupts { return Err(Error::Unsupported); }
+        self.commit_submissions()?;
         let result = (|| {
-            if self.bus().read_reg(CSTS)? & 3 != 1 { return Err(Error::Controller); }
+            self.flush_cq_doorbells()?;
             self.bus().acquire();
             for qid in 0..self.io_queues.len() {
                 let queue = &self.io_queues[qid];
+                if queue.live_mask == 0 {
+                    continue;
+                }
                 let offset = io_cq_offset(qid) + usize::from(queue.pair.cq_index()) * 16;
                 let phase = queue.pair.phase();
                 if (self.bus().read_word(offset + 12)? & (1 << 16) != 0) == phase {
@@ -228,9 +293,13 @@ impl<B: Bus> Controller<B> {
         self.io_ready()?;
         if qid >= self.io_queues.len() { return Err(Error::Bounds); }
         if !self.interrupts { return Err(Error::Unsupported); }
+        self.commit_submissions()?;
         let result = (|| {
-            if self.bus().read_reg(CSTS)? & 3 != 1 { return Err(Error::Controller); }
+            self.flush_cq_doorbell_on(qid)?;
             let queue = &self.io_queues[qid];
+            if queue.live_mask == 0 {
+                return Ok(false);
+            }
             let offset = io_cq_offset(qid) + usize::from(queue.pair.cq_index()) * 16;
             let phase = queue.pair.phase();
             self.bus().acquire();
@@ -363,8 +432,6 @@ impl<B: Bus> Controller<B> {
             return Err(Error::Busy);
         }
         let command = Command::read_write_fua(false, false, 0, namespace.id(), range.lba, range.blocks)?;
-        let status = self.bus().read_reg(CSTS).map_err(|e| self.io_fault(e))?;
-        if status & 3 != 1 { return Err(self.io_fault(Error::Controller)); }
         let mut submission = self.io_queues[qid].pair.submit(command)?;
         let owner = submission.owner;
         let started = self.bus().now_ns();
@@ -386,9 +453,12 @@ impl<B: Bus> Controller<B> {
                 phys_pages[1]
             } else {
                 let list = prp_list_offset(qid, owner);
-                for (i, &addr) in phys_pages[1..].iter().enumerate() {
-                    self.bus().write_bytes(list + i * 8, &addr.to_le_bytes())?;
+                let mut prp_buf = [0u8; PAGE];
+                let list_pages = needed_pages - 1;
+                for (i, &addr) in phys_pages[1..needed_pages].iter().enumerate() {
+                    prp_buf[i * 8..(i + 1) * 8].copy_from_slice(&addr.to_le_bytes());
                 }
+                self.bus().write_bytes(list, &prp_buf[..list_pages * 8])?;
                 self.bus().dma_base() + list as u64
             };
             submission.command.set_prps(first, second);
@@ -396,11 +466,16 @@ impl<B: Bus> Controller<B> {
                 io_sq_offset(qid) + usize::from(submission.sq_index) * 64,
                 &submission.command.bytes(),
             )?;
-            self.bus().publish();
-            let bar = self.bus().bar_bytes();
-            let hw_qid = (qid + 1) as u16;
-            let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
-            self.bus().write_reg(doorbell, u32::from(submission.tail))
+            if self.sq_batch_active {
+                self.io_queues[qid].pending_sq_tail = Some(submission.tail);
+                Ok(())
+            } else {
+                self.bus().publish();
+                let bar = self.bus().bar_bytes();
+                let hw_qid = (qid + 1) as u16;
+                let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
+                self.bus().write_reg(doorbell, u32::from(submission.tail))
+            }
         })();
         result.map_err(|e| self.io_fault(e))
     }
@@ -420,8 +495,7 @@ impl<B: Bus> Controller<B> {
     }
 
     /// Submit a zero-copy NVMe Read on queue `qid` directly into an owned
-    /// `DmaPageSpan`. Translates every page via `Bus::translate_direct_page`
-    /// before touching hardware.
+    /// `DmaPageSpan`. Translates contiguous spans in one call before touching hardware.
     pub fn submit_read_prp_span(
         &mut self,
         qid: usize,
@@ -447,13 +521,23 @@ impl<B: Bus> Controller<B> {
             return Err(Error::Unsupported);
         }
         let mut bus_pages = [0u64; (PAGE / 8) + 1];
-        for (k, slot) in bus_pages.iter_mut().take(needed_pages).enumerate() {
-            let phys = dst.page_phys_addr(k).ok_or(Error::Unsupported)?;
-            let bus = self.bus().translate_direct_page(phys).map_err(|_| Error::Unsupported)?;
-            if bus == 0 || bus & (PAGE as u64 - 1) != 0 || bus.checked_add(PAGE as u64).is_none() {
+        let phys0 = dst.phys_addr();
+        if let Ok(bus0) = self.bus().translate_direct_contiguous(phys0, range.bytes) {
+            if bus0 == 0 || bus0 & (PAGE as u64 - 1) != 0 || bus0.checked_add(range.bytes as u64).is_none() {
                 return Err(Error::Unsupported);
             }
-            *slot = bus;
+            for (k, slot) in bus_pages.iter_mut().take(needed_pages).enumerate() {
+                *slot = bus0 + (k * PAGE) as u64;
+            }
+        } else {
+            for (k, slot) in bus_pages.iter_mut().take(needed_pages).enumerate() {
+                let phys = dst.page_phys_addr(k).ok_or(Error::Unsupported)?;
+                let bus = self.bus().translate_direct_page(phys).map_err(|_| Error::Unsupported)?;
+                if bus == 0 || bus & (PAGE as u64 - 1) != 0 || bus.checked_add(PAGE as u64).is_none() {
+                    return Err(Error::Unsupported);
+                }
+                *slot = bus;
+            }
         }
         if self.has_conflict(namespace.id(), sector, range.bytes, Operation::Read) {
             return Err(Error::Busy);
@@ -470,10 +554,6 @@ impl<B: Bus> Controller<B> {
             return Err(Error::Busy);
         }
         let command = Command::read_write_fua(false, false, 0, namespace.id(), range.lba, range.blocks)?;
-        let status = self.bus().read_reg(CSTS).map_err(|e| self.io_fault(e))?;
-        if status & 3 != 1 {
-            return Err(self.io_fault(Error::Controller));
-        }
         let mut submission = self.io_queues[qid].pair.submit(command)?;
         let owner = submission.owner;
         let started = self.bus().now_ns();
@@ -495,9 +575,12 @@ impl<B: Bus> Controller<B> {
                 bus_pages[1]
             } else {
                 let list = prp_list_offset(qid, owner);
+                let mut prp_buf = [0u8; PAGE];
+                let list_pages = needed_pages - 1;
                 for (i, &addr) in bus_pages[1..needed_pages].iter().enumerate() {
-                    self.bus().write_bytes(list + i * 8, &addr.to_le_bytes())?;
+                    prp_buf[i * 8..(i + 1) * 8].copy_from_slice(&addr.to_le_bytes());
                 }
+                self.bus().write_bytes(list, &prp_buf[..list_pages * 8])?;
                 self.bus().dma_base() + list as u64
             };
             submission.command.set_prps(first, second);
@@ -505,11 +588,135 @@ impl<B: Bus> Controller<B> {
                 io_sq_offset(qid) + usize::from(submission.sq_index) * 64,
                 &submission.command.bytes(),
             )?;
-            self.bus().publish();
-            let bar = self.bus().bar_bytes();
-            let hw_qid = (qid + 1) as u16;
-            let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
-            self.bus().write_reg(doorbell, u32::from(submission.tail))
+            if self.sq_batch_active {
+                self.io_queues[qid].pending_sq_tail = Some(submission.tail);
+                Ok(())
+            } else {
+                self.bus().publish();
+                let bar = self.bus().bar_bytes();
+                let hw_qid = (qid + 1) as u16;
+                let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
+                self.bus().write_reg(doorbell, u32::from(submission.tail))
+            }
+        })();
+        result.map_err(|e| self.io_fault(e))
+    }
+
+    /// Submit a zero-copy NVMe Write directly from a page-backed, 4 KiB-aligned,
+    /// physically contiguous `ReadBuffer` without consuming a bounce slot.
+    pub fn submit_write_prp_buffer_auto(
+        &mut self,
+        namespace: &Namespace,
+        sector: u64,
+        data: aluminos_block::ReadBuffer,
+    ) -> Result<()> {
+        self.io_ready()?;
+        let qid = self.select_queue()?;
+        self.submit_write_prp_buffer(qid, namespace, sector, false, data)
+    }
+
+    /// Submit a zero-copy NVMe Write on queue `qid` directly from a page-backed
+    /// `ReadBuffer`. The `ReadBuffer` stays pinned until CQ completion or reset.
+    pub fn submit_write_prp_buffer(
+        &mut self,
+        qid: usize,
+        namespace: &Namespace,
+        sector: u64,
+        fua: bool,
+        data: aluminos_block::ReadBuffer,
+    ) -> Result<()> {
+        self.io_ready()?;
+        if !self.bus().supports_direct_prp() {
+            return Err(Error::Unsupported);
+        }
+        if namespace.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        if qid >= self.io_queues.len() {
+            return Err(Error::Bounds);
+        }
+        if data.is_empty() || data.len() % PAGE != 0 {
+            return Err(Error::Unsupported);
+        }
+        let Some(phys0) = data.phys_addr() else {
+            return Err(Error::Unsupported);
+        };
+        if phys0 == 0 || phys0 & (PAGE as u64 - 1) != 0 {
+            return Err(Error::Unsupported);
+        }
+        let sectors = u32::try_from(data.len() / 512).map_err(|_| Error::Bounds)?;
+        let range = namespace.range(sector, sectors, self.max_transfer_bytes()? as u64)?;
+        let needed_pages = range.bytes.div_ceil(PAGE);
+        if needed_pages == 0 || needed_pages > (PAGE / 8) + 1 {
+            return Err(Error::Unsupported);
+        }
+        let bus0 = self
+            .bus()
+            .translate_direct_contiguous(phys0, range.bytes)
+            .map_err(|_| Error::Unsupported)?;
+        if bus0 == 0 || bus0 & (PAGE as u64 - 1) != 0 || bus0.checked_add(range.bytes as u64).is_none() {
+            return Err(Error::Unsupported);
+        }
+        if self.has_conflict(namespace.id(), sector, range.bytes, Operation::Write) {
+            return Err(Error::Busy);
+        }
+        let q_cap = self.io_queues[qid].pair.capacity();
+        let q_pend = self.io_queues[qid].pair.pending();
+        if q_pend >= q_cap {
+            return Err(Error::Busy);
+        }
+        if self.io_class != aluminos_block::IoClass::Demand
+            && q_cap > DEMAND_RESERVED_TAGS
+            && q_pend + DEMAND_RESERVED_TAGS >= q_cap
+        {
+            return Err(Error::Busy);
+        }
+        let command = Command::read_write_fua(true, fua, 0, namespace.id(), range.lba, range.blocks)?;
+        let mut submission = self.io_queues[qid].pair.submit(command)?;
+        let owner = submission.owner;
+        let started = self.bus().now_ns();
+        self.io_queues[qid].requests[owner] = Some(Request {
+            namespace: namespace.id(),
+            sector,
+            bytes: range.bytes,
+            operation: Operation::Write,
+            target: PayloadTarget::DirectWrite(data),
+            readback: Vec::new(),
+            started,
+        });
+        self.io_queues[qid].live_mask |= 1u64 << owner;
+        let result = (|| {
+            let first = bus0;
+            let second = if needed_pages == 1 {
+                0
+            } else if needed_pages == 2 {
+                bus0 + PAGE as u64
+            } else {
+                let list = prp_list_offset(qid, owner);
+                let mut prp_buf = [0u8; PAGE];
+                let list_pages = needed_pages - 1;
+                for i in 0..list_pages {
+                    let addr = bus0 + ((i + 1) * PAGE) as u64;
+                    prp_buf[i * 8..(i + 1) * 8].copy_from_slice(&addr.to_le_bytes());
+                }
+                self.bus().write_bytes(list, &prp_buf[..list_pages * 8])?;
+                self.bus().dma_base() + list as u64
+            };
+            submission.command.set_prps(first, second);
+            self.bus().write_bytes(
+                io_sq_offset(qid) + usize::from(submission.sq_index) * 64,
+                &submission.command.bytes(),
+            )?;
+            if self.sq_batch_active {
+                self.io_queues[qid].pending_sq_tail = Some(submission.tail);
+                Ok(())
+            } else {
+                self.bus().publish();
+                let bar = self.bus().bar_bytes();
+                let hw_qid = (qid + 1) as u16;
+                let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
+                self.bus().write_reg(doorbell, u32::from(submission.tail))
+            }
         })();
         result.map_err(|e| self.io_fault(e))
     }
@@ -556,8 +763,6 @@ impl<B: Bus> Controller<B> {
         } else {
             Command::read_write_fua(operation == Operation::Write, fua, 0, namespace.id(), range.lba, range.blocks)?
         };
-        let status = self.bus().read_reg(CSTS).map_err(|e| self.io_fault(e))?;
-        if status & 3 != 1 { return Err(self.io_fault(Error::Controller)); }
         let mut submission = self.io_queues[qid].pair.submit(command)?;
         let owner = submission.owner;
         if let Some(slot) = slot { self.claim_bounce_slot(slot); }
@@ -585,10 +790,14 @@ impl<B: Bus> Controller<B> {
                 } else {
                     // The list shares its payload owner's lifetime through CQ retirement.
                     let list = prp_list_offset(qid, owner);
-                    for page in 1..range.bytes.div_ceil(PAGE) {
-                        let address = first + (page * PAGE) as u64;
-                        self.bus().write_bytes(list + (page - 1) * 8, &address.to_le_bytes())?;
+                    let total_pages = range.bytes.div_ceil(PAGE);
+                    let list_pages = total_pages - 1;
+                    let mut prp_buf = [0u8; PAGE];
+                    for i in 0..list_pages {
+                        let address = first + ((i + 1) * PAGE) as u64;
+                        prp_buf[i * 8..(i + 1) * 8].copy_from_slice(&address.to_le_bytes());
                     }
+                    self.bus().write_bytes(list, &prp_buf[..list_pages * 8])?;
                     base + list as u64
                 };
                 submission.command.set_prps(first, second);
@@ -598,11 +807,16 @@ impl<B: Bus> Controller<B> {
                 io_sq_offset(qid) + usize::from(submission.sq_index) * 64,
                 &submission.command.bytes(),
             )?;
-            self.bus().publish();
-            let bar = self.bus().bar_bytes();
-            let hw_qid = (qid + 1) as u16;
-            let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
-            self.bus().write_reg(doorbell, u32::from(submission.tail))
+            if self.sq_batch_active {
+                self.io_queues[qid].pending_sq_tail = Some(submission.tail);
+                Ok(())
+            } else {
+                self.bus().publish();
+                let bar = self.bus().bar_bytes();
+                let hw_qid = (qid + 1) as u16;
+                let doorbell = self.caps.doorbell(hw_qid, false, bar)? as usize;
+                self.bus().write_reg(doorbell, u32::from(submission.tail))
+            }
         })();
         result.map_err(|e| self.io_fault(e))
     }
@@ -621,10 +835,12 @@ impl<B: Bus> Controller<B> {
     }
 
     fn acquire_any_io(&mut self) -> Result<Option<IoCompletion>> {
-        if self.bus().read_reg(CSTS)? & 3 != 1 { return Err(Error::Controller); }
         let count = self.io_queues.len();
         for step in 0..count {
             let qid = (self.poll_cursor + step) % count;
+            if self.io_queues[qid].live_mask == 0 {
+                continue;
+            }
             if let Some(done) = self.try_acquire_queue(qid)? {
                 self.poll_cursor = (qid + 1) % count;
                 return Ok(Some(done));
@@ -634,6 +850,7 @@ impl<B: Bus> Controller<B> {
         // completion across all queues. Elapsed host time alone does not
         // invalidate a ready completion.
         let now = self.bus().now_ns();
+        let mut timed_out = false;
         for queue in &self.io_queues {
             let mut mask = queue.live_mask;
             while mask != 0 {
@@ -641,31 +858,56 @@ impl<B: Bus> Controller<B> {
                 mask &= mask - 1;
                 if let Some(p) = &queue.requests[idx] {
                     if now.saturating_sub(p.started) >= IO_TIMEOUT_NS {
-                        return Err(Error::Timeout);
+                        timed_out = true;
+                        break;
                     }
                 }
             }
+            if timed_out {
+                break;
+            }
         }
+        if timed_out {
+            if self.bus().read_reg(CSTS)? & 3 != 1 {
+                return Err(Error::Controller);
+            }
+            return Err(Error::Timeout);
+        }
+        self.flush_cq_doorbells()?;
         Ok(None)
     }
 
     fn acquire_io_on(&mut self, qid: usize) -> Result<Option<IoCompletion>> {
-        if self.bus().read_reg(CSTS)? & 3 != 1 { return Err(Error::Controller); }
+        if self.io_queues[qid].live_mask == 0 {
+            self.flush_cq_doorbell_on(qid)?;
+            return Ok(None);
+        }
         if let Some(done) = self.try_acquire_queue(qid)? {
             return Ok(Some(done));
         }
         let now = self.bus().now_ns();
-        let queue = &self.io_queues[qid];
-        let mut mask = queue.live_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if let Some(p) = &queue.requests[idx] {
-                if now.saturating_sub(p.started) >= IO_TIMEOUT_NS {
-                    return Err(Error::Timeout);
+        let mut timed_out = false;
+        {
+            let queue = &self.io_queues[qid];
+            let mut mask = queue.live_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(p) = &queue.requests[idx] {
+                    if now.saturating_sub(p.started) >= IO_TIMEOUT_NS {
+                        timed_out = true;
+                        break;
+                    }
                 }
             }
         }
+        if timed_out {
+            if self.bus().read_reg(CSTS)? & 3 != 1 {
+                return Err(Error::Controller);
+            }
+            return Err(Error::Timeout);
+        }
+        self.flush_cq_doorbell_on(qid)?;
         Ok(None)
     }
 
@@ -688,14 +930,30 @@ impl<B: Bus> Controller<B> {
                     self.bus.as_mut().unwrap().read_bytes(offset, &mut request.readback)?;
                 }
                 PayloadTarget::DirectPrp(_) => {}
-                PayloadTarget::None => return Err(Error::Completion),
+                PayloadTarget::None | PayloadTarget::DirectWrite(_) => return Err(Error::Completion),
             }
         }
-        self.bus().publish();
-        let bar = self.bus().bar_bytes();
-        let hw_qid = (qid + 1) as u16;
-        let doorbell = self.caps.doorbell(hw_qid, true, bar)? as usize;
-        self.bus().write_reg(doorbell, u32::from(receipt.cq_head))?;
+        let more_ready = if self.io_queues[qid].deferred_cq_count < 15
+            && (self.io_queues[qid].live_mask & !(1u64 << owner)) != 0
+        {
+            let next_offset = io_cq_offset(qid) + usize::from(self.io_queues[qid].pair.cq_index()) * 16;
+            let next_phase = self.io_queues[qid].pair.phase();
+            (self.bus().read_word(next_offset + 12)? & (1 << 16) != 0) == next_phase
+        } else {
+            false
+        };
+        if more_ready {
+            self.io_queues[qid].pending_cq_head = Some(receipt.cq_head);
+            self.io_queues[qid].deferred_cq_count = self.io_queues[qid].deferred_cq_count.saturating_add(1);
+        } else {
+            self.io_queues[qid].pending_cq_head = None;
+            self.io_queues[qid].deferred_cq_count = 0;
+            self.bus().publish();
+            let bar = self.bus().bar_bytes();
+            let hw_qid = (qid + 1) as u16;
+            let doorbell = self.caps.doorbell(hw_qid, true, bar)? as usize;
+            self.bus().write_reg(doorbell, u32::from(receipt.cq_head))?;
+        }
         // Until the final CQ acknowledgement succeeds, retain the request even
         // if its wire receipt was already consumed. Failure poisons all reuse.
         let mut request = self.io_queues[qid].requests[owner].take().unwrap();
@@ -712,6 +970,7 @@ impl<B: Bus> Controller<B> {
                     None
                 }
             }
+            PayloadTarget::DirectWrite(_pinned) => None,
             PayloadTarget::None => None,
         };
         if receipt.completion.status != 0 {

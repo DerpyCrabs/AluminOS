@@ -157,7 +157,7 @@ if [[ "$intel_host_only" == true ]]; then
 fi
 
 run_one() (
-    local arch=$1 runner remote status=0 evidence jobs=4
+    local arch=$1 runner remote status=0 evidence jobs=
     local ssh_options=(-o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$HOME/.ssh/aluminos-%C")
     export RSYNC_RSH="ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=$HOME/.ssh/aluminos-%C"
     case "$arch" in
@@ -165,9 +165,14 @@ run_one() (
         x86_64) runner=mind ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
-    if [[ "$runner" == spark-1 ]]; then jobs=2; fi
-    # Bound build concurrency while investigating abrupt Mind host power loss.
-    if [[ "$runner" == mind ]]; then jobs=4; fi
+    # Nudge x86_64 desktop callers toward the zero-SSH local loop for fast checks.
+    if [[ "$(uname -m)" == x86_64 && "$arch" == x86_64 ]]; then
+        if [[ "$action" == arch-check ]]; then
+            echo 'Tip: run `scripts/local-check.sh arch` locally (<1s, no SSH/rsync).' >&2
+        elif [[ "$action" == host-test ]]; then
+            echo 'Tip: for fast edit/test loops on this desktop, run `scripts/local-check.sh test -p <crate>` (or `bare-check`) locally before remote verification.' >&2
+        fi
+    fi
     local span_clock="$root/scripts/runner-spans.py" span_start span_result
     span_now() { python3 "$span_clock" now; }
     span_record() { python3 "$span_clock" record "$evidence/spans.jsonl" "$1" "$2" "$3" || :; }
@@ -237,7 +242,7 @@ run_one() (
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-export CARGO_BUILD_JOBS=${7:-4}
+if [[ -n "${7:-}" ]]; then export CARGO_BUILD_JOBS="$7"; else unset CARGO_BUILD_JOBS; fi
 unset ALUMINOS_X86_SMP_NEGATIVE
 for setting in "${@:14}"; do export "$setting"; done
 machine=${8:-}

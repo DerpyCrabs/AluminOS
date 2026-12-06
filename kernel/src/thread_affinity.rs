@@ -110,10 +110,12 @@ pub(crate) fn background_service_home(
     }
 }
 
-/// Pick a dedicated L3-backed CPU for storage/NVMe IRQ service, distinct from
-/// `owner` (CPU 0 compositor) and from no-L3 LP-E cores (tier 1, where
-/// `WebContent` and `net/http` run). Selects the lowest-ranked L3-backed core
-/// (e.g. CPU 13 E-core on 16-core Mind), falling back to `2` (or `1` if
+/// Pick a dedicated high-tier L3-backed CPU for storage/NVMe IRQ service,
+/// distinct from `owner` (CPU 0 compositor) and from no-L3 LP-E cores (tier 1,
+/// where `WebContent` and `net/http` run). Selects the lowest-ranked core of
+/// the highest performance tier (e.g. non-favored P-core CPU 5 on 16-core
+/// Mind), leaving favored P-cores free for foreground compute while avoiding
+/// slow E-core/LP-E IRQ wakeup latency, falling back to `2` (or `1` if
 /// `owner == 2`) on homogeneous topologies like 4-core `spark-3`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn io_service_home(
@@ -121,6 +123,12 @@ pub(crate) fn io_service_home(
     owner: usize,
     rank_of: impl Fn(usize) -> u16,
 ) -> usize {
+    let mut max_tier = 0u8;
+    for cpu in 0..cpus.min(64) {
+        if cpu != owner {
+            max_tier = max_tier.max((rank_of(cpu) >> 8) as u8);
+        }
+    }
     let mut best: Option<(u16, usize)> = None;
     for cpu in 0..cpus.min(64) {
         if cpu == owner {
@@ -128,10 +136,10 @@ pub(crate) fn io_service_home(
         }
         let rank = rank_of(cpu);
         let tier = (rank >> 8) as u8;
-        if tier >= 2 {
-            // Prefer the lowest-ranked L3-backed core (highest CPU index on tie)
-            // so favored P-cores stay free for foreground compute while storage
-            // IRQs stay off LP-E cores shared with WebContent / networking.
+        if tier == max_tier && tier >= 2 {
+            // Prefer the lowest-ranked core of the top tier (highest CPU index
+            // on tie) so ITMT-favored P-cores stay free for foreground compute
+            // while NVMe/storage IRQs get full P-core wake latency.
             let better = match best {
                 None => true,
                 Some((best_rank, best_cpu)) => {
@@ -266,8 +274,8 @@ mod tests {
         assert_eq!(super::background_service_home(16, 0, 1, rank), 15);
         assert_eq!(super::background_service_home(4, 0, 0, |_| 2u16 << 8), 2);
         assert_eq!(super::performance_cpu_count(4, |_| 2), 4);
-        // Storage/NVMe IRQ home picks lowest-ranked L3-backed E-core (13), separate from WebContent (14) and net (15).
-        assert_eq!(super::io_service_home(16, 0, rank), 13);
+        // Storage/NVMe IRQ home picks lowest-ranked non-favored P-core (5), separate from favored P-cores (2, 3), WebContent (14), and net (15).
+        assert_eq!(super::io_service_home(16, 0, rank), 5);
         assert_eq!(super::io_service_home(4, 0, |_| 2u16 << 8), 2);
         assert_eq!(super::io_service_home(4, 2, |_| 2u16 << 8), 1);
         assert_eq!(super::io_service_home(2, 0, |_| 2u16 << 8), 1);

@@ -6635,3 +6635,222 @@ fn compound_tx_ring_checkpoint_and_multi_inode_batch_stay_coherent() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+#[test]
+fn open_or_create_path_checked_handles_clean_and_dirty_journal_states() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{CreateOptions, OpenAccess, ReadMount, SessionEvent, owner::{Owner, Request}};
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    state.borrow_mut().fua = true;
+    let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_compound_transactions();
+    session.open_directory("/").unwrap();
+    let SessionEvent::Opened(root, _) = (loop {
+        if let Some(ev) = session.poll().unwrap() { break ev; }
+    }) else { panic!("root") };
+    let opts = CreateOptions { uid: 0, gid: 0, ..create_options() };
+    session.symlink(root, "dangling", b"no-such-target", opts).unwrap();
+    let ev = loop {
+        if let Some(ev) = session.poll().unwrap() { break ev; }
+    };
+    assert!(matches!(ev, SessionEvent::Created { .. }));
+    session.close(root).unwrap();
+
+    let mut owner = Owner::new(session).ok().unwrap();
+    let access = OpenAccess { uid: 0, gid: 0, requested: 6 };
+    let run = |owner: &mut Owner<_>, req: Request| -> Result<SessionEvent, Error> {
+        let id = owner.submit(req).ok().unwrap();
+        for _ in 0..50_000 {
+            if owner.poll() {
+                break;
+            }
+        }
+        let (actual, res) = owner.take().unwrap();
+        assert_eq!(actual, id);
+        res
+    };
+
+    // Exercise with dirty journal first, then checkpoint back to journal == None and repeat.
+    for (round, name) in [(0, "dirty-file"), (1, "post-checkpoint-file")] {
+        if round == 1 {
+            assert!(owner.begin_checkpoint(true).unwrap());
+            for _ in 0..50_000 {
+                if !owner.checkpoint_active() {
+                    break;
+                }
+                let _ = owner.poll();
+            }
+            assert!(!owner.checkpoint_active());
+        }
+        // 1. Fresh create via direct-create fast path.
+        let SessionEvent::Opened(f1, st1) = run(
+            &mut owner,
+            Request::OpenOrCreatePathChecked {
+                parent: "/".into(),
+                name: name.into(),
+                create: Ok(opts),
+                access,
+                follow: true,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Opened on create round {round}");
+        };
+        // 2. Existing file reopen (direct-create Exists -> fallback open_relative_checked).
+        let SessionEvent::Opened(f2, st2) = run(
+            &mut owner,
+            Request::OpenOrCreatePathChecked {
+                parent: "/".into(),
+                name: name.into(),
+                create: Ok(opts),
+                access,
+                follow: true,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Opened on reopen round {round}");
+        };
+        assert_eq!(st1.inode, st2.inode);
+        // 3. Dangling symlink must return Unsupported without modifying disk.
+        let res = run(
+            &mut owner,
+            Request::OpenOrCreatePathChecked {
+                parent: "/".into(),
+                name: "dangling".into(),
+                create: Ok(opts),
+                access,
+                follow: true,
+            },
+        );
+        assert!(matches!(res, Err(Error::Unsupported)), "round {round}");
+        assert!(matches!(run(&mut owner, Request::Close(f1)), Ok(SessionEvent::Closed(_))));
+        assert!(matches!(run(&mut owner, Request::Close(f2)), Ok(SessionEvent::Closed(_))));
+        assert!(!owner.failed());
+    }
+
+    assert!(owner.begin_checkpoint(true).unwrap());
+    for _ in 0..50_000 {
+        if !owner.checkpoint_active() {
+            break;
+        }
+        let _ = owner.poll();
+    }
+    assert!(!owner.checkpoint_active());
+    let session = owner.into_session().ok().unwrap();
+    let cache = session.release().ok().unwrap();
+    let _disk = cache.into_inner().ok().unwrap();
+    let path = save_image(&state.borrow(), "open-or-create-path-states");
+    let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(), "{:?}", check);
+}
+
+#[test]
+fn inode_reuse_from_regular_file_to_directory_invalidates_lookup_cache() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{CreateOptions, OpenAccess, ReadMount, SessionEvent, owner::{Owner, Request}};
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    state.borrow_mut().fua = true;
+    let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_compound_transactions();
+
+    let mut owner = Owner::new(session).ok().unwrap();
+    let access = OpenAccess { uid: 0, gid: 0, requested: 6 };
+    let run = |owner: &mut Owner<_>, req: Request| -> Result<SessionEvent, Error> {
+        let id = owner.submit(req).ok().unwrap();
+        for _ in 0..50_000 {
+            if owner.poll() { break; }
+        }
+        let (actual, res) = owner.take().unwrap();
+        assert_eq!(actual, id);
+        res
+    };
+
+    // 1. Create a 0600 regular file (no 'x' bit), stat it so lookup_cache.inodes caches it.
+    let file_opts = CreateOptions { mode: 0o100600, uid: 0, gid: 0, ..create_options() };
+    let SessionEvent::Opened(f, st_file) = run(
+        &mut owner,
+        Request::OpenOrCreatePathChecked {
+            parent: "/".into(),
+            name: "ephemeral.dat".into(),
+            create: Ok(file_opts),
+            access,
+            follow: true,
+        },
+    )
+    .unwrap() else { panic!("expected Opened") };
+    assert!(matches!(run(&mut owner, Request::Close(f)), Ok(SessionEvent::Closed(_))));
+    assert!(matches!(
+        run(&mut owner, Request::PathMetadataChecked {
+            path: "/ephemeral.dat".into(),
+            follow: true,
+            access: OpenAccess { uid: 0, gid: 0, requested: 0 },
+        }),
+        Ok(SessionEvent::Metadata(m)) if m.inode == st_file.inode
+    ));
+
+    // 2. Unlink the regular file via a fresh path op (reclaims inode st_file.inode).
+    assert!(matches!(
+        run(&mut owner, Request::RemovePathChecked {
+            parent: "/".into(),
+            name: "ephemeral.dat".into(),
+            directory_entry: false,
+            seconds: 123456791,
+            nanos: 0,
+            access: OpenAccess { uid: 0, gid: 0, requested: 0 },
+        }),
+        Ok(SessionEvent::Unlinked { .. })
+    ));
+
+    // 3. Create a 0700 directory — allocator reuses the freed inode number!
+    let dir_opts = CreateOptions { mode: 0o040700, uid: 0, gid: 0, generation: 2, ..create_options() };
+    let SessionEvent::Created { inode: dir_ino, .. } = run(
+        &mut owner,
+        Request::CreatePathChecked {
+            parent: "/".into(),
+            name: "reused_dir".into(),
+            options: dir_opts,
+            access: OpenAccess { uid: 0, gid: 0, requested: 3 },
+        },
+    )
+    .unwrap() else { panic!("expected Created dir") };
+    assert_eq!(dir_ino, st_file.inode, "expected allocator to reuse freshly freed inode");
+
+    // 4. Immediately create a child file inside /reused_dir — must NOT hit stale 0600 regular inode!
+    let SessionEvent::Opened(child, _) = run(
+        &mut owner,
+        Request::OpenOrCreatePathChecked {
+            parent: "/reused_dir".into(),
+            name: "big128.bin".into(),
+            create: Ok(CreateOptions { generation: 3, ..file_opts }),
+            access,
+            follow: true,
+        },
+    )
+    .unwrap() else { panic!("expected Opened child in reused_dir") };
+    assert!(matches!(run(&mut owner, Request::Close(child)), Ok(SessionEvent::Closed(_))));
+    assert!(!owner.failed());
+
+    assert!(owner.begin_checkpoint(true).unwrap());
+    for _ in 0..50_000 {
+        if !owner.checkpoint_active() { break; }
+        let _ = owner.poll();
+    }
+    let session = owner.into_session().ok().unwrap();
+    let cache = session.release().ok().unwrap();
+    let _disk = cache.into_inner().ok().unwrap();
+    let path = save_image(&state.borrow(), "inode-reuse-lookup-cache");
+    let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(), "{:?}", check);
+}

@@ -243,11 +243,11 @@ fn clean_metadata_survives_large_data_read_and_budget_eviction(){
     read(&mut c,0,8);                 // still cached
     assert_eq!(state.borrow().reads,2);
     assert!(c.clean_bytes()<=131072);
-    read(&mut c,256,128);            // another large range, evicts oldest
+    read(&mut c,256,128);            // another large range, evicts oldest data
     assert!(c.clean_bytes()<=131072);
-    read(&mut c,384,128);            // fills budget, evicts metadata
+    read(&mut c,384,128);            // fills data tier; protected 4 KiB metadata survives!
     read(&mut c,0,8);
-    assert_eq!(state.borrow().reads,5);
+    assert_eq!(state.borrow().reads,4);
     assert!(c.stats().peak_clean_bytes<=131072);
 }
 
@@ -689,5 +689,104 @@ fn multi_write_pipelining_uses_device_queue_depth_and_guards_overlap() {
     for i in 0..4u64 {
         assert_eq!(s.borrow().stable[(i * 2) as usize * 512], i as u8 + 1);
     }
+    assert!(c.into_inner().is_ok());
+}
+
+#[test]
+fn batched_contiguous_pending_writes_merge_into_one_device_write() {
+    let (mut c, s) = setup();
+    s.borrow_mut().depth = 4;
+    // Queue 4 contiguous sectors BEFORE polling: Cache must accept all 4 into
+    // `dirty` without prematurely draining 1-by-1 while dirty budget has room.
+    for sector in 0..4u64 {
+        c.try_write(sector, &[sector as u8 + 10; 512]).unwrap();
+    }
+    for sector in 0..4u64 {
+        assert_eq!(
+            complete(&mut c),
+            Ok(Completion::Write { sector, sectors: 1 })
+        );
+    }
+    assert_eq!(s.borrow().writes, 0, "contiguous batch should stay merged in dirty until flush/threshold");
+    c.try_flush().unwrap();
+    assert_eq!(complete(&mut c), Ok(Completion::Flush));
+    assert_eq!(s.borrow().writes, 1, "entire contiguous batch must merge into 1 device write");
+    assert_eq!(c.stats().merged_writes, 3);
+}
+
+#[test]
+fn write_completion_populates_clean_cache_for_post_flush_reads() {
+    let (mut c, s) = setup();
+    write(&mut c, 4, 2, 0x3c);
+    c.try_flush().unwrap();
+    assert_eq!(complete(&mut c), Ok(Completion::Flush));
+    assert_eq!(s.borrow().writes, 1);
+    assert_eq!(s.borrow().reads, 0);
+    // Reading the flushed metadata range hits the write-allocated Clean cache with 0 device reads.
+    assert_eq!(read(&mut c, 4, 2), vec![0x3c; 1024]);
+    assert_eq!(s.borrow().reads, 0);
+    assert!(c.into_inner().is_ok());
+}
+
+#[test]
+fn large_streaming_read_bypasses_clean_cache_to_preserve_metadata() {
+    use aluminos_block::IoClass;
+    let state = Rc::new(RefCell::new(State {
+        stable: vec![0; 512 * 2048],
+        volatile: vec![0; 512 * 2048],
+        max_transfer: 512,
+        ..State::default()
+    }));
+    let device = Device { state: state.clone(), pending: VecDeque::new() };
+    let mut c = Cache::with_limits(device, 256 * 1024, 256 * 1024).ok().unwrap();
+    c.set_io_class(IoClass::Demand);
+    read(&mut c, 0, 8);        // 4 KiB metadata -> cached
+    read(&mut c, 512, 512);    // 256 KiB Demand streaming read -> bypasses Clean cache
+    assert_eq!(state.borrow().reads, 2);
+    read(&mut c, 0, 8);        // metadata must still be a Clean cache hit!
+    assert_eq!(state.borrow().reads, 2);
+    // Speculative readahead of > 128 KiB MUST populate Clean so the following Demand read hits!
+    c.set_io_class(IoClass::Speculative);
+    read(&mut c, 1024, 512);
+    assert_eq!(state.borrow().reads, 3);
+    c.set_io_class(IoClass::Demand);
+    read(&mut c, 1024, 512);
+    assert_eq!(state.borrow().reads, 3);
+    assert!(c.into_inner().is_ok());
+}
+
+#[test]
+fn speculative_streaming_reads_evict_data_before_hot_metadata() {
+    use aluminos_block::IoClass;
+    let state = Rc::new(RefCell::new(State {
+        stable: vec![0; 512 * 4096],
+        volatile: vec![0; 512 * 4096],
+        max_transfer: 256,
+        ..State::default()
+    }));
+    let device = Device { state: state.clone(), pending: VecDeque::new() };
+    // 256 KiB clean cache -> metadata budget is 64 KiB (16 x 4 KiB blocks).
+    let mut c = Cache::with_limits(device, 128 * 1024, 256 * 1024).ok().unwrap();
+    c.set_io_class(IoClass::Demand);
+    for blk in 0..8u64 {
+        read(&mut c, blk * 8, 8); // 8 x 4 KiB metadata blocks = 32 KiB
+    }
+    let reads_after_meta = state.borrow().reads;
+    assert_eq!(reads_after_meta, 8);
+
+    // Stream 512 KiB (2x clean_limit) of 64 KiB speculative data reads.
+    c.set_io_class(IoClass::Speculative);
+    for chunk in 0..8u64 {
+        read(&mut c, 512 + chunk * 128, 128);
+    }
+    let reads_after_stream = state.borrow().reads;
+    assert_eq!(reads_after_stream, reads_after_meta + 8);
+
+    // Every hot 4 KiB metadata block must still hit Clean with zero device reads.
+    c.set_io_class(IoClass::Demand);
+    for blk in 0..8u64 {
+        read(&mut c, blk * 8, 8);
+    }
+    assert_eq!(state.borrow().reads, reads_after_stream);
     assert!(c.into_inner().is_ok());
 }

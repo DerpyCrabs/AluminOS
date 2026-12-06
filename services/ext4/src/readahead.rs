@@ -8,7 +8,7 @@ const PAGE: u64 = 4096;
 const MIN_INITIAL: usize = 64 * 1024;
 const VIRTIO_MAX: usize = 512 * 1024;
 const NVME_MAX: usize = 4 * crate::MAX_READ_BYTES; // 4 MiB initial NVMe horizon (QD = 4+)
-const NVME_LARGE_MAX: usize = 8 * crate::MAX_READ_BYTES; // 8 MiB streaming horizon (QD = 8+ on 1T sequential reads)
+const NVME_LARGE_MAX: usize = 16 * crate::MAX_READ_BYTES; // 16 MiB streaming horizon (QD = 16 on 1T sequential reads)
 const LARGE_STREAM_THRESHOLD: u64 = 2 * 1024 * 1024;
 
 /// Device-scaled readahead horizon:
@@ -33,7 +33,8 @@ pub(super) fn maximum(sectors: u32, queue_depth: usize, consumed_bytes: u64) -> 
 }
 
 fn initial(bytes: usize, max: usize) -> usize {
-    let want = bytes.saturating_mul(4).max(MIN_INITIAL);
+    let mult = if max >= NVME_MAX && bytes >= MIN_INITIAL { 16 } else { 4 };
+    let want = bytes.saturating_mul(mult).max(MIN_INITIAL);
     let pages = want.div_ceil(PAGE as usize).max(1).next_power_of_two();
     (pages * PAGE as usize).min(max).max(PAGE as usize)
 }
@@ -56,10 +57,26 @@ impl Window {
 
     // A large demand can cross several async markers in one RPC. Advance past
     // already demanded regions without issuing duplicate speculative reads.
+    // Once a window reaches `MAX_READ_BYTES` (1 MiB), snap its end to a 1 MiB
+    // boundary so subsequent 1 MiB speculative chunks align 1:1 with 1 MiB
+    // demand reads (zero-copy single-entry block-cache hits, zero assembly).
     fn after_demand(mut self, demand_end: u64, max: usize) -> Self {
         while self.end() <= demand_end {
             self.start = self.end();
             self.total = next(self.total, max).min(max);
+        }
+        let unit = crate::MAX_READ_BYTES as u64;
+        if self.total >= crate::MAX_READ_BYTES && self.end() % unit != 0 {
+            let aligned_end = self.end().div_ceil(unit).saturating_mul(unit);
+            let grown = aligned_end.saturating_sub(self.start);
+            if grown <= max as u64 {
+                self.total = grown as usize;
+            } else {
+                let floored_end = (self.end() / unit).saturating_mul(unit);
+                if floored_end > demand_end && floored_end > self.start {
+                    self.total = (floored_end - self.start) as usize;
+                }
+            }
         }
         self.marker = self.start.max(demand_end);
         self
@@ -367,7 +384,7 @@ mod tests {
     #[test]
     fn eof_and_bounds() {
         assert_eq!(maximum(2048, 64, 0), 4 * crate::MAX_READ_BYTES);
-        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 8 * crate::MAX_READ_BYTES);
+        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 16 * crate::MAX_READ_BYTES);
         assert_eq!(maximum(128, 4, 16 * 1024 * 1024), 256 * 1024);
         assert_eq!(maximum(512, 8, 16 * 1024 * 1024), 512 * 1024);
         let max = maximum(2048, 64, 0);
@@ -466,8 +483,8 @@ mod tests {
         h.remember(1, w);
         let w2 = h.admit(1, 21 * PAGE, 4096, size, maximum(2048, 64, 0)).unwrap();
         assert_eq!(w2.total, 128 * 1024);
-        // After >= 2 MiB consumed on NVMe, horizon expands to 8 MiB.
-        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 8 * crate::MAX_READ_BYTES);
+        // After >= 2 MiB consumed on NVMe, horizon expands to 16 MiB.
+        assert_eq!(maximum(2048, 64, 8 * 1024 * 1024), 16 * crate::MAX_READ_BYTES);
     }
 
     #[test]
@@ -509,5 +526,54 @@ mod tests {
                 h.total_issued_pages
             );
         }
+    }
+
+    #[test]
+    fn ramped_folio_stream_aligns_steady_state_windows_to_1mib() {
+        let mut s = Sequential::default();
+        let mut h = History::default();
+        let size = 32u64 * 1024 * 1024;
+        let unit = crate::MAX_READ_BYTES as u64;
+        // Mirrors ext4_native's boundary-snapped ramp: 64K, 128K, 256K, 512K, 64K, then 1 MiB.
+        let mut reqs = alloc::vec![
+            (0u64, 64 * 1024usize),
+            (64 * 1024, 128 * 1024),
+            (192 * 1024, 256 * 1024),
+            (448 * 1024, 512 * 1024),
+            (960 * 1024, 64 * 1024),
+        ];
+        for m in 1..32u64 {
+            reqs.push((m * unit, crate::MAX_READ_BYTES));
+        }
+        let mut aligned_windows = 0usize;
+        for (off, len) in reqs {
+            h.record_demand(55, off, len);
+            let max = maximum(2048, 64, s.consumed_bytes());
+            let (stream, miss) = s.admit(off, len, size, max);
+            assert!(!miss);
+            let from_history = h.admit(55, off, len, size, max);
+            let ahead = if from_history.is_some() {
+                from_history
+            } else if h.has_window_for(55) {
+                None
+            } else {
+                stream
+            };
+            if let Some(w) = ahead {
+                if let Some((tstart, tlen)) = w.tail(off, len, size) {
+                    h.consume(55, off, len);
+                    h.remember(55, w);
+                    h.record_issued(55, tstart, tlen);
+                    if w.total >= crate::MAX_READ_BYTES && w.end() < size {
+                        assert_eq!(w.end() % unit, 0, "window end {} not 1 MiB aligned", w.end());
+                        if tstart >= 2 * unit {
+                            assert_eq!(tstart % unit, 0, "steady-state tail start {} not 1 MiB aligned", tstart);
+                            aligned_windows += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(aligned_windows >= 3, "expected >= 3 aligned steady-state windows, got {aligned_windows}");
     }
 }

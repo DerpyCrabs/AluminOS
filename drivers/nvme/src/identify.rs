@@ -102,10 +102,16 @@ impl ControllerInfo {
             }
             let total_lat = ps.entry_latency_us.saturating_add(ps.exit_latency_us);
             if ps.non_operational && total_lat <= max_latency_us {
-                // Idle time >= 5x total transition latency (clamped 5..=2000 ms)
-                // avoids state thrashing while reaching deep sleep quickly when idle.
+                // Shallow non-operational states (< 2 ms latency) transition
+                // quickly (>= 5x latency). Deep sleep states (>= 2 ms, e.g.
+                // 10-20 ms wakeup) require >= 250 ms of true idle so brief
+                // CPU/page-cache bursts never pay a multi-millisecond wake stall.
                 let lat_ms = total_lat.div_ceil(1000).max(1);
-                let transition_ms = lat_ms.saturating_mul(5).clamp(5, 2000);
+                let transition_ms = if total_lat >= 2_000 {
+                    lat_ms.saturating_mul(25).clamp(250, 2000)
+                } else {
+                    lat_ms.saturating_mul(5).clamp(5, 2000)
+                };
                 target = Some((state as u8, transition_ms));
             }
         }

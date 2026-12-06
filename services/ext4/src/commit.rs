@@ -130,7 +130,7 @@ impl<D:BlockDevice> WriteJournal<D> {
     // Only the post-FLUSH DirtyCheckpoint owner may supply an already dirty
     // image. An arbitrary dirty disk or captured active journal cannot enter.
     pub(crate) fn from_checkpoint(image:JournalImage<D>,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error>{
-        Self{image}.prepare(blocks,seconds,nanoseconds,true,true,true,false)
+        Self{image}.prepare(blocks,seconds,nanoseconds,true,true,true,true)
     }
     /// Commit a dirty checkpoint durably in one JBD2 `FLUSH + FUA` transaction,
     /// absorbing any small deferred `pending_tx` metadata blocks atomically.
@@ -139,7 +139,7 @@ impl<D:BlockDevice> WriteJournal<D> {
             image.merge_pending(blocks,seconds,nanoseconds)?;
             return Self::flush_pending(image);
         }
-        Self{image}.prepare(blocks,seconds,nanoseconds,true,true,false,false)
+        Self{image}.prepare(blocks,seconds,nanoseconds,true,true,false,true)
     }
     /// Durably commit the accumulated compound metadata transaction (`pending_tx`)
     /// through the normal JBD2 `FLUSH + FUA` pipeline.

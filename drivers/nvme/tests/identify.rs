@@ -86,13 +86,14 @@ fn apst_table_builds_staged_non_operational_transitions_within_latency_budget() 
     let (table, deepest) = info.build_apst_table(DEFAULT_APST_MAX_LATENCY_US).unwrap();
     assert_eq!(deepest, 4);
     let entry = |ps: usize| u64::from_le_bytes(table[ps * 8..ps * 8 + 8].try_into().unwrap());
-    // PS0..PS2 transition to PS3 after 20 ms (5 * 4 ms); PS3 transitions to PS4 after 70 ms (5 * 14 ms).
+    // PS0..PS2 transition to PS3 after 250 ms (deep-sleep floor for 4 ms lat);
+    // PS3 transitions to PS4 after 350 ms (25 * 14 ms).
     for ps in 0..=2 {
         assert_eq!((entry(ps) >> 3) & 0x1f, 3);
-        assert_eq!((entry(ps) >> 8) & 0xff_ffff, 20);
+        assert_eq!((entry(ps) >> 8) & 0xff_ffff, 250);
     }
     assert_eq!((entry(3) >> 3) & 0x1f, 4);
-    assert_eq!((entry(3) >> 8) & 0xff_ffff, 70);
+    assert_eq!((entry(3) >> 8) & 0xff_ffff, 350);
     assert_eq!(entry(4), 0);
 
     // Tight 5 ms budget allows PS3 (4 ms) but excludes PS4 (14 ms).

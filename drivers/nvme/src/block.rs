@@ -271,6 +271,17 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
     fn set_io_class(&mut self, class: aluminos_block::IoClass) {
         self.controller.set_io_class(class);
     }
+    fn begin_submit_batch(&mut self) {
+        self.controller.begin_submit_batch();
+    }
+    fn commit_submissions(&mut self) -> Result<(), Error> {
+        self.ready()?;
+        if let Err(e) = self.controller.commit_submissions().map_err(map) {
+            self.failed = true;
+            return Err(e);
+        }
+        Ok(())
+    }
     fn geometry(&self) -> Geometry { Geometry { sectors: self.namespace.sectors(), read_only: self.namespace.read_only() } }
     fn queue_depth(&self) -> usize { self.controller.io_queue_depth().max(1) }
     fn max_transfer_sectors(&self) -> u32 { self.max_sectors }
@@ -302,6 +313,27 @@ impl<B: Bus> BlockDevice for Device<'_,B> {
     }
     fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         self.write_with_fua(sector, data, false)
+    }
+    fn try_write_buffer(&mut self, sector: u64, data: aluminos_block::ReadBuffer) -> Result<(), Error> {
+        if data.is_page_backed() && self.controller.supports_direct_prp() {
+            self.ready()?;
+            if self.namespace.read_only() { return Err(Error::ReadOnly); }
+            if data.is_empty() || data.len() % 512 != 0 { return Err(Error::Bounds); }
+            let sectors = u32::try_from(data.len() / 512).map_err(|_| Error::Bounds)?;
+            let (base, length, _) = self.range(sector, sectors)?;
+            if base == sector
+                && length == sectors
+                && data.len() % crate::controller::PAGE == 0
+                && data.phys_addr().is_some_and(|p| p != 0 && p & (crate::controller::PAGE as u64 - 1) == 0)
+            {
+                match self.controller.submit_write_prp_buffer_auto(&self.namespace, sector, data.clone()) {
+                    Ok(()) => return Ok(()),
+                    Err(crate::Error::Unsupported) => {}
+                    Err(e) => return Err(map(e)),
+                }
+            }
+        }
+        self.write_with_fua(sector, &data, false)
     }
     fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         self.write_with_fua(sector, data, true)

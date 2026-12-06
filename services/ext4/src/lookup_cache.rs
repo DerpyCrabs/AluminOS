@@ -49,11 +49,29 @@ impl LookupCache {
             self.entries.remove(&parent);
         }
     }
-    /// Targeted invalidation for a regular-file data write: clears admission authority
-    /// and the written inode while retaining all cached directory entries and other inodes.
+    /// Targeted invalidation for an inode mutation, allocation, or unlink:
+    /// clears admission authority, removes the cached inode, and drops any
+    /// cached child entries keyed by this inode (in case a directory inode
+    /// was removed or reused).
     pub fn invalidate_inode(&mut self, inode: u32) {
         self.authority = None;
         self.inodes.remove(&inode);
+        if let Some(children) = self.entries.remove(&inode) {
+            self.entry_count = self.entry_count.saturating_sub(children.len());
+        }
+    }
+    /// Replace the cached superblock authority snapshot after an owned journal
+    /// mutation commits a new superblock, preserving cached ancestor directories
+    /// and inodes without forcing a full cold re-read from root inode 2.
+    pub fn set_authority(&mut self, superblock: &[u8]) {
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(superblock.len()).is_ok() {
+            bytes.extend_from_slice(superblock);
+            let mut owner = ReadBuffer::from(bytes);
+            if let Ok(shared) = owner.share() {
+                self.authority = Some(shared);
+            }
+        }
     }
     pub fn authority(&mut self, superblock: &[u8]) -> Result<(), crate::Error> {
         if let Some(authority) = &self.authority {
@@ -119,7 +137,8 @@ impl LookupCache {
         self.inodes.get(&number).cloned()
     }
     pub fn remember(&mut self, inode: &Inode) {
-        if self.inodes.contains_key(&inode.number) {
+        if let Some(existing) = self.inodes.get_mut(&inode.number) {
+            *existing = inode.clone();
             return;
         }
         while self.inodes.len() >= LIMIT {

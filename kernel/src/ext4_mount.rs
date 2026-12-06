@@ -18,6 +18,9 @@ pub(crate) fn clean_cache_limit(diagnostic:crate::browser_diagnostics::Diagnosti
     // unified inode-keyed `file_cache`, so the block clean cache is sized for
     // ext4 metadata (inode tables, directories, extent trees, bitmaps).
     if matches!(diagnostic,crate::browser_diagnostics::Diagnostic::Program(_)) {return 65536;}
+    if crate::folio_pool::physical_memory_bytes().is_some_and(|phys| phys >= 4 * 1024 * 1024 * 1024) {
+        return 128 * 1024 * 1024;
+    }
     let sixteenth_heap = crate::HEAP.capacity_bytes() / 16;
     sixteenth_heap.clamp(32 * 1024 * 1024, 64 * 1024 * 1024)
 }

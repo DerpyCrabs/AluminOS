@@ -121,7 +121,19 @@ static C_LCONV: WinLconv = WinLconv {
 };
 
 pub(crate) fn reset_crt_state() {
-    CRT_FILES.lock().clear();
+    let dirty: Vec<(String, Vec<u8>)> = {
+        let mut files = CRT_FILES.lock();
+        let out = files
+            .values()
+            .filter(|f| f.writable && f.dirty && !f.path.is_empty())
+            .map(|f| (f.path.clone(), f.data.clone()))
+            .collect();
+        files.clear();
+        out
+    };
+    for (path, data) in dirty {
+        let _ = write_ext4_file_opt(&path, &data);
+    }
     NEXT_CRT_FD.store(FILE_FIRST_USER, Ordering::Release);
     CRT_ERRNO.store(0, Ordering::Release);
 }
@@ -1291,7 +1303,10 @@ fn flush_crt_file(stream: u64, remove: bool) -> i32 {
                 }
             };
             if let Some((path, data)) = pending {
-                let _ = write_ext4_file_opt(&path, &data);
+                if !write_ext4_file_opt(&path, &data) {
+                    CRT_ERRNO.store(5, Ordering::Relaxed);
+                    return -1;
+                }
             }
             0
         })
@@ -1501,12 +1516,31 @@ fn crt_get_osfhandle(handle_id: i32) -> i64 {
 }
 
 fn crt_open(path: *const u8, oflag: i32, _pmode: i32) -> i32 {
-    let mode = if (oflag & 3) != 0 { "wb" } else { "rb" };
+    const O_APPEND: i32 = 0x0008;
+    const O_CREAT: i32 = 0x0100;
+    const O_TRUNC: i32 = 0x0200;
+    let writable = (oflag & 3) != 0;
+    let mode = if !writable {
+        "rb"
+    } else if (oflag & O_TRUNC) != 0 {
+        "w+b"
+    } else if (oflag & O_APPEND) != 0 {
+        "a+b"
+    } else if (oflag & O_CREAT) != 0 {
+        "r+b"
+    } else {
+        "r+b"
+    };
     unsafe {
         with_kernel_gs(|_| {
             let Some(p) = read_ansi_string_pub(path, 512) else {
                 return -1;
             };
+            // When `O_CREAT` is NOT set on a write open, fail if file does not exist.
+            if writable && (oflag & (O_CREAT | O_TRUNC)) == 0 && read_ext4_file_opt(&p).is_none() {
+                CRT_ERRNO.store(2, Ordering::Relaxed);
+                return -1;
+            }
             let id = open_crt_file_common(&p, mode);
             if id == 0 { -1 } else { id as i32 }
         })

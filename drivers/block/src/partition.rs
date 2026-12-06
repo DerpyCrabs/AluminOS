@@ -23,14 +23,15 @@ impl<D:BlockDevice> Partition<D> {
     pub fn into_inner(self)->Result<D,Self> {
         if self.pending.is_empty() && self.failed.is_none(){Ok(self.device)}else{Err(self)}
     }
-    fn range(&self,sector:u64,sectors:u32)->Result<u64,Error> {
+    fn range(&self,sector:u64,sectors:u32,is_write:bool)->Result<u64,Error> {
         if let Some(error)=self.failed{return Err(error)}
         if sectors==0 || sectors>self.max_transfer_sectors() || sector.checked_add(u64::from(sectors)).is_none_or(|end|end>self.sectors){return Err(Error::Bounds)}
-        if self.pending.len()==self.depth || self.pending.contains(&Pending::Flush){return Err(Error::Busy)}
+        if self.pending.len()==self.depth {return Err(Error::Busy)}
+        if is_write && self.pending.contains(&Pending::Flush) {return Err(Error::Busy)}
         let physical=self.start+sector;
         if self.pending.iter().any(|request| match *request {
             Pending::Read(start,count)|Pending::Write(start,count)=>physical<start+u64::from(count)&&start<physical+u64::from(sectors),
-            Pending::Flush=>true,
+            Pending::Flush=>is_write,
         }){return Err(Error::Busy)}
         Ok(physical)
     }
@@ -65,6 +66,12 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
         self.device.activate_interrupts()
     }
     fn set_io_class(&mut self,class:crate::IoClass){self.device.set_io_class(class)}
+    fn begin_submit_batch(&mut self){self.device.begin_submit_batch()}
+    fn commit_submissions(&mut self)->Result<(),Error>{
+        if let Some(e)=self.failed{return Err(e)}
+        if let Err(e)=self.device.commit_submissions(){self.failed=Some(e);return Err(e)}
+        Ok(())
+    }
     fn geometry(&self)->Geometry {Geometry{sectors:self.sectors,read_only:self.device.geometry().read_only}}
     fn queue_depth(&self)->usize {self.depth}
     fn max_transfer_sectors(&self)->u32 {self.device.max_transfer_sectors()}
@@ -72,7 +79,7 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
     fn supports_fua(&self)->bool {self.device.supports_fua()}
     fn supports_direct_read(&self)->bool {self.device.supports_direct_read()}
     fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error> {
-        let physical=self.range(sector,sectors)?;
+        let physical=self.range(sector,sectors,false)?;
         self.device.try_read(physical,sectors)?;
         self.pending.push(Pending::Read(physical,sectors));Ok(())
     }
@@ -80,14 +87,14 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
         if let Some(error)=self.failed{return Err(error)}
         if !self.device.supports_direct_read(){return Err(Error::Unsupported)}
         let sectors=dst.sectors();
-        let physical=self.range(sector,sectors)?;
+        let physical=self.range(sector,sectors,false)?;
         self.device.try_read_into(physical,dst)?;
         self.pending.push(Pending::Read(physical,sectors));Ok(())
     }
     fn try_write(&mut self,sector:u64,data:&[u8])->Result<(),Error> {
         if data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
-        let physical=self.range(sector,sectors)?;
+        let physical=self.range(sector,sectors,true)?;
         if self.geometry().read_only{return Err(Error::ReadOnly)}
         self.device.try_write(physical,data)?;
         self.pending.push(Pending::Write(physical,sectors));Ok(())
@@ -95,7 +102,7 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
     fn try_write_buffer(&mut self,sector:u64,data:crate::ReadBuffer)->Result<(),Error> {
         if data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
-        let physical=self.range(sector,sectors)?;
+        let physical=self.range(sector,sectors,true)?;
         if self.geometry().read_only{return Err(Error::ReadOnly)}
         self.device.try_write_buffer(physical,data)?;
         self.pending.push(Pending::Write(physical,sectors));Ok(())
@@ -103,14 +110,18 @@ impl<D:BlockDevice> BlockDevice for Partition<D> {
     fn try_write_fua(&mut self,sector:u64,data:&[u8])->Result<(),Error> {
         if data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
-        let physical=self.range(sector,sectors)?;
+        let physical=self.range(sector,sectors,true)?;
         if self.geometry().read_only{return Err(Error::ReadOnly)}
         self.device.try_write_fua(physical,data)?;
         self.pending.push(Pending::Write(physical,sectors));Ok(())
     }
     fn try_flush(&mut self)->Result<(),Error> {
         if let Some(error)=self.failed{return Err(error)}
-        if !self.pending.is_empty(){return Err(Error::Busy)}
+        if self.pending.len()==self.depth
+            || self.pending.iter().any(|p| matches!(p, Pending::Write(..) | Pending::Flush))
+        {
+            return Err(Error::Busy)
+        }
         if !self.supports_flush(){return Err(Error::Unsupported)}
         self.device.try_flush()?;self.pending.push(Pending::Flush);Ok(())
     }

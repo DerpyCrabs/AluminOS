@@ -252,6 +252,11 @@ impl Bus for NativeBus {
             .translate_direct_dma(phys_addr, aluminos_nvme::controller::PAGE as u64)
             .map_err(|_| Error::Bounds)
     }
+    fn translate_direct_contiguous(&self, phys_addr: u64, bytes: usize) -> Result<u64> {
+        self.memory
+            .translate_direct_dma(phys_addr, bytes as u64)
+            .map_err(|_| Error::Bounds)
+    }
     fn dma_base(&self) -> u64 { self.memory.address().get() }
     fn dma_bytes(&self) -> usize { self.memory.len() }
     fn bar_bytes(&self) -> u64 { self.bar_bytes }

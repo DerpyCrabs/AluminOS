@@ -14,7 +14,7 @@ use alloc::{collections::{BTreeMap, VecDeque}, rc::Rc, vec::Vec};
 use aluminos_block::{BlockDevice, Completion, Error as Io, Geometry, IoClass, ReadBuffer, SECTOR_BYTES};
 use core::cell::RefCell;
 
-const MAX_PORT_DEPTH: usize = 32;
+const MAX_PORT_DEPTH: usize = 64;
 
 #[derive(Clone, Debug)]
 enum PortReq {
@@ -320,7 +320,7 @@ impl<D: BlockDevice> Mux<D> {
 
     fn spec_cap(&self) -> usize {
         let qd = self.device.read_queue_depth();
-        if qd >= 16 { 12 } else if qd >= 4 { 2 } else { 1 }
+        if qd >= 64 { 48 } else if qd >= 32 { 24 } else if qd >= 16 { 12 } else if qd >= 4 { 2 } else { 1 }
     }
 
     pub fn enqueue_meta_prefetch(&mut self, sector: u64, sectors: u32) {
@@ -508,7 +508,7 @@ impl<D: BlockDevice> Mux<D> {
             if len == 0 {
                 return None;
             }
-            let capped = len.min(8 * crate::MAX_READ_BYTES);
+            let capped = len.min(16 * crate::MAX_READ_BYTES);
             Some((
                 file.read_snapshot().ok()?,
                 self.ranges.try_copy().ok()?,
@@ -550,15 +550,35 @@ impl<D: BlockDevice> Mux<D> {
                 return Ok(true);
             }
             let cap = self.spec_cap();
+            let mut uniq_inodes = [0u32; 8];
+            let mut uniq_len = 0usize;
+            for l in &self.lanes {
+                if !l.cancelled && !uniq_inodes[..uniq_len].contains(&l.inode) && uniq_len < uniq_inodes.len() {
+                    uniq_inodes[uniq_len] = l.inode;
+                    uniq_len += 1;
+                }
+            }
+            let per_inode_cap = if uniq_len <= 1 {
+                cap
+            } else {
+                (cap / uniq_len).max(12).min(cap)
+            };
             let mut active_spec = self
                 .lanes
                 .iter()
                 .filter(|l| l.token == 0 && !l.cancelled)
                 .count();
+            let mut inode_spec = self
+                .lanes
+                .iter()
+                .filter(|l| l.token == 0 && !l.cancelled && l.inode == inode)
+                .count();
             let mut chunk_start = start;
             let mut rem = len;
-            while rem > 0 && active_spec < cap {
-                let take = rem.min(crate::MAX_READ_BYTES);
+            while rem > 0 && active_spec < cap && inode_spec < per_inode_cap {
+                let unit = crate::MAX_READ_BYTES as u64;
+                let align_rem = (unit - (chunk_start % unit)) as usize;
+                let take = rem.min(crate::MAX_READ_BYTES).min(align_rem);
                 // Skip chunks already covered by an active speculative lane on this inode
                 // so sliding 4 MiB sequential windows never spawn duplicate NVMe reads.
                 let already_covered = self.lanes.iter().any(|lane| {
@@ -595,7 +615,7 @@ impl<D: BlockDevice> Mux<D> {
                 let Ok(lane_ranges) = ranges.try_copy() else {
                     break;
                 };
-                let spec_qd = self.device.read_queue_depth().clamp(1, 8);
+                let spec_qd = self.device.read_queue_depth().clamp(1, 16);
                 let spec_shared = Rc::new(RefCell::new(PortChannel::new(IoClass::Speculative)));
                 let spec_port = MuxPort::new(
                     spec_shared.clone(),
@@ -618,6 +638,7 @@ impl<D: BlockDevice> Mux<D> {
                     });
                     retained = true;
                     active_spec += 1;
+                    inode_spec += 1;
                 } else {
                     break;
                 }
@@ -669,9 +690,20 @@ impl<D: BlockDevice> Mux<D> {
     }
 
     fn unsent_demand(&self) -> bool {
-        self.lanes
-            .iter()
-            .any(|l| l.token != 0 && !l.cancelled && !l.port.borrow().outbox.is_empty())
+        let deep_queue = self.device.read_queue_depth() >= 16;
+        self.lanes.iter().any(|l| {
+            if l.token == 0 || l.cancelled {
+                return false;
+            }
+            let ch = l.port.borrow();
+            if deep_queue {
+                ch.outbox
+                    .front()
+                    .is_some_and(|req| self.can_submit_req(req, &ch))
+            } else {
+                !ch.outbox.is_empty()
+            }
+        })
     }
 
     fn in_flight_reads(&self) -> usize {
@@ -701,20 +733,26 @@ impl<D: BlockDevice> Mux<D> {
             }
             ch.outbox.pop_front().unwrap()
         };
-        if let PortReq::Read { sector, sectors: 8, .. } = req {
-            if sector % 8 == 0 {
-                if let Some(bytes) = self.overlay.get(&(sector / 8)) {
-                    let mut owned = Vec::new();
-                    owned
-                        .try_reserve_exact(4096)
-                        .map_err(|_| Error::Io(Io::Resources))?;
-                    owned.extend_from_slice(bytes);
-                    let mut ch = port.borrow_mut();
-                    ch.inbox.push_back(Completion::Read {
-                        sector,
-                        data: owned.into(),
-                    });
-                    return Ok(true);
+        if let PortReq::Read { sector, sectors, .. } = req {
+            if sectors > 0 && sectors <= 8 {
+                let blk = sector / 8;
+                let last_blk = (sector + u64::from(sectors) - 1) / 8;
+                if blk == last_blk {
+                    if let Some(bytes) = self.overlay.get(&blk) {
+                        let start = (sector % 8) as usize * SECTOR_BYTES;
+                        let len = sectors as usize * SECTOR_BYTES;
+                        let mut owned = Vec::new();
+                        owned
+                            .try_reserve_exact(len)
+                            .map_err(|_| Error::Io(Io::Resources))?;
+                        owned.extend_from_slice(&bytes[start..start + len]);
+                        let mut ch = port.borrow_mut();
+                        ch.inbox.push_back(Completion::Read {
+                            sector,
+                            data: owned.into(),
+                        });
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -777,13 +815,29 @@ impl<D: BlockDevice> Mux<D> {
         if let Some(e) = self.failed {
             return Err(e);
         }
+        self.device.begin_submit_batch();
+        let res = self.submit_pending_inner();
+        let commit = self.device.commit_submissions().map_err(Error::Io);
+        if let Err(e) = res {
+            return Err(e);
+        }
+        if let Err(e) = commit {
+            self.failed = Some(e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn submit_pending_inner(&mut self) -> Result<(), Error> {
         let read_cap = self.device.read_queue_depth();
 
         // 1. Demand read lanes (round-robin) always submit first.
+        let mut demand_device_busy = false;
         let count = self.lanes.len();
         if count != 0 {
             for step in 0..count {
                 if self.in_flight_reads() >= read_cap {
+                    demand_device_busy = true;
                     break;
                 }
                 let idx = (self.cursor + step) % count;
@@ -791,7 +845,15 @@ impl<D: BlockDevice> Mux<D> {
                     continue;
                 }
                 let port = self.lanes[idx].port.clone();
-                let _ = self.submit_port_head(&port, false, false)?;
+                let had_runnable = {
+                    let ch = port.borrow();
+                    ch.outbox
+                        .front()
+                        .is_some_and(|req| self.can_submit_req(req, &ch))
+                };
+                if had_runnable && !self.submit_port_head(&port, false, false)? {
+                    demand_device_busy = true;
+                }
             }
             self.cursor = (self.cursor + 1) % count;
         }
@@ -802,10 +864,14 @@ impl<D: BlockDevice> Mux<D> {
         }
 
         // 3. Speculative read lanes and metadata prefetch: pipeline behind
-        // already-submitted demand reads whenever no demand read remains unsent
-        // so single-stream sequential NVMe reads achieve QD > 1 instead of QD = 1.
+        // already-submitted demand reads. On constrained queues (`qd < 16`)
+        // any unsent demand read holds off speculation; on deep queues
+        // (`qd >= 16`) only device backpressure or runnable unsent demand
+        // holds off speculation so overlap-blocked demand reads never starve
+        // sequential NVMe lookahead.
         let spec_cap = self.spec_cap();
-        if !self.unsent_demand()
+        if !demand_device_busy
+            && !self.unsent_demand()
             && self.in_flight_speculative() < spec_cap
             && self.in_flight_reads() < read_cap
         {

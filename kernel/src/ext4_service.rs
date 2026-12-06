@@ -17,11 +17,34 @@ static DIAG_SPIN_NS: AtomicU64 = AtomicU64::new(0);
 static DIAG_SPIN_HITS: AtomicU64 = AtomicU64::new(0);
 static DIAG_YIELDS: AtomicU64 = AtomicU64::new(0);
 static DIAG_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+static DIAG_BLK_READS: AtomicU64 = AtomicU64::new(0);
+static DIAG_BLK_WRITES: AtomicU64 = AtomicU64::new(0);
+static DIAG_BLK_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static DIAG_DMA_READS: AtomicU64 = AtomicU64::new(0);
+static DIAG_DMA_WRITES: AtomicU64 = AtomicU64::new(0);
+static DIAG_TX_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static DIAG_CACHE_ASM_BYTES: AtomicU64 = AtomicU64::new(0);
+static DIAG_PEAK_DEV_READS: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded hybrid poll before parking on the hardware completion IRQ event.
-/// Catches fast NVMe SLC/RAM-cache completions (<60 us) without IRQ/IPI
-/// round-trip while avoiding long CPU spins behind slower media I/O.
-const HYBRID_SPIN_NS: u64 = 60_000;
+/// Disabled (`0`): on physical NVMe media/controller completions take ~25-80 us,
+/// so spinning before parking burns CPU without improving tail latency while
+/// hardware MSI-X IRQs wake the owner directly on completion.
+const HYBRID_SPIN_NS: u64 = 0;
+
+pub(crate) trait DiagDeviceStats {
+    fn cache_stats(&self) -> Option<aluminos_block::cache::Stats> {
+        None
+    }
+}
+
+impl<T: BlockDevice> DiagDeviceStats for aluminos_block::cache::Cache<T> {
+    fn cache_stats(&self) -> Option<aluminos_block::cache::Stats> {
+        Some(self.stats())
+    }
+}
+
+impl<T: BlockDevice> DiagDeviceStats for aluminos_block::partition::Partition<T> {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OwnerMetrics {
@@ -31,6 +54,14 @@ pub(crate) struct OwnerMetrics {
     pub spin_hits: u64,
     pub yields: u64,
     pub busy_ns: u64,
+    pub blk_reads: u64,
+    pub blk_writes: u64,
+    pub blk_flushes: u64,
+    pub dma_reads: u64,
+    pub dma_writes: u64,
+    pub tx_flushes: u64,
+    pub cache_assembly_bytes: u64,
+    pub peak_device_reads: u64,
 }
 
 pub(crate) fn diag_ext4() -> (u64, u64) {
@@ -45,6 +76,14 @@ pub(crate) fn diag_metrics() -> OwnerMetrics {
         spin_hits: DIAG_SPIN_HITS.load(Ordering::Relaxed),
         yields: DIAG_YIELDS.load(Ordering::Relaxed),
         busy_ns: DIAG_BUSY_NS.load(Ordering::Relaxed),
+        blk_reads: DIAG_BLK_READS.load(Ordering::Relaxed),
+        blk_writes: DIAG_BLK_WRITES.load(Ordering::Relaxed),
+        blk_flushes: DIAG_BLK_FLUSHES.load(Ordering::Relaxed),
+        dma_reads: DIAG_DMA_READS.load(Ordering::Relaxed),
+        dma_writes: DIAG_DMA_WRITES.load(Ordering::Relaxed),
+        tx_flushes: DIAG_TX_FLUSHES.load(Ordering::Relaxed),
+        cache_assembly_bytes: DIAG_CACHE_ASM_BYTES.load(Ordering::Relaxed),
+        peak_device_reads: DIAG_PEAK_DEV_READS.load(Ordering::Relaxed),
     }
 }
 
@@ -172,7 +211,7 @@ impl WritebackJob {
                 for (offset, buf) in &item.plan.runs {
                     runs.push(WriteRun {
                         offset: *offset,
-                        bytes: aluminos_ext4::owner::WriteBytes::Shared(alloc::sync::Arc::clone(buf)),
+                        bytes: crate::folio_pool::folio_bytes_to_write_bytes(buf),
                     });
                 }
                 if oom {
@@ -484,6 +523,186 @@ impl WritebackJob {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MatAction {
+    OpenParent,
+    Create,
+    CloseParent,
+}
+
+/// Owner-driven non-blocking state machine that materializes one deferred VFS
+/// namespace node (`PendingNode`) into real ext4 using `worker.submit_internal`.
+struct MaterializeJob {
+    step: crate::vfs_cache::MaterializeStep,
+    generation: u32,
+    parent_file: Option<aluminos_ext4::FileId>,
+    create_sent: bool,
+    closed: bool,
+    committed: bool,
+    failed: bool,
+    in_flight: Option<MatAction>,
+    pending: Option<(MatAction, aluminos_ext4::owner::Request)>,
+}
+
+impl MaterializeJob {
+    fn new(step: crate::vfs_cache::MaterializeStep) -> Self {
+        Self {
+            step,
+            generation: crate::ext4_channel::next_materialize_generation(),
+            parent_file: None,
+            create_sent: false,
+            closed: false,
+            committed: false,
+            failed: false,
+            in_flight: None,
+            pending: None,
+        }
+    }
+
+    fn next_action(&mut self) -> Option<(MatAction, aluminos_ext4::owner::Request)> {
+        use aluminos_ext4::owner::Request;
+        if !self.failed && !self.committed && self.parent_file.is_none() {
+            return Some((
+                MatAction::OpenParent,
+                Request::OpenInode(self.step.parent_real_ino),
+            ));
+        }
+        if !self.failed && !self.committed && !self.create_sent {
+            if let Some(dir_id) = self.parent_file {
+                self.create_sent = true;
+                let Ok(name_str) = core::str::from_utf8(self.step.name.as_bytes()) else {
+                    self.failed = true;
+                    return self.next_action();
+                };
+                let mut name = alloc::string::String::new();
+                if name.try_reserve_exact(name_str.len()).is_err() {
+                    self.failed = true;
+                    return self.next_action();
+                }
+                name.push_str(name_str);
+                let options = crate::ext4_channel::materialize_step_create_options(
+                    &self.step,
+                    self.generation,
+                );
+                return Some((
+                    MatAction::Create,
+                    Request::Create {
+                        directory: dir_id,
+                        name,
+                        options,
+                    },
+                ));
+            }
+        }
+        if !self.closed {
+            if let Some(dir_id) = self.parent_file {
+                self.closed = true;
+                return Some((MatAction::CloseParent, Request::Close(dir_id)));
+            }
+        }
+        None
+    }
+
+    fn on_reply(&mut self, action: MatAction, reply: Result<aluminos_ext4::SessionEvent, Error>) {
+        match action {
+            MatAction::OpenParent => match reply {
+                Ok(aluminos_ext4::SessionEvent::Opened(dir_id, _)) => {
+                    self.parent_file = Some(dir_id);
+                }
+                Err(e) => {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: ext4-mat-err action=open-parent parent={} vino={} err={e:?}",
+                        self.step.parent_real_ino, self.step.vino
+                    ));
+                    self.failed = true;
+                }
+                Ok(_) => {
+                    self.failed = true;
+                }
+            },
+            MatAction::Create => match reply {
+                Ok(aluminos_ext4::SessionEvent::Created { inode: real_ino, .. }) => {
+                    let real_meta = crate::ext4_channel::materialize_step_metadata(
+                        &self.step,
+                        real_ino,
+                        self.generation,
+                    );
+                    let old_key = crate::file_cache::InodeKey::new(self.step.mount, self.step.vino);
+                    let new_key = crate::file_cache::InodeKey::new(self.step.mount, real_ino);
+                    crate::file_cache::rekey_inode(old_key, new_key, self.generation);
+                    let fc_gen = if self.step.kind == crate::vfs_cache::EntryKind::Regular {
+                        crate::file_cache::inode_generation(new_key)
+                    } else {
+                        0
+                    };
+                    crate::vfs_cache::commit_materialized(
+                        self.step.mount,
+                        self.step.vino,
+                        real_meta,
+                        fc_gen,
+                    );
+                    self.committed = true;
+                }
+                Err(e) => {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: ext4-mat-err action=create parent={} vino={} err={e:?}",
+                        self.step.parent_real_ino, self.step.vino
+                    ));
+                    self.failed = true;
+                }
+                Ok(_) => {
+                    self.failed = true;
+                }
+            },
+            MatAction::CloseParent => {
+                self.parent_file = None;
+            }
+        }
+    }
+
+    fn finish_if_aborted(&mut self) {
+        if !self.committed {
+            crate::vfs_cache::abort_materializing(self.step.mount, self.step.vino);
+        }
+    }
+
+    /// Drive submission/reply for this materialization job. Returns `true` when finished.
+    fn step<D: BlockDevice>(&mut self, worker: &mut Worker<D>) -> bool {
+        if let Some((action, req)) = self.pending.take() {
+            match worker.submit_internal(req) {
+                Ok(()) => {
+                    self.in_flight = Some(action);
+                }
+                Err((_, returned)) => {
+                    self.pending = Some((action, returned));
+                    return false;
+                }
+            }
+        }
+        if self.in_flight.is_some() {
+            let Some(reply) = worker.take_internal() else {
+                return false;
+            };
+            let action = self.in_flight.take().unwrap();
+            self.on_reply(action, reply);
+        }
+        if let Some((action, req)) = self.next_action() {
+            match worker.submit_internal(req) {
+                Ok(()) => {
+                    self.in_flight = Some(action);
+                }
+                Err((_, returned)) => {
+                    self.pending = Some((action, returned));
+                }
+            }
+            false
+        } else {
+            self.finish_if_aborted();
+            true
+        }
+    }
+}
+
 /// Retain this owner for the full mount lifetime. It can be stack-owned for a
 /// bounded invocation or permanently allocated by the runtime before dispatch.
 /// Its borrowing API does not extend lifetimes or permit cross-CPU access.
@@ -519,6 +738,14 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             spin_hits: self.spin_hits.get(),
             yields: self.yields.get(),
             busy_ns: self.busy_ns.get(),
+            blk_reads: DIAG_BLK_READS.load(Ordering::Relaxed),
+            blk_writes: DIAG_BLK_WRITES.load(Ordering::Relaxed),
+            blk_flushes: DIAG_BLK_FLUSHES.load(Ordering::Relaxed),
+            dma_reads: DIAG_DMA_READS.load(Ordering::Relaxed),
+            dma_writes: DIAG_DMA_WRITES.load(Ordering::Relaxed),
+            tx_flushes: DIAG_TX_FLUSHES.load(Ordering::Relaxed),
+            cache_assembly_bytes: DIAG_CACHE_ASM_BYTES.load(Ordering::Relaxed),
+            peak_device_reads: DIAG_PEAK_DEV_READS.load(Ordering::Relaxed),
         }
     }
     pub fn channel(&self)->&Channel<'h>{&self.channel}
@@ -533,25 +760,49 @@ impl<'h,D:BlockDevice> Service<'h,D> {
     /// asks to stop only after it has stopped publishing new client work. Live
     /// handles, accepted requests and deferred closes still prevent shutdown.
     /// A false predicate runs for the lifetime of a permanent mount.
-    pub fn run(&self,thread:&dyn Thread,mut stopping:impl FnMut()->bool)->Result<(),Error>{
+    pub fn run(&self,thread:&dyn Thread,mut stopping:impl FnMut()->bool)->Result<(),Error>
+    where
+        D: DiagDeviceStats,
+    {
         if thread.scheduler_id()!=self.home||self.phase.get()!=Phase::Ready{return Err(Error::State)}
         self.phase.set(Phase::Running);
         let mut blocked_since=None;
         let mut idle_since: Option<u64> = None;
         let mut next_wb_tick: u64 = self.host.now_ns().saturating_add(crate::file_cache::DEFAULT_WRITEBACK_INTERVAL_NS);
         let mut wb_job: Option<WritebackJob> = None;
+        let mut mat_job: Option<MaterializeJob> = None;
+        let mut shutdown_mat_failed = false;
         let mount_id = self.channel.mount_id();
         let mut burst=ReadyBurst::default();
         let mut published_streak: usize = 0;
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
-            // Drive periodic/pressure/shutdown file_cache group writeback inside the owner task.
+            // Drive periodic/pressure/shutdown deferred namespace materialization
+            // and file_cache group writeback inside the owner task.
             let is_stopping = stopping();
-            if wb_job.is_some() || crate::file_cache::has_any_dirty() || is_stopping {
+            let has_pending_ns = crate::vfs_cache::has_linked_pending_nodes(Some(mount_id));
+            if mat_job.is_some()
+                || wb_job.is_some()
+                || has_pending_ns
+                || crate::file_cache::has_any_dirty()
+                || is_stopping
+            {
                 let now = self.host.now_ns();
                 let _mask = crate::ext4_channel::Mask::new(self.host);
                 let mut wb_borrowed = self.worker.borrow_mut();
                 if let Some(worker) = wb_borrowed.as_mut() {
+                    if let Some(job) = mat_job.as_mut() {
+                        let had_reply = worker.internal_active();
+                        if job.step(worker) {
+                            if job.failed && is_stopping {
+                                shutdown_mat_failed = true;
+                            }
+                            mat_job = None;
+                            blocked_since = None;
+                        } else if had_reply && !worker.internal_active() {
+                            blocked_since = None;
+                        }
+                    }
                     if let Some(job) = wb_job.as_mut() {
                         let had_reply = worker.internal_active();
                         if job.step(worker) {
@@ -561,17 +812,39 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             blocked_since = None;
                         }
                     }
-                    if wb_job.is_none() && !worker.failed() && !worker.internal_active() {
+                    if mat_job.is_none() && wb_job.is_none() && !worker.failed() && !worker.internal_active() {
                         let force_shutdown = is_stopping && self.channel.retirement_status().0 == 0 && self.channel.idle();
                         let tick_due = now >= next_wb_tick;
                         if tick_due {
                             next_wb_tick = now.saturating_add(crate::file_cache::DEFAULT_WRITEBACK_INTERVAL_NS);
                         }
                         let bg_pressure = crate::file_cache::bg_writeback_needed();
-                        if force_shutdown
-                            || crate::file_cache::needs_throttle()
-                            || bg_pressure
-                            || (tick_due && crate::file_cache::should_background_writeback(now))
+                        let throttle = crate::file_cache::needs_throttle();
+                        let ns_pressure = crate::vfs_cache::pending_namespace_count()
+                            >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4;
+                        if has_pending_ns
+                            && !shutdown_mat_failed
+                            && (force_shutdown || throttle || bg_pressure || ns_pressure || tick_due)
+                        {
+                            if let Some(step) = crate::vfs_cache::begin_next_eligible_materialize_step(
+                                mount_id,
+                                now,
+                                crate::file_cache::DEFAULT_DIRTY_EXPIRE_NS,
+                                force_shutdown || throttle || bg_pressure || ns_pressure,
+                            ) {
+                                let mut job = MaterializeJob::new(step);
+                                if !job.step(worker) {
+                                    mat_job = Some(job);
+                                } else if job.failed && is_stopping {
+                                    shutdown_mat_failed = true;
+                                }
+                            }
+                        }
+                        if mat_job.is_none()
+                            && (force_shutdown
+                                || throttle
+                                || bg_pressure
+                                || (tick_due && crate::file_cache::should_background_writeback(now)))
                         {
                             let plans = crate::file_cache::take_eligible_plans(
                                 mount_id,
@@ -590,6 +863,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     }
                 }
             }
+            let req_before_step = self.channel.request_epoch();
             // step never switches tasks; no RefCell borrow survives a wait.
             DIAG_EXT4_STAGE.store(1, Ordering::Relaxed);
             let step_start = self.host.now_ns();
@@ -605,7 +879,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 // Drain remote/queued bursts before yielding CPU 0 so a high-rate
                 // metadata or I/O storm from worker CPUs does not context-switch
                 // into unrelated foreground tasks on every single reply.
-                if published_streak >= 32
+                if published_streak >= 256
                     && burst.after_step(ProgressState::Ready, true) == Action::Yield
                 {
                     published_streak = 0;
@@ -620,11 +894,52 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 let worker=self.worker.borrow();
                 let worker=worker.as_ref().ok_or(Error::State)?;
                 if worker.failed(){return Err(Error::State)}
-                (worker.has_background_work() || wb_job.is_some(), worker.has_uncheckpointed_journal())
+                if published || wb_job.is_some() || mat_job.is_some() {
+                    if let Some(st) = worker.device().cache_stats() {
+                        DIAG_BLK_READS.store(st.device_reads, Ordering::Relaxed);
+                        DIAG_BLK_WRITES.store(st.device_writes, Ordering::Relaxed);
+                        DIAG_BLK_FLUSHES.store(st.flushes, Ordering::Relaxed);
+                        DIAG_DMA_READS.store(st.direct_dma_reads, Ordering::Relaxed);
+                        DIAG_DMA_WRITES.store(st.direct_dma_writes, Ordering::Relaxed);
+                        DIAG_CACHE_ASM_BYTES.store(st.cache_assembly_bytes, Ordering::Relaxed);
+                        DIAG_PEAK_DEV_READS.store(st.peak_device_reads as u64, Ordering::Relaxed);
+                    }
+                    DIAG_TX_FLUSHES.store(worker.tx_flushes(), Ordering::Relaxed);
+                }
+                (worker.has_background_work() || wb_job.is_some() || mat_job.is_some(), worker.has_uncheckpointed_journal())
             };
             if self.channel.idle()&&!background{
                 burst.reset();published_streak = 0;blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
+                    // Materialize all pending virtual namespace nodes in topological
+                    // order before draining dirty file_cache data and checkpointing JBD2.
+                    if !shutdown_mat_failed {
+                        let started_mat = {
+                            let _mask = crate::ext4_channel::Mask::new(self.host);
+                            if let Some(step) = crate::vfs_cache::begin_next_eligible_materialize_step(
+                                mount_id,
+                                self.host.now_ns(),
+                                0,
+                                true,
+                            ) {
+                                let mut job = MaterializeJob::new(step);
+                                let mut wb_borrowed = self.worker.borrow_mut();
+                                let worker = wb_borrowed.as_mut().ok_or(Error::State)?;
+                                if !job.step(worker) {
+                                    mat_job = Some(job);
+                                } else if job.failed {
+                                    shutdown_mat_failed = true;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if started_mat {
+                            idle_since = None;
+                            continue;
+                        }
+                    }
                     // W6: Drain all remaining file_cache dirty inodes in group commits before final journal checkpoint.
                     let started_wb = {
                         let _mask = crate::ext4_channel::Mask::new(self.host);
@@ -666,10 +981,13 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 }
                 let now = self.host.now_ns();
                 let mut wake_at: Option<u64> = None;
-                if crate::file_cache::has_any_dirty() {
+                let has_pending_ns_now = crate::vfs_cache::has_linked_pending_nodes(Some(mount_id));
+                if crate::file_cache::has_any_dirty() || has_pending_ns_now {
                     if now >= next_wb_tick
                         || crate::file_cache::needs_throttle()
                         || crate::file_cache::bg_writeback_needed()
+                        || crate::vfs_cache::pending_namespace_count()
+                            >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4
                     {
                         continue;
                     }
@@ -706,6 +1024,8 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             || (crate::file_cache::has_any_dirty()
                                 && (crate::file_cache::needs_throttle()
                                     || crate::file_cache::bg_writeback_needed()))
+                            || crate::vfs_cache::pending_namespace_count()
+                                >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4
                         {
                             woke_early = true;
                             break;
@@ -719,9 +1039,13 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 let sleep_without_wb_timer = wake_at.is_none();
                 self.channel.wait_for_work_until(thread, wake_at, &mut || {
                     (stopping() && self.channel.retirement_status().0 == 0)
-                        || (sleep_without_wb_timer && crate::file_cache::has_any_dirty())
+                        || (sleep_without_wb_timer
+                            && (crate::file_cache::has_any_dirty()
+                                || crate::vfs_cache::has_linked_pending_nodes(Some(mount_id))))
                         || crate::file_cache::needs_throttle()
                         || crate::file_cache::bg_writeback_needed()
+                        || crate::vfs_cache::pending_namespace_count()
+                            >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4
                 });
             }else{
                 idle_since = None;
@@ -794,7 +1118,6 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         // ~160 us on every single RPC.
                         if progress == ProgressState::Cooperative
                             && !stopping()
-                            && !self.channel.queued_work()
                             && !self.channel.has_local_outstanding()
                         {
                             let req_before = self.channel.request_epoch();
@@ -802,7 +1125,6 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             let mut woke_early = false;
                             while self.host.now_ns() < spin_until {
                                 if self.channel.request_epoch() != req_before
-                                    || self.channel.queued_work()
                                     || self.channel.idle()
                                     || self.channel.has_local_outstanding()
                                     || stopping()
@@ -829,49 +1151,53 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 // share this event, and queued work is inspected without moving it.
                 let deadline=*blocked_since.get_or_insert_with(||self.host.now_ns().saturating_add(5_000_000_000));
                 if self.host.now_ns()>=deadline{crate::component_runtime::fatal("ext4 device completion timeout")}
-                if !self.channel.queued_work()&&!stopping(){
-                    // Bounded <=10 us hybrid poll: catch SLC/RAM-cache hits
-                    // before paying a context switch + IRQ/IPI wake cycle.
-                    let spin_start = self.host.now_ns();
-                    let spin_until = spin_start.saturating_add(HYBRID_SPIN_NS).min(deadline);
-                    let mut spin_hit = false;
-                    while self.host.now_ns() < spin_until {
-                        if event.snapshot() != observed || self.channel.queued_work() || stopping() {
-                            break;
+                if self.channel.request_epoch() == req_before_step && !stopping() {
+                    if HYBRID_SPIN_NS > 0 {
+                        // Optional bounded hybrid poll before paying a context switch + IRQ wake.
+                        let spin_start = self.host.now_ns();
+                        let spin_until = spin_start.saturating_add(HYBRID_SPIN_NS).min(deadline);
+                        let mut spin_hit = false;
+                        while self.host.now_ns() < spin_until {
+                            if event.snapshot() != observed
+                                || self.channel.request_epoch() != req_before_step
+                                || stopping()
+                            {
+                                break;
+                            }
+                            core::hint::spin_loop();
+                            if self.channel.step(thread, self.worker.borrow_mut().as_mut().ok_or(Error::State)?) {
+                                DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
+                                spin_hit = true;
+                                break;
+                            }
+                            let bg = {
+                                let worker = self.worker.borrow();
+                                let worker = worker.as_ref().ok_or(Error::State)?;
+                                if worker.failed() { return Err(Error::State) }
+                                worker.has_background_work()
+                            };
+                            if self.channel.idle() && !bg {
+                                spin_hit = true;
+                                break;
+                            }
                         }
-                        core::hint::spin_loop();
-                        if self.channel.step(thread, self.worker.borrow_mut().as_mut().ok_or(Error::State)?) {
-                            DIAG_EXT4_OPS.fetch_add(1, Ordering::Relaxed);
-                            spin_hit = true;
-                            break;
+                        let spun = self.host.now_ns().saturating_sub(spin_start);
+                        self.spin_ns.set(self.spin_ns.get().saturating_add(spun));
+                        DIAG_SPIN_NS.fetch_add(spun, Ordering::Relaxed);
+                        if spin_hit {
+                            self.spin_hits.set(self.spin_hits.get().saturating_add(1));
+                            DIAG_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+                            blocked_since = None;
+                            if burst.after_step(ProgressState::Ready, true) == Action::Yield {
+                                self.yields.set(self.yields.get().saturating_add(1));
+                                DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
+                                thread.yield_now();
+                            }
+                            continue;
                         }
-                        let bg = {
-                            let worker = self.worker.borrow();
-                            let worker = worker.as_ref().ok_or(Error::State)?;
-                            if worker.failed() { return Err(Error::State) }
-                            worker.has_background_work()
-                        };
-                        if self.channel.idle() && !bg {
-                            spin_hit = true;
-                            break;
+                        if self.channel.request_epoch() != req_before_step || stopping() {
+                            continue;
                         }
-                    }
-                    let spun = self.host.now_ns().saturating_sub(spin_start);
-                    self.spin_ns.set(self.spin_ns.get().saturating_add(spun));
-                    DIAG_SPIN_NS.fetch_add(spun, Ordering::Relaxed);
-                    if spin_hit {
-                        self.spin_hits.set(self.spin_hits.get().saturating_add(1));
-                        DIAG_SPIN_HITS.fetch_add(1, Ordering::Relaxed);
-                        blocked_since = None;
-                        if burst.after_step(ProgressState::Ready, true) == Action::Yield {
-                            self.yields.set(self.yields.get().saturating_add(1));
-                            DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
-                            thread.yield_now();
-                        }
-                        continue;
-                    }
-                    if self.channel.queued_work() || stopping() {
-                        continue;
                     }
                     // Re-snapshot BEFORE re-arming: `channel.step` during the
                     // spin may have consumed an intermediate completion and
@@ -882,7 +1208,10 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         let _mask = crate::ext4_channel::Mask::new(self.host);
                         self.worker.borrow_mut().as_mut().ok_or(Error::State)?.prepare_progress()
                     };
-                    if !matches!(ready, Ok(ProgressState::Pending)) || self.channel.queued_work() || stopping() {
+                    if !matches!(ready, Ok(ProgressState::Pending))
+                        || self.channel.request_epoch() != req_before_step
+                        || stopping()
+                    {
                         self.channel.mark_owner_active();
                         continue;
                     }
@@ -896,7 +1225,11 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         self.irq_wakes.set(self.irq_wakes.get().saturating_add(1));
                         DIAG_IRQ_WAKES.fetch_add(1, Ordering::Relaxed);
                     }
-                }else{
+                } else if self.channel.request_epoch() != req_before_step && !stopping() {
+                    // A new client request arrived while `step()` ran; admit it
+                    // immediately instead of surrendering CPU 0 via `yield_now()`.
+                    continue;
+                } else {
                     self.yields.set(self.yields.get().saturating_add(1));
                     DIAG_YIELDS.fetch_add(1, Ordering::Relaxed);
                     thread.yield_now();

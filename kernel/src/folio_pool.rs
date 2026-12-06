@@ -36,7 +36,7 @@ pub use aluminos_filesystem::folio_pool::{
     MAX_CPUS, PAGE_BYTES, PoolStats, SMALL_BATCH, SMALL_MAG_CAP,
 };
 use aluminos_filesystem::folio_pool::{CpuMagazine, GlobalShard, is_valid_page_block};
-use aluminos_filesystem::page_cache::{CleanPageBacking, FolioBytes};
+use aluminos_filesystem::page_cache::{CleanPageBacking, DirtyBuf, DirtyPageBacking, FolioBytes};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::{Mutex, Once};
@@ -45,6 +45,7 @@ use crate::arch::runtime::{current_cpu_index, with_local_interrupts_masked};
 use crate::frame_owner::{Frames, Pages};
 
 static FRAMES: Once<&'static Frames> = Once::new();
+static PHYS_MEM_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[repr(align(64))]
 struct CpuSlot(Mutex<CpuMagazine<Pages<'static>>>);
@@ -82,7 +83,10 @@ static STAT_LARGE_FRAME_RETURNS: AtomicU64 = AtomicU64::new(0);
 /// Lazy: allocates zero frames during `init()` so boot frame-availability
 /// baselines remain unchanged until callers allocate folios.
 pub fn init(frames: &'static Frames) {
-    FRAMES.call_once(|| frames);
+    FRAMES.call_once(|| {
+        PHYS_MEM_BYTES.store(frames.memory_budget().0, Ordering::Release);
+        frames
+    });
 }
 
 #[inline]
@@ -93,7 +97,15 @@ pub fn is_initialized() -> bool {
 /// Total physical RAM budget managed by the frame owner backing page-backed folios.
 #[inline]
 pub fn physical_memory_bytes() -> Option<u64> {
-    FRAMES.get().map(|f| f.memory_budget().0)
+    let cached = PHYS_MEM_BYTES.load(Ordering::Acquire);
+    if cached != 0 {
+        return Some(cached);
+    }
+    let bytes = FRAMES.get()?.memory_budget().0;
+    if bytes != 0 {
+        PHYS_MEM_BYTES.store(bytes, Ordering::Release);
+    }
+    Some(bytes)
 }
 
 #[inline]
@@ -623,12 +635,160 @@ pub fn read_buffer_to_folio_bytes(buffer: ReadBuffer) -> FolioBytes {
 }
 
 /// Recycled 1 MiB (`256 * 4 KiB`) physically contiguous DMA page buffers so
-/// streaming 1 MiB NVMe direct-PRP reads never pay `Frames::allocate` zeroing
-/// (`memset(1 MiB)`) right before NVMe DMA overwrites every byte.
+/// streaming 1 MiB NVMe direct-PRP reads and dirty writeback runs never pay
+/// `Frames::allocate` zeroing (`memset(1 MiB)`) or touch the global `HEAP`.
 const MEGA_BYTES: usize = 1024 * 1024;
-const MEGA_POOL_CAP: usize = 128;
+const MEGA_POOL_CAP: usize = 256;
 static MEGA_POOL: spin::Mutex<alloc::vec::Vec<Pages<'static>>> =
     spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Mutable 1 MiB physically contiguous page buffer backing coalesced dirty
+/// writes in `file_cache`. On `into_clean()`, freezes zero-copy into
+/// `FolioBytes::Pages` and flows straight into NVMe Direct-PRP writes.
+/// Dropping the last reference recycles its pages into `MEGA_POOL`.
+struct DirtyMegaPages {
+    pages: Option<Pages<'static>>,
+    len: usize,
+}
+
+impl Drop for DirtyMegaPages {
+    fn drop(&mut self) {
+        if let Some(pages) = self.pages.take() {
+            if pages.as_bytes().len() == MEGA_BYTES {
+                let overflow = with_local_interrupts_masked(|| {
+                    let mut pool = MEGA_POOL.lock();
+                    if pool.len() < MEGA_POOL_CAP && pool.try_reserve(1).is_ok() {
+                        pool.push(pages);
+                        None
+                    } else {
+                        Some(pages)
+                    }
+                });
+                drop(overflow);
+            }
+        }
+    }
+}
+
+impl DirtyPageBacking for DirtyMegaPages {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.pages.as_ref().expect("live DirtyMegaPages").as_bytes()[..self.len]
+    }
+
+    #[inline]
+    fn capacity_bytes_mut(&mut self) -> &mut [u8] {
+        self.pages
+            .as_mut()
+            .expect("live DirtyMegaPages")
+            .as_bytes_mut()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        MEGA_BYTES
+    }
+
+    #[inline]
+    fn set_len(&mut self, len: usize) {
+        self.len = len.min(MEGA_BYTES);
+    }
+
+    fn into_clean(self: Box<Self>) -> Arc<dyn CleanPageBacking> {
+        let arc: Arc<Self> = Arc::from(self);
+        arc
+    }
+}
+
+impl CleanPageBacking for DirtyMegaPages {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.pages.as_ref().expect("live DirtyMegaPages").as_bytes()[..self.len]
+    }
+
+    #[inline]
+    fn phys_addr(&self) -> Option<u64> {
+        Some(
+            self.pages
+                .as_ref()
+                .expect("live DirtyMegaPages")
+                .range()
+                .start()
+                .get(),
+        )
+    }
+}
+
+/// Allocate a physically contiguous 1 MiB page-backed dirty buffer from
+/// `MEGA_POOL` / `Frames::allocate_for_dma` for `file_cache` streaming writes.
+pub fn alloc_dirty_buf(cap: usize) -> Option<DirtyBuf> {
+    if cap == 0 || cap > MEGA_BYTES {
+        return None;
+    }
+    let recycled = with_local_interrupts_masked(|| MEGA_POOL.lock().pop());
+    let pages = match recycled {
+        Some(p) => p,
+        None => {
+            let frames = *FRAMES.get()?;
+            frames
+                .allocate_for_dma((MEGA_BYTES / PAGE_BYTES) as u64, 1)
+                .ok()?
+        }
+    };
+    let phys = pages.range().start().get();
+    if phys == 0
+        || phys % PAGE_BYTES as u64 != 0
+        || pages.as_bytes().len() != MEGA_BYTES
+        || phys.checked_add(MEGA_BYTES as u64).is_none()
+    {
+        return None;
+    }
+    Some(DirtyBuf::Pages(Box::new(DirtyMegaPages {
+        pages: Some(pages),
+        len: 0,
+    })))
+}
+
+struct CleanBackingSharedPages(Arc<dyn CleanPageBacking>);
+
+impl SharedPages for CleanBackingSharedPages {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    #[inline]
+    fn capacity_bytes(&self) -> usize {
+        self.0.as_bytes().len()
+    }
+
+    #[inline]
+    fn phys_addr(&self) -> Option<u64> {
+        self.0.phys_addr()
+    }
+}
+
+/// Convert a `file_cache::FolioBytes` writeback run into `aluminos_ext4::owner::WriteBytes`
+/// with zero payload copy, preserving physical page backing for NVMe Direct-PRP writes.
+pub fn folio_bytes_to_write_bytes(fb: &FolioBytes) -> aluminos_ext4::owner::WriteBytes {
+    match fb {
+        FolioBytes::Heap(arc) => aluminos_ext4::owner::WriteBytes::Shared(Arc::clone(arc)),
+        FolioBytes::Pages(backing) => {
+            if backing.phys_addr().is_some() {
+                let shared: Arc<dyn SharedPages> =
+                    Arc::new(CleanBackingSharedPages(Arc::clone(backing)));
+                aluminos_ext4::owner::WriteBytes::Buffer(ReadBuffer::from_shared_pages(shared))
+            } else {
+                aluminos_ext4::owner::WriteBytes::Owned(backing.as_bytes().to_vec())
+            }
+        }
+    }
+}
 
 /// Exact-sized physically contiguous page span allocated directly from `Frames`
 /// (or recycled through `MEGA_POOL` for 1 MiB spans) for multi-page direct-PRP

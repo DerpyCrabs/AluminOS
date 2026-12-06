@@ -14,7 +14,7 @@ unsafe extern "C" {
     fn aluminos_ext4_extent_insert(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_step(bytes:*const c_void,len:usize,root_depth:u32,depth:u32,parent:u32,logical:u32,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_extent_grow_root(root:*mut c_void,size:usize,leaf:*mut c_void,length:usize,physical:u64,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
-    fn aluminos_ext4_directory_claim(s:*mut c_void,len:usize,capacity:u64,number:u32,descriptor:*mut c_void,dlen:usize,bitmap:*mut c_void,length:usize)->c_int;
+    fn aluminos_ext4_inode_alloc_claim(s:*mut c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,bitmap:*mut c_void,length:usize,directory:c_int,out:*mut u32)->c_int;
     fn aluminos_ext4_directory_parent(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_directory_inode(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,mode:u16,uid:u32,gid:u32,generation:u32,seconds:u64,ns:u32,physical:u64,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_directory_new(data:*mut c_void,length:usize,seed:u32,inodes:u32,number:u32,parent:u32)->c_int;
@@ -23,8 +23,6 @@ unsafe extern "C" {
     fn aluminos_ext4_bitmap_change(s:*mut c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,first:u32,count:u32,allocate:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
-    fn aluminos_ext4_inode_find(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,bitmap:*const c_void,length:usize,out:*mut u32)->c_int;
-    fn aluminos_ext4_inode_claim(s:*mut c_void,len:usize,capacity:u64,number:u32,descriptor:*mut c_void,dlen:usize,bitmap:*mut c_void,length:usize)->c_int;
     fn aluminos_ext4_inode_new(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,mode:u16,uid:u32,gid:u32,generation:u32,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_directory_find(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,nlen:usize,out:*mut u32)->c_int;
     fn aluminos_ext4_directory_change(data:*mut c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,nlen:usize,number:u32,mode:u16,insert:c_int)->c_int;
@@ -45,7 +43,7 @@ pub struct Create<D:BlockDevice>{
     journal:Option<JournalLease>,writer:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
     parent:Option<Inode>,name:Vec<u8>,options:CreateOptions,pages:Vec<JournalBlock>,directory_pages:usize,
     stage:u8,expected:u64,pending:bool,capacity:u64,inodes:u32,group:u32,groups:u32,groups_scanned:u32,inode_group_hint:u32,block_group_hint:u32,last_inode_group:Option<u32>,last_block_group:Option<u32>,unsupported:bool,number:u32,
-    superpage:Vec<u8>,descriptor:Vec<u8>,bitmap_block:u64,table:u64,table_offset:usize,physical:u64,
+    superpage:Vec<u8>,descriptor:Vec<u8>,descriptor_block:Option<u64>,bitmap_block:u64,table:u64,table_offset:usize,physical:u64,
     growth:bool,child:u64,extension:u64,metadata:u64,root:[u8;60],leaf:Vec<u8>,leaf_block:Option<u64>,leaf_key:u32,data_blocks:Vec<u64>,target:Vec<u8>,
 }
 impl<D:BlockDevice> Create<D>{
@@ -61,12 +59,25 @@ impl<D:BlockDevice> Create<D>{
         let reader=if let Some(j)=&journal{InspectFile::owned_directory(device,ranges,directory,j)?}else{InspectFile::admitted_directory(device,ranges,directory)?};
         Self::new(reader,name,options,journal)
     }
+    pub(crate) fn admitted_with_parent(device:D,ranges:ReservedRanges,parent:Inode,name:&[u8],options:CreateOptions,journal:JournalLease)->Result<Self,Error>{
+        let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+        let view=crate::recovery::inspection_view(&journal.superblock,capacity)?;
+        let reader=InspectFile::from_inode(device,ranges,parent,view)?;
+        Self::new(reader,name,options,Some(journal))
+    }
     pub(crate) fn symlink_admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],options:CreateOptions,journal:Option<JournalLease>,target:Vec<u8>)->Result<Self,Error>{
         let mut op=Self::admitted(device,ranges,directory,name,options,journal)?;op.options.mode=0xa1ff;op.target=target;Ok(op)
     }
+    pub(crate) fn symlink_admitted_with_parent(device:D,ranges:ReservedRanges,parent:Inode,name:&[u8],options:CreateOptions,journal:JournalLease,target:Vec<u8>)->Result<Self,Error>{
+        let mut op=Self::admitted_with_parent(device,ranges,parent,name,options,journal)?;op.options.mode=0xa1ff;op.target=target;Ok(op)
+    }
     fn new(open:InspectFile<D>,name:&[u8],options:CreateOptions,journal:Option<JournalLease>)->Result<Self,Error>{
         let mut owned=Vec::new();owned.try_reserve_exact(name.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;owned.extend_from_slice(name);
-        Ok(Self{open:Some(open),reader:None,device:None,ranges:None,journal,writer:None,commit:None,parent:None,name:owned,options,pages:Vec::new(),directory_pages:0,stage:0,expected:0,pending:false,capacity:0,inodes:0,group:0,groups:0,groups_scanned:0,inode_group_hint:0,block_group_hint:0,last_inode_group:None,last_block_group:None,unsupported:false,number:0,superpage:Vec::new(),descriptor:Vec::new(),bitmap_block:0,table:0,table_offset:0,physical:0,growth:false,child:0,extension:0,metadata:0,root:[0;60],leaf:Vec::new(),leaf_block:None,leaf_key:0,data_blocks:Vec::new(),target:Vec::new()})
+        Ok(Self{open:Some(open),reader:None,device:None,ranges:None,journal,writer:None,commit:None,parent:None,name:owned,options,pages:Vec::new(),directory_pages:0,stage:0,expected:0,pending:false,capacity:0,inodes:0,group:0,groups:0,groups_scanned:0,inode_group_hint:0,block_group_hint:0,last_inode_group:None,last_block_group:None,unsupported:false,number:0,superpage:Vec::new(),descriptor:Vec::new(),descriptor_block:None,bitmap_block:0,table:0,table_offset:0,physical:0,growth:false,child:0,extension:0,metadata:0,root:[0;60],leaf:Vec::new(),leaf_block:None,leaf_key:0,data_blocks:Vec::new(),target:Vec::new()})
+    }
+    fn advance_group(&mut self){
+        self.groups_scanned+=1;
+        self.group=if self.group+1<self.groups{self.group+1}else{0};
     }
     pub(crate) fn with_group_hints(mut self,inode_hint:u32,block_hint:u32)->Self{self.inode_group_hint=inode_hint;self.block_group_hint=block_hint;self}
     pub(crate) fn allocated_inode_group(&self)->Option<u32>{self.last_inode_group}
@@ -84,11 +95,56 @@ impl<D:BlockDevice> Create<D>{
     fn submit(&mut self,block:u64,stage:u8)->Result<(),Error>{
         self.device.as_mut().ok_or(Error::State)?.try_read(block*8,8).map_err(Error::Io)?;self.expected=block*8;self.pending=true;self.stage=stage;Ok(())
     }
+    fn read_inode_bitmap(&mut self)->Result<(),Error>{
+        let Some(desc_page)=self.descriptor_block else{self.stage=4;return Ok(())};
+        while self.groups_scanned<self.groups && 1+u64::from(self.group)/64==desc_page {
+            let offset=self.group as usize%64*64;
+            let desc=&self.descriptor[offset..offset+64];
+            let mut zones=[0u64;8];
+            status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,desc.as_ptr().cast(),zones.as_mut_ptr())})?;
+            let bg_flags=u16::from_le_bytes(desc[18..20].try_into().unwrap());
+            let free_inodes=u32::from(u16::from_le_bytes(desc[14..16].try_into().unwrap()))
+                |(u32::from(u16::from_le_bytes(desc[46..48].try_into().unwrap()))<<16);
+            if (bg_flags&1)!=0||(bg_flags&4)==0 {
+                self.unsupported=true;
+                self.advance_group();
+                continue;
+            }
+            if free_inodes==0 {
+                self.advance_group();
+                continue;
+            }
+            self.bitmap_block=zones[2];self.table=zones[4];
+            return self.submit(self.bitmap_block,6);
+        }
+        self.stage=4;
+        Ok(())
+    }
     fn read_block_bitmap(&mut self)->Result<(),Error>{
-        let offset=self.group as usize%64*64;let mut zones=[0;8];
-        status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),zones.as_mut_ptr())})?;
-        self.bitmap_block=zones[0];
-        if self.pages.iter().any(|p|p.block==self.bitmap_block){self.stage=12;Ok(())}else{self.submit(self.bitmap_block,12)}
+        let Some(desc_page)=self.descriptor_block else{self.stage=10;return Ok(())};
+        while self.groups_scanned<self.groups && 1+u64::from(self.group)/64==desc_page {
+            let offset=self.group as usize%64*64;
+            let desc=&self.descriptor[offset..offset+64];
+            let mut zones=[0u64;8];
+            status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,desc.as_ptr().cast(),zones.as_mut_ptr())})?;
+            let bg_flags=u16::from_le_bytes(desc[18..20].try_into().unwrap());
+            let free_blocks=u32::from(u16::from_le_bytes(desc[12..14].try_into().unwrap()))
+                |(u32::from(u16::from_le_bytes(desc[44..46].try_into().unwrap()))<<16);
+            if (bg_flags&2)!=0 {
+                self.unsupported=true;
+                self.advance_group();
+                continue;
+            }
+            if free_blocks==0 {
+                self.advance_group();
+                continue;
+            }
+            self.bitmap_block=zones[0];
+            if self.pages.iter().any(|p|p.block==self.bitmap_block){self.stage=12;return Ok(());}
+            return self.submit(self.bitmap_block,12);
+        }
+        self.stage=10;
+        Ok(())
     }
     fn read(&mut self)->Result<Option<Vec<u8>>,Error>{
         let Some(done)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)?else{return Ok(None)};
@@ -141,21 +197,21 @@ impl<D:BlockDevice> Create<D>{
             },
             4=>{
                 if self.groups_scanned>=self.groups{return Err(if self.unsupported{Error::Unsupported}else{Error::NoSpace})}
-                self.submit(1+u64::from(self.group)/64,5)?;
+                let page=1+u64::from(self.group)/64;
+                if self.descriptor_block==Some(page){self.read_inode_bitmap()?;}else{self.submit(page,5)?;}
             },
             5=>if let Some(data)=self.read()?{
-                let offset=self.group as usize%64*64;let mut zones=[0;8];
-                status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,data[offset..offset+64].as_ptr().cast(),zones.as_mut_ptr())})?;
-                self.bitmap_block=zones[2];self.table=zones[4];self.descriptor=data;self.submit(self.bitmap_block,6)?;
+                self.descriptor=data;
+                self.descriptor_block=Some(self.expected/8);
+                self.read_inode_bitmap()?;
             },
             6=>if let Some(mut bitmap)=self.read()?{
                 let offset=self.group as usize%64*64;
-                let rc=unsafe{aluminos_ext4_inode_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),bitmap.as_ptr().cast(),4096,&mut self.number)};
+                let is_dir=c_int::from(o.mode&0xf000==0x4000);
+                let rc=unsafe{aluminos_ext4_inode_alloc_claim(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,bitmap.as_mut_ptr().cast(),4096,is_dir,&mut self.number)};
                 if rc==-28||rc==-95{self.unsupported|=rc==-95;self.groups_scanned+=1;self.group=if self.group+1<self.groups{self.group+1}else{0};self.stage=4;return Ok(None)}status(rc)?;
                 self.last_inode_group=Some(self.group);
                 self.inode_group_hint=self.group;
-                let claim=if o.mode&0xf000==0x4000{aluminos_ext4_directory_claim}else{aluminos_ext4_inode_claim};
-                status(unsafe{claim(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.number,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,bitmap.as_mut_ptr().cast(),4096)})?;
                 let per=u32::from_le_bytes(self.superpage[1064..1068].try_into().unwrap());let relative=(self.number-1)%per;
                 self.table+=u64::from(relative/16);self.table_offset=(relative%16) as usize*256;
                 let parent=self.parent.as_ref().ok_or(Error::State)?;let mut chosen=None;
@@ -169,7 +225,7 @@ impl<D:BlockDevice> Create<D>{
                     if parent.size%4096!=0||parent.size>=64*4096{return Err(Error::Unsupported)}
                     self.growth=true;self.root=parent.root;self.pages.clear();
                 }
-                self.add(self.bitmap_block,&bitmap)?;let descriptor=core::mem::take(&mut self.descriptor);self.add(1+u64::from(self.group)/64,&descriptor)?;
+                self.add(self.bitmap_block,&bitmap)?;let descriptor=core::mem::take(&mut self.descriptor);self.descriptor_block=None;self.add(1+u64::from(self.group)/64,&descriptor)?;
                 if child_data||self.growth{
                     self.group=if self.groups>0{self.block_group_hint%self.groups}else{0};self.groups_scanned=0;self.unsupported=false;self.stage=10;
                     if self.growth{
@@ -227,11 +283,13 @@ impl<D:BlockDevice> Create<D>{
             10=>{
                 if self.groups_scanned>=self.groups{return Err(if self.unsupported{Error::Unsupported}else{Error::NoSpace})}
                 let block=1+u64::from(self.group)/64;
-                if let Some(page)=self.pages.iter().find(|p|p.block==block){
-                    self.descriptor.clear();self.descriptor.try_reserve_exact(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.descriptor.extend_from_slice(&page.bytes);self.read_block_bitmap()?;
+                if self.descriptor_block==Some(block){
+                    self.read_block_bitmap()?;
+                }else if let Some(page)=self.pages.iter().find(|p|p.block==block){
+                    self.descriptor.clear();self.descriptor.try_reserve_exact(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.descriptor.extend_from_slice(&page.bytes);self.descriptor_block=Some(block);self.read_block_bitmap()?;
                 }else{self.submit(block,11)?;}
             },
-            11=>if let Some(data)=self.read()?{self.descriptor=data;self.read_block_bitmap()?;},
+            11=>if let Some(data)=self.read()?{self.descriptor=data;self.descriptor_block=Some(self.expected/8);self.read_block_bitmap()?;},
             12=>{
                 let bitmap=if self.pending{self.read()?}else{
                     let page=self.pages.iter().find(|p|p.block==self.bitmap_block).ok_or(Error::State)?;
@@ -250,7 +308,7 @@ impl<D:BlockDevice> Create<D>{
                 status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,bitmap.as_mut_ptr().cast(),4096,first,1,1,valid,owner)})?;
                 if let Some(page)=self.pages.iter_mut().find(|p|p.block==self.bitmap_block){page.bytes.copy_from_slice(&bitmap)}else{self.add(self.bitmap_block,&bitmap)?;}
                 let block=1+u64::from(self.group)/64;
-                if let Some(page)=self.pages.iter_mut().find(|p|p.block==block){page.bytes.copy_from_slice(&self.descriptor)}else{let data=core::mem::take(&mut self.descriptor);self.add(block,&data)?;}
+                if let Some(page)=self.pages.iter_mut().find(|p|p.block==block){page.bytes.copy_from_slice(&self.descriptor)}else{let data=core::mem::take(&mut self.descriptor);self.descriptor_block=None;self.add(block,&data)?;}
                 if child_data&&self.child==0{self.child=self.physical}else if self.growth&&self.extension==0{self.extension=self.physical}else{self.metadata=self.physical}
                 if self.growth&&self.extension==0{self.group=if self.groups>0{self.block_group_hint%self.groups}else{0};self.groups_scanned=0;self.unsupported=false;self.stage=10}else{self.stage=if self.growth{13}else{7}}
             },

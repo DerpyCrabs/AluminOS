@@ -19,14 +19,11 @@ use spin::Mutex;
 const WINDOWS: &str = r"C:\Windows";
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
 const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_LOCK_VIOLATION: u32 = 33;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_LOCKED: u32 = 158;
-const MAX_FILE_RESIZE_BYTES: u64 = 256 * 1024 * 1024;
 
 const FILE_BASIC_INFO: u32 = 0;
 const FILE_RENAME_INFO: u32 = 3;
@@ -303,28 +300,6 @@ fn update_lock_keys_on_rename(old_path: &str, new_path: &str) {
         if lock.path_key == old_key {
             lock.path_key = new_key.clone();
         }
-    }
-}
-
-fn resize_file_to(path: &str, new_len: u64) -> Result<(), u32> {
-    if new_len > MAX_FILE_RESIZE_BYTES {
-        return Err(ERROR_NOT_ENOUGH_MEMORY);
-    }
-    let target = new_len as usize;
-    let mut bytes = crate::win64_runtime::read_ext4_file_opt(path).unwrap_or_default();
-    if bytes.len() == target {
-        return Ok(());
-    }
-    if target > bytes.len() {
-        if bytes.try_reserve(target - bytes.len()).is_err() {
-            return Err(ERROR_NOT_ENOUGH_MEMORY);
-        }
-    }
-    bytes.resize(target, 0);
-    if crate::win64_runtime::write_ext4_file_opt(path, &bytes) {
-        Ok(())
-    } else {
-        Err(ERROR_ACCESS_DENIED)
     }
 }
 
@@ -659,6 +634,7 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
                 }
                 if rt::move_file(teb, &src_path, &dst_path, req.replace_if_exists) != 0 {
                     update_lock_keys_on_rename(&src_path, &dst_path);
+                    rt::update_file_path(handle, &dst_path);
                     return Ok(1);
                 }
                 if req.replace_if_exists
@@ -666,6 +642,7 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
                     && rt::delete_file(teb, &src_path) != 0
                 {
                     update_lock_keys_on_rename(&src_path, &dst_path);
+                    rt::update_file_path(handle, &dst_path);
                     return Ok(1);
                 }
                 // rt::move_file / rt::copy_file already set the Win32 last error.
@@ -705,7 +682,7 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
                 if new_len < 0 {
                     return Err(ERROR_INVALID_PARAMETER);
                 }
-                resize_file_to(&src_path, new_len as u64)?;
+                rt::resize_file(handle, new_len as u64)?;
                 Ok(1)
             }
             FILE_IO_PRIORITY_HINT_INFO => {

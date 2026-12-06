@@ -1691,9 +1691,19 @@ impl MappingData {
 }
 
 #[derive(Clone)]
+struct MappedViewBacking {
+    path: Arc<str>,
+    file_offset: u64,
+    view_len: usize,
+    file_size: u64,
+}
+
+#[derive(Clone)]
 struct FileMappingObj {
     name: Option<String>,
     data: MappingData,
+    /// Backing normalized ext4 path + initial file size for shared writable file mappings.
+    writable_backing: Option<(Arc<str>, u64)>,
 }
 
 #[repr(align(64))]
@@ -1857,7 +1867,7 @@ const MAPPING_SHARDS_LEN: usize = 32;
 static MAPPING_SHARDS: [AlignedSpinMutex<BTreeMap<u64, FileMappingObj>>; MAPPING_SHARDS_LEN] =
     [const { AlignedSpinMutex::new(BTreeMap::new()) }; MAPPING_SHARDS_LEN];
 static NAMED_MAPPINGS_COUNT: AtomicUsize = AtomicUsize::new(0);
-static MAPPED_VIEW_SHARDS: [AlignedSpinMutex<Vec<(u64, MappingData)>>; MAPPING_SHARDS_LEN] =
+static MAPPED_VIEW_SHARDS: [AlignedSpinMutex<Vec<(u64, MappingData, Option<MappedViewBacking>)>>; MAPPING_SHARDS_LEN] =
     [const { AlignedSpinMutex::new(Vec::new()) }; MAPPING_SHARDS_LEN];
 static MAPPED_VIEWS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -1940,22 +1950,107 @@ fn mapping_find_by_name(wanted: &str) -> Option<u64> {
     None
 }
 
+fn flush_mapped_view_entry(data: &MappingData, backing: &MappedViewBacking, rel_off: usize, req_len: usize) -> bool {
+    let MappingData::Writable(buf) = data else {
+        return true;
+    };
+    if rel_off >= backing.view_len {
+        return true;
+    }
+    let avail = backing.view_len - rel_off;
+    let len = if req_len == 0 { avail } else { req_len.min(avail) };
+    if len == 0 {
+        return true;
+    }
+    let abs_start = (backing.file_offset as usize).saturating_add(rel_off);
+    let snapshot: Vec<u8> = {
+        let guard = buf.lock();
+        if abs_start >= guard.len() {
+            return true;
+        }
+        let end = abs_start.saturating_add(len).min(guard.len());
+        guard[abs_start..end].to_vec()
+    };
+    if snapshot.is_empty() {
+        return true;
+    }
+    let target_off = backing.file_offset.saturating_add(rel_off as u64);
+    const LARGE_DIRECT_WRITE_THRESHOLD: usize = 4 * 1024 * 1024;
+    if snapshot.len() > LARGE_DIRECT_WRITE_THRESHOLD {
+        write_large_direct(&backing.path, target_off, &snapshot)
+    } else {
+        let over_limit = crate::win64_page_cache::stage_write(
+            &backing.path,
+            target_off,
+            &snapshot,
+            backing.file_size,
+        );
+        if over_limit {
+            flush_page_cache_lru();
+        }
+        true
+    }
+}
+
+fn flush_mapped_view_range(addr: u64, bytes: usize) -> bool {
+    if MAPPED_VIEWS_COUNT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let exact = {
+        let shard = MAPPED_VIEW_SHARDS[view_shard(addr)].lock();
+        shard
+            .iter()
+            .find(|(base, _, _)| *base == addr)
+            .and_then(|(_, data, backing)| backing.as_ref().map(|b| (data.clone(), b.clone(), 0usize)))
+    };
+    if let Some((data, backing, rel)) = exact {
+        return flush_mapped_view_entry(&data, &backing, rel, bytes);
+    }
+    for shard in &MAPPED_VIEW_SHARDS {
+        let found = {
+            let guard = shard.lock();
+            guard.iter().find_map(|(base, data, backing)| {
+                let b = backing.as_ref()?;
+                let end = base.saturating_add(b.view_len as u64);
+                if addr >= *base && addr < end {
+                    Some((data.clone(), b.clone(), (addr - *base) as usize))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((data, backing, rel)) = found {
+            return flush_mapped_view_entry(&data, &backing, rel, bytes);
+        }
+    }
+    true
+}
+
 fn mapping_reset_all() {
     for shard in &MAPPING_SHARDS {
         shard.lock().clear();
     }
     NAMED_MAPPINGS_COUNT.store(0, Ordering::Release);
+    let mut to_flush = Vec::new();
     for shard in &MAPPED_VIEW_SHARDS {
-        shard.lock().clear();
+        let drained = core::mem::take(&mut *shard.lock());
+        for (_, data, backing) in drained {
+            if let Some(b) = backing {
+                to_flush.push((data, b));
+            }
+        }
     }
     MAPPED_VIEWS_COUNT.store(0, Ordering::Release);
     NEXT_MAPPING_HANDLE.store(MAPPING_HANDLE_BASE, Ordering::Release);
+    for (data, backing) in to_flush {
+        let _ = flush_mapped_view_entry(&data, &backing, 0, backing.view_len);
+    }
 }
 
-fn mapped_view_insert(addr: u64, data: MappingData) {
+fn mapped_view_insert(addr: u64, data: MappingData, backing: Option<MappedViewBacking>) {
     MAPPED_VIEW_SHARDS[view_shard(addr)]
         .lock()
-        .push((addr, data));
+        .push((addr, data, backing));
     MAPPED_VIEWS_COUNT.fetch_add(1, Ordering::Release);
 }
 
@@ -1963,10 +2058,18 @@ fn mapped_view_remove(addr: u64) {
     if MAPPED_VIEWS_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut shard = MAPPED_VIEW_SHARDS[view_shard(addr)].lock();
-    if let Some(pos) = shard.iter().position(|&(base, _)| base == addr) {
-        shard.swap_remove(pos);
-        MAPPED_VIEWS_COUNT.fetch_sub(1, Ordering::Release);
+    let removed = {
+        let mut shard = MAPPED_VIEW_SHARDS[view_shard(addr)].lock();
+        shard
+            .iter()
+            .position(|(base, _, _)| *base == addr)
+            .map(|pos| {
+                MAPPED_VIEWS_COUNT.fetch_sub(1, Ordering::Release);
+                shard.swap_remove(pos)
+            })
+    };
+    if let Some((_, data, Some(backing))) = removed {
+        let _ = flush_mapped_view_entry(&data, &backing, 0, backing.view_len);
     }
 }
 
@@ -1976,7 +2079,7 @@ fn mapped_view_query(addr: u64) -> Option<(u64, u64, u32)> {
     }
     for shard in &MAPPED_VIEW_SHARDS {
         let guard = shard.lock();
-        for (view_base, data) in guard.iter() {
+        for (view_base, data, _) in guard.iter() {
             let view_len = data.len() as u64;
             let aligned_len = view_len.next_multiple_of(PAGE_BYTES).max(PAGE_BYTES);
             if addr >= *view_base && addr < view_base.saturating_add(aligned_len) {
@@ -3340,8 +3443,8 @@ impl StdoutBatcher {
                 PROF_HEAP_LARGE.load(Ordering::Relaxed),
                 PROF_HEAP_SLOW.load(Ordering::Relaxed),
                 PROF_HEAP_REALLOC.load(Ordering::Relaxed),
-                PROF_FILE_IO.load(Ordering::Relaxed),
-                PROF_FILE_CACHE_MISS.load(Ordering::Relaxed),
+                prof_load_file_io(),
+                prof_load_file_cache_miss(),
                 PROF_VALLOC.load(Ordering::Relaxed),
                 PROF_VFREE.load(Ordering::Relaxed),
                 PROF_VA_HIT.load(Ordering::Relaxed),
@@ -3835,10 +3938,12 @@ fn read_ext4_file_mapped(path: &str) -> Result<ReadFileBytes, &'static str> {
     );
     let len = usize::try_from(metadata.length).map_err(|_| "pe-too-large")?;
     let fc_key = crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, metadata.object as u32);
-    if let Some((cached, _)) = crate::file_cache::try_get_whole_clean(fc_key) {
-        if cached.len() == len {
-            crate::win64_page_cache::put_clean_if_gen(path, Arc::clone(&cached), pre_clean_gen);
-            return Ok(ReadFileBytes::Cached(cached));
+    if !crate::win64_page_cache::has_pending_write(path) {
+        if let Some((cached, _)) = crate::file_cache::try_get_whole_clean(fc_key) {
+            if cached.len() == len {
+                crate::win64_page_cache::put_clean_if_gen(path, Arc::clone(&cached), pre_clean_gen);
+                return Ok(ReadFileBytes::Cached(cached));
+            }
         }
     }
     let fc_gen = crate::file_cache::inode_generation(fc_key);
@@ -6802,6 +6907,7 @@ fn open_win32_file_with_flags(
             ));
         }
     }
+    let opened_inode = file.opened_inode().unwrap_or(0);
     let disk_size = file
         .opened_size()
         .unwrap_or_else(|| backend.metadata(&file).map_or(0, |m| m.length));
@@ -6815,7 +6921,7 @@ fn open_win32_file_with_flags(
     drop(file);
     let handle = fast_file_insert(WinFileState {
         path: norm,
-        inode: 0,
+        inode: opened_inode,
         offset: if append_only { size } else { 0 },
         readable,
         writable: true,
@@ -7450,15 +7556,15 @@ struct CachedReadFile {
     file: Arc<SharedReadFile>,
 }
 
-static OPEN_READ_FILES: [spin::Mutex<Vec<CachedReadFile>>; OPEN_READ_SHARDS] =
-    [const { spin::Mutex::new(Vec::new()) }; OPEN_READ_SHARDS];
+static OPEN_READ_FILES: [AlignedSpinMutex<Vec<CachedReadFile>>; OPEN_READ_SHARDS] =
+    [const { AlignedSpinMutex::new(Vec::new()) }; OPEN_READ_SHARDS];
 static OPEN_READ_SHARD_LEN: [AtomicUsize; OPEN_READ_SHARDS] =
     [const { AtomicUsize::new(0) }; OPEN_READ_SHARDS];
 static OPEN_READ_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn read_cache_shard(handle: u64) -> usize {
-    (handle as usize) & (OPEN_READ_SHARDS - 1)
+    ((handle >> 2) as usize) & (OPEN_READ_SHARDS - 1)
 }
 
 fn update_open_read_shard_len(shard: usize, new_len: usize) {
@@ -7566,6 +7672,7 @@ fn apply_page_cache_plan(
     backend: &Backend,
     path: &str,
     plan: crate::win64_page_cache::FlushPlan,
+    sync_durable: bool,
 ) -> bool {
     evict_open_read_files_for_path(path);
     let options = OpenOptions {
@@ -7584,6 +7691,7 @@ fn apply_page_cache_plan(
     let Ok(owned) = backend.open(path.as_bytes(), options) else {
         return false;
     };
+    let opened_inode = owned.opened_inode().unwrap_or(0);
     let mut disk_size = owned
         .opened_size()
         .unwrap_or_else(|| backend.metadata(&owned).map_or(0, |m| m.length));
@@ -7619,17 +7727,17 @@ fn apply_page_cache_plan(
             final_disk_size = final_sz;
         }
     }
-    if crate::file_cache::has_any_pending() {
+    if sync_durable && crate::file_cache::has_any_pending() {
         if backend.sync_file(&owned, false).is_err() {
             return false;
         }
     }
-    crate::win64_page_cache::on_file_flushed_with_plan(path, plan, final_disk_size);
+    crate::win64_page_cache::on_file_flushed_with_plan(path, plan, final_disk_size, opened_inode);
     true
 }
 
 fn write_large_direct(path: &str, target_offset: u64, slice: &[u8]) -> bool {
-    if !flush_page_cache_path(path) {
+    if !flush_page_cache_path(path, false) {
         return false;
     }
     crate::win64_page_cache::discard(path);
@@ -7667,7 +7775,7 @@ fn write_large_direct(path: &str, target_offset: u64, slice: &[u8]) -> bool {
     true
 }
 
-fn flush_page_cache_path(path: &str) -> bool {
+fn flush_page_cache_path(path: &str, sync_durable: bool) -> bool {
     let Some(plan) = crate::win64_page_cache::take_flush(path) else {
         return true;
     };
@@ -7675,7 +7783,7 @@ fn flush_page_cache_path(path: &str) -> bool {
         crate::win64_page_cache::on_file_flushed(path);
         return false;
     };
-    let ok = apply_page_cache_plan(backend, path, plan);
+    let ok = apply_page_cache_plan(backend, path, plan, sync_durable);
     if !ok {
         crate::win64_page_cache::on_file_flushed(path);
     }
@@ -7694,7 +7802,7 @@ fn flush_page_cache_lru() {
         return;
     };
     for (path, plan) in victims {
-        if !apply_page_cache_plan(backend, &path, plan) {
+        if !apply_page_cache_plan(backend, &path, plan, false) {
             crate::win64_page_cache::on_file_flushed(&path);
         }
     }
@@ -7712,32 +7820,74 @@ fn flush_all_page_cache() {
         return;
     };
     for (path, plan) in entries {
-        if !apply_page_cache_plan(backend, &path, plan) {
+        if !apply_page_cache_plan(backend, &path, plan, false) {
             crate::win64_page_cache::on_file_flushed(&path);
         }
     }
 }
 
 fn flush_win32_file_handle(handle: u64) -> bool {
-    if !crate::win64_page_cache::has_dirty_files() {
-        return true;
-    }
     let Some(file_arc) = fast_file_get(handle) else {
         return true;
     };
-    let path = {
+    let (path, inode) = {
         let f = file_arc.lock();
         if f.is_ram_backed() {
             return true;
         }
-        Arc::clone(&f.path)
+        (Arc::clone(&f.path), f.inode)
     };
-    flush_page_cache_path(&path)
+    let had_win64_dirty = crate::win64_page_cache::has_pending_write(&path);
+    if had_win64_dirty {
+        if !flush_page_cache_path(&path, true) {
+            return false;
+        }
+    }
+    // Also flush any dirty folios staged directly in the unified kernel
+    // `file_cache` (e.g. >4 MiB `write_large_direct` writes or LRU-evicted
+    // Win64 writes awaiting async writeback).
+    let needs_native_sync = if inode != 0 {
+        let key = crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, inode);
+        crate::file_cache::is_dirty(key) || crate::file_cache::is_writeback_in_flight(key)
+    } else {
+        crate::file_cache::has_any_pending()
+    };
+    if needs_native_sync {
+        let Ok(backend) = get_backend() else {
+            return false;
+        };
+        let options = OpenOptions {
+            access: FileAccess::ReadWrite,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            directory: false,
+            follow_links: true,
+            permissions: CreationPermissions::from(NativePermissions {
+                read: true,
+                write: true,
+                execute: false,
+            }),
+        };
+        if let Ok(owned) = backend.open(path.as_bytes(), options) {
+            if let Some(ino) = owned.opened_inode() {
+                if inode == 0 {
+                    file_arc.lock().inode = ino;
+                }
+            }
+            if backend.sync_file(&owned, false).is_err() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn flush_all_win32_files() {
-    // Keep dirty writes warm in the OS write-back page cache across processes
-    // (flushed on FlushFileBuffers, LRU pressure, or clean OS shutdown).
+    // Stage any dirty Win64 page-cache entries into the unified kernel
+    // `file_cache` (without synchronous disk barriers) so exited process writes
+    // are immediately coherent with native/ext4 readers and async writeback.
+    flush_all_page_cache();
     clear_open_read_files();
 }
 
@@ -7828,8 +7978,14 @@ fn win32_write_file(
             let Some(file_arc) = fast_file_get(handle) else {
                 return 0;
             };
-            PROF_FILE_IO.fetch_add(1, Ordering::Relaxed);
-            let write_target = {
+            prof_inc_file_io();
+            const LARGE_DIRECT_WRITE_THRESHOLD: usize = 4 * 1024 * 1024;
+            enum WriteAction {
+                Done,
+                LruFlush,
+                LargeDirect(Arc<str>, u64, u64),
+            }
+            let action = {
                 let mut f = file_arc.lock();
                 if !f.writable {
                     return 0;
@@ -7845,29 +8001,45 @@ fn win32_write_file(
                     if explicit_offset.is_none() {
                         f.offset = end_pos;
                     }
-                    None
+                    WriteAction::Done
+                } else if slice.len() > LARGE_DIRECT_WRITE_THRESHOLD {
+                    WriteAction::LargeDirect(Arc::clone(&f.path), target_offset, end_pos)
                 } else {
                     let base_size = f.size;
+                    // Stage under `file_arc` lock so concurrent `SetEndOfFile` on this
+                    // handle cannot reorder truncate before our staged write.
+                    let over_limit = crate::win64_page_cache::stage_write(
+                        &f.path,
+                        target_offset,
+                        slice,
+                        base_size,
+                    );
                     if explicit_offset.is_none() {
                         f.offset = end_pos;
                     }
                     if end_pos > f.size {
                         f.size = end_pos;
                     }
-                    Some((Arc::clone(&f.path), target_offset, base_size))
+                    if over_limit {
+                        WriteAction::LruFlush
+                    } else {
+                        WriteAction::Done
+                    }
                 }
             };
-            if let Some((path, target_offset, base_size)) = write_target {
-                const LARGE_DIRECT_WRITE_THRESHOLD: usize = 4 * 1024 * 1024;
-                if slice.len() > LARGE_DIRECT_WRITE_THRESHOLD {
+            match action {
+                WriteAction::Done => {}
+                WriteAction::LruFlush => flush_page_cache_lru(),
+                WriteAction::LargeDirect(path, target_offset, end_pos) => {
                     if !write_large_direct(&path, target_offset, slice) {
                         return 0;
                     }
-                } else {
-                    let over_limit =
-                        crate::win64_page_cache::stage_write(&path, target_offset, slice, base_size);
-                    if over_limit {
-                        flush_page_cache_lru();
+                    let mut f = file_arc.lock();
+                    if explicit_offset.is_none() {
+                        f.offset = end_pos;
+                    }
+                    if end_pos > f.size {
+                        f.size = end_pos;
                     }
                 }
             }
@@ -7891,21 +8063,18 @@ fn win32_set_end_of_file(handle: u64) -> i32 {
         let Some(file_arc) = fast_file_get(handle) else {
             return 0;
         };
-        let target = {
-            let mut f = file_arc.lock();
-            if !f.writable {
-                return 0;
-            }
-            f.cached_clean = None;
-            f.cached_folio = None;
-            let cur = f.offset;
-            if f.is_ram_backed() {
-                return i32::from(f.ram_truncate(cur));
-            }
-            f.size = cur;
-            (Arc::clone(&f.path), cur)
-        };
-        crate::win64_page_cache::truncate(&target.0, target.1);
+        let mut f = file_arc.lock();
+        if !f.writable {
+            return 0;
+        }
+        f.cached_clean = None;
+        f.cached_folio = None;
+        let cur = f.offset;
+        if f.is_ram_backed() {
+            return i32::from(f.ram_truncate(cur));
+        }
+        crate::win64_page_cache::truncate(&f.path, cur);
+        f.size = cur;
         1
     })
 }
@@ -9794,7 +9963,7 @@ fn win32_read_file(
             let Some(file_arc) = fast_file_get(handle) else {
                 return 0;
             };
-            PROF_FILE_IO.fetch_add(1, Ordering::Relaxed);
+            prof_inc_file_io();
             enum ReadFastPath {
                 Done(usize),
                 CleanCopy(Arc<Vec<u8>>, usize, usize),
@@ -9819,7 +9988,7 @@ fn win32_read_file(
                         f.offset = req_off.saturating_add(got as u64);
                     }
                     ReadFastPath::Done(got)
-                } else if !crate::win64_page_cache::has_dirty_files()
+                } else if !crate::win64_page_cache::has_pending_write(&f.path)
                     && let Some((ref arc, clean_epoch)) = f.cached_clean
                     && clean_epoch == crate::win64_page_cache::clean_generation()
                 {
@@ -9838,32 +10007,33 @@ fn win32_read_file(
                 } else if f.inode != 0
                     && !dst.is_empty()
                     && dst.len() <= crate::file_cache::FOLIO_BYTES
-                    && !crate::win64_page_cache::has_dirty_files()
-                    && !crate::file_cache::has_any_pending()
+                    && !crate::win64_page_cache::has_pending_write(&f.path)
+                    && !crate::file_cache::is_dirty(crate::file_cache::InodeKey::new(
+                        crate::file_cache::ROOT_MOUNT,
+                        f.inode,
+                    ))
                 {
+                    let key = crate::file_cache::InodeKey::new(
+                        crate::file_cache::ROOT_MOUNT,
+                        f.inode,
+                    );
                     let folio_bytes = crate::file_cache::FOLIO_BYTES as u64;
                     let folio_idx = req_off / folio_bytes;
                     let rel = (req_off - folio_idx * folio_bytes) as usize;
-                    let clean_epoch = crate::file_cache::clean_invalidation_epoch();
+                    let clean_epoch = crate::file_cache::clean_invalidation_epoch_for(key);
                     if rel + dst.len() <= crate::file_cache::FOLIO_BYTES {
                         let hit_folio = if let Some((c_idx, c_epoch, ref fb)) = f.cached_folio
                             && c_idx == folio_idx
                             && c_epoch == clean_epoch
                         {
                             Some(fb.clone())
-                        } else {
-                            let key = crate::file_cache::InodeKey::new(
-                                crate::file_cache::ROOT_MOUNT,
-                                f.inode,
-                            );
-                            if let Some((fb, _)) = crate::file_cache::try_get_clean_folio(key, folio_idx) {
-                                if crate::file_cache::clean_invalidation_epoch() == clean_epoch {
-                                    f.cached_folio = Some((folio_idx, clean_epoch, fb.clone()));
-                                }
-                                Some(fb)
-                            } else {
-                                None
+                        } else if let Some((fb, _)) = crate::file_cache::try_get_clean_folio(key, folio_idx) {
+                            if crate::file_cache::clean_invalidation_epoch_for(key) == clean_epoch {
+                                f.cached_folio = Some((folio_idx, clean_epoch, fb.clone()));
                             }
+                            Some(fb)
+                        } else {
+                            None
                         };
                         if let Some(fb) = hit_folio {
                             let flen = fb.len();
@@ -10078,10 +10248,9 @@ fn win32_read_file(
                     return 1;
                 }
             }
-            PROF_FILE_CACHE_MISS.fetch_add(1, Ordering::Relaxed);
+            prof_inc_file_cache_miss();
             let Ok(backend) = get_backend() else { return 0 };
             let _read_pin = crate::browser_smp::homes().pin_current();
-            let fc_key_gen = fc_key.map(|k| (k, crate::file_cache::inode_generation(k)));
             let cached = get_open_read_file(handle, &path);
             let mut fallback: Option<crate::personality_backend::OwnedFile> = None;
             let owned: &crate::personality_backend::OwnedFile = if let Some(ref entry) = cached {
@@ -10090,9 +10259,23 @@ fn win32_read_file(
                 let Ok(opened) = backend.open(path.as_bytes(), read_options()) else {
                     return 0;
                 };
+                if file_inode == 0 {
+                    if let Some(ino) = opened.opened_inode() {
+                        file_arc.lock().inode = ino;
+                    }
+                }
                 fallback = Some(opened);
                 fallback.as_ref().unwrap()
             };
+            let resolved_inode = if file_inode != 0 {
+                file_inode
+            } else {
+                owned.opened_inode().unwrap_or(0)
+            };
+            let fc_key_gen = (resolved_inode != 0).then(|| {
+                let k = crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, resolved_inode);
+                (k, crate::file_cache::inode_generation(k))
+            });
             let mut newly_cached_clean: Option<(Arc<Vec<u8>>, u64)> = None;
             let got = if cache_meta.logical_size.is_none() && cache_meta.disk_valid_limit.is_none() {
                 let disk_size = owned
@@ -10257,7 +10440,7 @@ fn win32_set_file_pointer_ex(
                 win32_set_last_error_teb(teb, 6); // ERROR_INVALID_HANDLE
                 return 0;
             };
-            PROF_FILE_IO.fetch_add(1, Ordering::Relaxed);
+            prof_inc_file_io();
             let mut f = file_arc.lock();
             let base: i64 = match method {
                 0 => 0,
@@ -10323,7 +10506,7 @@ fn win32_get_file_size_ex(handle: u64, out_size: *mut i64) -> i32 {
                 win32_set_last_error_teb(teb, 6); // ERROR_INVALID_HANDLE
                 return 0;
             };
-            PROF_FILE_IO.fetch_add(1, Ordering::Relaxed);
+            prof_inc_file_io();
             let sz = {
                 let f = file_arc.lock();
                 if f.is_ram_backed() {
@@ -13756,6 +13939,16 @@ fn create_file_mapping_impl(
                 return 0;
             }
             let size = size as usize;
+            let writable_backing = if !is_readonly_prot {
+                match backing.as_ref() {
+                    Some(MapBacking::Disk { path, file_size, .. }) => {
+                        Some((Arc::clone(path), *file_size))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let mapping_data = match backing {
                 Some(MapBacking::Disk {
                     path,
@@ -13983,6 +14176,7 @@ fn create_file_mapping_impl(
             let handle = mapping_insert(FileMappingObj {
                 name: mapping_name,
                 data: mapping_data,
+                writable_backing,
             });
             win32_set_last_error_teb(teb, 0);
             handle
@@ -14020,7 +14214,7 @@ fn win32_map_view_of_file(
                         };
                         priv_buf.copy_from_slice(&arc[range]);
                         let addr = priv_buf.as_mut_ptr() as u64;
-                        mapped_view_insert(addr, MappingData::Writable(Arc::new(spin::Mutex::new(priv_buf))));
+                        mapped_view_insert(addr, MappingData::Writable(Arc::new(spin::Mutex::new(priv_buf))), None);
                         addr
                     } else {
                         let view_len = range.len();
@@ -14031,19 +14225,32 @@ fn win32_map_view_of_file(
                                 bytes: Arc::clone(arc),
                                 len: view_len,
                             },
+                            None,
                         );
                         addr
                     }
                 }
                 MappingData::Writable(ref buf) => {
-                    let addr = {
+                    let (addr, view_len) = {
                         let mut guard = buf.lock();
                         let Some(range) = mapping_view_range(guard.len(), offset, bytes) else {
                             return 0;
                         };
-                        guard[range].as_mut_ptr() as u64
+                        let vlen = range.len();
+                        (guard[range].as_mut_ptr() as u64, vlen)
                     };
-                    mapped_view_insert(addr, MappingData::Writable(Arc::clone(buf)));
+                    // Write back only for shared writable views (`FILE_MAP_WRITE` without `FILE_MAP_COPY`).
+                    let view_backing = if (access & 0x0002) != 0 && (access & 0x0001) == 0 {
+                        obj.writable_backing.as_ref().map(|(path, file_size)| MappedViewBacking {
+                            path: Arc::clone(path),
+                            file_offset: offset,
+                            view_len,
+                            file_size: *file_size,
+                        })
+                    } else {
+                        None
+                    };
+                    mapped_view_insert(addr, MappingData::Writable(Arc::clone(buf)), view_backing);
                     addr
                 }
             }
@@ -14557,13 +14764,45 @@ fn create_win32_window_common(
     hwnd
 }
 
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+const PROF_CPU_SLOTS: usize = 64;
+static PROF_FILE_IO_CPU: [AlignedAtomicU64; PROF_CPU_SLOTS] =
+    [const { AlignedAtomicU64(AtomicU64::new(0)) }; PROF_CPU_SLOTS];
+static PROF_FILE_CACHE_MISS_CPU: [AlignedAtomicU64; PROF_CPU_SLOTS] =
+    [const { AlignedAtomicU64(AtomicU64::new(0)) }; PROF_CPU_SLOTS];
+
+#[inline]
+fn prof_cpu_slot() -> usize {
+    read_teb_home_cpu(current_teb_raw())
+        .unwrap_or_else(|| crate::arch::runtime::current_cpu_index().unwrap_or(0))
+        % PROF_CPU_SLOTS
+}
+
+#[inline]
+fn prof_inc_file_io() {
+    PROF_FILE_IO_CPU[prof_cpu_slot()].0.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+fn prof_inc_file_cache_miss() {
+    PROF_FILE_CACHE_MISS_CPU[prof_cpu_slot()].0.fetch_add(1, Ordering::Relaxed);
+}
+
+fn prof_load_file_io() -> u64 {
+    PROF_FILE_IO_CPU.iter().map(|c| c.0.load(Ordering::Relaxed)).sum()
+}
+
+fn prof_load_file_cache_miss() -> u64 {
+    PROF_FILE_CACHE_MISS_CPU.iter().map(|c| c.0.load(Ordering::Relaxed)).sum()
+}
+
 static SEH_RAISE_LOGGED: AtomicUsize = AtomicUsize::new(0);
 static SEH_RESUME_LOGGED: AtomicUsize = AtomicUsize::new(0);
 static PROF_HEAP_LARGE: AtomicU64 = AtomicU64::new(0);
 static PROF_HEAP_SLOW: AtomicU64 = AtomicU64::new(0);
 static PROF_HEAP_REALLOC: AtomicU64 = AtomicU64::new(0);
-static PROF_FILE_IO: AtomicU64 = AtomicU64::new(0);
-static PROF_FILE_CACHE_MISS: AtomicU64 = AtomicU64::new(0);
 static PROF_SRW_SLOW: AtomicU64 = AtomicU64::new(0);
 static PROF_HEAP_LARGE_FREE: AtomicU64 = AtomicU64::new(0);
 static PROF_VALLOC: AtomicU64 = AtomicU64::new(0);
@@ -14585,8 +14824,12 @@ fn prof_reset() {
     PROF_HEAP_LARGE.store(0, Ordering::Relaxed);
     PROF_HEAP_SLOW.store(0, Ordering::Relaxed);
     PROF_HEAP_REALLOC.store(0, Ordering::Relaxed);
-    PROF_FILE_IO.store(0, Ordering::Relaxed);
-    PROF_FILE_CACHE_MISS.store(0, Ordering::Relaxed);
+    for slot in &PROF_FILE_IO_CPU {
+        slot.0.store(0, Ordering::Relaxed);
+    }
+    for slot in &PROF_FILE_CACHE_MISS_CPU {
+        slot.0.store(0, Ordering::Relaxed);
+    }
     PROF_SRW_SLOW.store(0, Ordering::Relaxed);
     PROF_HEAP_LARGE_FREE.store(0, Ordering::Relaxed);
     PROF_VALLOC.store(0, Ordering::Relaxed);
@@ -16165,6 +16408,40 @@ pub(crate) mod cp2077 {
     pub fn set_current_dir(path: String) -> bool {
         set_current_dir_shared(to_win_path(&path));
         true
+    }
+    pub fn update_file_path(handle: u64, new_win_path: &str) {
+        let Some(file_arc) = fast_file_get(handle) else {
+            return;
+        };
+        let norm = normalize_win_path_fast(new_win_path).into_arc_str();
+        let mut f = file_arc.lock();
+        f.path = norm;
+        f.cached_clean = None;
+        f.cached_folio = None;
+    }
+    pub fn resize_file(handle: u64, new_len: u64) -> Result<(), u32> {
+        let Some(file_arc) = fast_file_get(handle) else {
+            return Err(6); // ERROR_INVALID_HANDLE
+        };
+        let mut f = file_arc.lock();
+        if !f.writable {
+            return Err(5); // ERROR_ACCESS_DENIED
+        }
+        f.cached_clean = None;
+        f.cached_folio = None;
+        if f.is_ram_backed() {
+            return if f.ram_truncate(new_len) {
+                Ok(())
+            } else {
+                Err(8) // ERROR_NOT_ENOUGH_MEMORY
+            };
+        }
+        crate::win64_page_cache::truncate(&f.path, new_len);
+        f.size = new_len;
+        Ok(())
+    }
+    pub fn flush_mapped_view(base: u64, bytes: usize) -> bool {
+        flush_mapped_view_range(base, bytes)
     }
     pub fn env_map() -> Vec<(String, String)> {
         ACTIVE.lock().as_ref().map_or_else(Vec::new, |p| {

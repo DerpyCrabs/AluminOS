@@ -362,9 +362,20 @@ int aluminos_ext4_inode_release(void *super,size_t slen,uint64_t capacity,
     union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
     __builtin_memcpy(bitmap.bytes,data,4096);
     unsigned free=0,bits=es.s_inodes_per_group;
-    for(unsigned i=0;i<32768;i++) {
-        unsigned set=(bitmap.bytes[i/8]>>(i%8))&1;
-        if(i<bits)free+=!set;else if(!set)return -EINVAL;
+    for(unsigned w_idx=0;w_idx<512;w_idx++) {
+        uint64_t word;
+        __builtin_memcpy(&word,bitmap.bytes+w_idx*8,8);
+        unsigned lo=w_idx*64;
+        if(lo+64<=bits) {
+            free+=(unsigned)__builtin_popcountll(~word);
+        } else if(lo>=bits) {
+            if(word!=~0ULL)return -EINVAL;
+        } else {
+            unsigned rem=bits-lo;
+            uint64_t low_mask=(1ULL<<rem)-1;
+            if((word|low_mask)!=~0ULL)return -EINVAL;
+            free+=(unsigned)__builtin_popcountll((~word)&low_mask);
+        }
     }
     if(free!=ext4_free_inodes_count(&sb,&gd)||free>=bits||
        es.s_free_inodes_count<free||es.s_free_inodes_count>=es.s_inodes_count)return -EINVAL;
@@ -387,9 +398,9 @@ int aluminos_ext4_extent_step(const void *,size_t,unsigned,unsigned,uint32_t,uin
 int aluminos_ext4_extent_limit(const void *,size_t,uint64_t);
 static int native_inode_resize(const void *super,size_t slen,uint64_t capacity,
                             uint32_t number,void *data,size_t len,const void *root,
-                            uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,
+                            uint64_t size,uint32_t allocated,uint32_t max_grow,uint64_t seconds,uint32_t ns,
                             int (*valid)(void *,uint64_t,uint32_t),void *owner,int grow,int orphan,uint16_t kind) {
-    if(!data||len!=256||!root||!valid||(grow&&allocated>64))return -EINVAL;
+    if(!data||len!=256||!root||!valid||(grow&&allocated>max_grow))return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
     int error=native_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns,kind,1,0,orphan);
@@ -428,13 +439,19 @@ int aluminos_ext4_inode_grow(const void *s,size_t slen,uint64_t capacity,uint32_
                             void *raw,size_t length,const void *root,uint64_t size,
                             uint32_t allocated,uint64_t seconds,uint32_t ns,
                             int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,seconds,ns,valid,owner,1,0,0x8000);
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,64,seconds,ns,valid,owner,1,0,0x8000);
+}
+int aluminos_ext4_inode_grow_many(const void *s,size_t slen,uint64_t capacity,uint32_t number,
+                            void *raw,size_t length,const void *root,uint64_t size,
+                            uint32_t allocated,uint64_t seconds,uint32_t ns,
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,32768,seconds,ns,valid,owner,1,0,0x8000);
 }
 int aluminos_ext4_inode_shrink(const void *s,size_t slen,uint64_t capacity,uint32_t number,
                               void *raw,size_t length,const void *root,uint64_t size,
                               uint32_t released,uint64_t seconds,uint32_t ns,
                               int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,seconds,ns,valid,owner,0,0,0x8000);
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,0,seconds,ns,valid,owner,0,0,0x8000);
 }
 
 /* Native placement policy over an admitted Linux bitmap. Mutation remains in
@@ -456,14 +473,57 @@ int aluminos_ext4_bitmap_find(const void *super,size_t slen,uint64_t capacity,
     unsigned bits=(blocks-base<es.s_blocks_per_group)?blocks-base:es.s_blocks_per_group;
     unsigned free=0,run=0,start=0,chosen=32768;
     const unsigned char *bitmap=data;
-    for(unsigned i=0;i<32768;i++) {
-        unsigned set=(bitmap[i/8]>>(i%8))&1;
-        if(i>=bits){if(!set)return -EINVAL;continue;}
-        if(set){run=0;continue;}
-        if(!valid(owner,base+i,1))return -EINVAL;
-        free++;if(!run)start=i;run++;
-        if(run==count&&chosen==32768)chosen=start;
+    for(unsigned w_idx=0;w_idx<512;w_idx++) {
+        uint64_t word;
+        __builtin_memcpy(&word,bitmap+w_idx*8,8);
+        unsigned lo=w_idx*64;
+        if(lo>=bits) {
+            if(word!=~0ULL)return -EINVAL;
+            continue;
+        }
+        unsigned wbits=(bits-lo<64)?(bits-lo):64;
+        uint64_t valid_mask=(wbits==64)?~0ULL:((1ULL<<wbits)-1);
+        if(wbits<64 && ((word|valid_mask)!=~0ULL))return -EINVAL;
+        uint64_t inv=(~word)&valid_mask;
+        if(inv==0) {
+            if(run) {
+                if(!valid(owner,base+start,run))return -EINVAL;
+                run=0;
+            }
+            continue;
+        }
+        free+=(unsigned)__builtin_popcountll(inv);
+        if(inv==valid_mask && wbits==64) {
+            if(!run)start=lo;
+            run+=64;
+            if(chosen==32768 && run>=count)chosen=start;
+            continue;
+        }
+        uint64_t cur=inv;
+        while(cur) {
+            unsigned tz=(unsigned)__builtin_ctzll(cur);
+            uint64_t shifted=cur>>tz;
+            unsigned rlen=(~shifted)?(unsigned)__builtin_ctzll(~shifted):(64-tz);
+            unsigned seg_start=lo+tz;
+            if(run && start+run==seg_start) {
+                run+=rlen;
+            } else {
+                if(run && !valid(owner,base+start,run))return -EINVAL;
+                start=seg_start;
+                run=rlen;
+            }
+            if(chosen==32768 && run>=count)chosen=start;
+            unsigned adv=tz+rlen;
+            cur=(adv>=64)?0:(cur&(~0ULL<<adv));
+        }
+        if(wbits<64 || ((inv>>63)==0)) {
+            if(run) {
+                if(!valid(owner,base+start,run))return -EINVAL;
+                run=0;
+            }
+        }
     }
+    if(run && !valid(owner,base+start,run))return -EINVAL;
     if(free!=ext4_free_group_clusters(&sb,&gd))return -EINVAL;
     if(chosen==32768)return free?-EOPNOTSUPP:-28;
     *output=base+chosen;return 0;
@@ -571,7 +631,7 @@ int aluminos_ext4_orphan_shrink(const void *super,size_t slen,uint64_t capacity,
     if(!es.s_last_orphan)return -EINVAL;
     struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
     if(ei.vfs_inode.i_nlink)return -EINVAL;
-    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,released,seconds,ns,valid,owner,0,1,0x8000);
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,released,0,seconds,ns,valid,owner,0,1,0x8000);
 }
 
 /* Growth keeps the orphan linked until its last open handle closes. */
@@ -584,7 +644,18 @@ int aluminos_ext4_orphan_grow(const void *super,size_t slen,uint64_t capacity,ui
     if(!es.s_last_orphan)return -EINVAL;
     struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
     if(ei.vfs_inode.i_nlink)return -EINVAL;
-    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,allocated,seconds,ns,valid,owner,1,1,0x8000);
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,allocated,64,seconds,ns,valid,owner,1,1,0x8000);
+}
+int aluminos_ext4_orphan_grow_many(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                               void *data,size_t length,const void *root,uint64_t size,
+                               uint32_t allocated,uint64_t seconds,uint32_t ns,
+                               int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    if(!es.s_last_orphan)return -EINVAL;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(ei.vfs_inode.i_nlink)return -EINVAL;
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,allocated,32768,seconds,ns,valid,owner,1,1,0x8000);
 }
 
 /* Detach a fully reclaimed orphan and serialize Linux's deletion timestamp.
@@ -648,14 +719,35 @@ static int native_inode_pool(const void *super,size_t slen,uint64_t capacity,
     if(!bits||bits>32768||bits%8||unused>bits||base>=es->s_inodes_count)return -EINVAL;
     unsigned count=es->s_inodes_count-base<bits?es->s_inodes_count-base:bits;
     const unsigned char *bitmap=data;
-    for(unsigned i=0;i<32768;i++){
-        unsigned set=(bitmap[i/8]>>(i%8))&1;
-        if(i<count){
-            uint64_t number=base+i+1;
-            if((number<es->s_first_ino||number==es->s_journal_inum)&&!set)return -EINVAL;
-            if(set&&i>=bits-unused)return -EINVAL;
-            free+=!set;
-        }else if(!set)return -EINVAL;
+    if(base+1<es->s_first_ino) {
+        uint64_t lim=es->s_first_ino-1-base;
+        unsigned check=lim<count?(unsigned)lim:count;
+        for(unsigned i=0;i<check;i++) {
+            if(!((bitmap[i/8]>>(i%8))&1))return -EINVAL;
+        }
+    }
+    if(es->s_journal_inum>base && es->s_journal_inum<=base+count) {
+        unsigned j=(unsigned)(es->s_journal_inum-base-1);
+        if(!((bitmap[j/8]>>(j%8))&1))return -EINVAL;
+    }
+    unsigned unused_start=bits-unused;
+    for(unsigned w_idx=0;w_idx<512;w_idx++) {
+        uint64_t word;
+        __builtin_memcpy(&word,bitmap+w_idx*8,8);
+        unsigned lo=w_idx*64;
+        if(lo>=count) {
+            if(word!=~0ULL)return -EINVAL;
+            continue;
+        }
+        unsigned wbits=(count-lo<64)?(count-lo):64;
+        uint64_t count_mask=(wbits==64)?~0ULL:((1ULL<<wbits)-1);
+        if(wbits<64 && ((word|count_mask)!=~0ULL))return -EINVAL;
+        if(lo+wbits>unused_start) {
+            unsigned u_off=(unused_start>lo)?(unused_start-lo):0;
+            uint64_t unused_mask=count_mask&(~0ULL<<u_off);
+            if(word&unused_mask)return -EINVAL;
+        }
+        free+=(unsigned)__builtin_popcountll((~word)&count_mask);
     }
     if(free!=ext4_free_inodes_count(sb,gd)||es->s_free_inodes_count<free||
        es->s_free_inodes_count>es->s_inodes_count)return -EINVAL;
@@ -667,8 +759,18 @@ int aluminos_ext4_inode_find(const void *super,size_t slen,uint64_t capacity,uin
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;struct ext4_group_desc gd;
     int error=native_inode_pool(super,slen,capacity,group,descriptor,bitmap,length,&es,&sb,&sbi,&gd);if(error)return error;
     uint64_t base=(uint64_t)group*es.s_inodes_per_group;
-    for(unsigned i=0;i<es.s_inodes_per_group&&base+i<es.s_inodes_count;i++){
-        if(!(((const unsigned char *)bitmap)[i/8]>>(i%8)&1)){*number=base+i+1;return 0;}
+    unsigned count=es.s_inodes_count-base<es.s_inodes_per_group?(unsigned)(es.s_inodes_count-base):es.s_inodes_per_group;
+    const unsigned char *bytes=bitmap;
+    for(unsigned w_idx=0;w_idx*64<count;w_idx++) {
+        uint64_t word;
+        __builtin_memcpy(&word,bytes+w_idx*8,8);
+        unsigned wbits=(count-w_idx*64<64)?(count-w_idx*64):64;
+        uint64_t mask=(wbits==64)?~0ULL:((1ULL<<wbits)-1);
+        uint64_t inv=(~word)&mask;
+        if(inv) {
+            *number=(uint32_t)(base+w_idx*64+(unsigned)__builtin_ctzll(inv)+1);
+            return 0;
+        }
     }
     return -ENOSPC;
 }
@@ -701,6 +803,45 @@ int aluminos_ext4_inode_claim(void *s,size_t len,uint64_t capacity,uint32_t numb
 }
 int aluminos_ext4_directory_claim(void *s,size_t len,uint64_t capacity,uint32_t number,void *gd,size_t dlen,void *bitmap,size_t blen) {
     return native_inode_claim(s,len,capacity,number,gd,dlen,bitmap,blen,1);
+}
+/* Validate an initialized group inode bitmap once, select the first free inode
+ * and stage its claim into private buffers in a single pass. */
+int aluminos_ext4_inode_alloc_claim(void *super,size_t slen,uint64_t capacity,uint32_t group,
+                                    void *descriptor,size_t dlen,void *data,size_t length,
+                                    int directory,uint32_t *out_number) {
+    if(!super||!descriptor||!data||!out_number||dlen!=64||(directory!=0&&directory!=1))return -EINVAL;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;struct ext4_group_desc gd;
+    int error=native_inode_pool(super,slen,capacity,group,descriptor,data,length,&es,&sb,&sbi,&gd);
+    if(error)return error;
+    uint64_t base=(uint64_t)group*es.s_inodes_per_group;
+    unsigned count=es.s_inodes_count-base<es.s_inodes_per_group?(unsigned)(es.s_inodes_count-base):es.s_inodes_per_group;
+    const unsigned char *bytes=data;
+    uint32_t chosen=0;
+    for(unsigned w_idx=0;w_idx*64<count;w_idx++) {
+        uint64_t word;
+        __builtin_memcpy(&word,bytes+w_idx*8,8);
+        unsigned wbits=(count-w_idx*64<64)?(count-w_idx*64):64;
+        uint64_t mask=(wbits==64)?~0ULL:((1ULL<<wbits)-1);
+        uint64_t inv=(~word)&mask;
+        if(inv) {
+            chosen=(uint32_t)(base+w_idx*64+(unsigned)__builtin_ctzll(inv)+1);
+            break;
+        }
+    }
+    if(!chosen)return -ENOSPC;
+    if(chosen<es.s_first_ino||chosen>es.s_inodes_count||chosen==es.s_journal_inum)return -EINVAL;
+    unsigned bit=(chosen-1)%es.s_inodes_per_group;
+    if(!ext4_free_inodes_count(&sb,&gd)||!es.s_free_inodes_count)return -ENOSPC;
+    if(directory&&ext4_used_dirs_count(&sb,&gd)>es.s_inodes_per_group-ext4_free_inodes_count(&sb,&gd))return -EINVAL;
+    union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
+    __builtin_memcpy(bitmap.bytes,data,4096);
+    mb_set_bits(bitmap.bytes,bit,1);native_allocate_inode_count(&sb,&gd,bit+1);
+    if(directory)native_allocate_directory_count(&sb,&gd);
+    struct buffer_head bh={bitmap.bytes};ext4_inode_bitmap_csum_set(&sb,&gd,&bh);ext4_group_desc_csum_set(&sb,group,&gd);
+    es.s_free_inodes_count--;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
+    *out_number=chosen;
+    return 0;
 }
 int aluminos_ext4_directory_parent(void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint64_t seconds,uint32_t ns) {
     return native_inode_touch(s,len,capacity,number,raw,rlen,seconds,ns,0x4000,1,1,0);
@@ -766,7 +907,7 @@ int aluminos_ext4_directory_inode(const void *s,size_t len,uint64_t capacity,uin
 
 int aluminos_ext4_directory_grow(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,const void *root,uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
     if(size%4096||!allocated)return -EINVAL;
-    return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,allocated,seconds,ns,valid,owner,1,0,0x4000);
+    return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,allocated,64,seconds,ns,valid,owner,1,0,0x4000);
 }
 
 int aluminos_ext4_symlink_inode(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns,const void *target,size_t tlen,uint64_t physical,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
@@ -820,7 +961,7 @@ int aluminos_ext4_symlink_retire(const void *s,size_t len,uint64_t capacity,uint
 
 int aluminos_ext4_directory_shrink(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,const void *root,uint64_t size,uint32_t released,uint64_t seconds,uint32_t ns,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
     if(size)return -EINVAL;
-    return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,released,seconds,ns,valid,owner,0,0,0x4000);
+    return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,released,0,seconds,ns,valid,owner,0,0,0x4000);
 }
 int aluminos_ext4_directory_parent_remove(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint64_t seconds,uint32_t ns) {
     if(!raw||rlen!=256)return -EINVAL;

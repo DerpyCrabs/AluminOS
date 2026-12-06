@@ -137,6 +137,7 @@ pub struct ReadSession<D:BlockDevice> {
     compound_tx:bool,
     metadata_readahead:bool,
     prefetched_inode_chunks:Vec<(u32,u32)>,
+    tx_flushes:u64,
 }
 /// Explicit write capability over the same bounded open-handle table. One
 /// mutation is active at a time while non-conflicting read lanes run
@@ -284,6 +285,7 @@ impl<D:BlockDevice> WriteSession<D> {
             }
         };
         s.active_conflict = ActiveConflict::JournalFlush;
+        s.tx_flushes = s.tx_flushes.saturating_add(1);
         s.state = State::FlushingPending(commit, PendingFlushFollowup::Idle);
         Ok(true)
     }
@@ -337,10 +339,16 @@ impl<D:BlockDevice> WriteSession<D> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle){return Err(Error::State)}
         if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
-        let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let parent_inode=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.clone();
+        let number=parent_inode.number;
         let (port,ranges)=s.mux.open_foreground()?;
         let journal=s.journal.take();
-        let op=match crate::Create::admitted(port,ranges,number,name.as_bytes(),options,journal) {
+        let created = if let Some(j) = journal {
+            crate::Create::admitted_with_parent(port,ranges,parent_inode,name.as_bytes(),options,j)
+        } else {
+            crate::Create::admitted(port,ranges,number,name.as_bytes(),options,None)
+        };
+        let op=match created {
             Ok(op)=>op.with_group_hints(s.inode_group_hint,s.alloc_group_hint),
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
@@ -354,10 +362,16 @@ impl<D:BlockDevice> WriteSession<D> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle){return Err(Error::State)}
         if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
-        let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let parent_inode=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.clone();
+        let number=parent_inode.number;
         let (port,ranges)=s.mux.open_foreground()?;
         let journal=s.journal.take();
-        let op=match crate::Create::symlink_admitted(port,ranges,number,name.as_bytes(),options,journal,target) {
+        let created = if let Some(j) = journal {
+            crate::Create::symlink_admitted_with_parent(port,ranges,parent_inode,name.as_bytes(),options,j,target)
+        } else {
+            crate::Create::symlink_admitted(port,ranges,number,name.as_bytes(),options,None,target)
+        };
+        let op=match created {
             Ok(op)=>op.with_group_hints(s.inode_group_hint,s.alloc_group_hint),
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
@@ -398,7 +412,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if s.kind(destination)?!=FileKind::Directory||s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
         super::namespace::validate_name(old.as_bytes())?;super::namespace::validate_name(new.as_bytes())?;
         if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
-        let index=s.index(directory)?;let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
+        let index=s.index(directory)?;let parent_inode=s.files[index].file.as_ref().ok_or(Error::State)?.inode.clone();let number=parent_inode.number;
         let dest=s.files[s.index(destination)?].file.as_ref().ok_or(Error::State)?.inode.number;let parents=[number,dest];
         let mut open_inodes=Vec::new();
         if kind.removes()||kind==Kind::Replace {
@@ -418,7 +432,7 @@ impl<D:BlockDevice> WriteSession<D> {
                 op.map(|op|State::Renaming(if kind==Kind::Replace{op.replacing(open_inodes)}else{op},parents,directory))
             },
             Kind::Unlink|Kind::Rmdir=>{
-                let op=if let Some(j)=journal{crate::Unlink::owned(port,ranges,number,old.as_bytes(),seconds,ns,open_inodes,j)}else{crate::Unlink::admitted(port,ranges,number,old.as_bytes(),seconds,ns,open_inodes)};
+                let op=if let Some(j)=journal{crate::Unlink::owned_with_parent(port,ranges,parent_inode,old.as_bytes(),seconds,ns,open_inodes,j)}else{crate::Unlink::admitted(port,ranges,number,old.as_bytes(),seconds,ns,open_inodes)};
                 op.map(|op|State::Unlinking(if kind==Kind::Rmdir{op.directory()}else{op},number,directory))
             },
         };
@@ -645,6 +659,12 @@ impl<D:BlockDevice> ReadSession<D> {
         let idx=self.index(id).ok()?;
         self.files[idx].file.as_ref().map(|p|p.inode.number)
     }
+    pub(crate) fn has_cached_child(&self,dir:FileId,name:&str)->bool{
+        self.file_inode(dir)
+            .and_then(|parent|self.lookup_cache.get(parent,name.as_bytes()))
+            .flatten()
+            .is_some()
+    }
     pub(crate) fn is_final_orphan_close(&self,id:FileId)->bool{
         self.index(id).ok().and_then(|i|self.final_orphan(i)).is_some()
     }
@@ -841,8 +861,11 @@ impl<D:BlockDevice> ReadSession<D> {
             compound_tx:false,
             metadata_readahead:false,
             prefetched_inode_chunks:Vec::new(),
+            tx_flushes:0,
         })
     }
+    pub fn device(&self)->&D{&self.mux.device}
+    pub fn tx_flushes(&self)->u64{self.tx_flushes}
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
     pub fn release(self)->Result<D,Self> {
@@ -1122,6 +1145,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Some(done)=>{
                     let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
                     self.orphans.retain(|&(n,_,_)|n!=number);
+                    self.lookup_cache.invalidate_inode(number);
                     self.after_commit(done,RefreshSet::one(op.predecessor(),SessionEvent::Closed(id)),true)
                 },
             },
@@ -1264,7 +1288,9 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>{
                     if let Some(g)=op.allocated_inode_group(){self.inode_group_hint=g;}
                     if let Some(g)=op.allocated_block_group(){self.alloc_group_hint=g;}
-                    self.after_commit(done,RefreshSet::one(parent,SessionEvent::Created{directory,inode:op.inode()}),false)
+                    let created_inode = op.inode();
+                    self.lookup_cache.invalidate_inode(created_inode);
+                    self.after_commit(done,RefreshSet::one(parent,SessionEvent::Created{directory,inode:created_inode}),false)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)}
             },
@@ -1304,7 +1330,9 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
-                    let refresh=RefreshSet::pair(parent,op.target()?,SessionEvent::Unlinked{directory});
+                    if let Some(removed)=op.removed_inode(){self.lookup_cache.invalidate_inode(removed);}
+                    let target = op.target()?;
+                    let refresh=RefreshSet::pair(parent,target,SessionEvent::Unlinked{directory});
                     self.after_commit(done,refresh,true)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
@@ -1352,6 +1380,9 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Refresh(mut op,mut refresh)=>match op.poll()? {
                 None=>{self.state=State::Refresh(op,refresh);Ok(None)},
                 Some(inode)=>{
+                    let (port, view) = op.into_parts();
+                    self.lookup_cache.set_authority(&view);
+                    self.lookup_cache.remember(&inode);
                     let active=match &refresh.event{SessionEvent::Written{file,..}=>Some(self.index(*file)?),_=>None};
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     for (i,entry) in self.files.iter_mut().enumerate() {
@@ -1359,7 +1390,7 @@ impl<D:BlockDevice> ReadSession<D> {
                             entry.file=Some(Parked{inode:inode.clone(),depth,cache:Vec::new()});
                         }
                     }
-                    refresh.next+=1;while refresh.next<refresh.numbers.len()&&refresh.numbers[refresh.next]==0{refresh.next+=1;}let port=op.into_device();
+                    refresh.next+=1;while refresh.next<refresh.numbers.len()&&refresh.numbers[refresh.next]==0{refresh.next+=1;}
                     if refresh.next<refresh.numbers.len()&&refresh.numbers[refresh.next]!=0 {
                         let number=refresh.numbers[refresh.next];let reader=if let Some(journal)=&self.journal{
                             ReadInode::start_owned(port,number,&journal.superblock,self.orphans.iter().any(|&(n,_,_)|n==number))?
@@ -1404,7 +1435,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     let number=inode.number;
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let port=op.into_device();
-                    if inode.flags&0x80000==0||inode.mode&0xf000!=0x8000||inode.size.div_ceil(4096)>u64::from(u32::MAX)||depth>5 {
+                    if inode.flags&0x80000==0||!matches!(inode.mode&0xf000,0x8000|0x4000)||inode.size.div_ceil(4096)>u64::from(u32::MAX)||depth>5 {
                         drop(port);self.return_idle();return Err(Error::Unsupported);
                     }
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;

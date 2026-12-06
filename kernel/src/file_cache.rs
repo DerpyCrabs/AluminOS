@@ -18,7 +18,8 @@ use aluminos_filesystem::Error as FsError;
 pub use aluminos_filesystem::page_cache::{
     DEFAULT_CLEAN_LIMIT, DEFAULT_DIRTY_EXPIRE_NS,
     DEFAULT_HARD_LIMIT, DEFAULT_PER_INODE_PASS_BYTES, DEFAULT_WRITEBACK_INTERVAL_NS, FOLIO_BYTES,
-    FileCacheShard, FolioBytes, InodeKey, NUM_SHARDS, Policy, ReadResult, WritebackPlan,
+    FileCacheShard, FolioBytes, InodeKey, InodeStatOverlay, NUM_SHARDS, Policy, ReadResult,
+    WritebackPlan, is_virtual_inode,
 };
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
@@ -156,7 +157,6 @@ static WB_CURSOR: AtomicUsize = AtomicUsize::new(0);
 /// Global monotonic epoch bumped whenever clean cached data may be invalidated
 /// or evicted (writes, truncates, discards, evictions). Lets read-only file
 /// handles validate a single-folio cursor with two atomic loads and zero locks.
-static CLEAN_INVAL_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// Per-shard invalidation epochs so writes on one inode never spuriously
 /// invalidate sequential read windows on unrelated inodes in other shards.
 static SHARD_INVAL_EPOCHS: [AtomicU64; NUM_SHARDS] = [const { AtomicU64::new(1) }; NUM_SHARDS];
@@ -164,19 +164,80 @@ static POLICY_SAMPLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CACHED_HEAP_CAP: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-pub fn clean_invalidation_epoch() -> u64 {
-    CLEAN_INVAL_EPOCH.load(Ordering::Acquire)
+fn read_shard_resolved(mut key: InodeKey) -> (InodeKey, MaskedReadGuard<'static, FileCacheShard>) {
+    let shard = SHARDS[key.shard_index()].read();
+    if is_virtual_inode(key.inode) {
+        if let Some(real_key) = shard.lookup_rekey(key) {
+            drop(shard);
+            key = real_key;
+            return (key, SHARDS[key.shard_index()].read());
+        }
+    }
+    (key, shard)
+}
+
+#[inline]
+fn write_shard_resolved(mut key: InodeKey) -> (InodeKey, MaskedWriteGuard<'static, FileCacheShard>) {
+    let shard = SHARDS[key.shard_index()].write();
+    if is_virtual_inode(key.inode) {
+        if let Some(real_key) = shard.lookup_rekey(key) {
+            drop(shard);
+            key = real_key;
+            return (key, SHARDS[key.shard_index()].write());
+        }
+    }
+    (key, shard)
+}
+
+/// Atomically migrate all cached dirty/clean data and open-handle counts from
+/// virtual `old_key` to materialized on-disk `new_key` under canonical lock
+/// order, installing a redirect so any concurrent holder of `old_key` observes
+/// `new_key` without gaps.
+pub fn rekey_inode(old_key: InodeKey, new_key: InodeKey, ext4_gen: u32) {
+    let old_idx = old_key.shard_index();
+    let new_idx = new_key.shard_index();
+    let outcome = if old_idx == new_idx {
+        let mut shard = SHARDS[old_idx].write();
+        let out = shard.rekey_in_place(old_key, new_key, ext4_gen);
+        bump_clean_inval_epoch_for(old_key);
+        out
+    } else if old_idx < new_idx {
+        let mut old_shard = SHARDS[old_idx].write();
+        let mut new_shard = SHARDS[new_idx].write();
+        let extracted = old_shard.take_for_rekey(old_key, new_key);
+        let out = new_shard.absorb_rekeyed(new_key, ext4_gen, extracted);
+        bump_clean_inval_epoch_for(old_key);
+        bump_clean_inval_epoch_for(new_key);
+        out
+    } else {
+        let mut new_shard = SHARDS[new_idx].write();
+        let mut old_shard = SHARDS[old_idx].write();
+        let extracted = old_shard.take_for_rekey(old_key, new_key);
+        let out = new_shard.absorb_rekeyed(new_key, ext4_gen, extracted);
+        bump_clean_inval_epoch_for(old_key);
+        bump_clean_inval_epoch_for(new_key);
+        out
+    };
+    apply_delta(&DIRTY_BYTES, outcome.dirty_bytes_delta);
+    apply_delta(&CLEAN_BYTES, outcome.clean_bytes_delta);
+    apply_delta(&DIRTY_INODES, outcome.dirty_inodes_delta);
 }
 
 #[inline]
 pub fn clean_invalidation_epoch_for(key: InodeKey) -> u64 {
+    let (key, _shard) = if is_virtual_inode(key.inode) {
+        let s = SHARDS[key.shard_index()].read();
+        let resolved = s.lookup_rekey(key).unwrap_or(key);
+        (resolved, Some(s))
+    } else {
+        (key, None)
+    };
     SHARD_INVAL_EPOCHS[key.shard_index()].load(Ordering::Acquire)
 }
 
 #[inline]
 fn bump_clean_inval_epoch_for(key: InodeKey) {
     SHARD_INVAL_EPOCHS[key.shard_index()].fetch_add(1, Ordering::Release);
-    CLEAN_INVAL_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// Kernel-heap cap for `whole_clean` (`Arc<Vec<u8>>`) entries, kept strictly
@@ -397,11 +458,12 @@ fn evict_whole_clean_if_needed() {
 
 #[allow(dead_code)]
 pub fn on_open(key: InodeKey) {
-    SHARDS[key.shard_index()].write().on_open(key);
+    let (key, mut shard) = write_shard_resolved(key);
+    shard.on_open(key);
 }
 
 pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.on_open_with_gen(key, ext4_gen);
     let now_dirty = shard.is_dirty(key);
@@ -415,67 +477,86 @@ pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
 }
 
 pub fn seed_known_size(key: InodeKey, disk_size: u64) {
-    SHARDS[key.shard_index()].write().seed_known_size(key, disk_size);
+    let (key, mut shard) = write_shard_resolved(key);
+    shard.seed_known_size(key, disk_size);
 }
 
-pub fn on_close(key: InodeKey) {
-    let mut shard = SHARDS[key.shard_index()].write();
+pub fn on_close(key: InodeKey) -> bool {
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
-    let (dd, cd) = shard.on_close(key);
+    let (dd, cd, reaped) = shard.on_close_with_reap(key);
     let now_dirty = shard.is_dirty(key);
     drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
     apply_delta(&CLEAN_BYTES, cd);
+    reaped
+}
+
+pub fn has_open_handles(key: InodeKey) -> bool {
+    let (key, shard) = read_shard_resolved(key);
+    shard.has_open_handles(key)
 }
 
 pub fn inode_generation(key: InodeKey) -> u64 {
-    SHARDS[key.shard_index()].read().inode_generation(key)
+    let (key, shard) = read_shard_resolved(key);
+    shard.inode_generation(key)
+}
+
+pub fn stat_overlay(key: InodeKey) -> InodeStatOverlay {
+    let (key, shard) = read_shard_resolved(key);
+    shard.stat_overlay(key)
 }
 
 pub fn known_logical_size(key: InodeKey) -> Option<u64> {
     if !has_any_pending() {
         return None;
     }
-    SHARDS[key.shard_index()].read().known_logical_size(key)
+    let (key, shard) = read_shard_resolved(key);
+    shard.known_logical_size(key)
 }
 
 pub fn effective_size(key: InodeKey, disk_size: u64) -> u64 {
     if !has_any_pending() {
         return disk_size;
     }
-    SHARDS[key.shard_index()].read().effective_size(key, disk_size)
+    let (key, shard) = read_shard_resolved(key);
+    shard.effective_size(key, disk_size)
 }
 
 pub fn is_dirty(key: InodeKey) -> bool {
     if !has_any_dirty() {
         return false;
     }
-    SHARDS[key.shard_index()].read().is_dirty(key)
+    let (key, shard) = read_shard_resolved(key);
+    shard.is_dirty(key)
 }
 
 pub fn is_unlinked(key: InodeKey) -> bool {
-    SHARDS[key.shard_index()].read().is_unlinked(key)
+    let (key, shard) = read_shard_resolved(key);
+    shard.is_unlinked(key)
 }
 
 pub fn is_writeback_in_flight(key: InodeKey) -> bool {
     if IN_FLIGHT_INODES.load(Ordering::Acquire) == 0 {
         return false;
     }
-    SHARDS[key.shard_index()].read().is_writeback_in_flight(key)
+    let (key, shard) = read_shard_resolved(key);
+    shard.is_writeback_in_flight(key)
 }
 
 pub fn has_prefix_cached(key: InodeKey, size: u64) -> bool {
     if size == 0 {
         return true;
     }
-    SHARDS[key.shard_index()]
-        .read()
-        .has_prefix_cached(key, size)
+    let (key, shard) = read_shard_resolved(key);
+    shard.has_prefix_cached(key, size)
 }
 
 pub fn try_read(key: InodeKey, offset: u64, dst: &mut [u8]) -> ReadResult {
-    let res = SHARDS[key.shard_index()].read().try_read(key, offset, dst);
+    let (key, shard) = read_shard_resolved(key);
+    let res = shard.try_read(key, offset, dst);
+    drop(shard);
     let slot = &CPU_STATS[cpu_stat_slot()];
     if res.hit {
         if res.has_dirty {
@@ -496,13 +577,14 @@ pub fn finish_read_miss(
     disk_got: usize,
     expected_gen: u64,
 ) -> (usize, bool) {
-    SHARDS[key.shard_index()]
-        .read()
-        .finish_read_miss(key, offset, dst, disk_got, expected_gen)
+    let (key, shard) = read_shard_resolved(key);
+    shard.finish_read_miss(key, offset, dst, disk_got, expected_gen)
 }
 
 pub fn try_get_whole_clean(key: InodeKey) -> Option<(Arc<Vec<u8>>, u64)> {
-    let found = SHARDS[key.shard_index()].read().try_get_whole_clean(key);
+    let (key, shard) = read_shard_resolved(key);
+    let found = shard.try_get_whole_clean(key);
+    drop(shard);
     if found.is_some() {
         CPU_STATS[cpu_stat_slot()].clean_hits.fetch_add(1, Ordering::Relaxed);
     }
@@ -514,9 +596,9 @@ pub fn try_get_whole_clean(key: InodeKey) -> Option<(Arc<Vec<u8>>, u64)> {
 /// read directly from the shared `FolioBytes` (heap or page-backed `FolioBuf`).
 #[allow(dead_code)]
 pub fn try_get_clean_folio(key: InodeKey, folio_idx: u64) -> Option<(FolioBytes, u64)> {
-    let found = SHARDS[key.shard_index()]
-        .read()
-        .try_get_clean_folio(key, folio_idx);
+    let (key, shard) = read_shard_resolved(key);
+    let found = shard.try_get_clean_folio(key, folio_idx);
+    drop(shard);
     if found.is_some() {
         CPU_STATS[cpu_stat_slot()].clean_hits.fetch_add(1, Ordering::Relaxed);
     }
@@ -530,9 +612,9 @@ pub fn try_get_clean_folios_batch(
     start_idx: u64,
     out: &mut [Option<FolioBytes>],
 ) -> usize {
-    let count = SHARDS[key.shard_index()]
-        .read()
-        .try_get_clean_folios_batch(key, start_idx, out);
+    let (key, shard) = read_shard_resolved(key);
+    let count = shard.try_get_clean_folios_batch(key, start_idx, out);
+    drop(shard);
     if count > 0 {
         CPU_STATS[cpu_stat_slot()]
             .clean_hits
@@ -542,9 +624,9 @@ pub fn try_get_clean_folios_batch(
 }
 
 pub fn put_whole_clean_if_gen(key: InodeKey, bytes: Arc<Vec<u8>>, expected_gen: u64) {
-    let cd = SHARDS[key.shard_index()]
-        .write()
-        .put_whole_clean_if_gen(key, bytes, expected_gen);
+    let (key, mut shard) = write_shard_resolved(key);
+    let cd = shard.put_whole_clean_if_gen(key, bytes, expected_gen);
+    drop(shard);
     apply_delta(&CLEAN_BYTES, cd);
     apply_delta(&WHOLE_CLEAN_BYTES, cd);
     if cd > 0 {
@@ -571,13 +653,34 @@ pub fn put_clean_folio_bytes_if_gen(
     bytes: FolioBytes,
     expected_gen: u64,
 ) {
-    let cd = SHARDS[key.shard_index()]
-        .write()
-        .put_clean_folio_bytes_if_gen(key, folio_idx, bytes, expected_gen);
+    let (key, mut shard) = write_shard_resolved(key);
+    let cd = shard.put_clean_folio_bytes_if_gen(key, folio_idx, bytes, expected_gen);
+    drop(shard);
     apply_delta(&CLEAN_BYTES, cd);
     if cd > 0 {
         evict_clean_if_needed();
     }
+}
+
+/// Insert up to `folios.len()` contiguous clean folios under a single shard
+/// write lock (amortizing lock, atomic counter, and eviction checks across a
+/// full 1 MiB readahead fill). Returns the number of folios inserted.
+pub fn put_clean_folios_batch_if_gen(
+    key: InodeKey,
+    start_folio_idx: u64,
+    folios: &mut [Option<FolioBytes>],
+    expected_gen: u64,
+) -> usize {
+    let (key, mut shard) = write_shard_resolved(key);
+    let (cd, inserted) = shard.put_clean_folios_batch_if_gen(key, start_folio_idx, folios, expected_gen);
+    drop(shard);
+    if cd != 0 {
+        apply_delta(&CLEAN_BYTES, cd);
+        if cd > 0 {
+            evict_clean_if_needed();
+        }
+    }
+    inserted
 }
 
 // Buffered-write staging entrypoints (verified by aluminos_filesystem::page_cache W1-W8).
@@ -598,10 +701,19 @@ pub fn stage_write_timed(
     mtime_secs: u64,
     mtime_nanos: u32,
 ) -> bool {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     maybe_seed_1m_buf(&mut shard);
     let was_dirty = shard.is_dirty(key);
-    let (dd, cd) = shard.stage_write_timed(key, offset, data, disk_size, now_ns, mtime_secs, mtime_nanos);
+    let (dd, cd) = shard.stage_write_timed_with_alloc(
+        key,
+        offset,
+        data,
+        disk_size,
+        now_ns,
+        mtime_secs,
+        mtime_nanos,
+        Some(crate::folio_pool::alloc_dirty_buf),
+    );
     let now_dirty = shard.is_dirty(key);
     bump_clean_inval_epoch_for(key);
     drop(shard);
@@ -622,11 +734,20 @@ pub fn stage_write_if_known(
     mtime_secs: u64,
     mtime_nanos: u32,
 ) -> Option<bool> {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let known = shard.known_logical_size(key)?;
     maybe_seed_1m_buf(&mut shard);
     let was_dirty = shard.is_dirty(key);
-    let (dd, cd) = shard.stage_write_timed(key, offset, data, Some(known), now_ns, mtime_secs, mtime_nanos);
+    let (dd, cd) = shard.stage_write_timed_with_alloc(
+        key,
+        offset,
+        data,
+        Some(known),
+        now_ns,
+        mtime_secs,
+        mtime_nanos,
+        Some(crate::folio_pool::alloc_dirty_buf),
+    );
     let now_dirty = shard.is_dirty(key);
     bump_clean_inval_epoch_for(key);
     drop(shard);
@@ -647,10 +768,19 @@ pub fn stage_append(
     mtime_nanos: u32,
     max_file_size: u64,
 ) -> Option<(u64, bool)> {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     maybe_seed_1m_buf(&mut shard);
     let was_dirty = shard.is_dirty(key);
-    let (next, dd, cd) = shard.stage_append(key, data, disk_size, now_ns, mtime_secs, mtime_nanos, max_file_size)?;
+    let (next, dd, cd) = shard.stage_append_with_alloc(
+        key,
+        data,
+        disk_size,
+        now_ns,
+        mtime_secs,
+        mtime_nanos,
+        max_file_size,
+        Some(crate::folio_pool::alloc_dirty_buf),
+    )?;
     let now_dirty = shard.is_dirty(key);
     bump_clean_inval_epoch_for(key);
     drop(shard);
@@ -661,7 +791,7 @@ pub fn stage_append(
 }
 
 pub fn truncate(key: InodeKey, new_size: u64, now_ns: u64) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.truncate(key, new_size, now_ns);
     let now_dirty = shard.is_dirty(key);
@@ -673,7 +803,7 @@ pub fn truncate(key: InodeKey, new_size: u64, now_ns: u64) {
 }
 
 pub fn trim_dirty_tail(key: InodeKey, new_size: u64) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.trim_dirty_tail(key, new_size);
     let now_dirty = shard.is_dirty(key);
@@ -686,7 +816,7 @@ pub fn trim_dirty_tail(key: InodeKey, new_size: u64) {
 
 #[allow(dead_code)]
 pub fn mark_unlinked(key: InodeKey) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.mark_unlinked(key);
     let now_dirty = shard.is_dirty(key);
@@ -698,7 +828,7 @@ pub fn mark_unlinked(key: InodeKey) {
 }
 
 pub fn mark_unlinked_if_gen(key: InodeKey, expected_gen: u32) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.mark_unlinked_if_gen(key, expected_gen);
     let now_dirty = shard.is_dirty(key);
@@ -712,7 +842,7 @@ pub fn mark_unlinked_if_gen(key: InodeKey, expected_gen: u32) {
 }
 
 pub fn discard(key: InodeKey) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.discard(key);
     let now_dirty = shard.is_dirty(key);
@@ -724,7 +854,7 @@ pub fn discard(key: InodeKey) {
 }
 
 pub fn discard_for_new_inode(key: InodeKey, ext4_gen: u32) {
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.discard_for_new_inode(key, ext4_gen);
     let now_dirty = shard.is_dirty(key);
@@ -737,21 +867,24 @@ pub fn discard_for_new_inode(key: InodeKey, ext4_gen: u32) {
 
 #[allow(dead_code)]
 pub fn on_write_through(key: InodeKey, offset: u64, len: usize) {
-    let cd = SHARDS[key.shard_index()]
-        .write()
-        .on_write_through(key, offset, len);
+    let (key, mut shard) = write_shard_resolved(key);
+    let cd = shard.on_write_through(key, offset, len);
     bump_clean_inval_epoch_for(key);
+    drop(shard);
     apply_delta(&CLEAN_BYTES, cd);
 }
 
 pub fn take_inode_plan(key: InodeKey) -> Option<WritebackPlan> {
     let pol = policy();
-    let mut shard = SHARDS[key.shard_index()].write();
+    let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (plan, taken) = shard.take_writeback_plan(key, pol.per_inode_pass_bytes)?;
     let now_dirty = shard.is_dirty(key);
-    drop(shard);
+    // Increment IN_FLIGHT_INODES before releasing the shard lock so concurrent
+    // readers/stat callers can never observe a gap where both dirty and
+    // in-flight counters appear zero while writeback is active.
     IN_FLIGHT_INODES.fetch_add(1, Ordering::AcqRel);
+    drop(shard);
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, -(taken as isize));
     STAT_WB_PLANS.fetch_add(1, Ordering::Relaxed);
@@ -791,8 +924,8 @@ pub fn take_eligible_plans(
                 shard.take_eligible_plan_capped(Some(mount), now_ns, force_all, bg_active, &pol, remaining_bytes)
             {
                 let still_dirty = shard.is_dirty(plan.key);
-                drop(shard);
                 IN_FLIGHT_INODES.fetch_add(1, Ordering::AcqRel);
+                drop(shard);
                 track_dirty_inode(true, still_dirty);
                 apply_delta(&DIRTY_BYTES, -(taken as isize));
                 STAT_WB_PLANS.fetch_add(1, Ordering::Relaxed);
@@ -817,15 +950,21 @@ pub fn finish_writeback(key: InodeKey, result: Result<(), FsError>) {
 pub fn finish_writeback_and_recycle(
     key: InodeKey,
     result: Result<(), FsError>,
-    runs: Vec<(u64, alloc::sync::Arc<alloc::vec::Vec<u8>>)>,
+    runs: Vec<(u64, FolioBytes)>,
 ) {
-    // Bump icache_epoch and drop any pre-writeback cached inode BEFORE clearing
-    // dirty/in-flight state so concurrent stat() callers never observe a stale
-    // pre-writeback on-disk size while is_dirty/is_writeback_in_flight is false.
-    crate::vfs_cache::on_writeback_complete(key.mount, key.inode);
+    let allow_promote = CLEAN_BYTES.load(Ordering::Relaxed) < policy().clean_limit;
     let mut shard = SHARDS[key.shard_index()].write();
-    let was_in_flight = shard.is_writeback_in_flight(key);
-    shard.finish_writeback(key, result);
+    let outcome = shard.finish_writeback_and_promote(key, result, allow_promote);
+    // Update the single inode's icache entry (or invalidate it on error/still-dirty)
+    // and bump `writeback_seq` while still holding the file_cache shard lock, so no
+    // concurrent `stat()` can observe `!pending` with a stale pre-writeback size
+    // without wiping unrelated inodes via `icache_epoch`.
+    crate::vfs_cache::on_writeback_complete(
+        key.mount,
+        key.inode,
+        outcome.committed_size,
+        outcome.generation,
+    );
     let mut overflow = Vec::new();
     if !runs.is_empty() {
         shard.recycle_writeback_runs_with_overflow(runs, &mut overflow, MAX_GLOBAL_1M_BUFS);
@@ -841,18 +980,25 @@ pub fn finish_writeback_and_recycle(
             pool.push(buf);
         }
     }
-    if was_in_flight {
+    if outcome.was_in_flight {
         let _ = IN_FLIGHT_INODES.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             Some(cur.saturating_sub(1))
         });
     }
-    crate::vfs_cache::on_writeback_complete(key.mount, key.inode);
+    if outcome.clean_delta != 0 {
+        apply_delta(&CLEAN_BYTES, outcome.clean_delta);
+        if outcome.clean_delta > 0 {
+            evict_clean_if_needed();
+        }
+    }
 }
 
 pub fn errseq_snapshot(key: InodeKey) -> u32 {
-    SHARDS[key.shard_index()].read().errseq_snapshot(key)
+    let (key, shard) = read_shard_resolved(key);
+    shard.errseq_snapshot(key)
 }
 
 pub fn check_errseq(key: InodeKey, seen: u32) -> Option<(u32, FsError)> {
-    SHARDS[key.shard_index()].read().check_errseq(key, seen)
+    let (key, shard) = read_shard_resolved(key);
+    shard.check_errseq(key, seen)
 }

@@ -84,6 +84,8 @@ struct MqState {
     disks: BTreeMap<u32, Vec<u8>>,
     /// Simulated external physical RAM pages for zero-copy direct-PRP DMA targets.
     direct_ram: BTreeMap<u64, [u8; PAGE]>,
+    csts_reads: usize,
+    write_bytes_calls: usize,
     flushes: usize,
     regs: Vec<u32>,
     memory: Vec<u8>,
@@ -118,6 +120,8 @@ impl MqState {
             io_delay: false,
             disks: BTreeMap::new(),
             direct_ram: BTreeMap::new(),
+            csts_reads: 0,
+            write_bytes_calls: 0,
             flushes: 0,
             regs,
             memory: vec![0xa5; DMA_BYTES],
@@ -184,8 +188,8 @@ impl MqState {
                         .copy_from_slice(&disk[lba * block..lba * block + bytes]);
                 }
             } else {
-                // Direct-PRP zero-copy read into external physical RAM pages.
-                assert_eq!(cmd[0], 2, "direct PRP only used for Read");
+                // Direct-PRP zero-copy Read or Write targeting external physical RAM pages.
+                assert!(cmd[0] == 1 || cmd[0] == 2, "direct PRP used for Read or Write");
                 let pages = bytes.div_ceil(PAGE);
                 let mut targets = Vec::with_capacity(pages);
                 targets.push(first);
@@ -202,12 +206,22 @@ impl MqState {
                         targets.push(addr);
                     }
                 }
-                let src = &disk[lba * block..lba * block + bytes];
-                for (i, &phys) in targets.iter().enumerate() {
-                    let start = i * PAGE;
-                    let len = (bytes - start).min(PAGE);
-                    let page_buf = self.direct_ram.entry(phys).or_insert([0u8; PAGE]);
-                    page_buf[..len].copy_from_slice(&src[start..start + len]);
+                if cmd[0] == 2 {
+                    let src = &disk[lba * block..lba * block + bytes];
+                    for (i, &phys) in targets.iter().enumerate() {
+                        let start = i * PAGE;
+                        let len = (bytes - start).min(PAGE);
+                        let page_buf = self.direct_ram.entry(phys).or_insert([0u8; PAGE]);
+                        page_buf[..len].copy_from_slice(&src[start..start + len]);
+                    }
+                } else {
+                    let dst = &mut disk[lba * block..lba * block + bytes];
+                    for (i, &phys) in targets.iter().enumerate() {
+                        let start = i * PAGE;
+                        let len = (bytes - start).min(PAGE);
+                        let page_buf = self.direct_ram.get(&phys).expect("direct write source page");
+                        dst[start..start + len].copy_from_slice(&page_buf[..len]);
+                    }
                 }
             }
         }
@@ -277,7 +291,11 @@ impl Bus for MqBus {
         self.state.borrow().bar_bytes
     }
     fn read_reg(&mut self, offset: usize) -> Result<u32> {
-        Ok(self.state.borrow().regs[offset / 4])
+        let mut s = self.state.borrow_mut();
+        if offset == 0x1c {
+            s.csts_reads += 1;
+        }
+        Ok(s.regs[offset / 4])
     }
     fn write_reg(&mut self, offset: usize, value: u32) -> Result<()> {
         let mut s = self.state.borrow_mut();
@@ -399,13 +417,17 @@ impl Bus for MqBus {
             let qid = hw_qid - 1;
             if !is_cq {
                 assert!(s.queues[qid].sq_created && s.queues[qid].cq_created && s.published);
-                let sq_off = io_sq_offset(qid) + s.queues[qid].sq_head * 64;
-                let cmd: [u8; 64] = s.memory[sq_off..sq_off + 64].try_into().unwrap();
-                s.queues[qid].sq_head = value as usize;
-                s.queues[qid].commands.push(cmd);
-                s.queues[qid].pending.push(cmd);
-                if !s.io_delay {
-                    s.complete_io_on(qid, 0);
+                let new_tail = value as usize;
+                let entries = s.queues[qid].entries;
+                while s.queues[qid].sq_head != new_tail {
+                    let sq_off = io_sq_offset(qid) + s.queues[qid].sq_head * 64;
+                    let cmd: [u8; 64] = s.memory[sq_off..sq_off + 64].try_into().unwrap();
+                    s.queues[qid].sq_head = (s.queues[qid].sq_head + 1) % entries;
+                    s.queues[qid].commands.push(cmd);
+                    s.queues[qid].pending.push(cmd);
+                    if !s.io_delay {
+                        s.complete_io_on(qid, 0);
+                    }
                 }
             } else {
                 assert!(s.acquired && s.published);
@@ -425,6 +447,7 @@ impl Bus for MqBus {
     }
     fn write_bytes(&mut self, offset: usize, input: &[u8]) -> Result<()> {
         let mut s = self.state.borrow_mut();
+        s.write_bytes_calls += 1;
         s.memory[offset..offset + input.len()].copy_from_slice(input);
         s.published = false;
         Ok(())
@@ -843,5 +866,128 @@ fn block_device_try_read_into_completes_zero_copy_direct_prp_read_buffer() {
             assert_eq!(dma_page[0], expected_first);
         }
     }
+    dev.shutdown().unwrap();
+}
+
+#[test]
+fn direct_prp_write_buffer_and_hot_path_avoid_csts_and_per_entry_prp_writes() {
+    use aluminos_block::{BlockDevice, Completion, ReadBuffer, SharedPages};
+    use std::sync::Arc;
+
+    struct WritePages {
+        phys: u64,
+        bytes: Vec<u8>,
+    }
+    impl SharedPages for WritePages {
+        fn as_bytes(&self) -> &[u8] { &self.bytes }
+        fn capacity_bytes(&self) -> usize { self.bytes.len() }
+        fn phys_addr(&self) -> Option<u64> { Some(self.phys) }
+    }
+
+    let (mut c, state) = mq_controller(4, 16, 16, 128);
+    c.configure_io().unwrap();
+    state.borrow_mut().disks.insert(1, vec![0u8; 512 * 512]);
+    let mut dev = aluminos_nvme::block::Device::new(c, 1).unwrap();
+
+    // Prepare a 16-page (64 KiB) page-backed ReadBuffer in mock direct_ram.
+    let phys = DIRECT_PHYS_BASE + 0x40_000;
+    let pages = 16usize;
+    let len = pages * PAGE;
+    let mut payload = vec![0u8; len];
+    for p in 0..pages {
+        let fill = (p as u8).wrapping_add(0x51);
+        payload[p * PAGE..(p + 1) * PAGE].fill(fill);
+        state.borrow_mut().direct_ram.insert(phys + (p * PAGE) as u64, [fill; PAGE]);
+    }
+    let shared: Arc<dyn SharedPages> = Arc::new(WritePages { phys, bytes: payload });
+    let rb = ReadBuffer::from_shared_pages(shared);
+
+    let csts_before = state.borrow().csts_reads;
+    let wb_before = state.borrow().write_bytes_calls;
+    dev.try_write_buffer(16, rb).unwrap();
+    let done = dev.poll().unwrap().unwrap();
+    assert_eq!(done, Completion::Write { sector: 16, sectors: (len / 512) as u32 });
+
+    // Hot path: 0 CSTS MMIO reads, and only 2 write_bytes calls (1 batched PRP list + 1 SQ entry)!
+    assert_eq!(state.borrow().csts_reads - csts_before, 0, "I/O hot path must not read CSTS");
+    assert_eq!(
+        state.borrow().write_bytes_calls - wb_before,
+        2,
+        "16-page Direct-PRP write must issue 1 batched PRP-list write + 1 SQE write"
+    );
+    {
+        let s = state.borrow();
+        let disk = &s.disks[&1];
+        for p in 0..pages {
+            let off = 16 * 512 + p * PAGE;
+            assert_eq!(disk[off], (p as u8).wrapping_add(0x51));
+        }
+    }
+    dev.shutdown().unwrap();
+}
+
+#[test]
+fn sq_and_cq_doorbell_batching_coalesces_mmio_writes() {
+    use aluminos_block::{BlockDevice, Completion};
+
+    let (mut c, state) = mq_controller(1, 16, 16, 128);
+    c.configure_io().unwrap();
+    let mut disk = vec![0u8; 64 * 4096];
+    for s in 0..64usize {
+        disk[s * 4096..(s + 1) * 4096].fill((s as u8).wrapping_add(0x11));
+    }
+    state.borrow_mut().disks.insert(1, disk);
+    let mut dev = aluminos_nvme::block::Device::new(c, 1).unwrap();
+
+    // Clear admin doorbell history; QID 1 SQ doorbell is 0x1008, CQ doorbell is 0x100c.
+    state.borrow_mut().doorbell_writes.clear();
+
+    // Batch 4 submissions into a single SQ doorbell write.
+    dev.begin_submit_batch();
+    for i in 0..4u64 {
+        dev.try_read(i * 8, 8).unwrap();
+    }
+    assert!(
+        state.borrow().doorbell_writes.is_empty(),
+        "SQ doorbell must stay deferred until commit_submissions()"
+    );
+    dev.commit_submissions().unwrap();
+    let sq_writes: Vec<(usize, u32)> = state
+        .borrow()
+        .doorbell_writes
+        .iter()
+        .copied()
+        .filter(|&(off, _)| off == 0x1008)
+        .collect();
+    assert_eq!(
+        sq_writes,
+        vec![(0x1008, 4)],
+        "4 batched commands on QID 1 must ring SQ doorbell exactly once with tail=4"
+    );
+
+    // Drain all 4 ready CQEs; CQ head doorbell must coalesce into 1 MMIO write at head=4.
+    state.borrow_mut().doorbell_writes.clear();
+    let mut seen = Vec::new();
+    while let Some(done) = dev.poll().unwrap() {
+        let Completion::Read { sector, data } = done else {
+            panic!("expected read completion");
+        };
+        assert_eq!(data.len(), 4096);
+        assert_eq!(data[0], ((sector / 8) as u8).wrapping_add(0x11));
+        seen.push(sector);
+    }
+    assert_eq!(seen.len(), 4);
+    let cq_writes: Vec<(usize, u32)> = state
+        .borrow()
+        .doorbell_writes
+        .iter()
+        .copied()
+        .filter(|&(off, _)| off == 0x100c)
+        .collect();
+    assert_eq!(
+        cq_writes,
+        vec![(0x100c, 4)],
+        "4 immediately ready CQEs must coalesce CQ doorbell into a single write with head=4"
+    );
     dev.shutdown().unwrap();
 }

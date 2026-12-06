@@ -41,7 +41,22 @@ fn coord_home() -> usize {
 fn worker_cpu(slot: usize) -> usize {
     let cpus = crate::browser_smp::homes().cpu_count().max(1);
     if cpus <= 1 {
-        0
+        return 0;
+    }
+    let coord = coord_home();
+    let io_cpu = crate::thread_affinity::io_service_home(
+        cpus,
+        0,
+        crate::arch::runtime::cpu_performance_rank,
+    );
+    let reserved = [0, coord, io_cpu];
+    if let Some(p) = crate::thread_affinity::Placement::excluding_ranked(
+        cpus,
+        &reserved,
+        coord,
+        crate::arch::runtime::cpu_performance_rank,
+    ) {
+        p.worker(slot)
     } else {
         1 + ((slot + 1) % (cpus - 1))
     }
@@ -300,20 +315,20 @@ fn fill_pattern(buf: &mut [u8], seed: u64) {
     }
 }
 
-fn create_sized_file(mount: &Mount<'_, '_>, path: &str, total_bytes: usize, seed: u64, now: Timestamp) -> Result<crate::file_cache::InodeKey, &'static str> {
-    let f = mount.open(path, open_rw_create(), now).map_err(|_| "open create")?;
+fn create_sized_file(mount: &Mount<'_, '_>, path: &str, total_bytes: usize, seed: u64, now: Timestamp) -> Result<crate::file_cache::InodeKey, String> {
+    let f = mount.open(path, open_rw_create(), now).map_err(|e| format!("open create {e:?}"))?;
     let mut chunk = vec![0u8; 64 * 1024];
     fill_pattern(&mut chunk, seed);
     let mut off = 0u64;
     while (off as usize) < total_bytes {
         let want = (total_bytes - off as usize).min(chunk.len());
-        let res = f.write(WritePosition::At(off), &chunk[..want], now).map_err(|_| "write")?;
+        let res = f.write(WritePosition::At(off), &chunk[..want], now).map_err(|e| format!("write {e:?}"))?;
         if res.bytes != want {
-            return Err("short write");
+            return Err(String::from("short write"));
         }
         off += want as u64;
     }
-    f.sync(true).map_err(|_| "sync")?;
+    f.sync(true).map_err(|e| format!("sync {e:?}"))?;
     Ok(f.cache_key())
 }
 
@@ -321,14 +336,52 @@ fn discard_cache(key: crate::file_cache::InodeKey) {
     crate::file_cache::discard(key);
 }
 
+static LAST_METRICS: spin::Mutex<crate::ext4_service::OwnerMetrics> =
+    spin::Mutex::new(crate::ext4_service::OwnerMetrics {
+        io_waits: 0,
+        irq_wakes: 0,
+        spin_ns: 0,
+        spin_hits: 0,
+        yields: 0,
+        busy_ns: 0,
+        blk_reads: 0,
+        blk_writes: 0,
+        blk_flushes: 0,
+        dma_reads: 0,
+        dma_writes: 0,
+        tx_flushes: 0,
+        cache_assembly_bytes: 0,
+        peak_device_reads: 0,
+    });
+
+fn snapshot_case_metrics() {
+    *LAST_METRICS.lock() = crate::ext4_service::diag_metrics();
+}
+
 fn report(name: &str, bytes: u64, ops: u64, elapsed_us: u64, ok: bool) {
     let us = elapsed_us.max(1);
     let mbps_x10 = (bytes.saturating_mul(10) / us).saturating_mul(1_000_000) / (1024 * 1024);
     let ops_s = ops.saturating_mul(1_000_000) / us;
+    let cur = crate::ext4_service::diag_metrics();
+    let prev = {
+        let mut g = LAST_METRICS.lock();
+        let p = *g;
+        *g = cur;
+        p
+    };
     log(format_args!(
-        "case={name} ok={ok} bytes={bytes} ops={ops} elapsed_us={elapsed_us} mbps={}.{} ops_s={ops_s}",
+        "case={name} ok={ok} bytes={bytes} ops={ops} elapsed_us={elapsed_us} mbps={}.{} ops_s={ops_s} d_r={} d_w={} d_fl={} d_dma_r={} d_dma_w={} d_txf={} d_waits={} d_asm_kb={} pq={}",
         mbps_x10 / 10,
-        mbps_x10 % 10
+        mbps_x10 % 10,
+        cur.blk_reads.saturating_sub(prev.blk_reads),
+        cur.blk_writes.saturating_sub(prev.blk_writes),
+        cur.blk_flushes.saturating_sub(prev.blk_flushes),
+        cur.dma_reads.saturating_sub(prev.dma_reads),
+        cur.dma_writes.saturating_sub(prev.dma_writes),
+        cur.tx_flushes.saturating_sub(prev.tx_flushes),
+        cur.io_waits.saturating_sub(prev.io_waits),
+        cur.cache_assembly_bytes.saturating_sub(prev.cache_assembly_bytes) / 1024,
+        cur.peak_device_reads,
     ));
 }
 
@@ -336,9 +389,13 @@ fn run_suite(scheduler: &'static Home) {
     let mount = make_mount(scheduler);
     let base = "/home/browser/_ext4_stress";
     let ts = now_ts(scheduler);
-    let _ = mount.create_directory(base, rw_perms().into(), ts);
+    let mkdir_res = mount.create_directory(base, rw_perms().into(), ts);
 
-    log(format_args!("START cpus={}", crate::browser_smp::homes().cpu_count()));
+    log(format_args!(
+        "START cpus={} mkdir={:?}",
+        crate::browser_smp::homes().cpu_count(),
+        mkdir_res.err()
+    ));
 
     let mut passed = 0u32;
     let mut failed = 0u32;
@@ -370,6 +427,7 @@ fn run_suite(scheduler: &'static Home) {
     }
 
     // 1. seq_read_1t_8k_cold (catches 2 MiB/s scheduler stall + tests sequential readahead!)
+    snapshot_case_metrics();
     discard_cache(big_key);
     {
         let t0 = scheduler.now_ns();
@@ -629,13 +687,30 @@ fn run_suite(scheduler: &'static Home) {
         let mut chunk = vec![0u8; 64 * 1024];
         fill_pattern(&mut chunk, 0x3333);
         let t0 = scheduler.now_ns();
+        let mut t_open_done = t0;
+        let mut t_write_done = t0;
+        let mut w1_ns = 0u64;
+        let mut alloc_ns = 0u64;
+        let mut append_ns = 0u64;
+        let mut max_w_ns = 0u64;
         let mut ok = true;
         let mut ops = 0u64;
         if let Ok(f) = mount.open(&w1_path, open_rw_create(), ts) {
+            t_open_done = scheduler.now_ns();
             let mut off = 0u64;
             while (off as usize) < w_size {
+                let tw0 = scheduler.now_ns();
                 match f.write(WritePosition::At(off), &chunk, ts) {
                     Ok(r) if r.bytes == chunk.len() => {
+                        let dt = scheduler.now_ns().saturating_sub(tw0);
+                        if ops == 0 {
+                            w1_ns = dt;
+                        } else if off % (1024 * 1024) == 0 {
+                            alloc_ns = alloc_ns.saturating_add(dt);
+                        } else {
+                            append_ns = append_ns.saturating_add(dt);
+                        }
+                        max_w_ns = max_w_ns.max(dt);
                         off += r.bytes as u64;
                         ops += 1;
                     }
@@ -645,10 +720,22 @@ fn run_suite(scheduler: &'static Home) {
                     }
                 }
             }
+            t_write_done = scheduler.now_ns();
         } else {
             ok = false;
         }
-        let us = (scheduler.now_ns() - t0) / 1000;
+        let t_end = scheduler.now_ns();
+        let us = (t_end - t0) / 1000;
+        log(format_args!(
+            "seq_write_1t_64k_buf breakdown open_us={} write_us={} (w1_us={} alloc_us={} append_us={} max_us={}) drop_us={}",
+            (t_open_done - t0) / 1000,
+            (t_write_done.saturating_sub(t_open_done)) / 1000,
+            w1_ns / 1000,
+            alloc_ns / 1000,
+            append_ns / 1000,
+            max_w_ns / 1000,
+            (t_end.saturating_sub(t_write_done)) / 1000,
+        ));
         report("seq_write_1t_64k_buf", w_size as u64, ops, us, ok);
         if ok { passed += 1; } else { failed += 1; }
     }
@@ -841,6 +928,7 @@ fn run_suite(scheduler: &'static Home) {
             }
         }
         let t_create_done = scheduler.now_ns();
+        let m_after_create = crate::ext4_service::diag_metrics();
         // readdir all 10 dirs
         if ok {
             for d in 0..DIRS {
@@ -904,6 +992,7 @@ fn run_suite(scheduler: &'static Home) {
             total_ops += op_cnt.load(Ordering::Relaxed);
         }
         let t_stat_done = scheduler.now_ns();
+        let m_before_unlink = crate::ext4_service::diag_metrics();
         // unlink all 1,000 files + rmdir 10 dirs
         for d in 0..DIRS {
             let dp = format!("{base}/d{d}");
@@ -918,14 +1007,22 @@ fn run_suite(scheduler: &'static Home) {
         let us = (t_end - t0) / 1000;
         let m_after = crate::ext4_service::diag_metrics();
         log(format_args!(
-            "meta_dir_storm breakdown create_us={} readdir_us={} stat_read_us={} unlink_us={} d_waits={} d_yields={} d_busy_us={}",
+            "meta_dir_storm breakdown create_us={} readdir_us={} stat_read_us={} unlink_us={} d_waits={} (c={} u={}) d_yields={} d_busy_us={} d_r={} (c={} u={}) d_w={} d_fl={} d_txf={}",
             (t_create_done - t0) / 1000,
             (t_readdir_done - t_create_done) / 1000,
             (t_stat_done - t_readdir_done) / 1000,
             (t_end - t_stat_done) / 1000,
             m_after.io_waits.saturating_sub(m_before.io_waits),
+            m_after_create.io_waits.saturating_sub(m_before.io_waits),
+            m_after.io_waits.saturating_sub(m_before_unlink.io_waits),
             m_after.yields.saturating_sub(m_before.yields),
-            m_after.busy_ns.saturating_sub(m_before.busy_ns) / 1000
+            m_after.busy_ns.saturating_sub(m_before.busy_ns) / 1000,
+            m_after.blk_reads.saturating_sub(m_before.blk_reads),
+            m_after_create.blk_reads.saturating_sub(m_before.blk_reads),
+            m_after.blk_reads.saturating_sub(m_before_unlink.blk_reads),
+            m_after.blk_writes.saturating_sub(m_before.blk_writes),
+            m_after.blk_flushes.saturating_sub(m_before.blk_flushes),
+            m_after.tx_flushes.saturating_sub(m_before.tx_flushes),
         ));
         report("meta_dir_storm", (DIRS * PER_DIR * 512) as u64, total_ops, us, ok);
         if ok { passed += 1; } else { failed += 1; }
@@ -948,12 +1045,18 @@ fn run_suite(scheduler: &'static Home) {
 
     let m = crate::ext4_service::diag_metrics();
     log(format_args!(
-        "DONE passed={passed} failed={failed} io_waits={} irq_wakes={} spin_us={} spin_hits={} yields={} busy_us={}",
+        "DONE passed={passed} failed={failed} io_waits={} irq_wakes={} spin_us={} spin_hits={} yields={} busy_us={} blk_r={} blk_w={} blk_fl={} dma_r={} dma_w={} tx_fl={}",
         m.io_waits,
         m.irq_wakes,
         m.spin_ns / 1000,
         m.spin_hits,
         m.yields,
-        m.busy_ns / 1000
+        m.busy_ns / 1000,
+        m.blk_reads,
+        m.blk_writes,
+        m.blk_flushes,
+        m.dma_reads,
+        m.dma_writes,
+        m.tx_flushes,
     ));
 }

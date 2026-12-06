@@ -35,6 +35,7 @@ pub struct Stats {
     pub peak_device_writes:usize,
     pub direct_dma_reads:u64,
     pub direct_dma_read_bytes:u64,
+    pub direct_dma_writes:u64,
 }
 
 struct Write {sector:u64,bytes:ReadBuffer,class:IoClass}
@@ -95,22 +96,25 @@ fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
     output.extend_from_slice(bytes);Ok(output)
 }
 
-struct CleanEntry { bytes:ReadBuffer, used:u64 }
+const META_ENTRY_MAX_BYTES:usize=4096;
+
+struct CleanEntry { bytes:ReadBuffer, used:u64, is_meta:bool }
 impl CleanEntry {
-    fn touch(&mut self,sector:u64,lru:&mut BTreeSet<(u64,u64)>,used:u64) {
+    fn touch(&mut self,sector:u64,meta_lru:&mut BTreeSet<(u64,u64)>,data_lru:&mut BTreeSet<(u64,u64)>,used:u64) {
+        let lru = if self.is_meta { meta_lru } else { data_lru };
         lru.remove(&(self.used,sector));
         self.used=used;
         lru.insert((used,sector));
     }
 }
-struct Clean { entries:BTreeMap<u64,CleanEntry>, lru:BTreeSet<(u64,u64)>, bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64, adopted:u64 }
+struct Clean { entries:BTreeMap<u64,CleanEntry>, meta_lru:BTreeSet<(u64,u64)>, data_lru:BTreeSet<(u64,u64)>, bytes:usize, meta_bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64, adopted:u64 }
 impl Clean {
     fn new(limit:usize)->Result<Self,Error>{
         let slots=(limit/SECTOR_BYTES).clamp(1,MAX_CLEAN_RANGES);
-        Ok(Self{entries:BTreeMap::new(),lru:BTreeSet::new(),bytes:0,limit,slots,clock:0,shared:0,assembled:0,adopted:0})
+        Ok(Self{entries:BTreeMap::new(),meta_lru:BTreeSet::new(),data_lru:BTreeSet::new(),bytes:0,meta_bytes:0,limit,slots,clock:0,shared:0,assembled:0,adopted:0})
     }
     fn tick(&mut self)->u64 {
-        if self.clock==u64::MAX {self.entries.clear();self.lru.clear();self.bytes=0;self.clock=0;}
+        if self.clock==u64::MAX {self.entries.clear();self.meta_lru.clear();self.data_lru.clear();self.bytes=0;self.meta_bytes=0;self.clock=0;}
         self.clock+=1;self.clock
     }
     fn first_key(&self,sector:u64)->Option<u64> {
@@ -129,7 +133,7 @@ impl Clean {
         }
         if cursor!=end{return Ok(None)}
         if count==1 {
-            let entry=self.entries.get_mut(&first).unwrap();entry.touch(first,&mut self.lru,used);
+            let entry=self.entries.get_mut(&first).unwrap();entry.touch(first,&mut self.meta_lru,&mut self.data_lru,used);
             let offset=(sector-first) as usize*SECTOR_BYTES;
             let data=entry.bytes.slice(offset..offset+sectors as usize*SECTOR_BYTES)?;
             self.shared=self.shared.saturating_add(data.len() as u64);return Ok(Some(data));
@@ -140,7 +144,7 @@ impl Clean {
         for (&entry_sector,entry) in self.entries.range_mut(first..end).take(count) {
             let offset=(cursor-entry_sector) as usize*SECTOR_BYTES;
             let bytes=(entry.bytes.len()-offset).min((end-cursor) as usize*SECTOR_BYTES);
-            data.extend_from_slice(&entry.bytes[offset..offset+bytes]);entry.touch(entry_sector,&mut self.lru,used);cursor+= (bytes/SECTOR_BYTES) as u64;
+            data.extend_from_slice(&entry.bytes[offset..offset+bytes]);entry.touch(entry_sector,&mut self.meta_lru,&mut self.data_lru,used);cursor+= (bytes/SECTOR_BYTES) as u64;
         }
         self.assembled=self.assembled.saturating_add(data.len() as u64);
         Ok(Some(data.into()))
@@ -175,8 +179,14 @@ impl Clean {
     }
     fn remove_key(&mut self,sector:u64){
         if let Some(entry)=self.entries.remove(&sector) {
-            self.bytes-=entry.bytes.capacity();
-            self.lru.remove(&(entry.used,sector));
+            let cap = entry.bytes.capacity();
+            self.bytes-=cap;
+            if entry.is_meta {
+                self.meta_bytes-=cap;
+                self.meta_lru.remove(&(entry.used,sector));
+            } else {
+                self.data_lru.remove(&(entry.used,sector));
+            }
         }
     }
     fn invalidate(&mut self,start:u64,end:u64){
@@ -198,13 +208,30 @@ impl Clean {
     fn insert_range(&mut self,sector:u64,bytes:ReadBuffer){
         let used=self.tick();
         self.invalidate(sector,sector+(bytes.len()/SECTOR_BYTES) as u64);
+        let is_meta = bytes.len() <= META_ENTRY_MAX_BYTES;
+        let meta_budget = self.limit / 4;
         while self.bytes+bytes.capacity()>self.limit||self.entries.len()==self.slots {
-            let (_,victim_sector)=self.lru.first().copied().unwrap();
+            // Prefer evicting streaming data (> 4 KiB) before hot 4 KiB
+            // filesystem metadata (superblocks, descriptors, bitmaps, inodes,
+            // directories) so bulk sequential file reads never thrash metadata.
+            let victim_sector = if !self.data_lru.is_empty() && (!is_meta || self.meta_bytes <= meta_budget) {
+                self.data_lru.first().copied().unwrap().1
+            } else if let Some(&(_, s)) = self.meta_lru.first() {
+                s
+            } else {
+                self.data_lru.first().copied().unwrap().1
+            };
             self.remove_key(victim_sector);
         }
-        self.lru.insert((used,sector));
-        self.bytes+=bytes.capacity();
-        self.entries.insert(sector,CleanEntry{bytes,used});
+        let cap = bytes.capacity();
+        if is_meta {
+            self.meta_lru.insert((used,sector));
+            self.meta_bytes+=cap;
+        } else {
+            self.data_lru.insert((used,sector));
+        }
+        self.bytes+=cap;
+        self.entries.insert(sector,CleanEntry{bytes,used,is_meta});
     }
 }
 
@@ -432,7 +459,7 @@ impl<D:BlockDevice> Cache<D> {
     fn needs_drain(&self)->bool {
         !self.dirty.is_empty() && (
             self.flush_pending
-            || !self.pending_writes.is_empty()
+            || (!self.pending_writes.is_empty() && !self.can_accept_pending_write())
             || self.bytes >= 1024 * 1024
             || self.fua_write.as_ref().is_some_and(|f| !f.submitted)
             || self.reads.iter().any(|r| r.wait_dirty)
@@ -455,25 +482,29 @@ impl<D:BlockDevice> Cache<D> {
             }
             let base_sector = first.sector;
             let class = first.class;
+            let first_direct = first.bytes.is_page_backed() && first.bytes.len() >= 64 * 1024;
             let mut merged_end = first.end();
             let mut merged_bytes = first.bytes.len();
             let mut run_len = 1usize;
-            while run_len < self.dirty.len() {
-                let next = &self.dirty[run_len];
-                if next.class != class
-                    || next.sector != merged_end
-                    || merged_bytes + next.bytes.len() > max_bytes
-                {
-                    break;
+            if !first_direct {
+                while run_len < self.dirty.len() {
+                    let next = &self.dirty[run_len];
+                    if next.class != class
+                        || next.sector != merged_end
+                        || merged_bytes + next.bytes.len() > max_bytes
+                        || (next.bytes.is_page_backed() && next.bytes.len() >= 64 * 1024)
+                    {
+                        break;
+                    }
+                    if self.in_flight_writes.iter().any(|f| ranges_overlap(next.sector, next.end(), f.sector, f.end()))
+                        || self.active_read_overlap(next.sector, next.end())
+                    {
+                        break;
+                    }
+                    merged_end = next.end();
+                    merged_bytes += next.bytes.len();
+                    run_len += 1;
                 }
-                if self.in_flight_writes.iter().any(|f| ranges_overlap(next.sector, next.end(), f.sector, f.end()))
-                    || self.active_read_overlap(next.sector, next.end())
-                {
-                    break;
-                }
-                merged_end = next.end();
-                merged_bytes += next.bytes.len();
-                run_len += 1;
             }
 
             let merged_rb: Option<ReadBuffer> = if run_len == 1 {
@@ -497,11 +528,15 @@ impl<D:BlockDevice> Cache<D> {
                 Some(rb) => rb.clone(),
                 None => self.dirty[0].bytes.clone(),
             };
+            let is_direct_write = send_rb.is_page_backed();
             self.device.set_io_class(class);
             match self.device.try_write_buffer(base_sector, send_rb) {
                 Ok(()) => {}
                 Err(Error::Busy) => break,
                 Err(err) => return Err(err),
+            }
+            if is_direct_write {
+                self.stats.direct_dma_writes = self.stats.direct_dma_writes.saturating_add(1);
             }
             let flight_bytes: ReadBuffer = if let Some(rb) = merged_rb {
                 for _ in 0..run_len {
@@ -699,11 +734,12 @@ impl<D:BlockDevice> Cache<D> {
     }
 
     fn poll_inner(&mut self)->Result<Option<Completion>,Error> {
-        // 1. Accept pending write immediately if dirty budget allows, and start
-        //    draining to the device right away when the dirty threshold is met so
-        //    streaming writes pipeline across NVMe queue depth instead of stalling
-        //    until the dirty budget fills.
+        // 1. Accept pending write immediately if dirty budget allows. Keep
+        //    pending reads progressing concurrently and only trigger `drain()`
+        //    once `needs_drain()` is met (flush, 1 MiB threshold, or dirty full),
+        //    so batched contiguous writes merge into larger device commands.
         if let Some(done) = self.try_accept_pending_write() {
+            let _ = self.submit_reads()?;
             if self.needs_drain() {
                 let _ = self.drain()?;
             }
@@ -744,7 +780,14 @@ impl<D:BlockDevice> Cache<D> {
                     return Err(Error::Device);
                 }
                 let io_end = sector + u64::from(self.reads[index].io_sectors);
-                if !self.write_overlap(sector, io_end) {
+                // Keep small/metadata reads (<= 128 KiB) and all Speculative
+                // readahead chunks (consumed by the next Demand read) in Clean;
+                // large cold Demand reads (> 128 KiB) already land in the upper
+                // page cache (`file_cache`) and would otherwise evict metadata.
+                const CLEAN_MAX_STREAM_BYTES: usize = 128 * 1024;
+                let keep_clean = self.reads[index].class == IoClass::Speculative
+                    || data.len() <= CLEAN_MAX_STREAM_BYTES;
+                if keep_clean && !self.write_overlap(sector, io_end) {
                     self.read.insert(sector, &mut data);
                     self.stats.peak_clean_bytes = self.stats.peak_clean_bytes.max(self.read.bytes);
                 }
@@ -769,8 +812,15 @@ impl<D:BlockDevice> Cache<D> {
                     .iter()
                     .position(|w| w.sector == sector && w.sectors == sectors)
                     .ok_or(Error::Device)?;
-                let w = self.in_flight_writes.swap_remove(index);
+                let mut w = self.in_flight_writes.swap_remove(index);
                 self.bytes -= w.bytes.len();
+                // Write-allocate: retain small/metadata completed writes (<= 64 KiB)
+                // in the clean block cache so post-checkpoint metadata reads hit RAM
+                // instead of issuing cold NVMe reads.
+                if w.bytes.len() <= 64 * 1024 && !self.write_overlap(w.sector, w.end()) {
+                    self.read.insert(w.sector, &mut w.bytes);
+                    self.stats.peak_clean_bytes = self.stats.peak_clean_bytes.max(self.read.bytes);
+                }
                 // Progress dependent software work immediately on write completion.
                 if let Some(accepted) = self.try_accept_pending_write() {
                     let _ = self.submit_reads()?;
@@ -851,7 +901,7 @@ impl<D:BlockDevice> Cache<D> {
 
 impl<D:BlockDevice> BlockDevice for Cache<D> {
     fn geometry(&self)->Geometry{self.device.geometry()}
-    fn queue_depth(&self)->usize{self.device.queue_depth().clamp(1,32)}
+    fn queue_depth(&self)->usize{self.device.queue_depth().clamp(1,128)}
     fn read_queue_depth(&self)->usize{self.device.read_queue_depth().clamp(1,MAX_READ_REQUESTS)}
     fn max_transfer_sectors(&self)->u32{self.device.max_transfer_sectors()}
     fn supports_flush(&self)->bool{self.device.supports_flush()}
@@ -860,6 +910,14 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
     fn set_io_class(&mut self,class:IoClass){
         self.current_class=class;
         self.device.set_io_class(class);
+    }
+    fn begin_submit_batch(&mut self){
+        self.device.begin_submit_batch();
+    }
+    fn commit_submissions(&mut self)->Result<(),Error>{
+        if let Some(e)=self.failure{return Err(e)}
+        if let Err(e)=self.device.commit_submissions(){self.failure=Some(e);return Err(e)}
+        Ok(())
     }
 
     fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error>{
@@ -965,7 +1023,9 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         if let Some(e)=self.failure{return Err(e)}
         let result = self.poll_inner();
         if let Err(e) = result {
-            self.failure = Some(e);
+            if e != Error::Resources {
+                self.failure = Some(e);
+            }
         }
         result
     }
@@ -1036,6 +1096,6 @@ mod clean_index_tests {
         assert!(clean.get(1,1).unwrap().is_none());
         clean.clock=u64::MAX;
         assert!(clean.get(0,1).unwrap().is_none());
-        assert!(clean.lru.is_empty());
+        assert!(clean.meta_lru.is_empty() && clean.data_lru.is_empty());
     }
 }

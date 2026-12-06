@@ -139,5 +139,63 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
                 self.assertEqual((cycle/name).read_bytes(), b'retained disk evidence')
             self.assertEqual((logs/'run-2-2/system-root.raw').read_bytes(), b'invocation disk evidence')
 
+    def test_mind_unthrottled_jobs_and_desktop_local_check_nudge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            project, remote, binary = (base/name for name in ('project', 'remote', 'bin'))
+            for path in (project/'scripts', project/'xtask', remote, binary):
+                path.mkdir(parents=True)
+            for name in ('remote.sh', 'machine_config.py', 'machines.json', 'evidence.filter'):
+                shutil.copyfile(ROOT/'scripts'/name, project/'scripts'/name)
+            shutil.copyfile(ROOT/'scripts/runner-spans.py', project/'scripts/runner-spans.py')
+            shutil.copyfile(ROOT/'xtask/report.py', project/'xtask/report.py')
+            captured = base/'captured.txt'
+            (binary/'ssh').write_text('''#!/usr/bin/env python3
+import os, sys
+if 'realpath' in sys.argv[-1]:
+    print('/home/crab/Projects/AluminOS-build')
+else:
+    sys.stdin.read()
+    with open(os.environ['TEST_CAPTURED'], 'w') as fh:
+        fh.write(sys.argv[-1])
+''')
+            (binary/'rsync').write_text('#!/bin/sh\nexit 0\n')
+            for path in binary.iterdir():
+                path.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('ALUMINOS_')}
+            env.update(PATH=str(binary) + ':' + env['PATH'], TEST_CAPTURED=str(captured))
+
+            # Mind should not pin CARGO_BUILD_JOBS=4 (7th bash -s arg is empty '').
+            res_mind = subprocess.run(
+                ['bash', str(project/'scripts/remote.sh'), 'host-test', '--target', 'x86_64'],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_mind.returncode, 0, res_mind.stdout + res_mind.stderr)
+            self.assertIn("bash -s -- /home/crab/Projects/AluminOS-build host-test x86_64 120 '' '' ''", captured.read_text())
+            if os.uname().machine == 'x86_64':
+                self.assertIn('scripts/local-check.sh', res_mind.stderr)
+
+            # spark-3 should also run unthrottled (empty jobs arg).
+            res_spark = subprocess.run(
+                ['bash', str(project/'scripts/remote.sh'), 'host-test', '--target', 'aarch64'],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_spark.returncode, 0, res_spark.stdout + res_spark.stderr)
+            self.assertIn("bash -s -- /home/crab/Projects/AluminOS-build host-test aarch64 120 '' '' ''", captured.read_text())
+
+    def test_local_check_help_and_arch(self):
+        help_res = subprocess.run(
+            ['bash', str(ROOT/'scripts/local-check.sh'), '--help'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn('bare-check', help_res.stdout)
+        arch_res = subprocess.run(
+            ['bash', str(ROOT/'scripts/local-check.sh'), 'arch'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(arch_res.returncode, 0, arch_res.stdout + arch_res.stderr)
+        self.assertIn('arch-check: bootstrap source policy passed', arch_res.stdout)
+
 
 if __name__ == '__main__': unittest.main()

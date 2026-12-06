@@ -22,20 +22,20 @@ unsafe extern "C" {
     fn aluminos_ext4_bitmap_find(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,data:*const c_void,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_bitmap_change(s:*mut c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,first:u32,count:u32,allocate:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_insert(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
-    fn aluminos_ext4_inode_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
-    fn aluminos_ext4_orphan_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_inode_grow_many(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_orphan_grow_many(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
 }
 struct DataRun {start_block:u64,bytes:WriteBytes}
 impl DataRun {
     fn as_owned_mut(&mut self) -> Result<&mut Vec<u8>, Error> {
-        if matches!(self.bytes, WriteBytes::Shared(_)) {
+        if !matches!(self.bytes, WriteBytes::Owned(_)) {
             let owned = core::mem::take(&mut self.bytes).try_into_vec()?;
             self.bytes = WriteBytes::Owned(owned);
         }
         match &mut self.bytes {
             WriteBytes::Owned(v) => Ok(v),
-            WriteBytes::Shared(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }
@@ -489,9 +489,34 @@ impl<D:BlockDevice> Append<D> {
         }
     }
     fn bitmap_read(&mut self)->Result<(),Error> {
-        let offset=(self.group as usize%64)*64;let mut zones=[0;8];
-        status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),zones.as_mut_ptr())})?;
-        self.bitmap_block=zones[0];self.submit(self.bitmap_block,5)
+        let Some(desc_page) = self.descriptor_block else { self.stage = 3; return Ok(()); };
+        while self.groups_scanned < self.groups && 1 + u64::from(self.group) / 64 == desc_page {
+            let offset = (self.group as usize % 64) * 64;
+            let desc = &self.descriptor[offset..offset + 64];
+            let mut zones = [0u64; 8];
+            status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,desc.as_ptr().cast(),zones.as_mut_ptr())})?;
+            let bg_flags = u16::from_le_bytes(desc[18..20].try_into().unwrap());
+            let free_blocks = u32::from(u16::from_le_bytes(desc[12..14].try_into().unwrap()))
+                | (u32::from(u16::from_le_bytes(desc[44..46].try_into().unwrap())) << 16);
+            if (bg_flags & 2) != 0 {
+                self.fragmented = true;
+                self.groups_scanned += 1;
+                self.group = if self.group + 1 < self.groups { self.group + 1 } else { 0 };
+                continue;
+            }
+            if free_blocks < self.allocation_count {
+                if free_blocks > 0 {
+                    self.fragmented = true;
+                }
+                self.groups_scanned += 1;
+                self.group = if self.group + 1 < self.groups { self.group + 1 } else { 0 };
+                continue;
+            }
+            self.bitmap_block = zones[0];
+            return self.submit(self.bitmap_block, 5);
+        }
+        self.stage = 3;
+        Ok(())
     }
     fn push_data_block(&mut self,block:u64,bytes:&[u8])->Result<(),Error> {
         const MAX_DATA_RUN_BYTES: usize = 1024 * 1024;
@@ -801,11 +826,11 @@ impl<D:BlockDevice> Append<D> {
                     }
                 }
                 let orphan=self.journal.is_some()&&self.current_orphan;
-                let resize=if orphan{aluminos_ext4_orphan_grow}else{aluminos_ext4_inode_grow};
+                let resize=if orphan{aluminos_ext4_orphan_grow_many}else{aluminos_ext4_inode_grow_many};
                 let superblock=if orphan{&dirty[..]}else{&self.superpage[1024..2048]};
                 let mut remaining_allocated=self.allocated;
                 loop {
-                    let step=remaining_allocated.min(64);
+                    let step=remaining_allocated.min(32768);
                     status(unsafe{resize(superblock.as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,step,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                     remaining_allocated-=step;
                     if remaining_allocated==0{break;}
@@ -822,7 +847,7 @@ impl<D:BlockDevice> Append<D> {
                     let superpage=core::mem::take(&mut self.superpage);self.final_metadata_block(0,&superpage)?;
                 }
                 let device=self.device.as_ref().ok_or(Error::State)?;
-                let depth=device.queue_depth().min(32);
+                let depth=device.queue_depth().min(64);
                 let max_blocks=(device.max_transfer_sectors()/8) as usize;
                 if depth==0||max_blocks==0{return Err(Error::Unsupported);}
                 let use_ordered=self.data_block_count>SMALL_JOURNAL_DATA_BLOCKS

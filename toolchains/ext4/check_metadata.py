@@ -18,18 +18,86 @@ def check(root, work, source, invocation):
     begin = sup.index('__le32 ext4_superblock_csum(')
     end = sup.index('\n}\n',begin)+3
     crc = (source/'lib/crc/crc32-main.c').read_text()
-    begin_crc = crc.index('static inline u32 __maybe_unused\ncrc32c_base(')
-    end_crc = crc.index('\n}\n',begin_crc)+3
-    table = []
+    tables = [[0]*256 for _ in range(8)]
     for byte in range(256):
         value = byte
         for _ in range(8): value = (value>>1) ^ (0x82f63b78 if value&1 else 0)
-        table.append(value)
+        tables[0][byte] = value
+    for k in range(1, 8):
+        for byte in range(256):
+            prev = tables[k-1][byte]
+            tables[k][byte] = (prev >> 8) ^ tables[0][prev & 0xff]
     text = crc[:crc.index('#include')]
     text += '#include "disk_adapter.h"\n#include "disk_structs.h"\n#define __maybe_unused\n'
-    text += 'static const u32 crc32ctable_le[256] = {'+','.join(hex(x) for x in table)+'};\n'
-    text += crc[begin_crc:end_crc]
-    text += '\nu32 ext4_chksum(u32 crc, const void *p, size_t n) { return crc32c_base(crc,p,n); }\n'
+    text += 'static const u32 crc32c_sb8[8][256] = {\n'
+    for k in range(8):
+        text += '  {' + ','.join(hex(x) for x in tables[k]) + '},\n'
+    text += '};\n'
+    text += (
+        '\n#if defined(__x86_64__)\n'
+        'static int crc32c_hw_state = 0;\n'
+        'static int crc32c_has_sse42(void) {\n'
+        '    int st = __atomic_load_n(&crc32c_hw_state, __ATOMIC_RELAXED);\n'
+        '    if (st != 0) return st > 0;\n'
+        '    u32 eax, ebx, ecx, edx;\n'
+        '    __asm__ __volatile__("cpuid"\n'
+        '        : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)\n'
+        '        : "a"(1u), "c"(0u));\n'
+        '    (void)eax; (void)ebx; (void)edx;\n'
+        '    int has = (ecx & (1u << 20)) ? 1 : -1;\n'
+        '    __atomic_store_n(&crc32c_hw_state, has, __ATOMIC_RELAXED);\n'
+        '    return has > 0;\n'
+        '}\n'
+        '#endif\n'
+        'u32 ext4_chksum(u32 crc, const void *p, size_t n) {\n'
+        '    const unsigned char *s = (const unsigned char *)p;\n'
+        '#if defined(__x86_64__)\n'
+        '    if (crc32c_has_sse42()) {\n'
+        '        uint64_t acc = crc;\n'
+        '        while (n >= 8) {\n'
+        '            uint64_t v;\n'
+        '            __builtin_memcpy(&v, s, 8);\n'
+        '            __asm__("crc32q %1, %0" : "+r"(acc) : "r"(v));\n'
+        '            s += 8;\n'
+        '            n -= 8;\n'
+        '        }\n'
+        '        u32 acc32 = (u32)acc;\n'
+        '        if (n >= 4) {\n'
+        '            u32 v;\n'
+        '            __builtin_memcpy(&v, s, 4);\n'
+        '            __asm__("crc32l %1, %0" : "+r"(acc32) : "r"(v));\n'
+        '            s += 4;\n'
+        '            n -= 4;\n'
+        '        }\n'
+        '        while (n--) {\n'
+        '            unsigned char b = *s++;\n'
+        '            __asm__("crc32b %1, %0" : "+r"(acc32) : "r"(b));\n'
+        '        }\n'
+        '        return acc32;\n'
+        '    }\n'
+        '#endif\n'
+        '    while (n >= 8) {\n'
+        '        u32 lo, hi;\n'
+        '        __builtin_memcpy(&lo, s, 4);\n'
+        '        __builtin_memcpy(&hi, s + 4, 4);\n'
+        '        lo ^= crc;\n'
+        '        crc = crc32c_sb8[7][lo & 0xff]\n'
+        '            ^ crc32c_sb8[6][(lo >> 8) & 0xff]\n'
+        '            ^ crc32c_sb8[5][(lo >> 16) & 0xff]\n'
+        '            ^ crc32c_sb8[4][(lo >> 24) & 0xff]\n'
+        '            ^ crc32c_sb8[3][hi & 0xff]\n'
+        '            ^ crc32c_sb8[2][(hi >> 8) & 0xff]\n'
+        '            ^ crc32c_sb8[1][(hi >> 16) & 0xff]\n'
+        '            ^ crc32c_sb8[0][(hi >> 24) & 0xff];\n'
+        '        s += 8;\n'
+        '        n -= 8;\n'
+        '    }\n'
+        '    while (n--) {\n'
+        '        crc = crc32c_sb8[0][(crc ^ *s++) & 0xff] ^ (crc >> 8);\n'
+        '    }\n'
+        '    return crc;\n'
+        '}\n'
+    )
     text += sup[:sup.index('#include')] + sup[begin:end]
     unit = work/'metadata.c'
     unit.write_text(text)
@@ -42,7 +110,7 @@ def check(root, work, source, invocation):
     from prepare_directory import prepare as prepare_directory
     prepare_directory(source,work)
     include = root/'toolchains/ext4'
-    common = ['-std=c11','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
+    common = ['-std=c11','-O2','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
     lib = work/'metadata.so'
     subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),str(include/'journal_entry.c'),str(include/'directory_entry.c'),str(include/'recovery_entry.c'),str(include/'scan_entry.c'),str(include/'writer_entry.c'),'-o',str(lib)],check=True)
     for target in ('aarch64-none-elf','x86_64-none-elf'):

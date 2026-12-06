@@ -43,8 +43,25 @@ fn preserves_parallel_out_of_order_io_and_flush_boundary(){
     assert_eq!(p.poll(),Ok(Some(Completion::Write{sector:15,sectors:1})));
     assert_eq!(p.poll(),Ok(Some(Completion::Read{sector:0,data:vec![20;1024].into()})));
     assert_eq!(s.borrow().requests,[(20,2),(35,1)]);
-    p.try_flush().unwrap();assert_eq!(p.try_read(0,1),Err(Error::Busy));
+    p.try_flush().unwrap();
+    // Writes remain serialized behind an in-flight flush, while independent reads run concurrently.
+    assert_eq!(p.try_write(0,&[0;512]),Err(Error::Busy));
+    assert_eq!(p.try_flush(),Err(Error::Busy));
+    p.try_read(0,1).unwrap();
+    assert_eq!(p.poll(),Ok(Some(Completion::Read{sector:0,data:vec![20;512].into()})));
     assert_eq!(p.poll(),Ok(Some(Completion::Flush)));assert!(p.into_inner().is_ok());
+}
+#[test]
+fn allows_flush_while_reads_are_in_flight_without_blocking_readers(){
+    let (mut p,_s)=setup();
+    p.try_read(0,2).unwrap();
+    p.try_flush().unwrap();
+    assert_eq!(p.try_write(4,&[1;512]),Err(Error::Busy));
+    p.try_read(4,1).unwrap();
+    assert_eq!(p.poll(),Ok(Some(Completion::Read{sector:4,data:vec![24;512].into()})));
+    assert_eq!(p.poll(),Ok(Some(Completion::Flush)));
+    assert_eq!(p.poll(),Ok(Some(Completion::Read{sector:0,data:vec![20;1024].into()})));
+    assert!(p.into_inner().is_ok());
 }
 #[test]
 fn rejected_submission_does_not_consume_slots(){

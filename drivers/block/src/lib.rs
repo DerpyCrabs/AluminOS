@@ -61,6 +61,12 @@ pub trait BlockDevice {
     fn activate_interrupts(&mut self) -> Result<(), Error> { Ok(()) }
     /// Priority class applied to subsequent `try_*` calls from this submitter.
     fn set_io_class(&mut self, _class: IoClass) {}
+    /// Defer hardware submission doorbell writes until `commit_submissions()`.
+    /// Default no-op for transports without doorbell batching.
+    fn begin_submit_batch(&mut self) {}
+    /// Ring any deferred hardware submission doorbells accumulated since
+    /// `begin_submit_batch()`. Always safe to call even when empty.
+    fn commit_submissions(&mut self) -> Result<(), Error> { Ok(()) }
 
     fn geometry(&self) -> Geometry;
     fn queue_depth(&self) -> usize;
@@ -125,6 +131,8 @@ macro_rules! forward_block_device {
     fn prepare_wait(&mut self) -> Result<bool, Error> { (**self).prepare_wait() }
     fn activate_interrupts(&mut self) -> Result<(), Error> { (**self).activate_interrupts() }
     fn set_io_class(&mut self, class: IoClass) { (**self).set_io_class(class) }
+    fn begin_submit_batch(&mut self) { (**self).begin_submit_batch() }
+    fn commit_submissions(&mut self) -> Result<(), Error> { (**self).commit_submissions() }
         }
     };
 }

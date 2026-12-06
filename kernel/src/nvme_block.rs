@@ -202,6 +202,19 @@ impl BlockDevice for NativeNvmeBlock {
     fn set_io_class(&mut self, class: aluminos_block::IoClass) {
         self.device.set_io_class(class);
     }
+    fn begin_submit_batch(&mut self) {
+        self.device.begin_submit_batch();
+    }
+    fn commit_submissions(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        if let Err(e) = self.device.commit_submissions() {
+            self.failed = true;
+            return Err(e);
+        }
+        Ok(())
+    }
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Device);
@@ -219,6 +232,12 @@ impl BlockDevice for NativeNvmeBlock {
             return Err(Error::Device);
         }
         self.device.try_write(sector, data)
+    }
+    fn try_write_buffer(&mut self, sector: u64, data: aluminos_block::ReadBuffer) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Device);
+        }
+        self.device.try_write_buffer(sector, data)
     }
     fn try_write_fua(&mut self, sector: u64, data: &[u8]) -> Result<(), Error> {
         if self.failed {

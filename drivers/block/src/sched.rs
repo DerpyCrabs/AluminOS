@@ -50,17 +50,21 @@ impl Policy {
     pub fn for_queue_depth(depth: usize) -> Self {
         let total = depth.max(1);
         if total >= 48 {
-            // NVMe 64-tag profile: keep spec_min = 1 so sequential readahead
-            // continues pipelining under transient latency spikes instead of
-            // collapsing to 0 and forcing priority inversion on overlapping reads.
+            // NVMe deep-queue profile: scale caps proportionally to controller
+            // tag capacity while preserving dedicated Demand tags and keeping
+            // spec_min >= 2 so sequential readahead stays pipelined under spikes.
+            let demand_reserve = (total / 12).clamp(4, 16);
+            let sync_cap = (total / 2).clamp(16, total);
+            let async_max = (total / 2).clamp(16, 48).min(total.saturating_sub(demand_reserve).max(1));
+            let spec_max = (total / 2).clamp(16, 48).min(total.saturating_sub(demand_reserve).max(1));
             Self {
                 total_tags: total,
-                demand_reserve: 4,
-                sync_cap: 16.min(total),
-                async_min: 2,
-                async_max: 8,
-                spec_min: 2,
-                spec_max: 12,
+                demand_reserve,
+                sync_cap,
+                async_min: 4.min(async_max),
+                async_max,
+                spec_min: 4.min(spec_max),
+                spec_max,
                 demand_target_ns: 1_000_000, // 1 ms
             }
         } else if total >= 16 {
@@ -136,19 +140,30 @@ fn copy_payload(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+const HIST_BUCKETS: usize = 256;
+
 fn latency_bucket(ns: u64) -> usize {
-    if ns == 0 {
-        0
+    if ns < 16 {
+        ns as usize
     } else {
-        (63 - ns.leading_zeros()) as usize
+        let exp = (63 - ns.leading_zeros()) as usize;
+        let sub = ((ns >> (exp - 2)) & 3) as usize;
+        ((exp - 4) * 4 + 16 + sub).min(HIST_BUCKETS - 1)
     }
 }
 
 fn bucket_upper_ns(bucket: usize) -> u64 {
-    if bucket >= 63 {
+    if bucket < 16 {
+        bucket as u64
+    } else if bucket >= HIST_BUCKETS - 1 {
         u64::MAX
     } else {
-        (1u64 << (bucket + 1)) - 1
+        let idx = bucket - 16;
+        let exp = (idx / 4) + 4;
+        let sub = (idx % 4) as u64;
+        let base = 1u64 << exp;
+        let step = 1u64 << (exp - 2);
+        base.saturating_add((sub + 1).saturating_mul(step)).saturating_sub(1)
     }
 }
 
@@ -163,7 +178,7 @@ pub struct Scheduler<D: BlockDevice> {
     next_seq: u64,
     async_cap: usize,
     spec_cap: usize,
-    hist: [u32; 64],
+    hist: [u32; HIST_BUCKETS],
     hist_samples: u32,
     window_start_ns: u64,
     failure: Option<Error>,
@@ -198,7 +213,7 @@ impl<D: BlockDevice> Scheduler<D> {
             next_seq: 1,
             async_cap,
             spec_cap,
-            hist: [0; 64],
+            hist: [0; HIST_BUCKETS],
             hist_samples: 0,
             window_start_ns: start,
             failure: None,
@@ -385,7 +400,7 @@ impl<D: BlockDevice> Scheduler<D> {
         }
     }
 
-    fn pick_next(&self, now: u64) -> Option<(usize, usize, IoClass, bool)> {
+    fn pick_next(&self, now: u64, skipped: &[u64]) -> Option<(usize, usize, IoClass, bool)> {
         // Evaluate candidates across all 4 class queues by highest effective
         // priority (Demand=0 .. Speculative=3), then oldest sequence number.
         let mut best: Option<(IoClass, u64, usize, usize, bool)> = None;
@@ -394,6 +409,9 @@ impl<D: BlockDevice> Scheduler<D> {
             // different sector, look deeper so independent I/O in the same class
             // is not needlessly head-of-line stalled (bounded scan).
             for (pos, entry) in queue.iter().enumerate().take(16) {
+                if skipped.contains(&entry.seq) {
+                    continue;
+                }
                 let (effective, aged) = self.effective_class(entry, now);
                 if !self.has_token(effective) {
                     // Since all entries in this queue have the same base class
@@ -423,8 +441,11 @@ impl<D: BlockDevice> Scheduler<D> {
     fn dispatch(&mut self) -> Result<usize, Error> {
         let mut dispatched = 0usize;
         let now = self.now_ns();
-        while let Some((q_idx, pos, effective, aged)) = self.pick_next(now) {
+        let mut skipped = [0u64; 8];
+        let mut skipped_len = 0usize;
+        while let Some((q_idx, pos, effective, aged)) = self.pick_next(now, &skipped[..skipped_len]) {
             let entry = &mut self.queues[q_idx][pos];
+            let entry_seq = entry.seq;
             self.device.set_io_class(effective);
             let submit = match &mut entry.op {
                 Op::Read { sector, sectors, dst } => {
@@ -473,7 +494,15 @@ impl<D: BlockDevice> Scheduler<D> {
                     self.stats.peak_in_flight = self.stats.peak_in_flight.max(self.in_flight.len());
                     dispatched += 1;
                 }
-                Err(Error::Busy) => break,
+                Err(Error::Busy) => {
+                    if skipped_len < skipped.len() {
+                        skipped[skipped_len] = entry_seq;
+                        skipped_len += 1;
+                        continue;
+                    }
+                    break;
+                }
+                Err(Error::Resources) => return Err(Error::Resources),
                 Err(err) => {
                     self.failure = Some(err);
                     return Err(err);
@@ -519,7 +548,7 @@ impl<D: BlockDevice> Scheduler<D> {
                 self.async_cap = next_async;
                 self.spec_cap = next_spec;
             }
-            self.hist = [0; 64];
+            self.hist = [0; HIST_BUCKETS];
             self.hist_samples = 0;
             self.window_start_ns = now;
         }
@@ -553,9 +582,19 @@ impl<D: BlockDevice> Scheduler<D> {
         self.stats.completed[f.class as usize] =
             self.stats.completed[f.class as usize].saturating_add(1);
         if f.class == IoClass::Demand {
-            let now = self.now_ns();
-            let elapsed = now.saturating_sub(f.submitted_ns);
-            self.record_demand_latency(elapsed, now);
+            // Only measure interactive-sized requests (<= 64 KiB) against the
+            // 1 ms demand latency target; 1 MiB bulk streaming reads naturally
+            // take several milliseconds at full NVMe bandwidth and must not
+            // falsely halve `spec_cap`.
+            let interactive_size = match f.op {
+                FlightOp::Read { sectors, .. } | FlightOp::Write { sectors, .. } => sectors <= 128,
+                FlightOp::Flush => true,
+            };
+            if interactive_size {
+                let now = self.now_ns();
+                let elapsed = now.saturating_sub(f.submitted_ns);
+                self.record_demand_latency(elapsed, now);
+            }
         }
         Ok(())
     }
@@ -627,6 +666,21 @@ impl<D: BlockDevice> BlockDevice for Scheduler<D> {
 
     fn set_io_class(&mut self, class: IoClass) {
         self.current_class = class;
+    }
+
+    fn begin_submit_batch(&mut self) {
+        self.device.begin_submit_batch();
+    }
+
+    fn commit_submissions(&mut self) -> Result<(), Error> {
+        if let Some(err) = self.failure {
+            return Err(err);
+        }
+        if let Err(e) = self.device.commit_submissions() {
+            self.failure = Some(e);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error> {

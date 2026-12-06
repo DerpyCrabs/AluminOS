@@ -726,7 +726,7 @@ fn apst_is_programmed_when_supported_and_rejection_is_non_fatal() {
     let table=state.borrow().apst_table.expect("APST table written");
     let ps0=u64::from_le_bytes(table[0..8].try_into().unwrap());
     assert_eq!((ps0 >> 3) & 0x1f, 3);
-    assert_eq!((ps0 >> 8) & 0xff_ffff, 25);
+    assert_eq!((ps0 >> 8) & 0xff_ffff, 250);
 
     // Controller declining APST feature with non-zero completion status must still bring I/O online.
     let state2=Rc::new(RefCell::new(State::new()));

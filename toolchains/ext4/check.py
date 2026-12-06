@@ -66,7 +66,7 @@ def main():
     generated.write_text(adapted)
     include = ROOT/'toolchains/ext4'
     lib = work/'hash.so'
-    common = ['-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-I'+str(include)]
+    common = ['-std=c11','-O2','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-I'+str(include)]
     subprocess.run(['cc',*common,'-shared','-fPIC',str(generated),str(include/'hash_entry.c'),'-o',str(lib)],check=True)
     # Compile the same source without host headers/runtime for both kernel ISAs.
     for target in ('aarch64-none-elf','x86_64-none-elf'):

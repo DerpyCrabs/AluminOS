@@ -16,6 +16,7 @@
 //!   eviction.
 extern crate alloc;
 
+use crate::page_cache::{VIRTUAL_INODE_BIT, is_virtual_inode};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -808,6 +809,31 @@ impl IcacheShard {
         }
     }
 
+    /// Refresh a cached inode's committed size and `file_cache_gen` after a
+    /// clean writeback completion without bumping the global `icache_epoch`.
+    pub fn update_after_writeback(
+        &mut self,
+        key: VfsInodeKey,
+        new_size: u64,
+        new_file_cache_gen: u64,
+        current_epoch: u64,
+    ) -> bool {
+        if let Some(slot) = self.entries.get_mut(&key) {
+            if slot.epoch != current_epoch {
+                self.entries.remove(&key);
+                return false;
+            }
+            slot.meta.size = new_size;
+            slot.file_cache_gen = new_file_cache_gen;
+            slot.meta_gen = slot.meta_gen.wrapping_add(1);
+            let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            slot.lru_tick.store(tick, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Remove all entries belonging to `mount`.
     pub fn invalidate_mount(&mut self, mount: u64) {
         self.entries.retain(|k, _| k.mount != mount);
@@ -945,6 +971,90 @@ impl DirCacheShard {
         }
     }
 
+    /// Update an already-cached directory snapshot in place by appending or
+    /// updating `entry` (keeps small/medium directories authoritatively warm
+    /// across creates instead of discarding the snapshot). Falls back to
+    /// invalidation if the snapshot exceeds 512 entries or allocation fails.
+    pub fn insert_entry(&mut self, key: VfsInodeKey, entry: CachedDirEntry) -> isize {
+        const MAX_INPLACE_ENTRIES: usize = 512;
+        let Some(slot) = self.entries.get(&key) else {
+            return 0;
+        };
+        if slot.entries.len() >= MAX_INPLACE_ENTRIES {
+            return -(self.invalidate(key) as isize);
+        }
+        let mut next = Vec::new();
+        if next.try_reserve_exact(slot.entries.len() + 1).is_err() {
+            return -(self.invalidate(key) as isize);
+        }
+        let mut replaced = false;
+        for existing in slot.entries.iter() {
+            if existing.name.as_bytes() == entry.name.as_bytes() {
+                next.push(entry.clone());
+                replaced = true;
+            } else {
+                next.push(existing.clone());
+            }
+        }
+        if !replaced {
+            next.push(entry);
+        }
+        let arc: Arc<[CachedDirEntry]> = Arc::from(next);
+        let new_bytes = Self::slice_bytes(&arc);
+        let tick = self.next_write_tick();
+        let old_bytes = self
+            .entries
+            .insert(
+                key,
+                DirCacheSlot {
+                    entries: arc,
+                    bytes: new_bytes,
+                    lru_tick: AtomicU64::new(tick),
+                },
+            )
+            .map_or(0, |old| old.bytes);
+        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        new_bytes as isize - old_bytes as isize
+    }
+
+    /// Update an already-cached directory snapshot in place by removing `name`.
+    pub fn remove_entry(&mut self, key: VfsInodeKey, name: &[u8]) -> isize {
+        let Some(slot) = self.entries.get(&key) else {
+            return 0;
+        };
+        if !slot.entries.iter().any(|e| e.name.as_bytes() == name) {
+            return 0;
+        }
+        let mut next = Vec::new();
+        if next
+            .try_reserve_exact(slot.entries.len().saturating_sub(1))
+            .is_err()
+        {
+            return -(self.invalidate(key) as isize);
+        }
+        for existing in slot.entries.iter() {
+            if existing.name.as_bytes() != name {
+                next.push(existing.clone());
+            }
+        }
+        let arc: Arc<[CachedDirEntry]> = Arc::from(next);
+        let new_bytes = Self::slice_bytes(&arc);
+        let tick = self.next_write_tick();
+        let old_bytes = self
+            .entries
+            .insert(
+                key,
+                DirCacheSlot {
+                    entries: arc,
+                    bytes: new_bytes,
+                    lru_tick: AtomicU64::new(tick),
+                },
+            )
+            .map_or(0, |old| old.bytes);
+        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        new_bytes as isize - old_bytes as isize
+    }
+
     /// Evict the least recently used directory listing in this shard, returning freed bytes.
     pub fn evict_one(&mut self) -> usize {
         let victim = self
@@ -1041,6 +1151,74 @@ pub fn resolve_path_with<FD, FI>(
     uid: u32,
     gid: u32,
     current_ns_gen: u64,
+    dcache_lookup: FD,
+    icache_lookup: FI,
+) -> ResolveOutcome
+where
+    FD: FnMut(u64, u32, &[u8], bool, u32, u32, u64) -> DcacheLookup,
+    FI: FnMut(VfsInodeKey) -> Option<IcacheHit>,
+{
+    resolve_path_inner(
+        mount,
+        start_inode,
+        path,
+        absolute,
+        follow_links,
+        uid,
+        gid,
+        current_ns_gen,
+        true,
+        dcache_lookup,
+        icache_lookup,
+    )
+}
+
+/// Walk a multi-component path for traversal identity `(inode, mode, uid, gid)`
+/// where terminal directories with `stat_valid == false` (after child create or
+/// unlink) remain valid hits.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_path_traversal_with<FD, FI>(
+    mount: u64,
+    start_inode: u32,
+    path: &str,
+    absolute: bool,
+    follow_links: bool,
+    uid: u32,
+    gid: u32,
+    current_ns_gen: u64,
+    dcache_lookup: FD,
+    icache_lookup: FI,
+) -> ResolveOutcome
+where
+    FD: FnMut(u64, u32, &[u8], bool, u32, u32, u64) -> DcacheLookup,
+    FI: FnMut(VfsInodeKey) -> Option<IcacheHit>,
+{
+    resolve_path_inner(
+        mount,
+        start_inode,
+        path,
+        absolute,
+        follow_links,
+        uid,
+        gid,
+        current_ns_gen,
+        false,
+        dcache_lookup,
+        icache_lookup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_path_inner<FD, FI>(
+    mount: u64,
+    start_inode: u32,
+    path: &str,
+    absolute: bool,
+    follow_links: bool,
+    uid: u32,
+    gid: u32,
+    current_ns_gen: u64,
+    require_terminal_stat_valid: bool,
     mut dcache_lookup: FD,
     mut icache_lookup: FI,
 ) -> ResolveOutcome
@@ -1055,7 +1233,7 @@ where
     if rest.is_empty() {
         // Exact "/" lookup.
         return match icache_lookup(VfsInodeKey::new(mount, start_inode)) {
-            Some(hit) if hit.stat_valid => ResolveOutcome::Hit(hit),
+            Some(hit) if !require_terminal_stat_valid || hit.stat_valid => ResolveOutcome::Hit(hit),
             _ => ResolveOutcome::Miss,
         };
     }
@@ -1113,7 +1291,7 @@ where
     let Some(term_hit) = icache_lookup(VfsInodeKey::new(mount, cur_inode)) else {
         return ResolveOutcome::Miss;
     };
-    if !term_hit.stat_valid {
+    if require_terminal_stat_valid && !term_hit.stat_valid {
         return ResolveOutcome::Miss;
     }
     if term_hit.meta.kind() == Some(EntryKind::Symlink) && follow_links {
@@ -1542,6 +1720,640 @@ impl VfsCache {
     }
 }
 
+/// Maximum number of unmaterialized virtual namespace nodes kept in RAM before
+/// new creations fall back to synchronous ext4 materialization / backpressure.
+pub const MAX_PENDING_NODES: usize = 4096;
+
+/// Error returned by virtual write-back namespace mutations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsPendingError {
+    AlreadyExists,
+    NotFound,
+    NotDirectory,
+    IsDirectory,
+    NotEmpty,
+    Denied,
+    InvalidName,
+    CapacityFull,
+    BusyMaterializing,
+    OpenDirectory,
+}
+
+/// One pending (unmaterialized) file or directory in the VFS write-back
+/// namespace cache, analogous to a newly created Linux dcache/icache entry
+/// awaiting background ext4/JBD2 commit.
+#[derive(Clone, Debug)]
+pub struct PendingNode {
+    pub mount: u64,
+    pub vino: u32,
+    pub parent_ino: u32,
+    pub name: CompactName,
+    pub kind: EntryKind,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub created_ns: u64,
+    pub ts: CachedTimestamp,
+    pub open_handles: u32,
+    pub unlinked: bool,
+    pub child_count: u32,
+    pub subdir_count: u32,
+    pub materializing: bool,
+}
+
+impl PendingNode {
+    /// Synthesize authoritative ext4-compatible `CachedMetadata` for this
+    /// virtual inode (file size is overlaid from `file_cache` by callers).
+    pub fn to_cached_metadata(&self) -> CachedMetadata {
+        let (links, size, sectors) = match self.kind {
+            EntryKind::Directory => (2u32.saturating_add(self.subdir_count), 4096u64, 8u64),
+            EntryKind::Regular | EntryKind::Symlink => {
+                (if self.unlinked { 0 } else { 1 }, 0, 0)
+            }
+        };
+        CachedMetadata {
+            inode: self.vino,
+            generation: 1,
+            mode: self.mode,
+            uid: self.uid,
+            gid: self.gid,
+            links,
+            size,
+            sectors,
+            accessed: self.ts,
+            modified: self.ts,
+            changed: self.ts,
+            created: Some(self.ts),
+        }
+    }
+}
+
+/// Single top-down step handed to ext4 to materialize one virtual node whose
+/// parent directory already exists on disk (`!is_virtual_inode(parent_real_ino)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializeStep {
+    pub mount: u64,
+    pub vino: u32,
+    pub parent_real_ino: u32,
+    pub name: CompactName,
+    pub kind: EntryKind,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub ts: CachedTimestamp,
+}
+
+/// Outcome of requesting materialization for a specific virtual inode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaterializeTarget {
+    /// The virtual inode was already materialized to this real inode number.
+    AlreadyMaterialized(u32),
+    /// The virtual inode is unlinked or no longer exists.
+    UnlinkedOrMissing,
+    /// The topmost unmaterialized ancestor is already being materialized by
+    /// another actor (`ext4_owner` or another thread); caller should yield and retry.
+    BusyWait,
+    /// Claimed the topmost unmaterialized ancestor for immediate ext4 creation.
+    Step(MaterializeStep),
+}
+
+/// Result of removing a virtual file or directory directly in RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemovedVirtual {
+    pub vino: u32,
+    pub kind: EntryKind,
+    /// `true` when no open handles remain and `file_cache` state can be dropped immediately.
+    pub discard_cache_now: bool,
+}
+
+/// Result of committing a materialized virtual node into real ext4.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializedCommit {
+    pub parent_ino: u32,
+    pub name: CompactName,
+    pub kind: EntryKind,
+}
+
+/// Deferred VFS write-back namespace table holding newly created files and
+/// directories in RAM prior to background or explicit (`fsync`/complex op/shutdown)
+/// ext4 materialization.
+///
+/// Ephemeral `mkdir`/`create`/`write`/`unlink`/`rmdir` lifecycles collapse
+/// completely in RAM with zero disk/IPC traffic, while surviving nodes flush in
+/// strict topological (parent-before-child) order on the 5-second writeback timer,
+/// memory/capacity pressure, `fsync`, complex namespace operations, or clean shutdown.
+pub struct PendingNamespace {
+    nodes: BTreeMap<(u64, u32), PendingNode>,
+    children: BTreeMap<(u64, u32), BTreeMap<CompactName, u32>>,
+    redirects: BTreeMap<(u64, u32), u32>,
+    next_vino: u32,
+}
+
+impl Default for PendingNamespace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingNamespace {
+    pub const fn new() -> Self {
+        Self {
+            nodes: BTreeMap::new(),
+            children: BTreeMap::new(),
+            redirects: BTreeMap::new(),
+            next_vino: VIRTUAL_INODE_BIT | 1,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Returns `true` if any live (non-unlinked) virtual node exists for `mount`.
+    pub fn has_linked_nodes(&self, mount: Option<u64>) -> bool {
+        self.nodes
+            .values()
+            .any(|n| !n.unlinked && mount.is_none_or(|m| n.mount == m))
+    }
+
+    /// Returns the oldest `created_ns` among live (non-unlinked) virtual nodes.
+    pub fn oldest_created_ns(&self, mount: Option<u64>) -> Option<u64> {
+        self.nodes
+            .values()
+            .filter(|n| !n.unlinked && mount.is_none_or(|m| n.mount == m))
+            .map(|n| n.created_ns)
+            .min()
+    }
+
+    /// Follow `redirects` if `inode` is a virtual inode that has already been
+    /// materialized to a real ext4 inode.
+    #[inline]
+    pub fn resolve_live_inode(&self, mount: u64, inode: u32) -> u32 {
+        if !is_virtual_inode(inode) {
+            return inode;
+        }
+        self.redirects.get(&(mount, inode)).copied().unwrap_or(inode)
+    }
+
+    fn alloc_vino(&mut self, mount: u64) -> u32 {
+        loop {
+            let candidate = self.next_vino;
+            let next_low = (candidate & !VIRTUAL_INODE_BIT).wrapping_add(1);
+            self.next_vino = VIRTUAL_INODE_BIT | if next_low == 0 { 1 } else { next_low };
+            if !self.nodes.contains_key(&(mount, candidate))
+                && !self.redirects.contains_key(&(mount, candidate))
+            {
+                return candidate;
+            }
+        }
+    }
+
+    fn validate_component(name: &[u8]) -> Result<CompactName, VfsPendingError> {
+        if name.is_empty()
+            || name.len() > MAX_NAME_BYTES
+            || name == b"."
+            || name == b".."
+            || name.contains(&0)
+            || name.contains(&b'/')
+        {
+            return Err(VfsPendingError::InvalidName);
+        }
+        CompactName::try_from_bytes(name).ok_or(VfsPendingError::CapacityFull)
+    }
+
+    /// Create a virtual regular file or directory under `parent_ino`.
+    /// Caller MUST have already verified that `name` does not exist on disk
+    /// (automatic when `is_virtual_inode(parent_ino)`, or via authoritative
+    /// `DIRCACHE`/`DCACHE` negative proof when `parent_ino` is real).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_virtual(
+        &mut self,
+        mount: u64,
+        parent_ino: u32,
+        parent_meta: CachedMetadata,
+        name: &[u8],
+        kind: EntryKind,
+        perm_bits: u16,
+        uid: u32,
+        gid: u32,
+        now_ns: u64,
+        ts: CachedTimestamp,
+        open_on_create: bool,
+    ) -> Result<CachedMetadata, VfsPendingError> {
+        if self.nodes.len() >= MAX_PENDING_NODES {
+            return Err(VfsPendingError::CapacityFull);
+        }
+        let compact = Self::validate_component(name)?;
+        let parent_ino = self.resolve_live_inode(mount, parent_ino);
+        if parent_meta.kind() != Some(EntryKind::Directory) {
+            return Err(VfsPendingError::NotDirectory);
+        }
+        if !parent_meta.permits(uid, gid, 3) {
+            return Err(VfsPendingError::Denied);
+        }
+        if is_virtual_inode(parent_ino) {
+            let Some(pnode) = self.nodes.get(&(mount, parent_ino)) else {
+                return Err(VfsPendingError::NotFound);
+            };
+            if pnode.unlinked {
+                return Err(VfsPendingError::NotFound);
+            }
+        }
+        if self
+            .children
+            .get(&(mount, parent_ino))
+            .is_some_and(|m| m.contains_key(&compact))
+        {
+            return Err(VfsPendingError::AlreadyExists);
+        }
+
+        let sgid = (parent_meta.mode & 0o2000) != 0;
+        let effective_gid = if sgid { parent_meta.gid } else { gid };
+        let type_bits = match kind {
+            EntryKind::Regular => 0o100000u16,
+            EntryKind::Directory => 0o040000u16,
+            EntryKind::Symlink => 0o120000u16,
+        };
+        let extra_sgid = if kind == EntryKind::Directory && sgid {
+            0o2000u16
+        } else {
+            0u16
+        };
+        let mode = type_bits | (perm_bits & 0o7777) | extra_sgid;
+        let vino = self.alloc_vino(mount);
+
+        let node = PendingNode {
+            mount,
+            vino,
+            parent_ino,
+            name: compact.clone(),
+            kind,
+            mode,
+            uid,
+            gid: effective_gid,
+            created_ns: now_ns,
+            ts,
+            open_handles: if open_on_create { 1 } else { 0 },
+            unlinked: false,
+            child_count: 0,
+            subdir_count: 0,
+            materializing: false,
+        };
+        let meta = node.to_cached_metadata();
+        self.nodes.insert((mount, vino), node);
+        self.children
+            .entry((mount, parent_ino))
+            .or_default()
+            .insert(compact, vino);
+        if is_virtual_inode(parent_ino) {
+            if let Some(parent_node) = self.nodes.get_mut(&(mount, parent_ino)) {
+                parent_node.child_count = parent_node.child_count.saturating_add(1);
+                if kind == EntryKind::Directory {
+                    parent_node.subdir_count = parent_node.subdir_count.saturating_add(1);
+                }
+                parent_node.ts = ts;
+            }
+        }
+        Ok(meta)
+    }
+
+    /// Look up a virtual child of `parent_ino` by component name.
+    pub fn lookup_child(&self, mount: u64, parent_ino: u32, name: &[u8]) -> Option<(u32, EntryKind)> {
+        let parent_ino = self.resolve_live_inode(mount, parent_ino);
+        let compact = CompactName::try_from_bytes(name)?;
+        let &vino = self.children.get(&(mount, parent_ino))?.get(&compact)?;
+        let node = self.nodes.get(&(mount, vino))?;
+        Some((vino, node.kind))
+    }
+
+    /// Return synthesized metadata for a virtual inode.
+    pub fn get_meta(&self, mount: u64, vino: u32) -> Option<CachedMetadata> {
+        self.nodes
+            .get(&(mount, vino))
+            .map(PendingNode::to_cached_metadata)
+    }
+
+    /// Collect all live virtual children of `parent_ino` (real or virtual).
+    pub fn list_children(&self, mount: u64, parent_ino: u32) -> Vec<CachedDirEntry> {
+        let parent_ino = self.resolve_live_inode(mount, parent_ino);
+        let Some(map) = self.children.get(&(mount, parent_ino)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(map.len());
+        for (name, &vino) in map {
+            if let Some(node) = self.nodes.get(&(mount, vino)) {
+                out.push(CachedDirEntry {
+                    inode: vino,
+                    kind: node.kind,
+                    name: name.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if `parent_ino` (real or virtual) currently has any pending
+    /// virtual children.
+    pub fn has_children(&self, mount: u64, parent_ino: u32) -> bool {
+        let parent_ino = self.resolve_live_inode(mount, parent_ino);
+        self.children
+            .get(&(mount, parent_ino))
+            .is_some_and(|m| !m.is_empty())
+    }
+
+    /// Increment open-handle count on a virtual inode.
+    pub fn on_open(&mut self, mount: u64, vino: u32) -> bool {
+        if let Some(node) = self.nodes.get_mut(&(mount, vino)) {
+            node.open_handles = node.open_handles.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Decrement open-handle count on a virtual inode. Returns `true` when an
+    /// unlinked virtual node's final handle closed and the node was freed.
+    pub fn on_close(&mut self, mount: u64, vino: u32) -> bool {
+        let Some(node) = self.nodes.get_mut(&(mount, vino)) else {
+            return false;
+        };
+        node.open_handles = node.open_handles.saturating_sub(1);
+        if node.unlinked && node.open_handles == 0 {
+            self.nodes.remove(&(mount, vino));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reap an unlinked virtual regular file whose final external (`file_cache`)
+    /// open handle just closed.
+    pub fn reap_unlinked(&mut self, mount: u64, vino: u32) -> bool {
+        if let Some(node) = self.nodes.get(&(mount, vino)) {
+            if node.unlinked && node.open_handles == 0 {
+                self.nodes.remove(&(mount, vino));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Unlink (`directory == false`) or rmdir (`directory == true`) a virtual
+    /// child directly in RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_virtual(
+        &mut self,
+        mount: u64,
+        parent_ino: u32,
+        parent_meta: CachedMetadata,
+        name: &[u8],
+        directory: bool,
+        uid: u32,
+        gid: u32,
+        ts: CachedTimestamp,
+    ) -> Result<RemovedVirtual, VfsPendingError> {
+        self.remove_virtual_ex(mount, parent_ino, parent_meta, name, directory, uid, gid, ts, false)
+    }
+
+    /// Variant of `remove_virtual` that accepts an external open-handle check
+    /// (from 64-way sharded `file_cache`) so regular-file open/close never
+    /// contends on the namespace write lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn remove_virtual_ex(
+        &mut self,
+        mount: u64,
+        parent_ino: u32,
+        parent_meta: CachedMetadata,
+        name: &[u8],
+        directory: bool,
+        uid: u32,
+        gid: u32,
+        ts: CachedTimestamp,
+        external_open_handles: bool,
+    ) -> Result<RemovedVirtual, VfsPendingError> {
+        let compact = Self::validate_component(name)?;
+        let parent_ino = self.resolve_live_inode(mount, parent_ino);
+        if parent_meta.kind() != Some(EntryKind::Directory) {
+            return Err(VfsPendingError::NotDirectory);
+        }
+        if !parent_meta.permits(uid, gid, 3) {
+            return Err(VfsPendingError::Denied);
+        }
+        let Some(&vino) = self
+            .children
+            .get(&(mount, parent_ino))
+            .and_then(|m| m.get(&compact))
+        else {
+            return Err(VfsPendingError::NotFound);
+        };
+        let Some(child) = self.nodes.get(&(mount, vino)) else {
+            return Err(VfsPendingError::NotFound);
+        };
+        if (parent_meta.mode & 0o1000) != 0 && uid != parent_meta.uid && uid != child.uid {
+            return Err(VfsPendingError::Denied);
+        }
+        if child.materializing {
+            return Err(VfsPendingError::BusyMaterializing);
+        }
+        match (directory, child.kind) {
+            (true, EntryKind::Directory) => {
+                if child.child_count > 0 {
+                    return Err(VfsPendingError::NotEmpty);
+                }
+                if child.open_handles > 0 {
+                    return Err(VfsPendingError::OpenDirectory);
+                }
+            }
+            (true, _) => return Err(VfsPendingError::NotDirectory),
+            (false, EntryKind::Directory) => return Err(VfsPendingError::IsDirectory),
+            (false, _) => {}
+        }
+
+        let child_kind = child.kind;
+        let retain_open =
+            child_kind == EntryKind::Regular && (child.open_handles > 0 || external_open_handles);
+        if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
+            map.remove(&compact);
+            if map.is_empty() {
+                self.children.remove(&(mount, parent_ino));
+            }
+        }
+        if is_virtual_inode(parent_ino) {
+            if let Some(pnode) = self.nodes.get_mut(&(mount, parent_ino)) {
+                pnode.child_count = pnode.child_count.saturating_sub(1);
+                if child_kind == EntryKind::Directory {
+                    pnode.subdir_count = pnode.subdir_count.saturating_sub(1);
+                }
+                pnode.ts = ts;
+            }
+        }
+        if retain_open {
+            if let Some(cnode) = self.nodes.get_mut(&(mount, vino)) {
+                cnode.unlinked = true;
+            }
+            Ok(RemovedVirtual {
+                vino,
+                kind: child_kind,
+                discard_cache_now: false,
+            })
+        } else {
+            self.nodes.remove(&(mount, vino));
+            self.children.remove(&(mount, vino));
+            Ok(RemovedVirtual {
+                vino,
+                kind: child_kind,
+                discard_cache_now: true,
+            })
+        }
+    }
+
+    /// Claim the topmost unmaterialized ancestor of `target_vino` (whose parent
+    /// is already a real ext4 inode) for top-down materialization.
+    pub fn begin_materialize_step_for_target(
+        &mut self,
+        mount: u64,
+        target_vino: u32,
+    ) -> MaterializeTarget {
+        if !is_virtual_inode(target_vino) {
+            return MaterializeTarget::AlreadyMaterialized(target_vino);
+        }
+        if let Some(&real_ino) = self.redirects.get(&(mount, target_vino)) {
+            return MaterializeTarget::AlreadyMaterialized(real_ino);
+        }
+        let mut cur = target_vino;
+        for _ in 0..=MAX_PENDING_NODES {
+            let Some(node) = self.nodes.get(&(mount, cur)) else {
+                return MaterializeTarget::UnlinkedOrMissing;
+            };
+            if node.unlinked {
+                return MaterializeTarget::UnlinkedOrMissing;
+            }
+            let parent = self.resolve_live_inode(mount, node.parent_ino);
+            if !is_virtual_inode(parent) {
+                let node_mut = self.nodes.get_mut(&(mount, cur)).unwrap();
+                node_mut.parent_ino = parent;
+                if node_mut.materializing {
+                    return MaterializeTarget::BusyWait;
+                }
+                node_mut.materializing = true;
+                return MaterializeTarget::Step(MaterializeStep {
+                    mount,
+                    vino: node_mut.vino,
+                    parent_real_ino: parent,
+                    name: node_mut.name.clone(),
+                    kind: node_mut.kind,
+                    mode: node_mut.mode,
+                    uid: node_mut.uid,
+                    gid: node_mut.gid,
+                    ts: node_mut.ts,
+                });
+            }
+            cur = parent;
+        }
+        MaterializeTarget::UnlinkedOrMissing
+    }
+
+    /// Claim the oldest eligible root pending node (whose parent is already a
+    /// real ext4 inode) for background or shutdown materialization.
+    pub fn begin_next_eligible_step(
+        &mut self,
+        mount: u64,
+        now_ns: u64,
+        expire_ns: u64,
+        force_all: bool,
+    ) -> Option<MaterializeStep> {
+        let pressure = self.nodes.len() >= (MAX_PENDING_NODES * 3) / 4;
+        let candidate = self
+            .nodes
+            .values()
+            .filter(|n| {
+                n.mount == mount
+                    && !n.unlinked
+                    && !n.materializing
+                    && !is_virtual_inode(self.resolve_live_inode(mount, n.parent_ino))
+                    && (force_all
+                        || pressure
+                        || now_ns.saturating_sub(n.created_ns) >= expire_ns)
+            })
+            .min_by_key(|n| (n.created_ns, n.vino))
+            .map(|n| n.vino)?;
+        let parent_real = self.resolve_live_inode(mount, self.nodes[&(mount, candidate)].parent_ino);
+        let node = self.nodes.get_mut(&(mount, candidate))?;
+        node.parent_ino = parent_real;
+        node.materializing = true;
+        Some(MaterializeStep {
+            mount,
+            vino: node.vino,
+            parent_real_ino: parent_real,
+            name: node.name.clone(),
+            kind: node.kind,
+            mode: node.mode,
+            uid: node.uid,
+            gid: node.gid,
+            ts: node.ts,
+        })
+    }
+
+    /// Release the `materializing` claim if ext4 creation failed.
+    pub fn abort_materializing(&mut self, mount: u64, vino: u32) {
+        if let Some(node) = self.nodes.get_mut(&(mount, vino)) {
+            node.materializing = false;
+        }
+    }
+
+    /// Finalize materialization of `vino` into on-disk `real_ino`:
+    /// removes `vino` from `nodes`, installs `vino -> real_ino` redirect, and
+    /// reparents any virtual children of `vino` directly onto `real_ino`.
+    pub fn commit_materialized(
+        &mut self,
+        mount: u64,
+        vino: u32,
+        real_ino: u32,
+    ) -> Option<MaterializedCommit> {
+        let node = self.nodes.remove(&(mount, vino))?;
+        let parent_ino = self.resolve_live_inode(mount, node.parent_ino);
+        if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
+            map.remove(&node.name);
+            if map.is_empty() {
+                self.children.remove(&(mount, parent_ino));
+            }
+        }
+        const MAX_REDIRECTS: usize = 4096;
+        if self.redirects.len() >= MAX_REDIRECTS && !self.redirects.contains_key(&(mount, vino)) {
+            if let Some(&oldest) = self.redirects.keys().next() {
+                self.redirects.remove(&oldest);
+            }
+        }
+        self.redirects.insert((mount, vino), real_ino);
+
+        if let Some(subchildren) = self.children.remove(&(mount, vino)) {
+            for &child_vino in subchildren.values() {
+                if let Some(child) = self.nodes.get_mut(&(mount, child_vino)) {
+                    child.parent_ino = real_ino;
+                }
+            }
+            if !subchildren.is_empty() {
+                let target_map = self.children.entry((mount, real_ino)).or_default();
+                for (cname, cvino) in subchildren {
+                    target_map.insert(cname, cvino);
+                }
+            }
+        }
+
+        Some(MaterializedCommit {
+            parent_ino,
+            name: node.name,
+            kind: node.kind,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1966,5 +2778,180 @@ mod tests {
         assert_send_sync::<DcacheShard>();
         assert_send_sync::<IcacheShard>();
         assert_send_sync::<DirCacheShard>();
+    }
+
+    #[test]
+    fn update_after_writeback_and_traversal_survive_child_mutations() {
+        let mut cache = VfsCache::default();
+        let ns = cache.namespace_gen();
+        let ep = cache.icache_epoch();
+        let dir = CachedMetadata {
+            inode: 2,
+            generation: 1,
+            mode: 0x4000 | 0o755,
+            uid: 1000,
+            gid: 1000,
+            links: 2,
+            size: 4096,
+            sectors: 8,
+            accessed: CachedTimestamp::default(),
+            modified: CachedTimestamp::default(),
+            changed: CachedTimestamp::default(),
+            created: None,
+        };
+        let sub = CachedMetadata { inode: 10, ..dir };
+        let file = CachedMetadata {
+            inode: 20,
+            mode: 0x8000 | 0o644,
+            links: 1,
+            size: 0,
+            sectors: 0,
+            ..dir
+        };
+        assert!(cache.put_inode_if_gen(1, dir, 0, ns, ep));
+        assert!(cache.put_inode_if_gen(1, sub, 0, ns, ep));
+        assert!(cache.put_inode_if_gen(1, file, 1, ns, ep));
+        assert!(cache.put_dentry_if_gen(
+            1,
+            2,
+            b"d0",
+            DcacheValue::Positive { inode: 10, kind: EntryKind::Directory },
+            ns
+        ));
+
+        // Child create invalidates d0's stat_valid, but traversal still hits d0!
+        cache.on_create(1, 10, b"f0.dat", Some(20));
+        let ns2 = cache.namespace_gen();
+        assert_eq!(
+            cache.resolve_path(1, 2, "/d0", true, true, 1000, 1000),
+            ResolveOutcome::Miss
+        );
+        let trav = resolve_path_traversal_with(
+            1,
+            2,
+            "/d0",
+            true,
+            true,
+            1000,
+            1000,
+            ns2,
+            |m, p, n, fol, u, g, gn| cache.dcache[dcache_shard_index(m, p, n)].get(m, p, n, fol, u, g, gn),
+            |k| cache.icache[k.shard_index()].get(k, cache.icache_epoch()),
+        );
+        assert!(matches!(trav, ResolveOutcome::Hit(h) if h.meta.inode == 10 && !h.stat_valid));
+
+        // In-place writeback update refreshes file size + file_cache_gen without bumping icache_epoch.
+        let ep_before = cache.icache_epoch();
+        let fkey = VfsInodeKey::new(1, 20);
+        assert!(cache.put_inode_if_gen(1, file, 1, ns2, ep_before));
+        assert!(cache.icache[fkey.shard_index()].update_after_writeback(fkey, 512, 2, ep_before));
+        assert_eq!(cache.icache_epoch(), ep_before);
+        let hit = cache.get_inode(1, 20).unwrap();
+        assert_eq!(hit.meta.size, 512);
+        assert_eq!(hit.file_cache_gen, 2);
+    }
+
+    #[test]
+    fn pending_namespace_lifecycle_dac_unlinked_open_and_topological_materialization() {
+        let mut ns = PendingNamespace::new();
+        let ts = CachedTimestamp { seconds: 1000, nanoseconds: 0 };
+        let real_root = make_meta(2, 0x4000 | 0o755, 1000, 1000, 4096, 2);
+        let ro_root = make_meta(3, 0x4000 | 0o555, 1000, 1000, 4096, 2);
+        let sgid_sticky_root = make_meta(4, 0x4000 | 0o3777, 0, 2000, 4096, 2);
+
+        // DAC: non-writable parent denies create.
+        assert_eq!(
+            ns.create_virtual(1, 3, ro_root, b"nope", EntryKind::Regular, 0o644, 1000, 1000, 10, ts, false),
+            Err(VfsPendingError::Denied)
+        );
+
+        // SGID + sticky bit inheritance and removal restriction.
+        let sticky_child = ns
+            .create_virtual(1, 4, sgid_sticky_root, b"owned_by_1000", EntryKind::Regular, 0o644, 1000, 1000, 20, ts, false)
+            .unwrap();
+        assert_eq!(sticky_child.gid, 2000);
+        assert_eq!(
+            ns.remove_virtual(1, 4, sgid_sticky_root, b"owned_by_1000", false, 1001, 1001, ts),
+            Err(VfsPendingError::Denied)
+        );
+        let rem = ns
+            .remove_virtual(1, 4, sgid_sticky_root, b"owned_by_1000", false, 1000, 1000, ts)
+            .unwrap();
+        assert!(rem.discard_cache_now);
+        assert!(ns.is_empty());
+
+        // Create nested virtual dir d0 -> virtual file f0 + ephemeral open file f_open.
+        let d0 = ns
+            .create_virtual(1, 2, real_root, b"d0", EntryKind::Directory, 0o755, 1000, 1000, 100, ts, false)
+            .unwrap();
+        assert!(is_virtual_inode(d0.inode));
+        assert_eq!(
+            ns.create_virtual(1, 2, real_root, b"d0", EntryKind::Directory, 0o755, 1000, 1000, 101, ts, false),
+            Err(VfsPendingError::AlreadyExists)
+        );
+        let f0 = ns
+            .create_virtual(1, d0.inode, d0, b"f0", EntryKind::Regular, 0o644, 1000, 1000, 200, ts, false)
+            .unwrap();
+        let f_open = ns
+            .create_virtual(1, d0.inode, d0, b"f_open", EntryKind::Regular, 0o644, 1000, 1000, 210, ts, true)
+            .unwrap();
+
+        // Non-empty rmdir fails; unlink of directory fails; rmdir of file fails.
+        assert_eq!(
+            ns.remove_virtual(1, 2, real_root, b"d0", true, 1000, 1000, ts),
+            Err(VfsPendingError::NotEmpty)
+        );
+        assert_eq!(
+            ns.remove_virtual(1, 2, real_root, b"d0", false, 1000, 1000, ts),
+            Err(VfsPendingError::IsDirectory)
+        );
+        assert_eq!(
+            ns.remove_virtual(1, d0.inode, d0, b"f0", true, 1000, 1000, ts),
+            Err(VfsPendingError::NotDirectory)
+        );
+
+        // Unlinking an open virtual file removes its name immediately but retains
+        // the node until the final open handle closes.
+        let rem_open = ns
+            .remove_virtual(1, d0.inode, d0, b"f_open", false, 1000, 1000, ts)
+            .unwrap();
+        assert!(!rem_open.discard_cache_now);
+        assert!(ns.lookup_child(1, d0.inode, b"f_open").is_none());
+        assert!(ns.get_meta(1, f_open.inode).is_some());
+        assert!(ns.on_close(1, f_open.inode));
+        assert!(ns.get_meta(1, f_open.inode).is_none());
+
+        // Topological materialization of f0 must yield parent d0 first.
+        let MaterializeTarget::Step(step_d0) = ns.begin_materialize_step_for_target(1, f0.inode) else {
+            panic!("expected parent d0 step first");
+        };
+        assert_eq!(step_d0.vino, d0.inode);
+        assert_eq!(step_d0.parent_real_ino, 2);
+        assert_eq!(
+            ns.begin_materialize_step_for_target(1, f0.inode),
+            MaterializeTarget::BusyWait
+        );
+        assert_eq!(
+            ns.remove_virtual(1, 2, real_root, b"d0", true, 1000, 1000, ts),
+            Err(VfsPendingError::BusyMaterializing)
+        );
+
+        let committed_d0 = ns.commit_materialized(1, d0.inode, 100).unwrap();
+        assert_eq!(committed_d0.parent_ino, 2);
+        assert_eq!(ns.resolve_live_inode(1, d0.inode), 100);
+
+        // Next step yields f0 directly under reparented real inode 100.
+        let MaterializeTarget::Step(step_f0) = ns.begin_materialize_step_for_target(1, f0.inode) else {
+            panic!("expected child f0 step next");
+        };
+        assert_eq!(step_f0.vino, f0.inode);
+        assert_eq!(step_f0.parent_real_ino, 100);
+        let committed_f0 = ns.commit_materialized(1, f0.inode, 101).unwrap();
+        assert_eq!(committed_f0.parent_ino, 100);
+        assert_eq!(
+            ns.begin_materialize_step_for_target(1, f0.inode),
+            MaterializeTarget::AlreadyMaterialized(101)
+        );
+        assert!(ns.is_empty());
     }
 }

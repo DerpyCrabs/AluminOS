@@ -800,8 +800,8 @@ fn GetComputerNameA(buf: u64, size_ptr: u64) -> u32 {
     1
 }
 
-fn FlushViewOfFile(_base: u64, _bytes: usize) -> u32 {
-    1
+fn FlushViewOfFile(base: u64, bytes: usize) -> u32 {
+    kernel(|_| u32::from(rt::flush_mapped_view(base, bytes)))
 }
 
 fn NeedCurrentDirectoryForExePathW(_exe: u64) -> u32 {

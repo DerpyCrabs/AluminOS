@@ -624,17 +624,15 @@ fn GetVolumeInformationW(
 fn GetFileAttributesExA(path_ptr: u64, info_level: u32, out: u64) -> u32 {
     if info_level != 0 || out == 0 { return fail(87); }
     let Some(path) = ansi(path_ptr) else { return fail(87); };
-    let h = kernel(|teb| rt::open_file_win(teb, &path, 0x8000_0000, 3));
-    if h == u64::MAX {
+    let Some((attrs, size)) = kernel(|_| rt::file_metadata(&path)) else {
         return fail(2); // ERROR_FILE_NOT_FOUND
-    }
-    let size = rt::file_size(h).unwrap_or(0);
-    let _ = rt::close_handle(h);
+    };
+    const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
     // WIN32_FILE_ATTRIBUTE_DATA (36 bytes)
-    put(out, 0x80u32); // FILE_ATTRIBUTE_NORMAL
-    put(out + 4, 0u64);
-    put(out + 12, 0u64);
-    put(out + 20, 0u64);
+    put(out, attrs);
+    put(out + 4, DEFAULT_FILETIME);
+    put(out + 12, DEFAULT_FILETIME);
+    put(out + 20, DEFAULT_FILETIME);
     put(out + 28, (size >> 32) as u32);
     put(out + 32, size as u32);
     1

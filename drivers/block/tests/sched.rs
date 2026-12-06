@@ -396,8 +396,21 @@ fn p4_aging_bounds_async_starvation_and_adaptive_caps_react_to_demand_p99() {
     let (mut sched, state) = make_sched(1024, 64);
     let initial_async_cap = sched.stats().async_cap;
     let initial_spec_cap = sched.stats().spec_cap;
-    assert_eq!(initial_async_cap, 8);
-    assert_eq!(initial_spec_cap, 12);
+    assert_eq!(initial_async_cap, 32);
+    assert_eq!(initial_spec_cap, 32);
+
+    // 0. Sub-target Demand latency (600 us < 1 ms target) must NOT trigger AIMD backoff!
+    state.borrow_mut().read_latency_ns = 600_000;
+    sched.set_io_class(IoClass::Demand);
+    for step in 0..167u64 {
+        sched.try_read((step % 64) * 2, 1).unwrap();
+        state.borrow_mut().now_ns += 600_000;
+        while sched.poll().unwrap().is_some() {}
+    }
+    let after_mid = sched.stats();
+    assert_eq!(after_mid.async_cap, initial_async_cap, "600 us p99 must not halve async_cap: {:?}", after_mid);
+    assert_eq!(after_mid.spec_cap, initial_spec_cap, "600 us p99 must not halve spec_cap: {:?}", after_mid);
+    assert_eq!(after_mid.cap_reductions, 0);
 
     // 1. High Demand latency (2 ms > 1 ms target) reduces Async/Spec caps after 100 ms window.
     state.borrow_mut().read_latency_ns = 2_000_000;

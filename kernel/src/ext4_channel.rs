@@ -75,13 +75,66 @@ fn entry_name(name: &str) -> Result<String, Error> {
     let mut owned=String::new();owned.try_reserve_exact(name.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;owned.push_str(name);Ok(owned)
 }
 
+static NEXT_MATERIALIZE_GEN: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0x4000_0001);
+
+pub(crate) fn next_materialize_generation() -> u32 {
+    let g = NEXT_MATERIALIZE_GEN.fetch_add(1, Ordering::Relaxed);
+    if g == 0 { 1 } else { g }
+}
+
+pub(crate) fn materialize_step_create_options(
+    step: &crate::vfs_cache::MaterializeStep,
+    generation: u32,
+) -> aluminos_ext4::CreateOptions {
+    aluminos_ext4::CreateOptions {
+        mode: step.mode,
+        uid: step.uid,
+        gid: step.gid,
+        generation,
+        seconds: u64::try_from(step.ts.seconds).unwrap_or(1),
+        nanoseconds: step.ts.nanoseconds,
+    }
+}
+
+pub(crate) fn materialize_step_metadata(
+    step: &crate::vfs_cache::MaterializeStep,
+    real_inode: u32,
+    generation: u32,
+) -> Metadata {
+    let ts = aluminos_ext4::Timestamp {
+        seconds: step.ts.seconds,
+        nanoseconds: step.ts.nanoseconds,
+    };
+    let is_dir = step.kind == crate::vfs_cache::EntryKind::Directory;
+    Metadata {
+        inode: real_inode,
+        generation,
+        mode: step.mode,
+        uid: step.uid,
+        gid: step.gid,
+        links: if is_dir { 2 } else { 1 },
+        size: if is_dir { 4096 } else { 0 },
+        sectors: if is_dir { 8 } else { 0 },
+        accessed: ts,
+        modified: ts,
+        changed: ts,
+        created: Some(ts),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Lease { Vacant, Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
 struct Retirement { slots: alloc::vec::Vec<Lease>, error: Option<Error> }
-struct LazyOpen {
-    path: alloc::string::String,
-    follow: bool,
-    access: aluminos_ext4::OpenAccess,
+enum LazyOpen {
+    ReadOnlyPath {
+        path: alloc::string::String,
+        follow: bool,
+        access: aluminos_ext4::OpenAccess,
+    },
+    Virtual {
+        vino: u32,
+    },
 }
 /// Owns one open description. Drop queues close without allocation or waiting.
 /// The scheduler reference names the fixed home, not the task that opened it.
@@ -102,18 +155,38 @@ impl<'c, 'h> File<'c, 'h> {
         let Some(lazy) = self.lazy.as_ref() else {
             return Err(Error::State);
         };
-        let (slot, id, _) = self.channel.own_open_slot(self.thread, || {
-            self.channel.open_authorized(
-                self.thread,
-                &lazy.path,
-                aluminos_ext4::OpenKind::Regular,
-                lazy.follow,
-                Some(lazy.access),
-            )
-        })?;
+        let (slot, id, _) = match lazy {
+            LazyOpen::ReadOnlyPath { path, follow, access } => {
+                self.channel.own_open_slot(self.thread, || {
+                    self.channel.open_authorized(
+                        self.thread,
+                        path,
+                        aluminos_ext4::OpenKind::Regular,
+                        *follow,
+                        Some(*access),
+                    )
+                })?
+            }
+            LazyOpen::Virtual { vino } => {
+                let real_ino = self.channel.materialize_virtual_inode(self.thread, *vino)?;
+                self.channel.own_open_slot(self.thread, || {
+                    self.channel.open_inode_raw(self.thread, real_ino)
+                })?
+            }
+        };
         self.slot.set(slot);
         self.id.set(Some(id));
         Ok(id)
+    }
+    /// If this handle points at an unmaterialized virtual inode, materialize it
+    /// to ext4 and return its real inode number.
+    pub(crate) fn materialize_if_virtual(&self) -> Result<u32, Error> {
+        match self.lazy.as_ref() {
+            Some(LazyOpen::Virtual { vino }) => {
+                self.channel.materialize_virtual_inode(self.thread, *vino)
+            }
+            _ => Ok(self.opened_metadata.inode),
+        }
     }
     /// Snapshot from the authorized open, never a replacement for fresh stat.
     pub(crate) fn opened_metadata(&self)->Metadata { self.opened_metadata }
@@ -302,7 +375,7 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { let id = self.ensure_id()?; self.channel.sync(self.thread, id, data_only) }
     pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { let id = self.ensure_id()?; self.channel.write(self.thread, id, offset, input, seconds, nanos) }
-    pub fn write_batch(&self, runs: &[(u64, alloc::sync::Arc<Vec<u8>>)], min_size: Option<u64>, seconds: u64, nanos: u32) -> Result<usize, Error> {
+    pub fn write_batch(&self, runs: &[(u64, crate::file_cache::FolioBytes)], min_size: Option<u64>, seconds: u64, nanos: u32) -> Result<usize, Error> {
         let id = self.ensure_id()?;
         self.channel.write_batch(self.thread, id, runs, min_size, seconds, nanos)
     }
@@ -714,12 +787,138 @@ impl<'a> Channel<'a> {
             slot: core::cell::Cell::new(usize::MAX),
             id: core::cell::Cell::new(None),
             opened_metadata,
-            lazy: Some(LazyOpen {
+            lazy: Some(LazyOpen::ReadOnlyPath {
                 path: owned_path,
                 follow,
                 access,
             }),
         })
+    }
+    /// Construct a zero-IPC virtual file or directory handle backed by the VFS
+    /// write-back namespace cache and `file_cache`. Materializes on demand only
+    /// if an operation requires an on-disk `FileId`.
+    pub(crate) fn open_lazy_virtual<'c>(
+        &'c self,
+        thread: &'c dyn Thread,
+        opened_metadata: Metadata,
+    ) -> Result<File<'c, 'a>, Error> {
+        if !self.admits(thread) || self.sealed.load(Ordering::Acquire) {
+            return Err(Error::State);
+        }
+        Ok(File {
+            channel: self,
+            thread,
+            slot: core::cell::Cell::new(usize::MAX),
+            id: core::cell::Cell::new(None),
+            opened_metadata,
+            lazy: Some(LazyOpen::Virtual {
+                vino: opened_metadata.inode,
+            }),
+        })
+    }
+    fn open_inode_raw(&self, thread: &dyn Thread, inode: u32) -> Result<(FileId, Metadata), Error> {
+        let result = self.call(thread, Request::OpenInode(inode));
+        let _mask = Mask::new(self.host);
+        match result? {
+            SessionEvent::Opened(file, stat) => Ok((file, stat)),
+            _ => Err(Error::Corrupt),
+        }
+    }
+    fn execute_materialize_step(
+        &self,
+        thread: &dyn Thread,
+        step: &crate::vfs_cache::MaterializeStep,
+    ) -> Result<u32, Error> {
+        let generation = next_materialize_generation();
+        let created = (|| {
+            let name_str = core::str::from_utf8(step.name.as_bytes()).map_err(|_| Error::Unsupported)?;
+            let opts = materialize_step_create_options(step, generation);
+            let parent = self.own_open(thread, || self.open_inode_raw(thread, step.parent_real_ino))?;
+            let res = parent.create(name_str, opts);
+            drop(parent);
+            res
+        })();
+        match created {
+            Ok(real_ino) => {
+                let real_meta = materialize_step_metadata(step, real_ino, generation);
+                let _mask = Mask::new(self.host);
+                let old_key = crate::file_cache::InodeKey::new(self.mount_id, step.vino);
+                let new_key = crate::file_cache::InodeKey::new(self.mount_id, real_ino);
+                crate::file_cache::rekey_inode(old_key, new_key, generation);
+                let fc_gen = if step.kind == crate::vfs_cache::EntryKind::Regular {
+                    crate::file_cache::inode_generation(new_key)
+                } else {
+                    0
+                };
+                crate::vfs_cache::commit_materialized(self.mount_id, step.vino, real_meta, fc_gen);
+                Ok(real_ino)
+            }
+            Err(err) => {
+                let _mask = Mask::new(self.host);
+                crate::vfs_cache::abort_materializing(self.mount_id, step.vino);
+                Err(err)
+            }
+        }
+    }
+    /// Materialize `target_vino` and any unmaterialized ancestor directories
+    /// top-down into ext4, returning the resulting real on-disk inode number.
+    pub(crate) fn materialize_virtual_inode(
+        &self,
+        thread: &dyn Thread,
+        target_vino: u32,
+    ) -> Result<u32, Error> {
+        if !crate::file_cache::is_virtual_inode(target_vino) {
+            return Ok(target_vino);
+        }
+        loop {
+            let target = {
+                let _mask = Mask::new(self.host);
+                crate::vfs_cache::begin_materialize_step_for_target(self.mount_id, target_vino)
+            };
+            match target {
+                crate::vfs_cache::MaterializeTarget::AlreadyMaterialized(real_ino) => {
+                    return Ok(real_ino);
+                }
+                crate::vfs_cache::MaterializeTarget::UnlinkedOrMissing => {
+                    return Err(Error::NotFound);
+                }
+                crate::vfs_cache::MaterializeTarget::BusyWait => {
+                    thread.yield_now();
+                }
+                crate::vfs_cache::MaterializeTarget::Step(step) => {
+                    let real_ino = self.execute_materialize_step(thread, &step)?;
+                    if step.vino == target_vino {
+                        return Ok(real_ino);
+                    }
+                }
+            }
+        }
+    }
+    /// Materialize all pending virtual nodes on this mount (used only as a
+    /// rare fallback when a path uses `..` or symlinks while virtual nodes exist).
+    pub(crate) fn materialize_all_pending(&self, thread: &dyn Thread) -> Result<(), Error> {
+        loop {
+            let step_opt = {
+                let _mask = Mask::new(self.host);
+                crate::vfs_cache::begin_next_eligible_materialize_step(self.mount_id, 0, 0, true)
+            };
+            match step_opt {
+                Some(step) => {
+                    self.execute_materialize_step(thread, &step)?;
+                }
+                None => {
+                    let still_has = {
+                        let _mask = Mask::new(self.host);
+                        crate::vfs_cache::has_linked_pending_nodes(Some(self.mount_id))
+                    };
+                    if still_has {
+                        thread.yield_now();
+                    } else {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
     fn own_open_slot(
         &self,
@@ -776,10 +975,6 @@ impl<'a> Channel<'a> {
     }
     pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.completion=Some(event);}
     pub(crate) fn completion_event(&self)->Option<&alloc::sync::Arc<crate::completion_event::Event>>{self.completion.as_ref()}
-    pub(crate) fn queued_work(&self)->bool{
-        let _mask=Mask::new(self.host);
-        self.retirement.lock().slots.iter().any(|s|matches!(s,Lease::Closing(_))) || self.mailbox.lock().queued()
-    }
     pub fn notify_owner(&self, thread: &dyn Thread) {
         assert!(self.admits(thread));
         self.request_epoch.fetch_add(1, Ordering::SeqCst);
@@ -997,7 +1192,7 @@ impl<'a> Channel<'a> {
         &self,
         thread: &dyn Thread,
         file: FileId,
-        runs: &[(u64, alloc::sync::Arc<Vec<u8>>)],
+        runs: &[(u64, crate::file_cache::FolioBytes)],
         min_size: Option<u64>,
         seconds: u64,
         nanos: u32,
@@ -1024,7 +1219,7 @@ impl<'a> Channel<'a> {
             for (offset, buf) in runs {
                 owned_runs.push(aluminos_ext4::owner::WriteRun {
                     offset: *offset,
-                    bytes: aluminos_ext4::owner::WriteBytes::Shared(alloc::sync::Arc::clone(buf)),
+                    bytes: crate::folio_pool::folio_bytes_to_write_bytes(buf),
                 });
             }
             let mut entries = Vec::new();
