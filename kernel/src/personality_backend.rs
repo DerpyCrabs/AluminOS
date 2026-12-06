@@ -721,6 +721,20 @@ mod production {
         pub fn diagnostic_sink(&self) -> Result<OwnedFile> { self.stream(true) }
         /// A finite zero-byte native input stream: reads genuinely reach EOF.
         pub fn empty_input(&self) -> Result<OwnedFile> { self.stream(false) }
+        /// Batched child-inode metadata query under an open ext4 directory.
+        /// Returns `Ok(None)` when the directory is not ext4-backed so callers
+        /// fall back to per-entry `relative_metadata`.
+        pub fn batch_relative_metadata(
+            &self,
+            directory: &OwnedFile,
+            inodes: &[u32],
+        ) -> Result<Option<alloc::vec::Vec<Metadata>>> {
+            if let Some(file) = self.disk_file(directory)? {
+                let mount = self.disk()?.ok_or(Error::BadHandle)?;
+                return mount.batch_relative_metadata(file, inodes).map(Some);
+            }
+            Ok(None)
+        }
     }
     impl Drop for Backend {
         fn drop(&mut self) {

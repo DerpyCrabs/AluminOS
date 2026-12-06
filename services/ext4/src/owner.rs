@@ -156,6 +156,7 @@ pub enum Request {
     RelativeMetadata { parent: FileId, path: String, follow: bool },
     Read { file: FileId, offset: u64, length: usize },
     ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
+    BatchStatInodes { file: FileId, inodes: Vec<u32>, access: Option<crate::OpenAccess> },
     ReadLinkChecked { directory:FileId,name:String,access:crate::OpenAccess },
     ReadLink { directory: FileId, name: String },
     /// Lookup and optional creation complete before another request executes.
@@ -204,6 +205,7 @@ impl Request {
                 | Self::PathMetadata { .. }
                 | Self::RelativeMetadata { .. }
                 | Self::ReadDirectory { .. }
+                | Self::BatchStatInodes { .. }
                 | Self::ReadLinkChecked { .. }
                 | Self::ReadLink { .. }
         )
@@ -250,7 +252,8 @@ impl Request {
             Self::Read { file, .. }
             | Self::Metadata(file)
             | Self::DirectoryPath(file)
-            | Self::ReadDirectory { file, .. } => Some(*file),
+            | Self::ReadDirectory { file, .. }
+            | Self::BatchStatInodes { file, .. } => Some(*file),
             Self::OpenRelativeChecked { parent, .. }
             | Self::OpenRelative { parent, .. }
             | Self::RelativeMetadataChecked { parent, .. }
@@ -272,6 +275,13 @@ impl Request {
             Self::Read{offset,length,..} => { if *length>crate::MAX_READ_BYTES{return Err(Error::Unsupported)} crate::file::read_capacity(*offset,*length) },
             Self::DirectoryPath(..) => 4096+2048*4,
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
+            Self::BatchStatInodes{inodes,..} => {
+                if inodes.len()>crate::MAX_BATCH_STAT_INODES{return Err(Error::Unsupported)}
+                inodes.capacity()
+                    .checked_mul(core::mem::size_of::<u32>())
+                    .and_then(|a| a.checked_add(inodes.len().checked_mul(core::mem::size_of::<crate::Metadata>())?))
+                    .ok_or(Error::Io(aluminos_block::Error::Resources))?
+            }
             Self::ReadLinkChecked{name,..}|Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
             Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::CreateChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::OpenOrCreatePathChecked{parent,name,..}|Self::CreatePathChecked{parent,name,..}|Self::RemovePathChecked{parent,name,..} => {
@@ -1570,6 +1580,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::RelativeMetadata{parent,path,follow}=>s.relative_metadata(parent,&path,follow)?,
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
+            Request::BatchStatInodes{file,inodes,access}=>s.batch_stat_inodes(file,inodes,access)?,
             Request::ReadLinkChecked{directory,name,access}=>{s.authorize_directory(directory,crate::OpenAccess{requested:1,..access})?;s.readlink(directory,&name)?;},
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
             Request::OpenOrCreateChecked{directory,name,create,access,follow}=>{

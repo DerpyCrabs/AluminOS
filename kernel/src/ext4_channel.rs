@@ -131,6 +131,8 @@ enum LazyOpen {
         path: alloc::string::String,
         follow: bool,
         access: aluminos_ext4::OpenAccess,
+        ns_gen: u64,
+        ic_epoch: u64,
     },
     Virtual {
         vino: u32,
@@ -156,8 +158,25 @@ impl<'c, 'h> File<'c, 'h> {
             return Err(Error::State);
         };
         let (slot, id, _) = match lazy {
-            LazyOpen::ReadOnlyPath { path, follow, access } => {
+            LazyOpen::ReadOnlyPath { path, follow, access, ns_gen, ic_epoch } => {
                 self.channel.own_open_slot(self.thread, || {
+                    if crate::vfs_cache::namespace_gen() == *ns_gen
+                        && crate::vfs_cache::icache_epoch() == *ic_epoch
+                    {
+                        if let Ok((fid, meta)) =
+                            self.channel.open_inode_raw(self.thread, self.opened_metadata.inode)
+                        {
+                            if meta.generation == self.opened_metadata.generation
+                                && meta.mode == self.opened_metadata.mode
+                                && meta.uid == self.opened_metadata.uid
+                                && meta.gid == self.opened_metadata.gid
+                                && meta.links > 0
+                            {
+                                return Ok((fid, meta));
+                            }
+                            let _ = self.channel.close(self.thread, fid);
+                        }
+                    }
                     self.channel.open_authorized(
                         self.thread,
                         path,
@@ -357,6 +376,14 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn relative_metadata_checked(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
         let dir_id = self.ensure_id()?;
         self.channel.path_metadata_checked(self.thread,Some(dir_id),path,follow,access)
+    }
+    pub fn batch_stat_inodes(
+        &self,
+        inodes: &[u32],
+        access: aluminos_ext4::OpenAccess,
+    ) -> Result<Vec<Metadata>, Error> {
+        let dir_id = self.ensure_id()?;
+        self.channel.batch_stat_inodes(self.thread, dir_id, inodes, access)
     }
     pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { let dir_id = self.ensure_id()?; self.channel.relative_metadata(self.thread, dir_id, path, follow) }
     /// Return required byte length. A short output is left unchanged.
@@ -769,6 +796,8 @@ impl<'a> Channel<'a> {
         follow: bool,
         access: aluminos_ext4::OpenAccess,
         opened_metadata: Metadata,
+        ns_gen: u64,
+        ic_epoch: u64,
     ) -> Result<File<'c, 'a>, Error> {
         if !self.admits(thread) || self.sealed.load(Ordering::Acquire) {
             return Err(Error::State);
@@ -791,8 +820,20 @@ impl<'a> Channel<'a> {
                 path: owned_path,
                 follow,
                 access,
+                ns_gen,
+                ic_epoch,
             }),
         })
+    }
+    /// Open an already-authorized regular inode directly by inode number,
+    /// skipping path traversal on `ext4_owner`. Callers must verify inode
+    /// generation, DAC mode/uid/gid, and link count before publishing.
+    pub(crate) fn open_inode_owned<'c>(
+        &'c self,
+        thread: &'c dyn Thread,
+        inode: u32,
+    ) -> Result<File<'c, 'a>, Error> {
+        self.own_open(thread, || self.open_inode_raw(thread, inode))
     }
     /// Construct a zero-IPC virtual file or directory handle backed by the VFS
     /// write-back namespace cache and `file_cache`. Materializes on demand only
@@ -1276,6 +1317,47 @@ impl<'a> Channel<'a> {
                 Ok(DirectoryPage { host: self.host, entries: Some(entries), next }),
             _ => Err(Error::Corrupt),
         }
+    }
+    pub fn batch_stat_inodes(
+        &self,
+        thread: &dyn Thread,
+        file: FileId,
+        inodes: &[u32],
+        access: aluminos_ext4::OpenAccess,
+    ) -> Result<Vec<Metadata>, Error> {
+        let mut all = {
+            let _mask = Mask::new(self.host);
+            let mut v = Vec::new();
+            v.try_reserve_exact(inodes.len())
+                .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            v
+        };
+        for chunk in inodes.chunks(aluminos_ext4::MAX_BATCH_STAT_INODES) {
+            let owned = {
+                let _mask = Mask::new(self.host);
+                let mut v = Vec::new();
+                v.try_reserve_exact(chunk.len())
+                    .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                v.extend_from_slice(chunk);
+                v
+            };
+            let result = self.call(
+                thread,
+                Request::BatchStatInodes {
+                    file,
+                    inodes: owned,
+                    access: Some(access),
+                },
+            );
+            let _mask = Mask::new(self.host);
+            match result? {
+                SessionEvent::BatchMetadata(metas) => {
+                    all.extend(metas);
+                }
+                _ => return Err(Error::Corrupt),
+            }
+        }
+        Ok(all)
     }
     pub fn truncate(&self, thread: &dyn Thread, file: FileId, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> {
         let result = self.call(thread, Request::Truncate { file, size, seconds, nanos });

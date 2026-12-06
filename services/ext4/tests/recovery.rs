@@ -17,7 +17,9 @@ fn persist(map:&mut BTreeMap<u64,Vec<u8>>,sector:u64,bytes:Vec<u8>) {
         let a=(start*512).max(sector*512);let b=(start*512+old.len() as u64).min(sector*512+bytes.len() as u64);
         if a<b {old[(a-start*512) as usize..(b-start*512) as usize].copy_from_slice(&bytes[(a-sector*512) as usize..(b-sector*512) as usize]);}
     }
-    map.insert(sector,bytes);
+    if map.get(&sector).is_none_or(|old| old.len() <= bytes.len()) {
+        map.insert(sector,bytes);
+    }
 }
 fn merge_writes(map:&mut BTreeMap<u64,Vec<u8>>,writes:BTreeMap<u64,Vec<u8>>) {
     for (sector,bytes) in writes {persist(map,sector,bytes);}
@@ -6853,4 +6855,137 @@ fn inode_reuse_from_regular_file_to_directory_invalidates_lookup_cache() {
     let path = save_image(&state.borrow(), "inode-reuse-lookup-cache");
     let check = std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
     assert!(check.status.success(), "{:?}", check);
+}
+
+#[test]
+fn batch_stat_inodes_returns_verified_metadata_and_enforces_authority_and_bounds() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, Error, MAX_BATCH_STAT_INODES, OpenAccess, OpenKind, ReadMount, SessionEvent,
+        owner::{Owner, Request},
+    };
+
+    let (disk, _state) = setup();
+    let disk = clean_disk(disk);
+    let cache = Cache::new(disk, 256 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_lazy_checkpoint();
+    let mut owner = Owner::new(session).ok().unwrap();
+
+    let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+        let id = owner.submit(req).map_err(|(e, _)| e)?;
+        for _ in 0..50_000 {
+            owner.poll();
+            if let Some((done, res)) = owner.take() {
+                assert_eq!(done, id);
+                return res;
+            }
+        }
+        panic!("owner request timeout");
+    };
+
+    let SessionEvent::Opened(root, _) = run(
+        &mut owner,
+        Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true },
+    ).unwrap() else { panic!("root") };
+
+    // Create a 0700 directory owned by uid 0 with 4 files of distinct sizes.
+    let dir_opts = CreateOptions { mode: 0o040700, uid: 0, gid: 0, generation: 1, ..create_options() };
+    let SessionEvent::Created { .. } = run(
+        &mut owner,
+        Request::Create { directory: root, name: "batch_dir".into(), options: dir_opts },
+    ).unwrap() else { panic!("dir") };
+    let SessionEvent::Opened(dir, _) = run(
+        &mut owner,
+        Request::Open { path: "/batch_dir".into(), kind: OpenKind::Directory, follow: true },
+    ).unwrap() else { panic!("open dir") };
+
+    let file_opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 2, ..create_options() };
+    let mut expected = Vec::new();
+    let mut first_file = None;
+    for (i, size) in [0usize, 17, 4096, 9001].into_iter().enumerate() {
+        let SessionEvent::Opened(f, meta) = run(
+            &mut owner,
+            Request::CreateOpen { directory: dir, name: format!("f{i}.txt"), options: file_opts },
+        ).unwrap() else { panic!("create file") };
+        if size > 0 {
+            let res = run(
+                &mut owner,
+                Request::Write { file: f, offset: Some(0), bytes: vec![0x42; size], seconds: 123459200, nanos: 0 },
+            );
+            match res {
+                Ok(SessionEvent::Written { .. }) => {}
+                Ok(_) => panic!("unexpected event for write i={i} size={size}"),
+                Err(e) => panic!("write failed i={i} size={size}: {e:?}"),
+            }
+        }
+        expected.push((meta.inode, size as u64));
+        if first_file.is_none() {
+            first_file = Some(f);
+        } else {
+            let _ = run(&mut owner, Request::Close(f)).unwrap();
+        }
+    }
+
+    // 1. Authorized batch stat returns all 4 valid files and omits 0 / journal (8) / unallocated inodes.
+    let mut query: Vec<u32> = expected.iter().map(|&(ino, _)| ino).collect();
+    query.push(0);
+    query.push(8);
+    query.push(999_999);
+    let SessionEvent::BatchMetadata(metas) = run(
+        &mut owner,
+        Request::BatchStatInodes {
+            file: dir,
+            inodes: query.clone(),
+            access: Some(OpenAccess { uid: 0, gid: 0, requested: 0 }),
+        },
+    ).unwrap() else { panic!("expected BatchMetadata") };
+    assert_eq!(metas.len(), expected.len());
+    for (got, &(exp_ino, exp_size)) in metas.iter().zip(expected.iter()) {
+        assert_eq!(got.inode, exp_ino);
+        assert_eq!(got.size, exp_size);
+        assert_eq!(got.mode, 0o100644);
+    }
+
+    // 2. Unprivileged caller lacks execute permission on 0700 directory -> Denied.
+    let denied = run(
+        &mut owner,
+        Request::BatchStatInodes {
+            file: dir,
+            inodes: vec![expected[0].0],
+            access: Some(OpenAccess { uid: 1000, gid: 1000, requested: 0 }),
+        },
+    );
+    assert!(matches!(denied, Err(Error::Denied)));
+
+    // 3. Regular file handle rejected as NotDirectory.
+    let not_dir = run(
+        &mut owner,
+        Request::BatchStatInodes {
+            file: first_file.unwrap(),
+            inodes: vec![expected[0].0],
+            access: None,
+        },
+    );
+    assert!(matches!(not_dir, Err(Error::NotDirectory)));
+
+    // 4. Oversized batch rejected at admission charge() as Unsupported.
+    let oversized = run(
+        &mut owner,
+        Request::BatchStatInodes {
+            file: dir,
+            inodes: vec![expected[0].0; MAX_BATCH_STAT_INODES + 1],
+            access: None,
+        },
+    );
+    assert!(matches!(oversized, Err(Error::Unsupported)));
+
+    let _ = run(&mut owner, Request::Close(first_file.unwrap())).unwrap();
+    let _ = run(&mut owner, Request::Close(dir)).unwrap();
+    let _ = run(&mut owner, Request::Close(root)).unwrap();
+    assert!(!owner.failed());
 }

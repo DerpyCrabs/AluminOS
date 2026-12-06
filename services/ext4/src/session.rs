@@ -18,6 +18,8 @@ use mux::{Mux,MuxPort,PumpResult};
 pub const MAX_OPEN_FILES: usize = 4096;
 /// Maximum distinct inodes coalesced into a single JBD2 group-commit transaction.
 pub const MAX_GROUP_INODES: usize = 16;
+/// Maximum inodes queried in a single batched directory-entry metadata request.
+pub const MAX_BATCH_STAT_INODES: usize = 256;
 static NEXT_SESSION:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct FileId {session:u64,id:u64}
@@ -87,6 +89,12 @@ enum PendingFlushFollowup {
     Sync(FileId),
     Checkpoint(bool),
 }
+struct BatchStat {
+    inodes: Vec<u32>,
+    next: usize,
+    results: Vec<crate::Metadata>,
+    reader: ReadInode<MuxPort>,
+}
 enum State {
     Sync(MuxPort,FileId,u32,bool),
     Reclaiming(crate::ReclaimOrphan<MuxPort>,FileId),
@@ -95,6 +103,7 @@ enum State {
     AsyncFlushHome(crate::AsyncHomeWrite<MuxPort>,PendingFlushFollowup),
     Idle,
     Opening(ReadInode<MuxPort>),
+    BatchStat(BatchStat),
     Creating(crate::Create<MuxPort>,u32,FileId),
     LinkLookup(InspectDirectory<MuxPort>),
     LinkRead(super::readlink::ReadLink<MuxPort>),
@@ -117,7 +126,7 @@ enum State {
     Resolving(super::resolve::Resolve<MuxPort>),
     Failed,
 }
-pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},WrittenBatch{bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),BatchMetadata(Vec<crate::Metadata>),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},WrittenBatch{bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {
     mux:Mux<D>,
     read_ahead:readahead::History,
@@ -964,6 +973,80 @@ impl<D:BlockDevice> ReadSession<D> {
         if self.kind(id)?!=FileKind::Directory{return Err(Error::NotDirectory)}
         access.check(&self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode)
     }
+    fn next_batch_stat_inode(&self, inodes: &[u32], start: usize) -> Option<(usize, u32)> {
+        for (idx, &ino) in inodes.iter().enumerate().skip(start) {
+            if ino == 0
+                || ino > self.mux.ranges.inodes
+                || ino == self.mux.ranges.journal
+                || self.orphans.iter().any(|&(n, _, _)| n == ino)
+            {
+                continue;
+            }
+            return Some((idx, ino));
+        }
+        None
+    }
+    fn start_batch_stat_reader(&self, port: MuxPort, number: u32) -> Result<ReadInode<MuxPort>, Error> {
+        if let Some(journal) = &self.journal {
+            ReadInode::start_admitted(port, number, &journal.superblock, false)
+        } else {
+            ReadInode::start(port, number)
+        }
+    }
+    /// Read verified inode metadata for a bounded list of inodes under an
+    /// authorized directory handle in a single owner request. Missing or
+    /// unsupported entries are omitted rather than aborting the batch.
+    pub fn batch_stat_inodes(
+        &mut self,
+        dir: FileId,
+        inodes: Vec<u32>,
+        access: Option<crate::OpenAccess>,
+    ) -> Result<(), Error> {
+        if !matches!(self.state, State::Idle) {
+            return Err(Error::State);
+        }
+        if self.kind(dir)? != FileKind::Directory {
+            return Err(Error::NotDirectory);
+        }
+        if let Some(acc) = access {
+            acc.validate()?;
+            self.authorize_directory(dir, crate::OpenAccess { requested: 1, ..acc })?;
+        }
+        if inodes.len() > MAX_BATCH_STAT_INODES {
+            return Err(Error::Unsupported);
+        }
+        for &ino in &inodes {
+            if ino != 0 && ino <= self.mux.ranges.inodes && ino != self.mux.ranges.journal {
+                self.prefetch_inode_chunk(ino);
+            }
+        }
+        let mut results = Vec::new();
+        results
+            .try_reserve_exact(inodes.len())
+            .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        let Some((idx, number)) = self.next_batch_stat_inode(&inodes, 0) else {
+            self.state = State::DirectoryReady(SessionEvent::BatchMetadata(results));
+            self.active_conflict = ActiveConflict::None;
+            return Ok(());
+        };
+        let (port, _) = self.mux.open_foreground()?;
+        match self.start_batch_stat_reader(port, number) {
+            Ok(reader) => {
+                self.state = State::BatchStat(BatchStat {
+                    inodes,
+                    next: idx + 1,
+                    results,
+                    reader,
+                });
+                self.active_conflict = ActiveConflict::None;
+                Ok(())
+            }
+            Err(error) => {
+                self.mux.close_foreground();
+                Err(error)
+            }
+        }
+    }
     pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_options(path,OpenKind::Regular,true)}
     pub fn open_directory(&mut self,path:&str)->Result<(),Error> {self.open_path_options(path,OpenKind::Directory,true)}
     pub fn open_path_options(&mut self,path:&str,kind:OpenKind,follow:bool)->Result<(),Error> {
@@ -1448,6 +1531,34 @@ impl<D:BlockDevice> ReadSession<D> {
                 },
                 Err(Error::NotFound)=>{let port=op.into_device();drop(port);self.return_idle();Err(Error::NotFound)},
                 Err(error)=>Err(error),
+            },
+            State::BatchStat(mut batch) => {
+                loop {
+                    match batch.reader.poll() {
+                        Ok(None) => {
+                            self.state = State::BatchStat(batch);
+                            return Ok(None);
+                        }
+                        Ok(Some(inode)) => {
+                            batch.results.push(inode.metadata());
+                        }
+                        Err(Error::NotFound | Error::Unsupported) => {}
+                        Err(error) => return Err(error),
+                    }
+                    let port = batch.reader.into_device();
+                    let Some((idx, number)) = self.next_batch_stat_inode(&batch.inodes, batch.next) else {
+                        drop(port);
+                        self.return_idle();
+                        return Ok(Some(SessionEvent::BatchMetadata(batch.results)));
+                    };
+                    batch.next = idx + 1;
+                    match self.start_batch_stat_reader(port, number) {
+                        Ok(reader) => {
+                            batch.reader = reader;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
             },
             State::DirectoryReady(event)=>{
                 self.state=State::Idle;self.active_conflict=ActiveConflict::None;

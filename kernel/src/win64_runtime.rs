@@ -16534,6 +16534,32 @@ pub(crate) mod cp2077 {
             options.directory = true;
             let directory = backend.open(dir.as_bytes(), options).ok()?;
             let listing = backend.snapshot_directory(&directory).ok()?;
+            let mut reg_inodes = Vec::with_capacity(listing.len());
+            for index in 0..listing.len() {
+                if let Some(item) = listing.entry(index) {
+                    if item.kind == aluminos_native_services::FileKind::Regular
+                        && item.object != 0
+                        && item.object <= u64::from(u32::MAX)
+                    {
+                        reg_inodes.push(item.object as u32);
+                    }
+                }
+            }
+            let batch_sizes: Vec<(u64, u64)> =
+                if !reg_inodes.is_empty() {
+                    if let Ok(Some(metas)) = backend.batch_relative_metadata(&directory, &reg_inodes) {
+                        let mut pairs = Vec::with_capacity(metas.len());
+                        for m in metas {
+                            pairs.push((m.object, m.length));
+                        }
+                        pairs.sort_unstable_by_key(|&(obj, _)| obj);
+                        pairs
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
             let mut built = Vec::with_capacity(listing.len());
             for index in 0..listing.len() {
                 let item = listing.entry(index)?;
@@ -16541,7 +16567,11 @@ pub(crate) mod cp2077 {
                 let (is_dir, length, inode) =
                     if item.kind == aluminos_native_services::FileKind::Directory {
                         // Windows directory listings report size 0; skip N+1 stat IPCs for subdirs.
-                        (true, 0, 0)
+                        (true, 0, item.object as u32)
+                    } else if item.kind == aluminos_native_services::FileKind::Regular
+                        && let Ok(pos) = batch_sizes.binary_search_by_key(&item.object, |&(obj, _)| obj)
+                    {
+                        (false, batch_sizes[pos].1, item.object as u32)
                     } else {
                         match backend.relative_metadata(&directory, item.name, true) {
                             Ok(meta) => (

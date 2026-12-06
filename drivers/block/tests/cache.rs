@@ -790,3 +790,41 @@ fn speculative_streaming_reads_evict_data_before_hot_metadata() {
     assert_eq!(state.borrow().reads, reads_after_stream);
     assert!(c.into_inner().is_ok());
 }
+
+#[test]
+fn wait_dirty_read_resolves_from_write_allocate_without_zero_sector_io() {
+    let state = Rc::new(RefCell::new(State {
+        stable: vec![0x11; 64 * 512],
+        volatile: vec![0x11; 64 * 512],
+        max_transfer: 64,
+        ..State::default()
+    }));
+    let device = Device { state: state.clone(), pending: VecDeque::new() };
+    let mut c = Cache::with_limits(device, 64 * 1024, 64 * 1024).ok().unwrap();
+    // Populate sectors 8..16 in Clean first.
+    let initial = read(&mut c, 8, 8);
+    assert_eq!(initial.as_slice(), &[0x11; 4096]);
+    // Write sectors 0..8 (dirty, not covering 8..16) so a wider read 0..16
+    // partially overlaps dirty and must wait_dirty.
+    let wdata = vec![0x7a; 4096];
+    c.try_write(0, &wdata).unwrap();
+    let _ = c.poll().unwrap(); // accept pending write into dirty
+    // Now queue read 0..16: partially overlaps dirty (0..8) and clean (8..16) -> wait_dirty = true.
+    c.try_read(0, 16).unwrap();
+    // Drive until read completes: dirty write 0..8 drains and write-allocates into Clean,
+    // so 0..16 is now 100% covered in Clean and must complete without issuing a 0-sector read!
+    let mut got = None;
+    for _ in 0..64 {
+        if let Some(Completion::Read { sector, data }) = c.poll().unwrap() {
+            assert_eq!(sector, 0);
+            got = Some(data);
+            break;
+        }
+    }
+    let got = got.expect("wait_dirty read should complete from write-allocated Clean cache");
+    assert_eq!(&got[..4096], &[0x7a; 4096]);
+    assert_eq!(&got[4096..], &[0x11; 4096]);
+    // Only the initial read of sectors 8..16 hit the device; 0..16 resolved from Clean.
+    assert_eq!(state.borrow().reads, 1);
+    assert!(c.into_inner().is_ok());
+}

@@ -620,8 +620,19 @@ impl<D:BlockDevice> Cache<D> {
                     continue;
                 }
                 let sectors = self.reads[i].sectors;
+                if let Some(hit) = self.read.get(s, sectors)? {
+                    let r = &mut self.reads[i];
+                    r.wait_dirty = false;
+                    r.ready = Some(hit);
+                    continue;
+                }
                 let (io_sector, io_sectors, assembly) = self.read.partial(s, sectors)?;
                 let r = &mut self.reads[i];
+                if io_sectors == 0 {
+                    r.wait_dirty = false;
+                    r.ready = assembly.map(Into::into);
+                    continue;
+                }
                 r.io_sector = io_sector;
                 r.io_sectors = io_sectors;
                 if assembly.is_some() {
