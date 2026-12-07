@@ -374,16 +374,15 @@ impl DcacheShard {
 
     #[inline]
     fn touch(&self, slot: &DcacheSlot) {
-        let cur = self.clock.load(Ordering::Relaxed);
-        if slot.lru_tick.load(Ordering::Relaxed) != cur || cur == 0 {
-            let next = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            slot.lru_tick.store(next, Ordering::Relaxed);
+        let target = self.clock.load(Ordering::Relaxed) | 1;
+        if slot.lru_tick.load(Ordering::Relaxed) != target {
+            slot.lru_tick.store(target, Ordering::Relaxed);
         }
     }
 
     #[inline]
     fn next_write_tick(&self) -> u64 {
-        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        self.clock.fetch_add(2, Ordering::Relaxed).wrapping_add(2)
     }
 
     #[inline]
@@ -679,16 +678,15 @@ impl IcacheShard {
 
     #[inline]
     fn touch(&self, slot: &IcacheSlot) {
-        let cur = self.clock.load(Ordering::Relaxed);
-        if slot.lru_tick.load(Ordering::Relaxed) != cur || cur == 0 {
-            let next = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            slot.lru_tick.store(next, Ordering::Relaxed);
+        let target = self.clock.load(Ordering::Relaxed) | 1;
+        if slot.lru_tick.load(Ordering::Relaxed) != target {
+            slot.lru_tick.store(target, Ordering::Relaxed);
         }
     }
 
     #[inline]
     fn next_write_tick(&self) -> u64 {
-        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        self.clock.fetch_add(2, Ordering::Relaxed).wrapping_add(2)
     }
 
     #[inline]
@@ -885,16 +883,15 @@ impl DirCacheShard {
 
     #[inline]
     fn touch(&self, slot: &DirCacheSlot) {
-        let cur = self.clock.load(Ordering::Relaxed);
-        if slot.lru_tick.load(Ordering::Relaxed) != cur || cur == 0 {
-            let next = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            slot.lru_tick.store(next, Ordering::Relaxed);
+        let target = self.clock.load(Ordering::Relaxed) | 1;
+        if slot.lru_tick.load(Ordering::Relaxed) != target {
+            slot.lru_tick.store(target, Ordering::Relaxed);
         }
     }
 
     #[inline]
     fn next_write_tick(&self) -> u64 {
-        self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        self.clock.fetch_add(2, Ordering::Relaxed).wrapping_add(2)
     }
 
     #[inline]
@@ -2950,5 +2947,26 @@ mod tests {
             MaterializeTarget::AlreadyMaterialized(101)
         );
         assert!(ns.is_empty());
+    }
+
+    #[test]
+    fn read_hits_do_not_advance_shard_clock_while_preserving_lru() {
+        let mut shard = DcacheShard::with_capacity(2);
+        assert!(shard.put_if_gen(1, 2, b"a", DcacheValue::Positive { inode: 10, kind: EntryKind::Regular }, 1, 1));
+        assert!(shard.put_if_gen(1, 2, b"b", DcacheValue::Positive { inode: 11, kind: EntryKind::Regular }, 1, 1));
+        let clock_after_inserts = shard.clock.load(Ordering::Relaxed);
+        for _ in 0..32 {
+            assert!(matches!(
+                shard.get(1, 2, b"a", true, 0, 0, 1),
+                DcacheLookup::HitPositive { inode: 10, .. }
+            ));
+        }
+        // Read hits must never mutate the shared shard clock counter.
+        assert_eq!(shard.clock.load(Ordering::Relaxed), clock_after_inserts);
+        // Yet "a" was touched since the last insert, so inserting "c" must still evict "b".
+        assert!(shard.put_if_gen(1, 2, b"c", DcacheValue::Positive { inode: 12, kind: EntryKind::Regular }, 1, 1));
+        assert!(matches!(shard.get(1, 2, b"a", true, 0, 0, 1), DcacheLookup::HitPositive { inode: 10, .. }));
+        assert_eq!(shard.get(1, 2, b"b", true, 0, 0, 1), DcacheLookup::Miss);
+        assert!(matches!(shard.get(1, 2, b"c", true, 0, 0, 1), DcacheLookup::HitPositive { inode: 12, .. }));
     }
 }

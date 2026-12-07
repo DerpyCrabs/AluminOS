@@ -614,7 +614,7 @@ impl<D:BlockDevice> ReadHandle<D> {
 
 #[path="session.rs"]
 pub(crate) mod session;
-pub use session::{MAX_BATCH_STAT_INODES,MAX_GROUP_INODES,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent};
+pub use session::{MAX_BATCH_STAT_INODES,MAX_GROUP_INODES,ReadMount,ReadSession,WriteSession,FileId,FileKind,ReplyMeta,SessionEvent};
 
 #[path="overwrite.rs"]
 mod overwrite;

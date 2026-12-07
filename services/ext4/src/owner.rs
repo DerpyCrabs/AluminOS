@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use aluminos_block::BlockDevice;
 use crate::{
     file::session::{ActiveConflict, mux::PumpResult},
-    CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSession,
+    CreateOptions, DirectoryCursor, Error, FileId, ReplyMeta, SessionEvent, WriteSession,
 };
 
 pub const MAX_REQUESTS: usize = 32;
@@ -328,7 +328,12 @@ enum PendingPathOp {
     Remove { name: String, directory_entry: bool, seconds: u64, nanos: u32, access: crate::OpenAccess },
 }
 struct Queued { id: RequestId, charge: usize, request: Request }
-struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
+struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error>, meta: ReplyMeta }
+impl Finished {
+    fn plain(id: RequestId, charge: usize, result: Result<SessionEvent,Error>) -> Self {
+        Self { id, charge, result, meta: ReplyMeta::default() }
+    }
+}
 struct CoalescedWrite { id: RequestId, charge: usize, file: FileId, bytes: usize, next: u64 }
 
 /// Conflict-aware dispatcher with bounded parallel reads concurrent with at
@@ -643,10 +648,10 @@ impl<D:BlockDevice> Owner<D> {
             self.complete(id, charge, Err(err));
         }
         for w in self.coalesced_rest.drain(..) {
-            self.finished.push_back(Finished { id: w.id, charge: w.charge, result: Err(err) });
+            self.finished.push_back(Finished::plain(w.id, w.charge, Err(err)));
         }
         for (id, charge) in self.reads.drain(..) {
-            self.finished.push_back(Finished { id, charge, result: Err(err) });
+            self.finished.push_back(Finished::plain(id, charge, Err(err)));
         }
     }
 
@@ -660,11 +665,11 @@ impl<D:BlockDevice> Owner<D> {
             };
             if self.reads.try_reserve(1).is_err() {
                 self.queued.remove(pos);
-                self.finished.push_back(Finished {
+                self.finished.push_back(Finished::plain(
                     id,
                     charge,
-                    result: Err(Error::Io(aluminos_block::Error::Resources)),
-                });
+                    Err(Error::Io(aluminos_block::Error::Resources)),
+                ));
                 produced_error = true;
                 break;
             }
@@ -678,7 +683,7 @@ impl<D:BlockDevice> Owner<D> {
                 Err(Error::Io(aluminos_block::Error::Busy)) => break,
                 Err(e) => {
                     self.queued.remove(pos);
-                    self.finished.push_back(Finished { id, charge, result: Err(e) });
+                    self.finished.push_back(Finished::plain(id, charge, Err(e)));
                     produced_error = true;
                     break;
                 }
@@ -864,25 +869,21 @@ impl<D:BlockDevice> Owner<D> {
                     if matches!(event, SessionEvent::WrittenBatch { .. }) {
                         self.complete(id, charge, Ok(SessionEvent::Written { file, bytes, next }));
                         for w in self.coalesced_rest.drain(..) {
-                            self.finished.push_back(Finished {
-                                id: w.id,
-                                charge: w.charge,
-                                result: Ok(SessionEvent::Written {
+                            self.finished.push_back(Finished::plain(
+                                w.id,
+                                w.charge,
+                                Ok(SessionEvent::Written {
                                     file: w.file,
                                     bytes: w.bytes,
                                     next: w.next,
                                 }),
-                            });
+                            ));
                         }
                     } else {
                         self.failed = true;
                         self.complete(id, charge, Err(Error::Corrupt));
                         for w in self.coalesced_rest.drain(..) {
-                            self.finished.push_back(Finished {
-                                id: w.id,
-                                charge: w.charge,
-                                result: Err(Error::Corrupt),
-                            });
+                            self.finished.push_back(Finished::plain(w.id, w.charge, Err(Error::Corrupt)));
                         }
                     }
                     return true;
@@ -891,21 +892,17 @@ impl<D:BlockDevice> Owner<D> {
                     if matches!(event, SessionEvent::WrittenBatch { .. }) {
                         self.complete(id, charge, Ok(SessionEvent::WrittenBatch { bytes: first_bytes }));
                         for (rid, rcharge, rbytes) in self.coalesced_batches.drain(..) {
-                            self.finished.push_back(Finished {
-                                id: rid,
-                                charge: rcharge,
-                                result: Ok(SessionEvent::WrittenBatch { bytes: rbytes }),
-                            });
+                            self.finished.push_back(Finished::plain(
+                                rid,
+                                rcharge,
+                                Ok(SessionEvent::WrittenBatch { bytes: rbytes }),
+                            ));
                         }
                     } else {
                         self.failed = true;
                         self.complete(id, charge, Err(Error::Corrupt));
                         for (rid, rcharge, _) in self.coalesced_batches.drain(..) {
-                            self.finished.push_back(Finished {
-                                id: rid,
-                                charge: rcharge,
-                                result: Err(Error::Corrupt),
-                            });
+                            self.finished.push_back(Finished::plain(rid, rcharge, Err(Error::Corrupt)));
                         }
                     }
                     return true;
@@ -999,22 +996,14 @@ impl<D:BlockDevice> Owner<D> {
                     self.coalesce_fallback.clear();
                     self.complete(id, charge, Err(error));
                     for w in self.coalesced_rest.drain(..) {
-                        self.finished.push_back(Finished {
-                            id: w.id,
-                            charge: w.charge,
-                            result: Err(error),
-                        });
+                        self.finished.push_back(Finished::plain(w.id, w.charge, Err(error)));
                     }
                     return true;
                 }
                 if self.coalesced_batch_first.take().is_some() {
                     self.complete(id, charge, Err(error));
                     for (rid, rcharge, _) in self.coalesced_batches.drain(..) {
-                        self.finished.push_back(Finished {
-                            id: rid,
-                            charge: rcharge,
-                            result: Err(error),
-                        });
+                        self.finished.push_back(Finished::plain(rid, rcharge, Err(error)));
                     }
                     return true;
                 }
@@ -1042,11 +1031,11 @@ impl<D:BlockDevice> Owner<D> {
                     .position(|(id, _)| id.sequence == token)
                     .expect("owned read lane");
                 let (id, charge) = self.reads.remove(index);
-                self.finished.push_back(Finished {
+                self.finished.push_back(Finished::plain(
                     id,
                     charge,
-                    result: Ok(SessionEvent::Read(bytes)),
-                });
+                    Ok(SessionEvent::Read(bytes)),
+                ));
                 true
             }
             Err(e) => {
@@ -1219,11 +1208,7 @@ impl<D:BlockDevice> Owner<D> {
                 let first = meta.remove(0);
                 self.complete(first.id, first.charge, Err(error));
                 for w in meta {
-                    self.finished.push_back(Finished {
-                        id: w.id,
-                        charge: w.charge,
-                        result: Err(error),
-                    });
+                    self.finished.push_back(Finished::plain(w.id, w.charge, Err(error)));
                 }
                 Some(true)
             }
@@ -1344,11 +1329,7 @@ impl<D:BlockDevice> Owner<D> {
                 let (first_id, first_charge, _) = meta.remove(0);
                 self.complete(first_id, first_charge, Err(error));
                 for (rid, rcharge, _) in meta {
-                    self.finished.push_back(Finished {
-                        id: rid,
-                        charge: rcharge,
-                        result: Err(error),
-                    });
+                    self.finished.push_back(Finished::plain(rid, rcharge, Err(error)));
                 }
                 Some(true)
             }
@@ -1487,19 +1468,23 @@ impl<D:BlockDevice> Owner<D> {
     }
 
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
+        let meta = self.session.last_reply_meta();
         if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
         if let Some(dir_id)=self.owned_temp_dir.take(){if self.session.close(dir_id).is_err(){self.failed=true;}}
         self.pending_path=None;self.create_open=None;self.create_fallback=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
         if !self.session.fg_idle(){self.failed=true;}
-        self.finished.push_back(Finished{id,charge,result});
+        self.finished.push_back(Finished{id,charge,result,meta});
     }
     pub fn take(&mut self)->Option<(RequestId,Result<SessionEvent,Error>)>{
+        self.take_with_meta().map(|(id, result, _)| (id, result))
+    }
+    pub fn take_with_meta(&mut self)->Option<(RequestId,Result<SessionEvent,Error>,ReplyMeta)>{
         self.finished.pop_front().map(|done|{
             self.payload-=done.charge;
             if self.internal_id == Some(done.id) {
                 self.internal_id = None;
             }
-            (done.id,done.result)
+            (done.id,done.result,done.meta)
         })
     }
     /// No accepted request/result may be abandoned to extract the device owner.

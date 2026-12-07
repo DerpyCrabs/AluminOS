@@ -57,6 +57,7 @@ impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn kind(mut self,kind:OpenKind)->Self{self.kind=kind;self}
     pub(crate) fn follow_final(mut self,follow:bool)->Self{self.follow_final=follow;self}
     pub(crate) fn for_metadata(mut self,follow_final:bool)->Self{self.metadata=true;self.follow_final=follow_final;self}
+    pub(crate) fn traversed_symlink(&self)->bool{self.links>0}
     fn inode(device:D,number:u32,journal:Option<&JournalLease>)->Result<ReadInode<D>,Error>{
         if let Some(j)=journal{ReadInode::start_admitted(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
     }

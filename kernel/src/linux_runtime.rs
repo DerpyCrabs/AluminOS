@@ -8463,6 +8463,12 @@ fn dispatch_syscall_inner(
                         .link(old_rel, new_rel, now_ns)
                         .map_or_else(|e| e, |_| 0)
                 }
+                (None, None) => {
+                    let Ok(backend) = get_backend() else { return EIO };
+                    backend
+                        .link_path(old_norm.as_bytes(), new_norm.as_bytes())
+                        .map_or_else(map_native_err, |_| 0)
+                }
                 _ => EXDEV,
             }
         }

@@ -113,13 +113,43 @@ static WRITEBACK_SEQ: AtomicU64 = AtomicU64::new(1);
 static DIRCACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static DIRCACHE_EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 
-static STAT_DCACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static STAT_DCACHE_NEG_HITS: AtomicU64 = AtomicU64::new(0);
-static STAT_DCACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-static STAT_ICACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static STAT_ICACHE_MISSES: AtomicU64 = AtomicU64::new(0);
-static STAT_DIRCACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static STAT_DIRCACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+const STAT_CPUS: usize = 64;
+
+#[repr(align(64))]
+struct CpuStats {
+    dcache_hits: AtomicU64,
+    dcache_neg_hits: AtomicU64,
+    dcache_misses: AtomicU64,
+    icache_hits: AtomicU64,
+    icache_misses: AtomicU64,
+    dircache_hits: AtomicU64,
+    dircache_misses: AtomicU64,
+}
+
+impl CpuStats {
+    const fn new() -> Self {
+        Self {
+            dcache_hits: AtomicU64::new(0),
+            dcache_neg_hits: AtomicU64::new(0),
+            dcache_misses: AtomicU64::new(0),
+            icache_hits: AtomicU64::new(0),
+            icache_misses: AtomicU64::new(0),
+            dircache_hits: AtomicU64::new(0),
+            dircache_misses: AtomicU64::new(0),
+        }
+    }
+}
+
+#[inline]
+fn cpu_stats() -> &'static CpuStats {
+    #[cfg(not(test))]
+    let idx = crate::arch::runtime::current_cpu_index().unwrap_or(0) & (STAT_CPUS - 1);
+    #[cfg(test)]
+    let idx = 0usize;
+    &CPU_STATS[idx]
+}
+
+static CPU_STATS: [CpuStats; STAT_CPUS] = [const { CpuStats::new() }; STAT_CPUS];
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,16 +167,20 @@ pub struct Stats {
 #[allow(dead_code)]
 #[inline]
 pub fn stats() -> Stats {
-    Stats {
-        dcache_hits: STAT_DCACHE_HITS.load(Ordering::Relaxed),
-        dcache_neg_hits: STAT_DCACHE_NEG_HITS.load(Ordering::Relaxed),
-        dcache_misses: STAT_DCACHE_MISSES.load(Ordering::Relaxed),
-        icache_hits: STAT_ICACHE_HITS.load(Ordering::Relaxed),
-        icache_misses: STAT_ICACHE_MISSES.load(Ordering::Relaxed),
-        dircache_hits: STAT_DIRCACHE_HITS.load(Ordering::Relaxed),
-        dircache_misses: STAT_DIRCACHE_MISSES.load(Ordering::Relaxed),
+    let mut out = Stats {
         dircache_bytes: DIRCACHE_BYTES.load(Ordering::Relaxed),
+        ..Stats::default()
+    };
+    for s in &CPU_STATS {
+        out.dcache_hits = out.dcache_hits.wrapping_add(s.dcache_hits.load(Ordering::Relaxed));
+        out.dcache_neg_hits = out.dcache_neg_hits.wrapping_add(s.dcache_neg_hits.load(Ordering::Relaxed));
+        out.dcache_misses = out.dcache_misses.wrapping_add(s.dcache_misses.load(Ordering::Relaxed));
+        out.icache_hits = out.icache_hits.wrapping_add(s.icache_hits.load(Ordering::Relaxed));
+        out.icache_misses = out.icache_misses.wrapping_add(s.icache_misses.load(Ordering::Relaxed));
+        out.dircache_hits = out.dircache_hits.wrapping_add(s.dircache_hits.load(Ordering::Relaxed));
+        out.dircache_misses = out.dircache_misses.wrapping_add(s.dircache_misses.load(Ordering::Relaxed));
     }
+    out
 }
 
 #[inline]
@@ -373,25 +407,27 @@ pub fn resolve_path_metadata(
         ns_gen,
         |m, parent, name, fol, u, g, gen_now| {
             let res = lookup_dcache_with_pending(m, parent, name, fol, u, g, gen_now, has_pending);
+            let cs = cpu_stats();
             match res {
                 DcacheLookup::HitPositive { .. } => {
-                    STAT_DCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                    cs.dcache_hits.fetch_add(1, Ordering::Relaxed);
                 }
                 DcacheLookup::HitNegative => {
-                    STAT_DCACHE_NEG_HITS.fetch_add(1, Ordering::Relaxed);
+                    cs.dcache_neg_hits.fetch_add(1, Ordering::Relaxed);
                 }
                 DcacheLookup::Miss => {
-                    STAT_DCACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+                    cs.dcache_misses.fetch_add(1, Ordering::Relaxed);
                 }
             }
             res
         },
         |key| {
             let res = lookup_icache_with_pending(key, epoch);
+            let cs = cpu_stats();
             if res.is_some() {
-                STAT_ICACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                cs.icache_hits.fetch_add(1, Ordering::Relaxed);
             } else {
-                STAT_ICACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+                cs.icache_misses.fetch_add(1, Ordering::Relaxed);
             }
             res
         },
@@ -464,10 +500,11 @@ pub fn get_inode(mount: u64, inode: u32) -> Option<IcacheHit> {
     let key = VfsInodeKey::new(mount, inode);
     let epoch = icache_epoch();
     let res = lookup_icache_with_pending(key, epoch);
+    let cs = cpu_stats();
     if res.is_some() {
-        STAT_ICACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        cs.icache_hits.fetch_add(1, Ordering::Relaxed);
     } else {
-        STAT_ICACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        cs.icache_misses.fetch_add(1, Ordering::Relaxed);
     }
     res
 }
@@ -550,13 +587,13 @@ pub fn get_dir(mount: u64, dir_inode: u32) -> Option<Arc<[CachedDirEntry]>> {
     let live_dir = resolve_live_inode(mount, dir_inode);
     if is_virtual_inode(live_dir) {
         let entries = PENDING_NS.read().list_children(mount, live_dir);
-        STAT_DIRCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        cpu_stats().dircache_hits.fetch_add(1, Ordering::Relaxed);
         return Some(Arc::from(entries.into_boxed_slice()));
     }
     let key = VfsInodeKey::new(mount, live_dir);
     let res = DIRCACHE[key.shard_index()].read().get(key);
     if let Some(base) = res {
-        STAT_DIRCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        cpu_stats().dircache_hits.fetch_add(1, Ordering::Relaxed);
         if has_pending_namespace() {
             let extra = PENDING_NS.read().list_children(mount, live_dir);
             if !extra.is_empty() {
@@ -568,7 +605,7 @@ pub fn get_dir(mount: u64, dir_inode: u32) -> Option<Arc<[CachedDirEntry]>> {
         }
         Some(base)
     } else {
-        STAT_DIRCACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        cpu_stats().dircache_misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 }
@@ -994,11 +1031,21 @@ pub fn on_remove_prepare(mount: u64, parent_inode: u32, name: &[u8]) -> SinglePr
     SinglePrep { ns_gen, entry }
 }
 
-pub fn on_remove_commit(mount: u64, parent_inode: u32, name: &[u8], prep: SinglePrep) {
+pub fn on_remove_commit_inode(
+    mount: u64,
+    parent_inode: u32,
+    name: &[u8],
+    removed_inode: u32,
+    prep: SinglePrep,
+) {
     let prev_gen = bump_namespace_gen();
     invalidate_dentry(mount, parent_inode, name);
     dircache_remove_entry(mount, parent_inode, name);
     invalidate_dir_stat(mount, parent_inode);
+    if removed_inode != 0 {
+        invalidate_inode(mount, removed_inode);
+        return;
+    }
     if prev_gen == prep.ns_gen {
         match prep.entry {
             Some(Some(child_inode)) => invalidate_inode(mount, child_inode),
@@ -1029,12 +1076,13 @@ pub fn on_rename_prepare(
     }
 }
 
-pub fn on_rename_commit(
+pub fn on_rename_commit_inodes(
     mount: u64,
     src_parent: u32,
     old_name: &[u8],
     dst_parent: u32,
     new_name: &[u8],
+    inodes: [u32; 2],
     prep: RenamePrep,
 ) {
     let prev_gen = bump_namespace_gen();
@@ -1047,6 +1095,13 @@ pub fn on_rename_commit(
     invalidate_dir_stat(mount, src_parent);
     if dst_parent != src_parent {
         invalidate_dir_stat(mount, dst_parent);
+    }
+    if inodes[0] != 0 {
+        invalidate_inode(mount, inodes[0]);
+        if inodes[1] != 0 && inodes[1] != inodes[0] {
+            invalidate_inode(mount, inodes[1]);
+        }
+        return;
     }
     if prev_gen == prep.ns_gen {
         match (prep.old_entry, prep.new_entry) {
@@ -1073,11 +1128,21 @@ pub fn on_link_prepare(mount: u64, src_parent: u32, old_name: &[u8]) -> SinglePr
     SinglePrep { ns_gen, entry }
 }
 
-pub fn on_link_commit(mount: u64, dst_parent: u32, new_name: &[u8], prep: SinglePrep) {
+pub fn on_link_commit_inode(
+    mount: u64,
+    dst_parent: u32,
+    new_name: &[u8],
+    target_inode: u32,
+    prep: SinglePrep,
+) {
     let prev_gen = bump_namespace_gen();
     invalidate_dentry(mount, dst_parent, new_name);
     invalidate_dir(mount, dst_parent);
     invalidate_dir_stat(mount, dst_parent);
+    if target_inode != 0 {
+        invalidate_inode(mount, target_inode);
+        return;
+    }
     if prev_gen == prep.ns_gen {
         match prep.entry {
             Some(Some(target_inode)) => invalidate_inode(mount, target_inode),

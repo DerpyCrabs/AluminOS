@@ -126,6 +126,11 @@ enum State {
     Resolving(super::resolve::Resolve<MuxPort>),
     Failed,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplyMeta {
+    pub traversed_symlink: bool,
+    pub inodes: [u32; 2],
+}
 pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),BatchMetadata(Vec<crate::Metadata>),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},WrittenBatch{bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {
     mux:Mux<D>,
@@ -147,6 +152,7 @@ pub struct ReadSession<D:BlockDevice> {
     metadata_readahead:bool,
     prefetched_inode_chunks:Vec<(u32,u32)>,
     tx_flushes:u64,
+    last_meta:ReplyMeta,
 }
 /// Explicit write capability over the same bounded open-handle table. One
 /// mutation is active at a time while non-conflicting read lanes run
@@ -449,11 +455,19 @@ impl<D:BlockDevice> WriteSession<D> {
             Ok(st)=>st,
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
-        if kind == Kind::Unlink {
-            s.invalidate_directory_entry(number, old.as_bytes());
-        } else {
-            s.invalidate_namespace_caches();
+        match kind {
+            Kind::Unlink | Kind::Rmdir => {
+                s.invalidate_directory_entry(number, old.as_bytes());
+            }
+            Kind::Link => {
+                s.invalidate_directory_entry(dest, new.as_bytes());
+            }
+            Kind::Rename | Kind::Replace => {
+                s.invalidate_directory_entry(number, old.as_bytes());
+                s.invalidate_directory_entry(dest, new.as_bytes());
+            }
         }
+        s.last_meta=ReplyMeta::default();
         s.state=next_state;
         s.active_conflict=ActiveConflict::Namespace;
         Ok(())
@@ -871,10 +885,12 @@ impl<D:BlockDevice> ReadSession<D> {
             metadata_readahead:false,
             prefetched_inode_chunks:Vec::new(),
             tx_flushes:0,
+            last_meta:ReplyMeta::default(),
         })
     }
     pub fn device(&self)->&D{&self.mux.device}
     pub fn tx_flushes(&self)->u64{self.tx_flushes}
+    pub fn last_reply_meta(&self)->ReplyMeta{self.last_meta}
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
     pub fn release(self)->Result<D,Self> {
@@ -948,6 +964,7 @@ impl<D:BlockDevice> ReadSession<D> {
             Ok(op)=>op.for_metadata(follow).access(access),
             Err(e)=>{self.mux.close_foreground();return Err(e);}
         };
+        self.last_meta=ReplyMeta::default();
         self.state=State::Stat(op);self.active_conflict=ActiveConflict::None;Ok(())
     }
     pub fn relative_metadata(&mut self,parent:FileId,path:&str,follow:bool)->Result<(),Error>{
@@ -966,6 +983,7 @@ impl<D:BlockDevice> ReadSession<D> {
             Ok(op)=>op.for_metadata(follow).access(access),
             Err(e)=>{self.mux.close_foreground();return Err(e);}
         };
+        self.last_meta=ReplyMeta::default();
         self.state=State::Stat(op);self.active_conflict=ActiveConflict::None;Ok(())
     }
     pub(crate) fn authorize_directory(&self,id:FileId,access:crate::OpenAccess)->Result<(),Error>{
@@ -1066,6 +1084,7 @@ impl<D:BlockDevice> ReadSession<D> {
             Ok(op)=>op.kind(kind).follow_final(follow).access(access),
             Err(e)=>{self.mux.close_foreground();return Err(e);}
         };
+        self.last_meta=ReplyMeta::default();
         self.state=State::Resolving(op);self.active_conflict=ActiveConflict::None;Ok(())
     }
     pub fn open_relative(&mut self,parent:FileId,path:&str,directory:bool)->Result<(),Error>{self.open_relative_options(parent,path,if directory{OpenKind::Directory}else{OpenKind::Regular},true)}
@@ -1087,6 +1106,7 @@ impl<D:BlockDevice> ReadSession<D> {
             Ok(op)=>op.kind(kind).follow_final(follow).access(access),
             Err(e)=>{self.mux.close_foreground();return Err(e);}
         };
+        self.last_meta=ReplyMeta::default();
         self.state=State::Resolving(op);self.active_conflict=ActiveConflict::None;Ok(())
     }
     pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
@@ -1426,8 +1446,10 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
-                    if let Some(removed)=op.removed_inode(){self.lookup_cache.invalidate_inode(removed);}
+                    let removed = op.removed_inode().unwrap_or(0);
+                    if removed != 0 {self.lookup_cache.invalidate_inode(removed);}
                     let target = op.target()?;
+                    self.last_meta.inodes = [removed, 0];
                     let refresh=RefreshSet::pair(parent,target,SessionEvent::Unlinked{directory});
                     self.after_commit(done,refresh,true)
                 },
@@ -1436,7 +1458,9 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Linking(mut op,parents,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Linking(op,parents,directory);Ok(None)},
                 Ok(Some(done))=>{
-                    let refresh=RefreshSet::pair(parents[1],op.target()?,SessionEvent::Linked{directory});
+                    let target = op.target()?;
+                    self.last_meta.inodes = [target, 0];
+                    let refresh=RefreshSet::pair(parents[1],target,SessionEvent::Linked{directory});
                     self.after_commit(done,refresh,false)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
@@ -1444,14 +1468,22 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Renaming(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{
                     if op.noop(){
+                        self.last_meta.inodes = [op.target().unwrap_or(0), 0];
                         self.journal=op.take_journal();let (port,_)=op.into_unmodified()?;
                         drop(port);self.return_idle();Ok(Some(SessionEvent::Renamed{directory}))
                     }else{self.state=State::Renaming(op,parent,directory);Ok(None)}
                 },
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
-                    let refresh=RefreshSet::quad(parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0},op.victim(),SessionEvent::Renamed{directory});
-                    self.after_commit(done,refresh,true)
+                    let moved = op.target()?;
+                    let victim_ino = op.victim_inode();
+                    let freed = op.freed_blocks();
+                    if victim_ino != 0 {
+                        self.lookup_cache.invalidate_inode(victim_ino);
+                    }
+                    self.last_meta.inodes = [moved, victim_ino];
+                    let refresh=RefreshSet::quad(parent[0],moved,if parent[1]!=parent[0]{parent[1]}else{0},op.victim(),SessionEvent::Renamed{directory});
+                    self.after_commit(done,refresh,freed)
                 },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
@@ -1499,17 +1531,22 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Stat(mut op)=>match op.poll(self.journal.as_ref(),&mut self.lookup_cache){
                 Ok(None)=>{self.state=State::Stat(op);Ok(None)},
                 Ok(Some((port,_,inode)))=>{
+                    self.last_meta.traversed_symlink = op.traversed_symlink();
                     let number=inode.number;
                     drop(port);self.return_idle();
                     self.prefetch_inode_chunk(number);
                     Ok(Some(SessionEvent::Metadata(inode.metadata())))
                 },
-                Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (port,_)=op.into_idle()?;drop(port);self.return_idle();Err(e)},
+                Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{
+                    self.last_meta.traversed_symlink = op.traversed_symlink();
+                    let (port,_)=op.into_idle()?;drop(port);self.return_idle();Err(e)
+                },
                 Err(e)=>Err(e),
             },
             State::Resolving(mut op)=>match op.poll(self.journal.as_ref(),&mut self.lookup_cache){
                 Ok(None)=>{self.state=State::Resolving(op);Ok(None)},
                 Ok(Some((port,_,inode)))=>{
+                    self.last_meta.traversed_symlink = op.traversed_symlink();
                     let number=inode.number;
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
@@ -1520,7 +1557,10 @@ impl<D:BlockDevice> ReadSession<D> {
                     self.prefetch_inode_chunk(number);
                     Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
-                Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (port,_)=op.into_idle()?;drop(port);self.return_idle();Err(e)},
+                Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{
+                    self.last_meta.traversed_symlink = op.traversed_symlink();
+                    let (port,_)=op.into_idle()?;drop(port);self.return_idle();Err(e)
+                },
                 Err(e)=>Err(e),
             },
             State::Opening(mut op)=>match op.poll() {

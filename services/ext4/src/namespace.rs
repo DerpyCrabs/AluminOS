@@ -353,6 +353,8 @@ impl<D:BlockDevice> Rename<D> {
     pub(crate) fn replacing(mut self,open_inodes:Vec<u32>)->Self{self.change.kind=Kind::Replace;self.change.open_inodes=open_inodes;self}
     pub(crate) fn noop(&self)->bool{matches!(self.change.state,State::Noop(_))}
     pub(crate) fn victim(&self)->u32{if self.change.reclaimed{0}else{self.change.victim.as_ref().map_or(0,|i|i.number)}}
+    pub(crate) fn victim_inode(&self)->u32{self.change.victim.as_ref().map_or(0,|i|i.number)}
+    pub(crate) fn freed_blocks(&self)->bool{self.change.reclaimed}
     pub(crate) fn retained(&self)->Option<(u32,u64,u32)>{if self.change.orphaned{self.change.retain.map(|n|(n,self.change.seconds,self.change.ns))}else{None}}
 
     pub(crate) fn owned(device:D,ranges:ReservedRanges,parents:[u32;2],old:&[u8],new:&[u8],seconds:u64,ns:u32,journal:super::JournalLease)->Result<Self,Error>{

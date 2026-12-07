@@ -147,6 +147,7 @@ pub struct File<'c, 'h> {
     slot: core::cell::Cell<usize>,
     id: core::cell::Cell<Option<FileId>>,
     opened_metadata: Metadata,
+    traversed_symlink: bool,
     lazy: Option<LazyOpen>,
 }
 impl<'c, 'h> File<'c, 'h> {
@@ -214,6 +215,7 @@ impl<'c, 'h> File<'c, 'h> {
     }
     /// Snapshot from the authorized open, never a replacement for fresh stat.
     pub(crate) fn opened_metadata(&self)->Metadata { self.opened_metadata }
+    pub(crate) fn traversed_symlink(&self) -> bool { self.traversed_symlink }
     pub fn scheduler_id(&self)->ThreadId { self.thread.scheduler_id() }
     pub(crate) fn host(&self) -> &'h BootstrapHost { self.channel.host }
     pub(crate) fn thread(&self) -> &'c dyn Thread { self.thread }
@@ -295,40 +297,40 @@ impl<'c, 'h> File<'c, 'h> {
         let _mask = Mask::new(self.channel.host);
         match result? { SessionEvent::ReadLink(bytes) => { let length=bytes.len().min(output.len()); output[..length].copy_from_slice(&bytes[..length]); Ok(length) }, _ => Err(Error::Corrupt) }
     }
-    pub fn remove_checked(&self,name:&str,directory_entry:bool,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
+    pub fn remove_checked(&self,name:&str,directory_entry:bool,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<u32,Error>{
         if directory_entry {
             self.channel.drain_pending_closes(self.thread);
         }
         let dir_id = self.ensure_id()?;
         let request={let _mask=Mask::new(self.channel.host);Request::RemoveChecked{directory:dir_id,name:entry_name(name)?,directory_entry,seconds,nanos,access}};
-        let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
-        match result?{SessionEvent::Unlinked{directory} if directory==dir_id=>Ok(()),_=>Err(Error::Corrupt)}
+        let (result, meta)=self.channel.call_with_meta(self.thread,request);let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::Unlinked{directory} if directory==dir_id=>Ok(meta.inodes[0]),_=>Err(Error::Corrupt)}
     }
-    pub fn remove(&self, name: &str, directory_entry: bool, seconds: u64, nanos: u32) -> Result<(), Error> {
+    pub fn remove(&self, name: &str, directory_entry: bool, seconds: u64, nanos: u32) -> Result<u32, Error> {
         if directory_entry {
             self.channel.drain_pending_closes(self.thread);
         }
         let dir_id = self.ensure_id()?;
         let request = { let _mask = Mask::new(self.channel.host); Request::Remove { directory: dir_id, name: entry_name(name)?, directory_entry, seconds, nanos } };
-        let result = self.channel.call(self.thread, request);
+        let (result, meta) = self.channel.call_with_meta(self.thread, request);
         let _mask = Mask::new(self.channel.host);
-        match result? { SessionEvent::Unlinked { directory } if directory == dir_id => Ok(()), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Unlinked { directory } if directory == dir_id => Ok(meta.inodes[0]), _ => Err(Error::Corrupt) }
     }
-    pub fn rename_checked(&self,old:&str,destination:&Self,new:&str,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
+    pub fn rename_checked(&self,old:&str,destination:&Self,new:&str,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<[u32; 2],Error>{
         if !core::ptr::eq(self.channel,destination.channel){return Err(Error::Unsupported)}
         let src_id = self.ensure_id()?;
         let dst_id = destination.ensure_id()?;
         let request={let _mask=Mask::new(self.channel.host);Request::RenameChecked{source:src_id,old:entry_name(old)?,destination:dst_id,new:entry_name(new)?,seconds,nanos,access}};
-        let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
-        match result?{SessionEvent::Renamed{directory} if directory==src_id=>Ok(()),_=>Err(Error::Corrupt)}
+        let (result, meta)=self.channel.call_with_meta(self.thread,request);let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::Renamed{directory} if directory==src_id=>Ok(meta.inodes),_=>Err(Error::Corrupt)}
     }
-    pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<(), Error> {
+    pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<[u32; 2], Error> {
         self.transfer_name(old,destination,new,seconds,nanos,false)
     }
-    pub fn link(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<(), Error> {
-        self.transfer_name(old,destination,new,seconds,nanos,true)
+    pub fn link(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<u32, Error> {
+        self.transfer_name(old,destination,new,seconds,nanos,true).map(|inodes| inodes[0])
     }
-    fn transfer_name(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32, link: bool) -> Result<(), Error> {
+    fn transfer_name(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32, link: bool) -> Result<[u32; 2], Error> {
         // A file ID is scoped to its owning volume. Never dispatch a foreign
         // destination through this owner's queue, even if numeric IDs coincide.
         if !core::ptr::eq(self.channel,destination.channel) { return Err(Error::Unsupported) }
@@ -337,14 +339,14 @@ impl<'c, 'h> File<'c, 'h> {
         let request = { let _mask = Mask::new(self.channel.host); let old=entry_name(old)?; let new=entry_name(new)?;
             if link { Request::Link { source:src_id, old, destination:dst_id, new, seconds, nanos } }
             else { Request::RenameNoReplace { source:src_id, old, destination:dst_id, new, seconds, nanos } } };
-        let result = self.channel.call(self.thread, request);
+        let (result, meta) = self.channel.call_with_meta(self.thread, request);
         let _mask = Mask::new(self.channel.host);
-        match (link,result?) { (true,SessionEvent::Linked{directory}) if directory==dst_id => Ok(()),
-            (false,SessionEvent::Renamed{directory}) if directory==src_id => Ok(()), _=>Err(Error::Corrupt) }
+        match (link,result?) { (true,SessionEvent::Linked{directory}) if directory==dst_id => Ok(meta.inodes),
+            (false,SessionEvent::Renamed{directory}) if directory==src_id => Ok(meta.inodes), _=>Err(Error::Corrupt) }
     }
     pub fn open_relative_checked(&self,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'h>,Error>{
         let dir_id = self.ensure_id()?;
-        self.channel.own_open(self.thread,||self.channel.open_relative_authorized(self.thread,dir_id,path,kind,follow,Some(access)))
+        self.channel.own_open_with_symlink(self.thread,||self.channel.open_relative_authorized_meta(self.thread,dir_id,path,kind,follow,Some(access)))
     }
     pub fn open_relative_kind(&self, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'h>, Error> {
         let dir_id = self.ensure_id()?;
@@ -395,6 +397,10 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn relative_metadata_checked(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
         let dir_id = self.ensure_id()?;
         self.channel.path_metadata_checked(self.thread,Some(dir_id),path,follow,access)
+    }
+    pub fn relative_metadata_checked_meta(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<(Metadata, bool),(Error, bool)>{
+        let dir_id = self.ensure_id().map_err(|e| (e, false))?;
+        self.channel.path_metadata_checked_meta(self.thread,Some(dir_id),path,follow,access)
     }
     pub fn batch_stat_inodes(
         &self,
@@ -577,7 +583,10 @@ impl<'a> Channel<'a> {
     }
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
-    pub fn call(&self, thread: &dyn Thread, mut request: Request) -> Result<SessionEvent, Error> {
+    pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
+        self.call_with_meta(thread, request).0
+    }
+    pub fn call_with_meta(&self, thread: &dyn Thread, mut request: Request) -> (Result<SessionEvent, Error>, aluminos_ext4::ReplyMeta) {
         let _pin = aluminos_scheduler::MigrationGuard::new(thread);
         let is_local = thread.scheduler_id() == self.home;
         struct LocalGuard<'c>(&'c AtomicUsize, bool);
@@ -596,9 +605,9 @@ impl<'a> Channel<'a> {
         let ticket = loop {
             let outcome = {
                 let _mask = Mask::new(self.host);
-                if !self.admits(thread) { drop(request); return Err(Error::State) }
+                if !self.admits(thread) { drop(request); return (Err(Error::State), Default::default()) }
                 let mut mailbox=self.mailbox.lock();
-                if self.sealed.load(Ordering::Acquire){drop(mailbox);drop(request);return Err(Error::State)}
+                if self.sealed.load(Ordering::Acquire){drop(mailbox);drop(request);return (Err(Error::State), Default::default())}
                 if self.close_backpressure(&mailbox) {
                     Err(request)
                 } else {
@@ -606,7 +615,7 @@ impl<'a> Channel<'a> {
                         Ok(ticket) => Ok(ticket),
                         Err((Error::Io(aluminos_block::Error::Resources), req))
                             if mailbox.temporarily_full(&req) => Err(req),
-                        Err((error, req)) => { drop(mailbox); drop(req); return Err(error) }
+                        Err((error, req)) => { drop(mailbox); drop(req); return (Err(error), Default::default()) }
                     }
                 }
             };
@@ -645,7 +654,7 @@ impl<'a> Channel<'a> {
                     }
                 },
                 ||{let progressed=owner.ready_step(thread);if progressed{self.local_steps.fetch_add(1,Ordering::Relaxed);}progressed});
-            if let Some(error) = ticket_error { return Err(error); }
+            if let Some(error) = ticket_error { return (Err(error), Default::default()); }
             if completed{self.local_replies.fetch_add(1,Ordering::Relaxed);}
             if completed{if let Some(observation)=&mut observation{observation.completion=2;}}
         }
@@ -661,8 +670,14 @@ impl<'a> Channel<'a> {
             0
         };
         loop {
-            let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket)? };
-            if let Some(result) = result {
+            let taken = {
+                let _mask = Mask::new(self.host);
+                match self.mailbox.lock().take_with_meta(ticket) {
+                    Ok(v) => v,
+                    Err(e) => return (Err(e), Default::default()),
+                }
+            };
+            if let Some((result, meta)) = taken {
                 self.wake_capacity(thread);
                 // Take the reply before testing quiescence: our own completed
                 // ticket is no longer outstanding. Other clients notify on
@@ -672,7 +687,7 @@ impl<'a> Channel<'a> {
                     self.notify_owner(thread);
                 }
                 if let Some(observation)=&mut observation{if observation.completion==0{observation.completion=1;}}
-                return result
+                return (result, meta)
             }
             if spin_deadline != 0 && self.host.now_ns() < spin_deadline {
                 // Lock-free bounded adaptive spin on remote CPUs so fast in-RAM
@@ -870,6 +885,7 @@ impl<'a> Channel<'a> {
             slot: core::cell::Cell::new(usize::MAX),
             id: core::cell::Cell::new(None),
             opened_metadata,
+            traversed_symlink: false,
             lazy: Some(LazyOpen::ReadOnlyPath {
                 path: owned_path,
                 follow,
@@ -906,6 +922,7 @@ impl<'a> Channel<'a> {
             slot: core::cell::Cell::new(usize::MAX),
             id: core::cell::Cell::new(None),
             opened_metadata,
+            traversed_symlink: false,
             lazy: Some(LazyOpen::Virtual {
                 vino: opened_metadata.inode,
             }),
@@ -1051,6 +1068,28 @@ impl<'a> Channel<'a> {
             slot: core::cell::Cell::new(slot),
             id: core::cell::Cell::new(Some(id)),
             opened_metadata,
+            traversed_symlink: false,
+            lazy: None,
+        })
+    }
+    fn own_open_with_symlink<'c>(
+        &'c self,
+        thread: &'c dyn Thread,
+        open: impl FnOnce() -> Result<(FileId, Metadata, bool), Error>,
+    ) -> Result<File<'c, 'a>, Error> {
+        let mut sym = false;
+        let (slot, id, opened_metadata) = self.own_open_slot(thread, || {
+            let (fid, meta, traversed) = open()?;
+            sym = traversed;
+            Ok((fid, meta))
+        })?;
+        Ok(File {
+            channel: self,
+            thread,
+            slot: core::cell::Cell::new(slot),
+            id: core::cell::Cell::new(Some(id)),
+            opened_metadata,
+            traversed_symlink: sym,
             lazy: None,
         })
     }
@@ -1102,7 +1141,7 @@ impl<'a> Channel<'a> {
     pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }
     pub fn open_options(&self, thread: &dyn Thread, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> { self.open_kind(thread,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow) }
     pub fn open_owned_checked<'c>(&'c self,thread:&'c dyn Thread,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'a>,Error>{
-        self.own_open(thread,||self.open_authorized(thread,path,kind,follow,Some(access)))
+        self.own_open_with_symlink(thread,||self.open_authorized_meta(thread,path,kind,follow,Some(access)))
     }
     pub fn open_or_create_path_checked<'c>(
         &'c self,
@@ -1181,7 +1220,7 @@ impl<'a> Channel<'a> {
         seconds: u64,
         nanos: u32,
         access: aluminos_ext4::OpenAccess,
-    ) -> Result<(), Error> {
+    ) -> Result<u32, Error> {
         if parent.len() > 4096 {
             return Err(Error::Unsupported);
         }
@@ -1204,10 +1243,10 @@ impl<'a> Channel<'a> {
                 access,
             }
         };
-        let result = self.call(thread, request);
+        let (result, meta) = self.call_with_meta(thread, request);
         let _mask = Mask::new(self.host);
         match result? {
-            SessionEvent::Unlinked { .. } => Ok(()),
+            SessionEvent::Unlinked { .. } => Ok(meta.inodes[0]),
             _ => Err(Error::Corrupt),
         }
     }
@@ -1215,24 +1254,30 @@ impl<'a> Channel<'a> {
         self.open_authorized(thread,path,kind,follow,None).map(|(id,_)|id)
     }
     fn open_authorized(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool, access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata), Error> {
+        self.open_authorized_meta(thread, path, kind, follow, access).map(|(id, stat, _)| (id, stat))
+    }
+    fn open_authorized_meta(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool, access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata,bool), Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             owned.push_str(path); owned };
         let request=match access{Some(access)=>Request::OpenChecked{path,kind,follow,access},None=>Request::Open{path,kind,follow}};
-        let result = self.call(thread, request);
+        let (result, meta) = self.call_with_meta(thread, request);
         let _mask = Mask::new(self.host);
-        match result? { SessionEvent::Opened(file,stat) => Ok((file,stat)), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Opened(file,stat) => Ok((file,stat,meta.traversed_symlink)), _ => Err(Error::Corrupt) }
     }
     fn open_relative_authorized(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool,access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata), Error> {
+        self.open_relative_authorized_meta(thread, parent, path, kind, follow, access).map(|(id, stat, _)| (id, stat))
+    }
+    fn open_relative_authorized_meta(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool,access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata,bool), Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             owned.push_str(path); owned };
         let request=match access{Some(access)=>Request::OpenRelativeChecked{parent,path,kind,follow,access},None=>Request::OpenRelative{parent,path,kind,follow}};
-        let result = self.call(thread, request);
+        let (result, meta) = self.call_with_meta(thread, request);
         let _mask = Mask::new(self.host);
-        match result? { SessionEvent::Opened(file,stat) => Ok((file,stat)), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Opened(file,stat) => Ok((file,stat,meta.traversed_symlink)), _ => Err(Error::Corrupt) }
     }
     pub fn read_at(&self, thread: &dyn Thread, file: FileId, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
         // One bounded transfer; native callers may retry a short read. An empty
@@ -1349,13 +1394,22 @@ impl<'a> Channel<'a> {
     }
     /// Metadata queries own no file/retirement slot, including when all slots are occupied.
     pub fn path_metadata_checked(&self,thread:&dyn Thread,parent:Option<FileId>,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
-        if path.len()>4096{return Err(Error::Unsupported)}
+        self.path_metadata_checked_meta(thread, parent, path, follow, access)
+            .map(|(m, _)| m)
+            .map_err(|(e, _)| e)
+    }
+    pub fn path_metadata_checked_meta(&self,thread:&dyn Thread,parent:Option<FileId>,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<(Metadata, bool),(Error, bool)>{
+        if path.len()>4096{return Err((Error::Unsupported, false))}
         let path={let _mask=Mask::new(self.host);let mut owned=String::new();
-            owned.try_reserve_exact(path.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            owned.try_reserve_exact(path.len()).map_err(|_|(Error::Io(aluminos_block::Error::Resources), false))?;
             owned.push_str(path);owned};
         let request=match parent{Some(parent)=>Request::RelativeMetadataChecked{parent,path,follow,access},None=>Request::PathMetadataChecked{path,follow,access}};
-        let result=self.call(thread,request);let _mask=Mask::new(self.host);
-        match result?{SessionEvent::Metadata(metadata)=>Ok(metadata),_=>Err(Error::Corrupt)}
+        let (result, meta)=self.call_with_meta(thread,request);let _mask=Mask::new(self.host);
+        match result{
+            Ok(SessionEvent::Metadata(metadata))=>Ok((metadata, meta.traversed_symlink)),
+            Ok(_)=>Err((Error::Corrupt, meta.traversed_symlink)),
+            Err(e)=>Err((e, meta.traversed_symlink)),
+        }
     }
     pub fn relative_metadata(&self, thread: &dyn Thread, parent: FileId, path: &str, follow: bool) -> Result<Metadata, Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }

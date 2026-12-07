@@ -6,7 +6,7 @@
 //! them to clients and must not discard accepted operations on client timeout.
 use core::sync::atomic::{AtomicU64, Ordering};
 use aluminos_block::BlockDevice;
-use crate::{Error, SessionEvent, owner::{Owner, Request, RequestId, MAX_REQUESTS, MAX_PAYLOAD_BYTES}};
+use crate::{Error, ReplyMeta, SessionEvent, owner::{Owner, Request, RequestId, MAX_REQUESTS, MAX_PAYLOAD_BYTES}};
 
 static NEXT_MAILBOX: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,10 +15,10 @@ impl Ticket {
     #[inline]
     pub const fn lane_hint(self) -> usize { (self.sequence as usize) & 7 }
 }
-enum State { Queued(Request), Dispatched, Finished(Result<SessionEvent, Error>) }
+enum State { Queued(Request), Dispatched, Finished(Result<SessionEvent, Error>, ReplyMeta) }
 struct Slot { ticket: Ticket, charge: usize, state: State }
 pub struct Submission { ticket: Ticket, request: Request }
-pub struct Reply { ticket: Ticket, result: Result<SessionEvent, Error> }
+pub struct Reply { ticket: Ticket, result: Result<SessionEvent, Error>, meta: ReplyMeta }
 impl Reply { pub fn ticket(&self) -> Ticket { self.ticket } }
 
 /// No allocation, I/O or waiting in transfer methods. Accepted payload remains
@@ -67,24 +67,27 @@ impl Mailbox {
     /// under the mailbox lock. Publication alone does not wake a client.
     pub fn publish(&mut self, reply: Reply) -> Result<Ticket, Reply> {
         let Some(slot) = self.slots.iter_mut().flatten().find(|s| s.ticket == reply.ticket && matches!(s.state, State::Dispatched)) else { return Err(reply) };
-        slot.state = State::Finished(reply.result);
+        slot.state = State::Finished(reply.result, reply.meta);
         Ok(reply.ticket)
     }
     /// Non-consuming condition for scheduler compare-and-park. Invalid tickets
     /// are errors rather than a condition that could sleep forever.
     pub fn ready(&self, ticket: Ticket) -> Result<bool, Error> {
         let slot = self.slots.iter().flatten().find(|s| s.ticket == ticket).ok_or(Error::State)?;
-        Ok(matches!(slot.state, State::Finished(_)))
+        Ok(matches!(slot.state, State::Finished(_, _)))
     }
     /// None means still queued/in flight. An invalid or already consumed
     /// ticket is an error, never an indefinite wait. Completion is consumed once.
     pub fn take(&mut self, ticket: Ticket) -> Result<Option<Result<SessionEvent, Error>>, Error> {
+        Ok(self.take_with_meta(ticket)?.map(|(result, _)| result))
+    }
+    pub fn take_with_meta(&mut self, ticket: Ticket) -> Result<Option<(Result<SessionEvent, Error>, ReplyMeta)>, Error> {
         let Some(index) = self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.ticket == ticket)) else { return Err(Error::State) };
-        if !matches!(self.slots[index].as_ref().unwrap().state, State::Finished(_)) { return Ok(None) }
+        if !matches!(self.slots[index].as_ref().unwrap().state, State::Finished(_, _)) { return Ok(None) }
         let slot = self.slots[index].take().unwrap();
         self.payload -= slot.charge;
-        let State::Finished(result) = slot.state else { unreachable!() };
-        Ok(Some(result))
+        let State::Finished(result, meta) = slot.state else { unreachable!() };
+        Ok(Some((result, meta)))
     }
 }
 
@@ -125,7 +128,7 @@ impl<D: BlockDevice> Worker<D> {
         let Submission { ticket, request } = submission;
         *slot = Some(match self.owner.submit(request) {
             Ok(id) => Work::Running(id, ticket),
-            Err((error, _request)) => Work::Ready(Reply { ticket, result: Err(error) }),
+            Err((error, _request)) => Work::Ready(Reply { ticket, result: Err(error), meta: ReplyMeta::default() }),
         });
         Ok(())
     }
@@ -165,14 +168,14 @@ impl<D: BlockDevice> Worker<D> {
             return Some(reply)
         }
         self.owner.poll();
-        let (id, result) = self.owner.take()?;
+        let (id, result, meta) = self.owner.take_with_meta()?;
         if matches!(self.internal, Some(InternalWork::Running(expected)) if expected == id) {
             self.internal = Some(InternalWork::Ready(result));
             return None;
         }
         let slot = self.work.iter_mut().find(|s| matches!(s, Some(Work::Running(found, _)) if *found == id)).expect("worker owns all accepted requests");
         let Some(Work::Running(_, ticket)) = slot.take() else { unreachable!() };
-        Some(Reply { ticket, result })
+        Some(Reply { ticket, result, meta })
     }
     pub fn into_owner(self) -> Result<Owner<D>, Self> {
         if self.work.iter().any(Option::is_some) || self.internal.is_some() { return Err(self) }
@@ -248,12 +251,12 @@ mod tests {
                     if let Some((ticket, bytes)) = in_flight.pop() {
                         let mut mb = lock.lock().unwrap();
                         // Foreign ticket must always be rejected without disturbing live slots.
-                        let rejected = mb.publish(Reply { ticket: foreign_ticket, result: Ok(SessionEvent::Path(alloc::vec![])) });
+                        let rejected = mb.publish(Reply { ticket: foreign_ticket, result: Ok(SessionEvent::Path(alloc::vec![])), meta: ReplyMeta::default() });
                         assert!(rejected.is_err());
-                        let published = mb.publish(Reply { ticket, result: Ok(SessionEvent::Path(bytes)) });
+                        let published = mb.publish(Reply { ticket, result: Ok(SessionEvent::Path(bytes)), meta: ReplyMeta::default() });
                         assert_eq!(published.ok(), Some(ticket));
                         // Duplicate publication for the same finished ticket must fail cleanly.
-                        assert!(mb.publish(Reply { ticket, result: Err(Error::State) }).is_err());
+                        assert!(mb.publish(Reply { ticket, result: Err(Error::State), meta: ReplyMeta::default() }).is_err());
                         completed += 1;
                         cv.notify_all();
                     }

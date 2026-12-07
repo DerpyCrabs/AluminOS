@@ -735,6 +735,17 @@ mod production {
             }
             Ok(None)
         }
+        /// Create a hardlink on the persistent ext4 mount.
+        pub fn link_path(&self, old: &[u8], new: &[u8]) -> Result<()> {
+            if let Some(mount) = self.disk()? {
+                return mount.link(
+                    core::str::from_utf8(old).map_err(|_| Error::Invalid)?,
+                    core::str::from_utf8(new).map_err(|_| Error::Invalid)?,
+                    self.time()?,
+                );
+            }
+            Err(Error::Unsupported)
+        }
     }
     impl Drop for Backend {
         fn drop(&mut self) {

@@ -408,7 +408,7 @@ struct InodeEntry {
     ext4_gen: Option<u32>,
     writeback_in_flight: bool,
     unlinked: bool,
-    open_handles: u32,
+    open_handles: core::sync::atomic::AtomicU32,
     errseq: u32,
     last_error: Option<Error>,
 }
@@ -422,13 +422,17 @@ impl InodeEntry {
         self.is_dirty() || self.writeback_in_flight || !self.in_flight_extents.is_empty()
     }
 
+    fn has_cached_state(&self) -> bool {
+        !self.clean_folios.is_empty()
+            || self.whole_clean.is_some()
+            || self.is_dirty()
+            || self.writeback_in_flight
+            || !self.in_flight_extents.is_empty()
+    }
+
     fn is_empty(&self) -> bool {
-        self.clean_folios.is_empty()
-            && self.whole_clean.is_none()
-            && !self.is_dirty()
-            && !self.writeback_in_flight
-            && self.in_flight_extents.is_empty()
-            && self.open_handles == 0
+        !self.has_cached_state()
+            && self.open_handles.load(core::sync::atomic::Ordering::Relaxed) == 0
             && self.errseq == 0
     }
 
@@ -1205,7 +1209,56 @@ impl FileCacheShard {
     }
 
     pub fn has_open_handles(&self, key: InodeKey) -> bool {
-        self.entries.get(&key).is_some_and(|e| e.open_handles > 0)
+        self.entries
+            .get(&key)
+            .is_some_and(|e| e.open_handles.load(core::sync::atomic::Ordering::Relaxed) > 0)
+    }
+
+    /// Lock-free shared-read fast path for `on_open_with_gen`: succeeds under a
+    /// shard read lock when the entry already exists with a matching generation.
+    pub fn try_on_open_shared(&self, key: InodeKey, ext4_gen: Option<u32>) -> bool {
+        let Some(e) = self.entries.get(&key) else {
+            return false;
+        };
+        if let Some(new_gen) = ext4_gen {
+            if e.ext4_gen != Some(new_gen) {
+                return false;
+            }
+        }
+        let _ = e.open_handles.try_update(
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+            |cur| Some(cur.saturating_add(1)),
+        );
+        true
+    }
+
+    /// Lock-free shared-read fast path for `on_close`: succeeds under a shard
+    /// read lock whenever decrementing `open_handles` cannot trigger orphan reap
+    /// or empty-entry removal.
+    pub fn try_on_close_shared(&self, key: InodeKey) -> bool {
+        let Some(e) = self.entries.get(&key) else {
+            return true;
+        };
+        let can_stay = !e.unlinked && (e.has_cached_state() || e.errseq != 0);
+        let mut cur = e.open_handles.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            if cur == 0 {
+                return can_stay;
+            }
+            if cur == 1 && !can_stay {
+                return false;
+            }
+            match e.open_handles.compare_exchange_weak(
+                cur,
+                cur - 1,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     pub fn is_writeback_in_flight(&self, key: InodeKey) -> bool {
@@ -1223,7 +1276,8 @@ impl FileCacheShard {
 
     pub fn on_open(&mut self, key: InodeKey) {
         let e = self.entries.entry(key).or_default();
-        e.open_handles = e.open_handles.saturating_add(1);
+        let cur = *e.open_handles.get_mut();
+        *e.open_handles.get_mut() = cur.saturating_add(1);
     }
 
     /// Record an open handle tagged with the filesystem's inode generation.
@@ -1246,7 +1300,8 @@ impl FileCacheShard {
                 e.ext4_gen = Some(new_gen);
             }
         }
-        e.open_handles = e.open_handles.saturating_add(1);
+        let cur = *e.open_handles.get_mut();
+        *e.open_handles.get_mut() = cur.saturating_add(1);
         (-(dirty_removed as isize), -(clean_removed as isize))
     }
 
@@ -1267,11 +1322,12 @@ impl FileCacheShard {
         let Some(e) = self.entries.get_mut(&key) else {
             return (0, 0, false);
         };
-        e.open_handles = e.open_handles.saturating_sub(1);
+        let next_handles = (*e.open_handles.get_mut()).saturating_sub(1);
+        *e.open_handles.get_mut() = next_handles;
         let mut dirty_removed = 0usize;
         let mut clean_removed = 0usize;
         let mut reaped = false;
-        if e.unlinked && e.open_handles == 0 {
+        if e.unlinked && next_handles == 0 {
             dirty_removed = e.clear_dirty();
             clean_removed = e.clear_clean();
             e.logical_size = None;
@@ -1824,7 +1880,7 @@ impl FileCacheShard {
         e.unlinked = true;
         let mut dirty_removed = 0usize;
         let mut clean_removed = 0usize;
-        if e.open_handles == 0 {
+        if *e.open_handles.get_mut() == 0 {
             dirty_removed = e.clear_dirty();
             clean_removed = e.clear_clean();
             e.logical_size = None;
@@ -2929,5 +2985,23 @@ mod tests {
         let rd = new_shard.try_read(real_key, 0, &mut out);
         assert!(rd.hit);
         assert_eq!(&out[..rd.bytes], b"\x7fELFobject-payload");
+    }
+
+    #[test]
+    fn shared_read_lock_open_and_close_preserve_refcount_and_gen_safety() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 77);
+        assert!(!shard.try_on_open_shared(key, Some(42)));
+        let _ = shard.on_open_with_gen(key, Some(42));
+        // Matching generation hits shared fast path; mismatched generation falls back.
+        assert!(shard.try_on_open_shared(key, Some(42)));
+        assert!(!shard.try_on_open_shared(key, Some(43)));
+        assert!(shard.has_open_handles(key));
+        // First close (2 -> 1) stays on shared fast path; final close of empty entry falls back.
+        assert!(shard.try_on_close_shared(key));
+        assert!(shard.has_open_handles(key));
+        assert!(!shard.try_on_close_shared(key));
+        let _ = shard.on_close_with_reap(key);
+        assert!(!shard.has_open_handles(key));
     }
 }

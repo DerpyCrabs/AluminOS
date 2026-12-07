@@ -473,6 +473,12 @@ pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
     } else {
         ext4_gen
     };
+    {
+        let (rkey, shard) = read_shard_resolved(key);
+        if shard.try_on_open_shared(rkey, effective_gen) {
+            return;
+        }
+    }
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.on_open_with_gen(key, effective_gen);
@@ -492,6 +498,12 @@ pub fn seed_known_size(key: InodeKey, disk_size: u64) {
 }
 
 pub fn on_close(key: InodeKey) -> bool {
+    {
+        let (rkey, shard) = read_shard_resolved(key);
+        if shard.try_on_close_shared(rkey) {
+            return false;
+        }
+    }
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd, reaped) = shard.on_close_with_reap(key);
