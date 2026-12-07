@@ -346,6 +346,17 @@ fn read_user_slice<'a>(addr: u64, len: usize) -> Result<&'a [u8], i64> {
     Ok(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
 }
 
+fn user_slice_mut<'a>(addr: u64, len: usize) -> Result<&'a mut [u8], i64> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if !user_addr_ok(addr, len) {
+        return Err(EFAULT);
+    }
+    // SAFETY: Linux user space shares our CPL0 address space; caller validated canonical writable range.
+    Ok(unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) })
+}
+
 fn read_user_pod<T: Copy>(addr: u64) -> Result<T, i64> {
     if !user_addr_ok(addr, size_of::<T>()) {
         return Err(EFAULT);
@@ -790,13 +801,92 @@ enum SharedBacking {
         file_offset: u64,
         mapped_len: u64,
     },
+    Tmpfs {
+        file: Arc<crate::linux_tmpfs::TmpfsFile>,
+        file_offset: u64,
+        mapped_len: u64,
+    },
 }
 
 impl SharedBacking {
     fn mapped_len(&self) -> u64 {
         match self {
-            Self::Regular { mapped_len, .. } | Self::MemFd { mapped_len, .. } => *mapped_len,
+            Self::Regular { mapped_len, .. }
+            | Self::MemFd { mapped_len, .. }
+            | Self::Tmpfs { mapped_len, .. } => *mapped_len,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SharedRoKey {
+    ino: u64,
+    file_len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    offset: u64,
+    aligned_len: u64,
+}
+
+struct SharedRoMapping {
+    base: u64,
+    len: u64,
+    res: spin::Mutex<Option<OwnedReservation>>,
+}
+
+impl Drop for SharedRoMapping {
+    fn drop(&mut self) {
+        if let Some(res) = self.res.lock().take() {
+            if let Ok(env) = host_env() {
+                if let Ok(retired) = env.host.retire_reserved(res) {
+                    retired.release();
+                }
+            }
+        }
+    }
+}
+
+static SHARED_RO_MAPPINGS: spin::RwLock<BTreeMap<SharedRoKey, Arc<SharedRoMapping>>> =
+    spin::RwLock::new(BTreeMap::new());
+static SHARED_RO_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn evict_shared_ro_inode(ino: u64) {
+    if SHARED_RO_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let dropped: Vec<Arc<SharedRoMapping>> = {
+        let mut map = SHARED_RO_MAPPINGS.write();
+        let keys: Vec<SharedRoKey> = map.keys().copied().filter(|k| k.ino == ino).collect();
+        if keys.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(m) = map.remove(&k) {
+                out.push(m);
+            }
+        }
+        SHARED_RO_COUNT.store(map.len(), Ordering::Relaxed);
+        out
+    };
+    drop(dropped);
+}
+
+fn evict_shared_ro_for_file(backend: &Backend, file: &OwnedFile) {
+    if SHARED_RO_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Ok(meta) = backend.metadata(file) {
+        evict_shared_ro_inode(meta.object.max(1));
+    }
+}
+
+fn evict_shared_ro_path(backend: &Backend, path: &str) {
+    if SHARED_RO_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Ok(meta) = backend.path_metadata(path.as_bytes(), false) {
+        evict_shared_ro_inode(meta.object.max(1));
     }
 }
 
@@ -1115,6 +1205,18 @@ fn va_cache_has_headroom(env: &HostEnv, extra_bytes: u64) -> bool {
 fn reclaim_memory_on_pressure(env: &HostEnv) -> u64 {
     Frames::drain_prezero_pool();
     let mut reclaimed = crate::folio_pool::drain() as u64;
+    if SHARED_RO_COUNT.load(Ordering::Relaxed) > 0 {
+        if let Some(mut map) = SHARED_RO_MAPPINGS.try_write() {
+            let mut dropped = Vec::with_capacity(map.len());
+            for (_, m) in core::mem::take(&mut *map) {
+                reclaimed = reclaimed.saturating_add(m.len);
+                dropped.push(m);
+            }
+            SHARED_RO_COUNT.store(0, Ordering::Relaxed);
+            drop(map);
+            drop(dropped);
+        }
+    }
     let procs: Vec<Arc<LinuxProcess>> = match PROCESSES.try_lock() {
         Some(map) => map.values().cloned().collect(),
         None => Vec::new(),
@@ -1133,6 +1235,9 @@ fn reclaim_memory_on_pressure(env: &HostEnv) -> u64 {
 
 struct VmSpace {
     regions: Vec<VmRegion>,
+    /// Attached cross-process read-only file mappings (`(mapped_start, mapped_end, mapping)`).
+    /// Unmapping or exiting drops the `Arc` with zero PTE writes and zero TLB shootdowns.
+    shared_ro_regions: Vec<(u64, u64, Arc<SharedRoMapping>)>,
     va_cache_huge: BTreeMap<u64, Vec<VmRegion>>,
     va_cache_huge_bytes: u64,
     va_cache_small: BTreeMap<u64, Vec<VmRegion>>,
@@ -1147,6 +1252,7 @@ impl VmSpace {
     fn new() -> Self {
         Self {
             regions: Vec::new(),
+            shared_ro_regions: Vec::new(),
             va_cache_huge: BTreeMap::new(),
             va_cache_huge_bytes: 0,
             va_cache_small: BTreeMap::new(),
@@ -1412,6 +1518,17 @@ impl VmSpace {
         let access = prot_to_access(prot);
         let mut covered = start;
         while covered < end {
+            if let Some((_, s_end, _)) = self
+                .shared_ro_regions
+                .iter()
+                .find(|(s_start, s_end, _)| covered >= *s_start && covered < *s_end)
+            {
+                if prot == PROT_READ || prot == PROT_NONE {
+                    covered = end.min(*s_end);
+                    continue;
+                }
+                return Err(EACCES);
+            }
             let Some(idx) = self.regions.iter().position(|r| covered >= r.base && covered < r.end()) else {
                 return Err(ENOMEM);
             };
@@ -1535,6 +1652,30 @@ impl VmSpace {
         }
         let aligned_len = align_up(len, PAGE_BYTES).ok_or(EINVAL)?;
         let end = addr.checked_add(aligned_len).ok_or(EINVAL)?;
+        // Detach any overlapping cross-process shared RO file mappings first:
+        // dropping the Arc requires zero PTE writes and zero TLB shootdowns.
+        let mut s_idx = 0usize;
+        while s_idx < self.shared_ro_regions.len() {
+            let (s_start, s_end, _) = self.shared_ro_regions[s_idx];
+            if s_end <= addr || s_start >= end {
+                s_idx += 1;
+                continue;
+            }
+            if s_start >= addr && s_end <= end {
+                self.shared_ro_regions.remove(s_idx);
+            } else if addr <= s_start {
+                self.shared_ro_regions[s_idx].0 = end;
+                s_idx += 1;
+            } else if end >= s_end {
+                self.shared_ro_regions[s_idx].1 = addr;
+                s_idx += 1;
+            } else {
+                let mapping = self.shared_ro_regions[s_idx].2.clone();
+                self.shared_ro_regions[s_idx].1 = addr;
+                self.shared_ro_regions.insert(s_idx + 1, (end, s_end, mapping));
+                s_idx += 2;
+            }
+        }
         let mut i = 0usize;
         while i < self.regions.len() {
             let r_base = self.regions[i].base;
@@ -1600,6 +1741,7 @@ impl VmSpace {
 
     fn retire_all(&mut self, env: &HostEnv) {
         self.brk_region_idx = None;
+        self.shared_ro_regions.clear();
         for region in self.regions.drain(..) {
             retire_region(env, region);
         }
@@ -2353,10 +2495,19 @@ struct OpenRegular {
     dir_idx: AtomicUsize,
 }
 
+struct OpenTmpfs {
+    node: Arc<crate::linux_tmpfs::TmpfsNode>,
+    path: String,
+    offset: AtomicU64,
+    dir_snap: spin::Mutex<Option<Vec<DirEntrySnap>>>,
+    dir_idx: AtomicUsize,
+}
+
 enum DescKind {
     StdinNull,
     Console { is_stderr: bool },
     Regular(Arc<OpenRegular>),
+    Tmpfs(Arc<OpenTmpfs>),
     Virtual {
         kind: VirtualPath,
         data: Vec<u8>,
@@ -2684,6 +2835,7 @@ impl LinuxProcess {
                 let slot = self.get_desc(dir_num)?;
                 match &slot.open.kind {
                     DescKind::Regular(reg) => reg.path.clone(),
+                    DescKind::Tmpfs(tmp) => tmp.path.clone(),
                     DescKind::Virtual { kind: VirtualPath::SysCpuDir, .. } => {
                         String::from("/sys/devices/system/cpu")
                     }
@@ -2721,6 +2873,12 @@ impl LinuxProcess {
                     let _ = core::fmt::Write::write_fmt(
                         &mut s,
                         format_args!("{:012x}-{:012x} rw-p 00000000 00:00 0\n", r.base, r.end()),
+                    );
+                }
+                for (s_start, s_end, _) in &vm.shared_ro_regions {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut s,
+                        format_args!("{:012x}-{:012x} r--p 00000000 00:00 0\n", s_start, s_end),
                     );
                 }
                 s.into_bytes()
@@ -3128,28 +3286,48 @@ fn load_elf_file_into_vm(
     vm: &mut VmSpace,
     path: &str,
 ) -> Result<(ElfImage, LoadedElf), i64> {
-    let file = open_elf_file(backend, path)?;
-    let meta = backend.metadata(&file).map_err(map_native_err)?;
-    let file_len = usize::try_from(meta.length).map_err(|_| ENOMEM)?;
+    enum ElfSource {
+        Ext4(OwnedFile),
+        Tmpfs(Arc<crate::linux_tmpfs::TmpfsFile>),
+    }
+    let (src, file_len_u64) = if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(path) {
+        let node = crate::linux_tmpfs::global().lookup(rel, true)?;
+        match node.as_ref() {
+            crate::linux_tmpfs::TmpfsNode::File(f) => {
+                let len = f.data.read().len() as u64;
+                (ElfSource::Tmpfs(f.clone()), len)
+            }
+            crate::linux_tmpfs::TmpfsNode::Dir(_) => return Err(EISDIR),
+            crate::linux_tmpfs::TmpfsNode::Symlink(_) => return Err(ELOOP),
+        }
+    } else {
+        let file = open_elf_file(backend, path)?;
+        let meta = backend.metadata(&file).map_err(map_native_err)?;
+        (ElfSource::Ext4(file), meta.length)
+    };
+    let file_len = usize::try_from(file_len_u64).map_err(|_| ENOMEM)?;
     // Read only the ELF header + program headers (first 64 KiB) to parse ElfImage without
     // allocating a 150 MB temporary Vec on the kernel heap!
     let hdr_len = file_len.min(65536);
     let mut hdr_buf = vec![0u8; hdr_len];
     let mut got = 0usize;
     while got < hdr_len {
-        let n = backend.read_at(&file, got as u64, &mut hdr_buf[got..]).map_err(map_native_err)?;
+        let n = match &src {
+            ElfSource::Ext4(file) => backend
+                .read_at(file, got as u64, &mut hdr_buf[got..])
+                .map_err(map_native_err)?,
+            ElfSource::Tmpfs(f) => crate::linux_tmpfs::Tmpfs::read_at(f, got as u64, &mut hdr_buf[got..]),
+        };
         if n == 0 {
             hdr_buf.truncate(got);
             break;
         }
         got += n;
     }
-    // Parse with full file length check bypassed? Wait: ElfImage::parse checks segment file_end <= bytes.len().
-    // For files <= 256 KiB, hdr_buf is the whole file. For larger files, parse header+phdrs directly!
     let img = if file_len <= hdr_buf.len() {
         ElfImage::parse(&hdr_buf).map_err(|_| ENOEXEC)?
     } else {
-        ElfImage::parse_streaming(&hdr_buf, meta.length).map_err(|_| ENOEXEC)?
+        ElfImage::parse_streaming(&hdr_buf, file_len_u64).map_err(|_| ENOEXEC)?
     };
 
     let fixed = !img.is_pie();
@@ -3167,20 +3345,22 @@ fn load_elf_file_into_vm(
     let mapped_base = vm.regions[idx].base;
     let bias = img.load_bias(mapped_base).ok_or(ENOMEM)?;
 
-    // Stream each PT_LOAD segment directly from ext4/page-cache into the mapped VA (zero double copy!).
+    // Stream each PT_LOAD segment directly from ext4/page-cache/tmpfs into the mapped VA (zero double copy!).
     for seg in &img.segments {
         let dst_va = seg.vaddr.checked_add(bias).ok_or(ENOMEM)?;
         if seg.file_size > 0 {
             let flen = usize::try_from(seg.file_size).map_err(|_| EINVAL)?;
-            if !user_addr_ok(dst_va, flen) {
-                return Err(EFAULT);
-            }
-            let dst = unsafe { core::slice::from_raw_parts_mut(dst_va as *mut u8, flen) };
+            let dst = user_slice_mut(dst_va, flen)?;
             let mut done = 0usize;
             while done < flen {
-                let n = backend
-                    .read_at(&file, seg.file_offset + done as u64, &mut dst[done..])
-                    .map_err(map_native_err)?;
+                let n = match &src {
+                    ElfSource::Ext4(file) => backend
+                        .read_at(file, seg.file_offset + done as u64, &mut dst[done..])
+                        .map_err(map_native_err)?,
+                    ElfSource::Tmpfs(f) => {
+                        crate::linux_tmpfs::Tmpfs::read_at(f, seg.file_offset + done as u64, &mut dst[done..])
+                    }
+                };
                 if n == 0 {
                     break;
                 }
@@ -3568,7 +3748,10 @@ fn sys_read_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, dst_addr: u64, c
             let Ok(backend) = get_backend() else { return EIO };
             let off = explicit_off.unwrap_or_else(|| reg.offset.load(Ordering::Acquire));
             let take = count.min(4 * 1024 * 1024);
-            let slice = unsafe { core::slice::from_raw_parts_mut(dst_addr as *mut u8, take) };
+            let slice = match user_slice_mut(dst_addr, take) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
             prefault_lazy_slice(slice);
             match backend.read_at(&reg.file.0, off, slice) {
                 Ok(n) => {
@@ -3580,6 +3763,24 @@ fn sys_read_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, dst_addr: u64, c
                 Err(e) => map_native_err(e),
             }
         }
+        DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+            crate::linux_tmpfs::TmpfsNode::Dir(_) => EISDIR,
+            crate::linux_tmpfs::TmpfsNode::File(f) => {
+                let off = explicit_off.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
+                let take = count.min(4 * 1024 * 1024);
+                let slice = match user_slice_mut(dst_addr, take) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                prefault_lazy_slice(slice);
+                let n = crate::linux_tmpfs::Tmpfs::read_at(f, off, slice);
+                if explicit_off.is_none() {
+                    tmp.offset.store(off + n as u64, Ordering::Release);
+                }
+                n as i64
+            }
+            crate::linux_tmpfs::TmpfsNode::Symlink(_) => EINVAL,
+        },
         DescKind::MemFd(mf) => {
             let data = mf.data.lock();
             let off = explicit_off.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
@@ -3775,6 +3976,7 @@ fn sys_write_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, src_addr: u64, 
             prefault_lazy_slice(slice);
             match backend.write(&reg.file.0, pos, slice) {
                 Ok(res) => {
+                    evict_shared_ro_for_file(backend, &reg.file.0);
                     if explicit_off.is_none() {
                         reg.offset.store(res.next, Ordering::Release);
                     }
@@ -3783,6 +3985,33 @@ fn sys_write_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, src_addr: u64, 
                 Err(e) => map_native_err(e),
             }
         }
+        DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+            crate::linux_tmpfs::TmpfsNode::Dir(_) => EISDIR,
+            crate::linux_tmpfs::TmpfsNode::File(f) => {
+                let take = count.min(4 * 1024 * 1024);
+                let slice = match read_user_slice(src_addr, take) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                prefault_lazy_slice(slice);
+                let append = explicit_off.is_none()
+                    && (open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
+                let off = explicit_off.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
+                let now_ns = host_env().map_or(0, |e| {
+                    let ts = now_wall_ts(e);
+                    (ts.tv_sec.max(0) as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(ts.tv_nsec.max(0) as u64)
+                });
+                let (written, next_off) =
+                    crate::linux_tmpfs::global().write_at(f, off, slice, append, now_ns);
+                if explicit_off.is_none() {
+                    tmp.offset.store(next_off, Ordering::Release);
+                }
+                written as i64
+            }
+            crate::linux_tmpfs::TmpfsNode::Symlink(_) => EINVAL,
+        },
         DescKind::MemFd(mf) => {
             let slice = match read_user_slice(src_addr, count) {
                 Ok(s) => s,
@@ -3912,6 +4141,31 @@ fn sys_openat(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, flags: u32, 
         return proc_ref.alloc_desc(0, open, cloexec) as i64;
     }
 
+    if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+        let effective_mode = mode & !proc_ref.umask_val.load(Ordering::Relaxed);
+        let now_ns = host_env().map_or(0, |e| {
+            let ts = now_wall_ts(e);
+            (ts.tv_sec.max(0) as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec.max(0) as u64)
+        });
+        let node = match crate::linux_tmpfs::global().open(rel, flags, effective_mode, now_ns) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let open = Arc::new(OpenDesc {
+            kind: DescKind::Tmpfs(Arc::new(OpenTmpfs {
+                node,
+                path: norm,
+                offset: AtomicU64::new(0),
+                dir_snap: spin::Mutex::new(None),
+                dir_idx: AtomicUsize::new(0),
+            })),
+            status_flags: AtomicU32::new(flags & !O_CLOEXEC),
+        });
+        return proc_ref.alloc_desc(0, open, cloexec) as i64;
+    }
+
     let Ok(backend) = get_backend() else { return EIO };
     let acc_bits = flags & O_ACCMODE;
     let access = match acc_bits {
@@ -4015,6 +4269,7 @@ fn stat_for_desc(proc_ref: &LinuxProcess, num: i32) -> Result<LinuxStat, i64> {
             proc_ref.stabilize_stat_ino(&reg.path, &mut st);
             Ok(st)
         }
+        DescKind::Tmpfs(tmp) => Ok(tmp.node.stat()),
     }
 }
 
@@ -4065,6 +4320,10 @@ fn stat_for_at(proc_ref: &LinuxProcess, dir_num: i32, path_ptr: u64, at_flags: i
                 Ok(synthetic_virtual_reg_stat(40, data.len()))
             }
         };
+    }
+    if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+        let follow = (at_flags & AT_SYMLINK_NOFOLLOW) == 0;
+        return crate::linux_tmpfs::global().stat(rel, follow);
     }
     let backend = get_backend()?;
     let follow = (at_flags & AT_SYMLINK_NOFOLLOW) == 0;
@@ -4121,7 +4380,10 @@ fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) ->
         };
         let mut idx = offset.load(Ordering::Acquire) as usize;
         let mut written = 0usize;
-        let out_slice = unsafe { core::slice::from_raw_parts_mut(dirp as *mut u8, count) };
+        let out_slice = match user_slice_mut(dirp, count) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
         while idx < entries.len() {
             let e = &entries[idx];
             match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
@@ -4138,6 +4400,48 @@ fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) ->
             }
         }
         offset.store(idx as u64, Ordering::Release);
+        return written as i64;
+    }
+    if let DescKind::Tmpfs(tmp) = &slot.open.kind {
+        let crate::linux_tmpfs::TmpfsNode::Dir(ref dir) = *tmp.node else {
+            return ENOTDIR;
+        };
+        let mut snap_guard = tmp.dir_snap.lock();
+        if snap_guard.is_none() {
+            let raw_entries = crate::linux_tmpfs::Tmpfs::readdir(dir);
+            let entries = raw_entries
+                .into_iter()
+                .map(|(ino, d_type, name)| DirEntrySnap {
+                    ino,
+                    d_type,
+                    name: name.into_bytes(),
+                })
+                .collect();
+            *snap_guard = Some(entries);
+        }
+        let entries = snap_guard.as_ref().unwrap();
+        let mut idx = tmp.dir_idx.load(Ordering::Acquire);
+        let mut written = 0usize;
+        let out_slice = match user_slice_mut(dirp, count) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        while idx < entries.len() {
+            let e = &entries[idx];
+            match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
+                Some(n) => {
+                    written += n;
+                    idx += 1;
+                }
+                None => {
+                    if written == 0 {
+                        return EINVAL;
+                    }
+                    break;
+                }
+            }
+        }
+        tmp.dir_idx.store(idx, Ordering::Release);
         return written as i64;
     }
     let DescKind::Regular(reg) = &slot.open.kind else {
@@ -4174,7 +4478,10 @@ fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) ->
     let entries = snap_guard.as_ref().unwrap();
     let mut idx = reg.dir_idx.load(Ordering::Acquire);
     let mut written = 0usize;
-    let out_slice = unsafe { core::slice::from_raw_parts_mut(dirp as *mut u8, count) };
+    let out_slice = match user_slice_mut(dirp, count) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     while idx < entries.len() {
         let e = &entries[idx];
         match encode_dirent64(&mut out_slice[written..], e.ino, (idx + 1) as i64, e.d_type, &e.name) {
@@ -4348,9 +4655,157 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
                 let slice = read_user_slice(*va_lo, total)?;
                 data[f_start..f_start + total].copy_from_slice(slice);
             }
+            SharedBacking::Tmpfs { file, file_offset, .. } => {
+                let mut data = file.data.write();
+                let f_start = file_offset.saturating_add(va_lo.saturating_sub(*region_base)) as usize;
+                if f_start >= data.len() {
+                    continue;
+                }
+                let total = (len as usize).min(data.len() - f_start);
+                let slice = read_user_slice(*va_lo, total)?;
+                data[f_start..f_start + total].copy_from_slice(slice);
+            }
         }
     }
     Ok(())
+}
+
+fn try_shared_ro_mmap(
+    env: &HostEnv,
+    proc_ref: &LinuxProcess,
+    reg: &Arc<OpenRegular>,
+    offset: u64,
+    aligned_len: u64,
+) -> Option<i64> {
+    if aligned_len > VA_CACHE_HUGE_ENTRY_MAX || reg.is_dir {
+        return None;
+    }
+    let backend = get_backend().ok()?;
+    let meta = backend.metadata(&reg.file.0).ok()?;
+    let key = SharedRoKey {
+        ino: meta.object.max(1),
+        file_len: meta.length,
+        mtime_sec: meta.modified.seconds,
+        mtime_nsec: meta.modified.nanos,
+        offset,
+        aligned_len,
+    };
+
+    // Fast path: concurrent lock-free reader hit (0 alloc, 0 zero, 0 copy, 0 PTE write, 0 shootdown).
+    if let Some(existing) = SHARED_RO_MAPPINGS.read().get(&key).cloned() {
+        let base = existing.base;
+        let end = base + existing.len;
+        let vm_arc = proc_ref.current_vm();
+        vm_arc.lock().shared_ro_regions.push((base, end, existing));
+        return Some(base as i64);
+    }
+
+    // Cache miss: skip ELF ET_DYN shared libraries at offset 0 because ld.so immediately
+    // overlays their .text/.data segments in-place with MAP_FIXED.
+    if offset == 0 && meta.length >= 20 {
+        let mut hdr = [0u8; 20];
+        if let Ok(n) = backend.read_at(&reg.file.0, 0, &mut hdr) {
+            if n >= 18 && &hdr[0..4] == b"\x7fELF" {
+                let e_type = u16::from_le_bytes([hdr[16], hdr[17]]);
+                if e_type == 3 {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let align = if aligned_len >= HUGEPAGE_BYTES {
+        HUGEPAGE_BYTES
+    } else {
+        PAGE_BYTES
+    };
+    let res = env
+        .host
+        .reserve_owned(aligned_len, align)
+        .or_else(|_| {
+            let _ = reclaim_memory_on_pressure(env);
+            env.host.reserve_owned(aligned_len, align)
+        })
+        .ok()?;
+    let mut region = VmRegion::new(res, false);
+    let allow_huge = aligned_len >= HUGEPAGE_BYTES;
+    if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, allow_huge, false) {
+        if e == ENOMEM && reclaim_memory_on_pressure(env) > 0 {
+            if region.ensure_committed_mode(env, 0, aligned_len, allow_huge, false).is_err() {
+                retire_region(env, region);
+                return None;
+            }
+        } else {
+            retire_region(env, region);
+            return None;
+        }
+    }
+
+    let base = region.base;
+    let dst = match user_slice_mut(base, aligned_len as usize) {
+        Ok(s) => s,
+        Err(_) => {
+            retire_region(env, region);
+            return None;
+        }
+    };
+    let mut done = 0usize;
+    while done < dst.len() {
+        match backend.read_at(&reg.file.0, offset + done as u64, &mut dst[done..]) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(_) => {
+                retire_region(env, region);
+                return None;
+            }
+        }
+    }
+    if done < dst.len() {
+        dst[done..].fill(0);
+    }
+
+    // Brand-new VA not yet published to any other CPU: local-only TLB flush suffices.
+    let local_mask = crate::arch::runtime::current_cpu_index()
+        .map(|c| 1u64 << c)
+        .unwrap_or(u64::MAX);
+    if env
+        .host
+        .protect_reserved_masked(&mut region.res, 0, aligned_len, ReservationAccess::ReadOnly, local_mask)
+        .is_err()
+    {
+        retire_region(env, region);
+        return None;
+    }
+
+    let mapping = Arc::new(SharedRoMapping {
+        base,
+        len: aligned_len,
+        res: spin::Mutex::new(Some(region.res)),
+    });
+    let chosen = if va_cache_has_headroom(env, aligned_len) {
+        let mut duplicate: Option<Arc<SharedRoMapping>> = None;
+        let result = {
+            let mut map = SHARED_RO_MAPPINGS.write();
+            if let Some(prev) = map.get(&key) {
+                duplicate = Some(mapping);
+                prev.clone()
+            } else {
+                map.insert(key, mapping.clone());
+                SHARED_RO_COUNT.store(map.len(), Ordering::Relaxed);
+                mapping
+            }
+        };
+        drop(duplicate);
+        result
+    } else {
+        mapping
+    };
+
+    let chosen_base = chosen.base;
+    let chosen_end = chosen_base + chosen.len;
+    let vm_arc = proc_ref.current_vm();
+    vm_arc.lock().shared_ro_regions.push((chosen_base, chosen_end, chosen));
+    Some(chosen_base as i64)
 }
 
 fn sys_mmap(
@@ -4376,21 +4831,41 @@ fn sys_mmap(
     enum MmapBacking {
         None,
         Regular(Arc<OpenRegular>),
+        Tmpfs(Arc<crate::linux_tmpfs::TmpfsFile>),
         MemFd(Arc<LinuxMemFd>),
     }
-    let backing = if !anon {
+    let (backing, open_status_flags) = if !anon {
         let slot = match proc_ref.get_desc(num) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        match &slot.open.kind {
+        let st_flags = slot.open.status_flags.load(Ordering::Relaxed);
+        let b = match &slot.open.kind {
             DescKind::Regular(r) => MmapBacking::Regular(r.clone()),
+            DescKind::Tmpfs(t) => match t.node.as_ref() {
+                crate::linux_tmpfs::TmpfsNode::File(f) => MmapBacking::Tmpfs(f.clone()),
+                _ => return ENODEV,
+            },
             DescKind::MemFd(m) => MmapBacking::MemFd(m.clone()),
             _ => return ENODEV,
-        }
+        };
+        (b, st_flags)
     } else {
-        MmapBacking::None
+        (MmapBacking::None, 0)
     };
+
+    // Stage 2: cross-process zero-copy RO file mapping cache in SAS.
+    if !fixed
+        && !anon
+        && prot == PROT_READ
+        && ((flags & MAP_SHARED) == 0 || (open_status_flags & O_ACCMODE) == O_RDONLY)
+    {
+        if let MmapBacking::Regular(ref reg) = backing {
+            if let Some(mapped) = try_shared_ro_mmap(env, proc_ref, reg, offset, aligned_len) {
+                return mapped;
+            }
+        }
+    }
 
     let regular_ino: Option<u64> = match &backing {
         MmapBacking::Regular(r) => Some(Arc::as_ptr(r) as u64),
@@ -4401,6 +4876,11 @@ fn sys_mmap(
             match &backing {
                 MmapBacking::Regular(r) => Some(SharedBacking::Regular {
                     file: r.clone(),
+                    file_offset: offset,
+                    mapped_len: length,
+                }),
+                MmapBacking::Tmpfs(f) => Some(SharedBacking::Tmpfs {
+                    file: f.clone(),
                     file_offset: offset,
                     mapped_len: length,
                 }),
@@ -4508,7 +4988,7 @@ fn sys_mmap(
                     let _ = vm.unmap(env, addr, aligned_len);
                 }
                 let init_prot = if prot == PROT_NONE { PROT_NONE } else { PROT_READ | PROT_WRITE };
-                let zero_fill = !matches!(backing, MmapBacking::Regular(_));
+                let zero_fill = !matches!(backing, MmapBacking::Regular(_) | MmapBacking::Tmpfs(_));
                 let idx = match vm.map_new_region_mode(env, addr, aligned_len, init_prot, true, false, anon, zero_fill) {
                     Ok(i) => i,
                     Err(e) => return e,
@@ -4528,7 +5008,7 @@ fn sys_mmap(
                 && aligned_len >= HUGEPAGE_BYTES
                 && matches!(backing, MmapBacking::None);
             let init_prot = if prot == PROT_NONE { PROT_NONE } else { PROT_READ | PROT_WRITE };
-            let zero_fill = !matches!(backing, MmapBacking::Regular(_));
+            let zero_fill = !matches!(backing, MmapBacking::Regular(_) | MmapBacking::Tmpfs(_));
             let idx = match vm.map_new_region_opts(
                 env,
                 0,
@@ -4558,7 +5038,10 @@ fn sys_mmap(
         match backing {
             MmapBacking::Regular(reg) => {
                 let Ok(backend) = get_backend() else { return EIO };
-                let dst = unsafe { core::slice::from_raw_parts_mut(mapped_va as *mut u8, aligned_len as usize) };
+                let dst = match user_slice_mut(mapped_va, aligned_len as usize) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
                 let mut done = 0usize;
                 while done < dst.len() {
                     match backend.read_at(&reg.file.0, offset + done as u64, &mut dst[done..]) {
@@ -4572,6 +5055,16 @@ fn sys_mmap(
                 }
                 if offset == 0 && (flags & MAP_FIXED) == 0 {
                     maybe_record_libc_environ(proc_ref, backend, &reg, mapped_va);
+                }
+            }
+            MmapBacking::Tmpfs(f) => {
+                let dst = match user_slice_mut(mapped_va, aligned_len as usize) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                let done = crate::linux_tmpfs::Tmpfs::read_at(&f, offset, dst);
+                if done < dst.len() {
+                    dst[done..].fill(0);
                 }
             }
             MmapBacking::MemFd(mf) => {
@@ -5639,6 +6132,17 @@ fn canonicalize_exe_path(backend: &Backend, raw_path: &str) -> String {
     let mut cur = String::from(raw_path);
     let mut tmp = vec![0u8; 4096];
     for _ in 0..8 {
+        if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&cur) {
+            let Ok(link) = crate::linux_tmpfs::global().readlink(rel) else {
+                break;
+            };
+            let parent = match cur.rfind('/') {
+                Some(0) | None => "/",
+                Some(i) => &cur[..i],
+            };
+            cur = normalize_posix_path(parent, &link);
+            continue;
+        }
         let target_len = match backend.readlink(cur.as_bytes(), &mut tmp) {
             Ok(n) => Some(n),
             Err(NativeError::Missing) => {
@@ -5876,7 +6380,7 @@ fn check_desc_ready(proc_ref: &LinuxProcess, num: i32, want: i16) -> i16 {
                 rev |= POLLOUT;
             }
         }
-        DescKind::Regular(_) | DescKind::Virtual { .. } | DescKind::MemFd(_) => {
+        DescKind::Regular(_) | DescKind::Tmpfs(_) | DescKind::Virtual { .. } | DescKind::MemFd(_) => {
             if (want & POLLIN) != 0 {
                 rev |= POLLIN;
             }
@@ -5999,6 +6503,7 @@ fn register_desc_waiter(
         DescKind::StdinNull
         | DescKind::Console { .. }
         | DescKind::Regular(_)
+        | DescKind::Tmpfs(_)
         | DescKind::Virtual { .. }
         | DescKind::MemFd(_) => {
             if (want & POLLIN) != 0 {
@@ -6315,6 +6820,30 @@ fn dispatch_syscall_inner(
                     }
                     next
                 }
+                DescKind::Tmpfs(tmp) => {
+                    let cur = tmp.offset.load(Ordering::Acquire) as i64;
+                    let next = match whence {
+                        SEEK_SET => delta,
+                        SEEK_CUR => cur.saturating_add(delta),
+                        SEEK_END => {
+                            let end = match tmp.node.as_ref() {
+                                crate::linux_tmpfs::TmpfsNode::File(f) => f.data.read().len() as i64,
+                                _ => 0,
+                            };
+                            end.saturating_add(delta)
+                        }
+                        _ => return EINVAL,
+                    };
+                    if next < 0 {
+                        return EINVAL;
+                    }
+                    tmp.offset.store(next as u64, Ordering::Release);
+                    if tmp.node.is_dir() && next == 0 {
+                        *tmp.dir_snap.lock() = None;
+                        tmp.dir_idx.store(0, Ordering::Release);
+                    }
+                    next
+                }
                 DescKind::MemFd(mf) => {
                     let cur = mf.offset.load(Ordering::Acquire) as i64;
                     let end = mf.data.lock().len() as i64;
@@ -6398,6 +6927,16 @@ fn dispatch_syscall_inner(
                 Ok(p) => p,
                 Err(e) => return e,
             };
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                return match crate::linux_tmpfs::global().lookup(rel, true) {
+                    Ok(n) if n.is_dir() => {
+                        *proc_arc.cwd.lock() = norm;
+                        0
+                    }
+                    Ok(_) => ENOTDIR,
+                    Err(e) => e,
+                };
+            }
             let Ok(backend) = get_backend() else { return EIO };
             match path_metadata_with_overlay(backend, &norm, true) {
                 Ok(m) if m.kind == FileKind::Directory => {
@@ -6418,6 +6957,10 @@ fn dispatch_syscall_inner(
                     *proc_arc.cwd.lock() = reg.path.clone();
                     0
                 }
+                DescKind::Tmpfs(tmp) if tmp.node.is_dir() => {
+                    *proc_arc.cwd.lock() = tmp.path.clone();
+                    0
+                }
                 _ => ENOTDIR,
             }
         }
@@ -6435,8 +6978,17 @@ fn dispatch_syscall_inner(
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            let Ok(backend) = get_backend() else { return EIO };
             let m = mode & !proc_arc.umask_val.load(Ordering::Relaxed);
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                let now_ns = host_env().map_or(0, |e| {
+                    let ts = now_wall_ts(e);
+                    (ts.tv_sec.max(0) as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(ts.tv_nsec.max(0) as u64)
+                });
+                return crate::linux_tmpfs::global().mkdir(rel, m, now_ns).map_or_else(|e| e, |_| 0);
+            }
+            let Ok(backend) = get_backend() else { return EIO };
             let perms = CreationPermissions {
                 owner: NativePermissions { read: (m & 0o400) != 0, write: (m & 0o200) != 0, execute: (m & 0o100) != 0 },
                 group: NativePermissions { read: (m & 0o040) != 0, write: (m & 0o020) != 0, execute: (m & 0o010) != 0 },
@@ -6458,7 +7010,22 @@ fn dispatch_syscall_inner(
                 Ok(p) => p,
                 Err(e) => return e,
             };
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                let now_ns = host_env().map_or(0, |e| {
+                    let ts = now_wall_ts(e);
+                    (ts.tv_sec.max(0) as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(ts.tv_nsec.max(0) as u64)
+                });
+                let res = if is_dir {
+                    crate::linux_tmpfs::global().rmdir(rel, now_ns)
+                } else {
+                    crate::linux_tmpfs::global().unlink(rel, now_ns)
+                };
+                return res.map_or_else(|e| e, |_| 0);
+            }
             let Ok(backend) = get_backend() else { return EIO };
+            evict_shared_ro_path(backend, &norm);
             proc_arc.forget_stable_ino(&norm);
             backend.remove(norm.as_bytes(), is_dir).map_or_else(map_native_err, |_| 0)
         }
@@ -6472,7 +7039,27 @@ fn dispatch_syscall_inner(
             let new_raw = match read_user_cstr(new_ptr, 4096) { Ok(s) => s, Err(e) => return e };
             let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) { Ok(p) => p, Err(e) => return e };
             let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) { Ok(p) => p, Err(e) => return e };
+            match (
+                crate::linux_tmpfs::strip_tmpfs_prefix(&old_norm),
+                crate::linux_tmpfs::strip_tmpfs_prefix(&new_norm),
+            ) {
+                (Some(old_rel), Some(new_rel)) => {
+                    let now_ns = host_env().map_or(0, |e| {
+                        let ts = now_wall_ts(e);
+                        (ts.tv_sec.max(0) as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(ts.tv_nsec.max(0) as u64)
+                    });
+                    return crate::linux_tmpfs::global()
+                        .rename(old_rel, new_rel, now_ns)
+                        .map_or_else(|e| e, |_| 0);
+                }
+                (Some(_), None) | (None, Some(_)) => return EXDEV,
+                (None, None) => {}
+            }
             let Ok(backend) = get_backend() else { return EIO };
+            evict_shared_ro_path(backend, &old_norm);
+            evict_shared_ro_path(backend, &new_norm);
             proc_arc.forget_stable_ino(&old_norm);
             proc_arc.forget_stable_ino(&new_norm);
             backend
@@ -6500,6 +7087,7 @@ fn dispatch_syscall_inner(
                 let target = match proc_arc.get_desc(n) {
                     Ok(s) => match &s.open.kind {
                         DescKind::Regular(r) => r.path.clone(),
+                        DescKind::Tmpfs(t) => t.path.clone(),
                         _ => format!("/dev/fd/{n}"),
                     },
                     Err(e) => return e,
@@ -6507,6 +7095,16 @@ fn dispatch_syscall_inner(
                 let b = target.as_bytes();
                 let take = b.len().min(bufsiz);
                 return write_user_bytes(buf_ptr, &b[..take]).map_or(EFAULT, |_| take as i64);
+            }
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                return match crate::linux_tmpfs::global().readlink(rel) {
+                    Ok(target) => {
+                        let b = target.as_bytes();
+                        let take = b.len().min(bufsiz);
+                        write_user_bytes(buf_ptr, &b[..take]).map_or(EFAULT, |_| take as i64)
+                    }
+                    Err(e) => e,
+                };
             }
             let Ok(backend) = get_backend() else { return EIO };
             let mut tmp = vec![0u8; bufsiz.min(4096)];
@@ -6530,8 +7128,22 @@ fn dispatch_syscall_inner(
             match &slot.open.kind {
                 DescKind::Regular(reg) => {
                     let Ok(backend) = get_backend() else { return EIO };
+                    evict_shared_ro_for_file(backend, &reg.file.0);
                     backend.truncate_file(&reg.file.0, a1).map_or_else(map_native_err, |_| 0)
                 }
+                DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+                    crate::linux_tmpfs::TmpfsNode::File(f) => {
+                        let now_ns = host_env().map_or(0, |e| {
+                            let ts = now_wall_ts(e);
+                            (ts.tv_sec.max(0) as u64)
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(ts.tv_nsec.max(0) as u64)
+                        });
+                        crate::linux_tmpfs::global().truncate_file(f, a1, now_ns);
+                        0
+                    }
+                    _ => EINVAL,
+                },
                 DescKind::MemFd(mf) => {
                     mf.data.lock().resize(a1 as usize, 0);
                     0
@@ -6542,7 +7154,28 @@ fn dispatch_syscall_inner(
         SYS_TRUNCATE => {
             let raw = match read_user_cstr(a0, 4096) { Ok(s) => s, Err(e) => return e };
             let norm = match proc_arc.resolve_path(AT_FDCWD, &raw) { Ok(p) => p, Err(e) => return e };
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                let node = match crate::linux_tmpfs::global().lookup(rel, true) {
+                    Ok(n) => n,
+                    Err(e) => return e,
+                };
+                return match node.as_ref() {
+                    crate::linux_tmpfs::TmpfsNode::File(f) => {
+                        let now_ns = host_env().map_or(0, |e| {
+                            let ts = now_wall_ts(e);
+                            (ts.tv_sec.max(0) as u64)
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(ts.tv_nsec.max(0) as u64)
+                        });
+                        crate::linux_tmpfs::global().truncate_file(f, a1, now_ns);
+                        0
+                    }
+                    crate::linux_tmpfs::TmpfsNode::Dir(_) => EISDIR,
+                    crate::linux_tmpfs::TmpfsNode::Symlink(_) => EINVAL,
+                };
+            }
             let Ok(backend) = get_backend() else { return EIO };
+            evict_shared_ro_path(backend, &norm);
             let opts = OpenOptions {
                 access: FileAccess::Write,
                 create: false,
@@ -6565,9 +7198,31 @@ fn dispatch_syscall_inner(
                 .sync_file(&reg.file.0, nr == SYS_FDATASYNC)
                 .map_or_else(map_native_err, |_| 0)
         }
+        SYS_CHMOD | SYS_FCHMODAT => {
+            let (dir_num, path_ptr, mode) = if nr == SYS_CHMOD {
+                (AT_FDCWD, a0, a1 as u32)
+            } else {
+                (a0 as i32, a1, a2 as u32)
+            };
+            if let Ok(raw) = read_user_cstr(path_ptr, 4096) {
+                if let Ok(norm) = proc_arc.resolve_path(dir_num, &raw) {
+                    if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&norm) {
+                        return crate::linux_tmpfs::global().chmod(rel, mode).map_or_else(|e| e, |_| 0);
+                    }
+                }
+            }
+            0
+        }
+        SYS_FCHMOD => {
+            if let Ok(slot) = proc_arc.get_desc(a0 as i32) {
+                if let DescKind::Tmpfs(tmp) = &slot.open.kind {
+                    crate::linux_tmpfs::Tmpfs::chmod_node(&tmp.node, a1 as u32);
+                }
+            }
+            0
+        }
         SYS_SYNC | SYS_SYNCFS | SYS_FADVISE64 | SYS_READAHEAD | SYS_FLOCK | SYS_FALLOCATE
-        | SYS_UTIMENSAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT
-        | SYS_CHMOD | SYS_FCHMOD | SYS_FCHMODAT => 0,
+        | SYS_UTIMENSAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT => 0,
         SYS_UMASK => proc_arc.umask_val.swap((a0 as u32) & 0o777, Ordering::Relaxed) as i64,
         SYS_STATFS | SYS_FSTATFS => {
             let sf = LinuxStatfs {
@@ -7783,7 +8438,56 @@ fn dispatch_syscall_inner(
                 }
             }
         }
-        SYS_LINK | SYS_LINKAT => EXDEV,
+        SYS_LINK | SYS_LINKAT => {
+            let (old_dir, old_ptr, new_dir, new_ptr) = if nr == SYS_LINK {
+                (AT_FDCWD, a0, AT_FDCWD, a1)
+            } else {
+                (a0 as i32, a1, a2 as i32, a3)
+            };
+            let old_raw = match read_user_cstr(old_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let new_raw = match read_user_cstr(new_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let old_norm = match proc_arc.resolve_path(old_dir, &old_raw) { Ok(p) => p, Err(e) => return e };
+            let new_norm = match proc_arc.resolve_path(new_dir, &new_raw) { Ok(p) => p, Err(e) => return e };
+            match (
+                crate::linux_tmpfs::strip_tmpfs_prefix(&old_norm),
+                crate::linux_tmpfs::strip_tmpfs_prefix(&new_norm),
+            ) {
+                (Some(old_rel), Some(new_rel)) => {
+                    let now_ns = host_env().map_or(0, |e| {
+                        let ts = now_wall_ts(e);
+                        (ts.tv_sec.max(0) as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(ts.tv_nsec.max(0) as u64)
+                    });
+                    crate::linux_tmpfs::global()
+                        .link(old_rel, new_rel, now_ns)
+                        .map_or_else(|e| e, |_| 0)
+                }
+                _ => EXDEV,
+            }
+        }
+        SYS_SYMLINK | SYS_SYMLINKAT => {
+            let (target_ptr, dir_num, link_ptr) = if nr == SYS_SYMLINK {
+                (a0, AT_FDCWD, a1)
+            } else {
+                (a0, a1 as i32, a2)
+            };
+            let target = match read_user_cstr(target_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let link_raw = match read_user_cstr(link_ptr, 4096) { Ok(s) => s, Err(e) => return e };
+            let link_norm = match proc_arc.resolve_path(dir_num, &link_raw) { Ok(p) => p, Err(e) => return e };
+            if let Some(rel) = crate::linux_tmpfs::strip_tmpfs_prefix(&link_norm) {
+                let now_ns = host_env().map_or(0, |e| {
+                    let ts = now_wall_ts(e);
+                    (ts.tv_sec.max(0) as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(ts.tv_nsec.max(0) as u64)
+                });
+                return crate::linux_tmpfs::global()
+                    .symlink(&target, rel, now_ns)
+                    .map_or_else(|e| e, |_| 0);
+            }
+            ENOSYS
+        }
         SYS_SENDFILE | SYS_COPY_FILE_RANGE => {
             let (in_num, in_off_ptr, out_num, out_off_ptr, count) = if nr == SYS_SENDFILE {
                 (a1 as i32, a2, a0 as i32, 0u64, (a3 as usize).min(4 * 1024 * 1024))
@@ -7833,6 +8537,19 @@ fn dispatch_syscall_inner(
                             Err(e) => return if copied > 0 { copied as i64 } else { map_native_err(e) },
                         }
                     }
+                    DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+                        crate::linux_tmpfs::TmpfsNode::File(f) => {
+                            let off = in_explicit.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
+                            let n = crate::linux_tmpfs::Tmpfs::read_at(f, off, &mut buf[..want]);
+                            if let Some(ref mut eo) = in_explicit {
+                                *eo += n as u64;
+                            } else {
+                                tmp.offset.store(off + n as u64, Ordering::Release);
+                            }
+                            n
+                        }
+                        _ => return EINVAL,
+                    },
                     DescKind::MemFd(mf) => {
                         let data = mf.data.lock();
                         let off = in_explicit.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;
@@ -7865,6 +8582,7 @@ fn dispatch_syscall_inner(
                         };
                         match backend.write(&reg.file.0, pos, &buf[..nread]) {
                             Ok(res) => {
+                                evict_shared_ro_for_file(backend, &reg.file.0);
                                 if let Some(ref mut eo) = out_explicit {
                                     *eo += res.bytes as u64;
                                 } else {
@@ -7875,6 +8593,28 @@ fn dispatch_syscall_inner(
                             Err(e) => return if copied > 0 { copied as i64 } else { map_native_err(e) },
                         }
                     }
+                    DescKind::Tmpfs(tmp) => match tmp.node.as_ref() {
+                        crate::linux_tmpfs::TmpfsNode::File(f) => {
+                            let append = out_explicit.is_none()
+                                && (out_slot.open.status_flags.load(Ordering::Acquire) & O_APPEND) != 0;
+                            let off = out_explicit.unwrap_or_else(|| tmp.offset.load(Ordering::Acquire));
+                            let now_ns = host_env().map_or(0, |e| {
+                                let ts = now_wall_ts(e);
+                                (ts.tv_sec.max(0) as u64)
+                                    .saturating_mul(1_000_000_000)
+                                    .saturating_add(ts.tv_nsec.max(0) as u64)
+                            });
+                            let (n, next_off) = crate::linux_tmpfs::global()
+                                .write_at(f, off, &buf[..nread], append, now_ns);
+                            if let Some(ref mut eo) = out_explicit {
+                                *eo += n as u64;
+                            } else {
+                                tmp.offset.store(next_off, Ordering::Release);
+                            }
+                            n
+                        }
+                        _ => return EINVAL,
+                    },
                     DescKind::MemFd(mf) => {
                         let mut data = mf.data.lock();
                         let off = out_explicit.unwrap_or_else(|| mf.offset.load(Ordering::Acquire)) as usize;

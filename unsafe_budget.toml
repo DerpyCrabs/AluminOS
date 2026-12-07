@@ -559,4 +559,4 @@ version = 1
 # Flat-space Linux x86_64 ELF64 personality: CPL0 LSTAR trampoline and syscall bridge.
 "arch/aarch64/linux_syscall.rs" = 3
 "arch/x86_64/linux_syscall.rs" = 16
-"kernel/src/linux_runtime.rs" = 46
+"kernel/src/linux_runtime.rs" = 39

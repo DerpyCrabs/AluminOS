@@ -2424,7 +2424,7 @@ impl<'c, 'h> File<'c, 'h> {
         let req_len = out_len.min(aluminos_ext4::MAX_READ_BYTES);
         let req_out = &mut output[..req_len];
         let got = self.inner.read_at(offset, req_out).map_err(|e| error(e))?;
-        if out_len >= 1024 * 1024 && !cached.has_dirty && !crate::file_cache::has_any_pending() {
+        if out_len >= 256 * 1024 * 1024 && !cached.has_dirty && !crate::file_cache::has_any_pending() {
             return Ok(got);
         }
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
@@ -2433,7 +2433,7 @@ impl<'c, 'h> File<'c, 'h> {
         if can_cache_clean
             && !cached.has_dirty
             && final_len >= crate::file_cache::FOLIO_BYTES
-            && out_len < 1024 * 1024
+            && out_len < 256 * 1024 * 1024
             && crate::folio_pool::is_initialized()
         {
             let end = offset.saturating_add(final_len as u64);
