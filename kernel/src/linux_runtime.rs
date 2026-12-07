@@ -2113,11 +2113,37 @@ extern "C" fn linux_pf_handler(
 
 // --- Pipes, SocketPair, MemFd, EventFd, TimerFd, Epoll, Open File Descriptions ---
 
+struct WaitSignal {
+    token: WaitToken,
+    signaled: AtomicBool,
+}
+
+impl WaitSignal {
+    fn new() -> Option<Arc<Self>> {
+        WaitToken::new().ok().map(|token| {
+            Arc::new(Self {
+                token,
+                signaled: AtomicBool::new(false),
+            })
+        })
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.signaled.store(false, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn is_signaled(&self) -> bool {
+        self.signaled.load(Ordering::SeqCst)
+    }
+}
+
 struct PipeState {
     buf: VecDeque<u8>,
     readers: usize,
     writers: usize,
-    waiters: Vec<Arc<WaitToken>>,
+    waiters: Vec<Arc<WaitSignal>>,
 }
 
 fn wake_wait_tokens(tokens: Vec<Arc<WaitToken>>) {
@@ -2127,6 +2153,19 @@ fn wake_wait_tokens(tokens: Vec<Arc<WaitToken>>) {
     if let Ok(home) = crate::browser_smp::homes().current() {
         for tok in tokens {
             let _ = home.wake(&tok, true);
+        }
+    }
+}
+
+fn wake_wait_signals(signals: Vec<Arc<WaitSignal>>) {
+    if signals.is_empty() {
+        return;
+    }
+    let home = crate::browser_smp::homes().current().ok();
+    for sig in signals {
+        sig.signaled.store(true, Ordering::SeqCst);
+        if let Some(ref h) = home {
+            let _ = h.wake(&sig.token, true);
         }
     }
 }
@@ -2151,9 +2190,9 @@ impl LinuxPipe {
 
     /// Bump the lock-free sequence counter and drain waiters while holding
     /// `state`. Caller MUST drop the `PipeState` lock BEFORE calling
-    /// `wake_wait_tokens()` so `pipe.state` and `WaitDomain`'s internal lock
+    /// `wake_wait_signals()` so `pipe.state` and `WaitDomain`'s internal lock
     /// never invert lock order across CPUs.
-    fn take_waiters_and_bump(&self, st: &mut PipeState) -> Vec<Arc<WaitToken>> {
+    fn take_waiters_and_bump(&self, st: &mut PipeState) -> Vec<Arc<WaitSignal>> {
         self.seq.fetch_add(1, Ordering::SeqCst);
         st.waiters.drain(..).collect()
     }
@@ -2162,7 +2201,7 @@ impl LinuxPipe {
 struct EventFdState {
     counter: u64,
     semaphore: bool,
-    waiters: Vec<Arc<WaitToken>>,
+    waiters: Vec<Arc<WaitSignal>>,
 }
 
 struct LinuxEventFd {
@@ -2778,27 +2817,27 @@ impl LinuxProcess {
                         let mut st = pipe.state.lock();
                         pipe.take_waiters_and_bump(&mut st)
                     };
-                    wake_wait_tokens(toks);
+                    wake_wait_signals(toks);
                 }
                 DescKind::SocketPair { rx, tx } => {
                     let rx_toks = {
                         let mut st = rx.state.lock();
                         rx.take_waiters_and_bump(&mut st)
                     };
-                    wake_wait_tokens(rx_toks);
+                    wake_wait_signals(rx_toks);
                     let tx_toks = {
                         let mut st = tx.state.lock();
                         tx.take_waiters_and_bump(&mut st)
                     };
-                    wake_wait_tokens(tx_toks);
+                    wake_wait_signals(tx_toks);
                 }
                 DescKind::EventFd(ev) => {
-                    let tokens: Vec<Arc<WaitToken>> = {
+                    let tokens: Vec<Arc<WaitSignal>> = {
                         let mut st = ev.state.lock();
                         ev.seq.fetch_add(1, Ordering::SeqCst);
                         st.waiters.drain(..).collect()
                     };
-                    wake_wait_tokens(tokens);
+                    wake_wait_signals(tokens);
                 }
                 _ => {}
             }
@@ -2967,7 +3006,7 @@ fn drop_desc_cleanup(open: Arc<OpenDesc>) {
                 st.readers = st.readers.saturating_sub(1);
                 pipe.take_waiters_and_bump(&mut st)
             };
-            wake_wait_tokens(toks);
+            wake_wait_signals(toks);
         }
         DescKind::PipeWrite(pipe) => {
             let toks = {
@@ -2975,7 +3014,7 @@ fn drop_desc_cleanup(open: Arc<OpenDesc>) {
                 st.writers = st.writers.saturating_sub(1);
                 pipe.take_waiters_and_bump(&mut st)
             };
-            wake_wait_tokens(toks);
+            wake_wait_signals(toks);
         }
         DescKind::SocketPair { rx, tx } => {
             let rx_toks = {
@@ -2983,13 +3022,13 @@ fn drop_desc_cleanup(open: Arc<OpenDesc>) {
                 st.readers = st.readers.saturating_sub(1);
                 rx.take_waiters_and_bump(&mut st)
             };
-            wake_wait_tokens(rx_toks);
+            wake_wait_signals(rx_toks);
             let tx_toks = {
                 let mut st = tx.state.lock();
                 st.writers = st.writers.saturating_sub(1);
                 tx.take_waiters_and_bump(&mut st)
             };
-            wake_wait_tokens(tx_toks);
+            wake_wait_signals(tx_toks);
         }
         DescKind::NetTcp(sock) => {
             LINUX_NET_TCP.lock().remove(&sock.id);
@@ -3294,7 +3333,7 @@ fn load_elf_file_into_vm(
         let node = crate::linux_tmpfs::global().lookup(rel, true)?;
         match node.as_ref() {
             crate::linux_tmpfs::TmpfsNode::File(f) => {
-                let len = f.data.read().len() as u64;
+                let len = f.len();
                 (ElfSource::Tmpfs(f.clone()), len)
             }
             crate::linux_tmpfs::TmpfsNode::Dir(_) => return Err(EISDIR),
@@ -3662,7 +3701,7 @@ fn read_from_pipe(
             }
             let toks = pipe.take_waiters_and_bump(&mut st);
             drop(st);
-            wake_wait_tokens(toks);
+            wake_wait_signals(toks);
             if write_user_bytes(dst_addr, &tmp).is_err() {
                 return EFAULT;
             }
@@ -3674,16 +3713,15 @@ fn read_from_pipe(
         if nonblock {
             return EAGAIN;
         }
-        let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+        let (Ok(home), Some(sig)) = (crate::browser_smp::homes().current(), WaitSignal::new()) else {
             drop(st);
             core::hint::spin_loop();
             continue;
         };
-        let tok = Arc::new(tok);
-        st.waiters.push(tok.clone());
+        st.waiters.push(sig.clone());
         let seq = pipe.seq.load(Ordering::SeqCst);
         drop(st);
-        let _ = home.wait(&tok, None, &mut || {
+        let _ = home.wait(&sig.token, None, &mut || {
             pipe.seq.load(Ordering::SeqCst) == seq && !proc_ref.exiting.load(Ordering::Acquire)
         });
     }
@@ -3706,7 +3744,7 @@ fn write_to_pipe(
             st.buf.extend(&slice[..n]);
             let toks = pipe.take_waiters_and_bump(&mut st);
             drop(st);
-            wake_wait_tokens(toks);
+            wake_wait_signals(toks);
             return n as i64;
         }
         if nonblock {
@@ -3715,16 +3753,15 @@ fn write_to_pipe(
         if proc_ref.exiting.load(Ordering::Acquire) {
             return EINTR;
         }
-        let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+        let (Ok(home), Some(sig)) = (crate::browser_smp::homes().current(), WaitSignal::new()) else {
             drop(st);
             core::hint::spin_loop();
             continue;
         };
-        let tok = Arc::new(tok);
-        st.waiters.push(tok.clone());
+        st.waiters.push(sig.clone());
         let seq = pipe.seq.load(Ordering::SeqCst);
         drop(st);
-        let _ = home.wait(&tok, None, &mut || {
+        let _ = home.wait(&sig.token, None, &mut || {
             pipe.seq.load(Ordering::SeqCst) == seq && !proc_ref.exiting.load(Ordering::Acquire)
         });
     }
@@ -3872,9 +3909,9 @@ fn sys_read_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, dst_addr: u64, c
                         v
                     };
                     ev.seq.fetch_add(1, Ordering::SeqCst);
-                    let tokens: Vec<Arc<WaitToken>> = st.waiters.drain(..).collect();
+                    let tokens: Vec<Arc<WaitSignal>> = st.waiters.drain(..).collect();
                     drop(st);
-                    wake_wait_tokens(tokens);
+                    wake_wait_signals(tokens);
                     if write_user_pod(dst_addr, val).is_err() {
                         return EFAULT;
                     }
@@ -3886,16 +3923,15 @@ fn sys_read_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, dst_addr: u64, c
                 if proc_ref.exiting.load(Ordering::Acquire) {
                     return EINTR;
                 }
-                let (Ok(home), Ok(tok)) = (crate::browser_smp::homes().current(), WaitToken::new()) else {
+                let (Ok(home), Some(sig)) = (crate::browser_smp::homes().current(), WaitSignal::new()) else {
                     drop(st);
                     core::hint::spin_loop();
                     continue;
                 };
-                let tok = Arc::new(tok);
-                st.waiters.push(tok.clone());
+                st.waiters.push(sig.clone());
                 let seq = ev.seq.load(Ordering::SeqCst);
                 drop(st);
-                let _ = home.wait(&tok, None, &mut || {
+                let _ = home.wait(&sig.token, None, &mut || {
                     ev.seq.load(Ordering::SeqCst) == seq && !proc_ref.exiting.load(Ordering::Acquire)
                 });
             }
@@ -4068,13 +4104,13 @@ fn sys_write_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, src_addr: u64, 
             if add == u64::MAX {
                 return EINVAL;
             }
-            let tokens: Vec<Arc<WaitToken>> = {
+            let tokens: Vec<Arc<WaitSignal>> = {
                 let mut st = ev.state.lock();
                 st.counter = st.counter.saturating_add(add);
                 ev.seq.fetch_add(1, Ordering::SeqCst);
                 st.waiters.drain(..).collect()
             };
-            wake_wait_tokens(tokens);
+            wake_wait_signals(tokens);
             8
         }
         _ => EBADF,
@@ -4656,14 +4692,20 @@ fn flush_shared_ranges(ranges: &[(u64, u64, u64, SharedBacking)]) -> Result<(), 
                 data[f_start..f_start + total].copy_from_slice(slice);
             }
             SharedBacking::Tmpfs { file, file_offset, .. } => {
-                let mut data = file.data.write();
-                let f_start = file_offset.saturating_add(va_lo.saturating_sub(*region_base)) as usize;
-                if f_start >= data.len() {
+                let file_len = file.len();
+                let f_start = file_offset.saturating_add(va_lo.saturating_sub(*region_base));
+                if f_start >= file_len {
                     continue;
                 }
-                let total = (len as usize).min(data.len() - f_start);
+                let total = len.min(file_len - f_start) as usize;
                 let slice = read_user_slice(*va_lo, total)?;
-                data[f_start..f_start + total].copy_from_slice(slice);
+                let now_ns = host_env().map_or(0, |e| {
+                    let ts = now_wall_ts(e);
+                    (ts.tv_sec.max(0) as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(ts.tv_nsec.max(0) as u64)
+                });
+                let _ = crate::linux_tmpfs::global().write_at(file, f_start, slice, false, now_ns);
             }
         }
     }
@@ -6491,7 +6533,7 @@ fn register_desc_waiter(
     proc_ref: &LinuxProcess,
     target: i32,
     want: i16,
-    tok: &Arc<WaitToken>,
+    tok: &Arc<WaitSignal>,
 ) -> (i16, Option<u64>, bool) {
     let Ok(slot) = proc_ref.get_desc(target) else {
         return (POLLNVAL, None, false);
@@ -6827,7 +6869,7 @@ fn dispatch_syscall_inner(
                         SEEK_CUR => cur.saturating_add(delta),
                         SEEK_END => {
                             let end = match tmp.node.as_ref() {
-                                crate::linux_tmpfs::TmpfsNode::File(f) => f.data.read().len() as i64,
+                                crate::linux_tmpfs::TmpfsNode::File(f) => f.len() as i64,
                                 _ => 0,
                             };
                             end.saturating_add(delta)
@@ -8172,7 +8214,7 @@ fn dispatch_syscall_inner(
                 let Ok(pfd) = read_user_pod::<LinuxPollFd>(p) else { return EFAULT };
                 pfds.push(pfd);
             }
-            let mut wait_tok: Option<Arc<WaitToken>> = None;
+            let mut wait_sig: Option<Arc<WaitSignal>> = None;
             loop {
                 let mut ready = 0i64;
                 for (i, pfd) in pfds.iter_mut().enumerate() {
@@ -8193,20 +8235,20 @@ fn dispatch_syscall_inner(
                         return 0;
                     }
                 }
-                let tok = match wait_tok {
-                    Some(ref t) => t.clone(),
+                let sig = match wait_sig {
+                    Some(ref s) => s.clone(),
                     None => {
-                        let Ok(t) = WaitToken::new() else {
+                        let Some(s) = WaitSignal::new() else {
                             if let Ok(home) = crate::browser_smp::homes().current() {
                                 home.yield_now();
                             }
                             continue;
                         };
-                        let t = Arc::new(t);
-                        wait_tok = Some(t.clone());
-                        t
+                        wait_sig = Some(s.clone());
+                        s
                     }
                 };
+                sig.reset();
                 let mut eff_dl = deadline;
                 let mut needs_net = false;
                 let mut became_ready = false;
@@ -8215,7 +8257,7 @@ fn dispatch_syscall_inner(
                     if target < 0 {
                         continue;
                     }
-                    let (rev, extra_dl, net) = register_desc_waiter(proc_arc, target, pfd.events, &tok);
+                    let (rev, extra_dl, net) = register_desc_waiter(proc_arc, target, pfd.events, &sig);
                     if rev != 0 {
                         became_ready = true;
                         break;
@@ -8236,7 +8278,9 @@ fn dispatch_syscall_inner(
                     eff_dl = Some(eff_dl.map_or(cap, |d| d.min(cap)));
                 }
                 if let Ok(home) = crate::browser_smp::homes().current() {
-                    let _ = home.wait(&tok, eff_dl, &mut || !proc_arc.exiting.load(Ordering::Acquire));
+                    let _ = home.wait(&sig.token, eff_dl, &mut || {
+                        !sig.is_signaled() && !proc_arc.exiting.load(Ordering::Acquire)
+                    });
                 }
             }
         }
@@ -8355,7 +8399,7 @@ fn dispatch_syscall_inner(
                 Some(now_monotonic_ns(env).saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
             };
             let mut watched: Vec<(i32, u32, u64)> = Vec::new();
-            let mut wait_tok: Option<Arc<WaitToken>> = None;
+            let mut wait_sig: Option<Arc<WaitSignal>> = None;
             loop {
                 watched.clear();
                 {
@@ -8393,27 +8437,27 @@ fn dispatch_syscall_inner(
                         return 0;
                     }
                 }
-                let tok = match wait_tok {
-                    Some(ref t) => t.clone(),
+                let sig = match wait_sig {
+                    Some(ref s) => s.clone(),
                     None => {
-                        let Ok(t) = WaitToken::new() else {
+                        let Some(s) = WaitSignal::new() else {
                             if let Ok(home) = crate::browser_smp::homes().current() {
                                 home.yield_now();
                             }
                             continue;
                         };
-                        let t = Arc::new(t);
-                        wait_tok = Some(t.clone());
-                        t
+                        wait_sig = Some(s.clone());
+                        s
                     }
                 };
+                sig.reset();
                 let mut eff_dl = deadline;
                 let mut needs_net = false;
                 let mut became_ready = false;
                 for &(target, events, _) in &watched {
                     let want = (if (events & EPOLLIN) != 0 { POLLIN } else { 0 })
                         | (if (events & EPOLLOUT) != 0 { POLLOUT } else { 0 });
-                    let (rev, extra_dl, net) = register_desc_waiter(proc_arc, target, want, &tok);
+                    let (rev, extra_dl, net) = register_desc_waiter(proc_arc, target, want, &sig);
                     if rev != 0 {
                         became_ready = true;
                         break;
@@ -8434,7 +8478,9 @@ fn dispatch_syscall_inner(
                     eff_dl = Some(eff_dl.map_or(cap, |d| d.min(cap)));
                 }
                 if let Ok(home) = crate::browser_smp::homes().current() {
-                    let _ = home.wait(&tok, eff_dl, &mut || !proc_arc.exiting.load(Ordering::Acquire));
+                    let _ = home.wait(&sig.token, eff_dl, &mut || {
+                        !sig.is_signaled() && !proc_arc.exiting.load(Ordering::Acquire)
+                    });
                 }
             }
         }

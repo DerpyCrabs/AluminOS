@@ -22,6 +22,243 @@ use aluminos_linux::abi::{
 const TMPFS_DEV: u64 = 0x20;
 const TMPFS_ROOT_INO: u64 = 0x7000_0001;
 const MAX_SYMLINK_DEPTH: usize = 32;
+const TMPFS_SMALL_BYTES: usize = 4 * 1024;
+const TMPFS_CHUNK_BYTES: usize = 64 * 1024;
+
+enum TmpfsBlock {
+    Folio(crate::folio_pool::FolioBuf),
+    Heap(Vec<u8>),
+}
+
+impl TmpfsBlock {
+    fn alloc_4k(zero: bool) -> Self {
+        let fb = if zero {
+            crate::folio_pool::alloc_4k()
+        } else {
+            crate::folio_pool::alloc_for_dma(crate::folio_pool::FolioClass::Small4K)
+        };
+        match fb {
+            Some(f) => Self::Folio(f),
+            None => Self::Heap(alloc::vec![0u8; TMPFS_SMALL_BYTES]),
+        }
+    }
+
+    fn alloc_64k(zero: bool) -> Self {
+        let fb = if zero {
+            crate::folio_pool::alloc_64k()
+        } else {
+            crate::folio_pool::alloc_for_dma(crate::folio_pool::FolioClass::Large64K)
+        };
+        match fb {
+            Some(f) => Self::Folio(f),
+            None => Self::Heap(alloc::vec![0u8; TMPFS_CHUNK_BYTES]),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Folio(f) => f.full_slice(),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Folio(f) => f.full_slice_mut(),
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+enum TmpfsStorage {
+    Empty,
+    /// Single 4 KiB page-backed folio for small scratch files (`<= 4 KiB`):
+    /// allocates and recycles from per-CPU `folio_pool` magazines with zero `HEAP` lock.
+    Small4K(TmpfsBlock),
+    /// Sparse array of 64 KiB page-backed folios for files `> 4 KiB`: scales to
+    /// multi-hundred-MiB linked binaries and `--target-dir=/tmp/...` with zero kernel-heap OOM.
+    Chunks(Vec<Option<TmpfsBlock>>),
+}
+
+pub(crate) struct TmpfsData {
+    len: usize,
+    storage: TmpfsStorage,
+}
+
+impl TmpfsData {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            storage: TmpfsStorage::Empty,
+        }
+    }
+
+    fn upgrade_to_chunks(&mut self, min_chunks: usize) {
+        match core::mem::replace(&mut self.storage, TmpfsStorage::Empty) {
+            TmpfsStorage::Empty => {
+                let mut chunks = Vec::with_capacity(min_chunks);
+                chunks.resize_with(min_chunks, || None);
+                self.storage = TmpfsStorage::Chunks(chunks);
+            }
+            TmpfsStorage::Small4K(small) => {
+                let mut chunks = Vec::with_capacity(min_chunks.max(1));
+                chunks.resize_with(min_chunks.max(1), || None);
+                if self.len > 0 {
+                    let mut big = TmpfsBlock::alloc_64k(true);
+                    let n = self.len.min(TMPFS_SMALL_BYTES);
+                    big.as_mut_slice()[..n].copy_from_slice(&small.as_slice()[..n]);
+                    chunks[0] = Some(big);
+                }
+                self.storage = TmpfsStorage::Chunks(chunks);
+            }
+            TmpfsStorage::Chunks(mut chunks) => {
+                if chunks.len() < min_chunks {
+                    chunks.resize_with(min_chunks, || None);
+                }
+                self.storage = TmpfsStorage::Chunks(chunks);
+            }
+        }
+    }
+
+    fn read_at(&self, off: usize, dst: &mut [u8]) -> usize {
+        if off >= self.len || dst.is_empty() {
+            return 0;
+        }
+        let total = (self.len - off).min(dst.len());
+        match &self.storage {
+            TmpfsStorage::Empty => {
+                dst[..total].fill(0);
+            }
+            TmpfsStorage::Small4K(block) => {
+                let s = block.as_slice();
+                let copy = total.min(s.len().saturating_sub(off));
+                dst[..copy].copy_from_slice(&s[off..off + copy]);
+                if copy < total {
+                    dst[copy..total].fill(0);
+                }
+            }
+            TmpfsStorage::Chunks(chunks) => {
+                let mut done = 0usize;
+                while done < total {
+                    let pos = off + done;
+                    let idx = pos / TMPFS_CHUNK_BYTES;
+                    let in_chunk = pos % TMPFS_CHUNK_BYTES;
+                    let take = (total - done).min(TMPFS_CHUNK_BYTES - in_chunk);
+                    match chunks.get(idx).and_then(|c| c.as_ref()) {
+                        Some(block) => {
+                            dst[done..done + take]
+                                .copy_from_slice(&block.as_slice()[in_chunk..in_chunk + take]);
+                        }
+                        None => {
+                            dst[done..done + take].fill(0);
+                        }
+                    }
+                    done += take;
+                }
+            }
+        }
+        total
+    }
+
+    fn write_at(&mut self, off: usize, src: &[u8]) -> usize {
+        let end = off.saturating_add(src.len());
+        if src.is_empty() {
+            return end;
+        }
+        if end <= TMPFS_SMALL_BYTES && !matches!(self.storage, TmpfsStorage::Chunks(_)) {
+            let block = match &mut self.storage {
+                TmpfsStorage::Small4K(b) => b,
+                TmpfsStorage::Empty => {
+                    let full_overwrite = off == 0 && src.len() >= TMPFS_SMALL_BYTES;
+                    self.storage = TmpfsStorage::Small4K(TmpfsBlock::alloc_4k(!full_overwrite));
+                    match &mut self.storage {
+                        TmpfsStorage::Small4K(b) => b,
+                        _ => unreachable!(),
+                    }
+                }
+                TmpfsStorage::Chunks(_) => unreachable!(),
+            };
+            let dst = block.as_mut_slice();
+            if off > self.len {
+                dst[self.len..off].fill(0);
+            }
+            dst[off..end].copy_from_slice(src);
+            if end > self.len {
+                self.len = end;
+            }
+            return end;
+        }
+
+        let need_chunks = end.div_ceil(TMPFS_CHUNK_BYTES);
+        self.upgrade_to_chunks(need_chunks);
+        let TmpfsStorage::Chunks(ref mut chunks) = self.storage else {
+            unreachable!();
+        };
+        let mut done = 0usize;
+        while done < src.len() {
+            let pos = off + done;
+            let idx = pos / TMPFS_CHUNK_BYTES;
+            let in_chunk = pos % TMPFS_CHUNK_BYTES;
+            let take = (src.len() - done).min(TMPFS_CHUNK_BYTES - in_chunk);
+            let slot = &mut chunks[idx];
+            if slot.is_none() {
+                let full_overwrite = in_chunk == 0 && take == TMPFS_CHUNK_BYTES;
+                *slot = Some(TmpfsBlock::alloc_64k(!full_overwrite));
+            }
+            let block = slot.as_mut().unwrap();
+            block.as_mut_slice()[in_chunk..in_chunk + take]
+                .copy_from_slice(&src[done..done + take]);
+            done += take;
+        }
+        if end > self.len {
+            self.len = end;
+        }
+        end
+    }
+
+    fn truncate(&mut self, target: usize) {
+        if target == 0 {
+            self.len = 0;
+            self.storage = TmpfsStorage::Empty;
+            return;
+        }
+        if target < self.len {
+            match &mut self.storage {
+                TmpfsStorage::Empty => {}
+                TmpfsStorage::Small4K(block) => {
+                    let clear_end = self.len.min(TMPFS_SMALL_BYTES);
+                    if target < clear_end {
+                        block.as_mut_slice()[target..clear_end].fill(0);
+                    }
+                }
+                TmpfsStorage::Chunks(chunks) => {
+                    let keep_chunks = target.div_ceil(TMPFS_CHUNK_BYTES);
+                    chunks.truncate(keep_chunks);
+                    let tail = target % TMPFS_CHUNK_BYTES;
+                    if tail != 0 {
+                        if let Some(Some(last)) = chunks.last_mut() {
+                            last.as_mut_slice()[tail..TMPFS_CHUNK_BYTES].fill(0);
+                        }
+                    }
+                }
+            }
+            self.len = target;
+        } else if target > self.len {
+            // Sparse extension: keep Small4K if still <= 4 KiB (zeroing tail),
+            // otherwise upgrade to sparse Chunks with zero physical allocation for holes.
+            if target <= TMPFS_SMALL_BYTES {
+                if let TmpfsStorage::Small4K(ref mut block) = self.storage {
+                    block.as_mut_slice()[self.len..target].fill(0);
+                }
+            } else if matches!(self.storage, TmpfsStorage::Small4K(_)) {
+                self.upgrade_to_chunks(1);
+            }
+            self.len = target;
+        }
+    }
+}
 
 pub(crate) struct TmpfsDir {
     pub ino: u64,
@@ -35,7 +272,15 @@ pub(crate) struct TmpfsFile {
     pub mode: AtomicU32,
     pub nlink: AtomicU32,
     pub mtime_ns: AtomicU64,
-    pub data: spin::RwLock<Vec<u8>>,
+    pub size: AtomicU64,
+    pub data: spin::RwLock<TmpfsData>,
+}
+
+impl TmpfsFile {
+    #[inline]
+    pub(crate) fn len(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct TmpfsSymlink {
@@ -107,7 +352,7 @@ impl TmpfsNode {
                 let mtime = f.mtime_ns.load(Ordering::Relaxed);
                 let sec = (mtime / 1_000_000_000) as i64;
                 let nsec = (mtime % 1_000_000_000) as i64;
-                let len = f.data.read().len() as i64;
+                let len = f.len() as i64;
                 LinuxStat {
                     st_dev: TMPFS_DEV,
                     st_ino: f.ino,
@@ -379,7 +624,8 @@ impl Tmpfs {
             mode: AtomicU32::new(mode & 0o7777),
             nlink: AtomicU32::new(1),
             mtime_ns: AtomicU64::new(now_ns),
-            data: spin::RwLock::new(Vec::new()),
+            size: AtomicU64::new(0),
+            data: spin::RwLock::new(TmpfsData::new()),
         });
         let node = Arc::new(TmpfsNode::File(file));
         entries.insert(leaf.to_string(), node.clone());
@@ -475,7 +721,7 @@ impl Tmpfs {
         if let Some(n) = removed {
             if let TmpfsNode::File(f) = n.as_ref() {
                 if f.nlink.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let len = f.data.read().len() as u64;
+                    let len = f.len();
                     self.total_bytes.fetch_sub(len.min(self.total_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
                 }
             }
@@ -578,7 +824,7 @@ impl Tmpfs {
         if let Some(v) = victim {
             if let TmpfsNode::File(f) = v.as_ref() {
                 if f.nlink.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    let len = f.data.read().len() as u64;
+                    let len = f.len();
                     self.total_bytes.fetch_sub(len.min(self.total_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
                 }
             }
@@ -602,13 +848,7 @@ impl Tmpfs {
 
     pub(crate) fn read_at(file: &TmpfsFile, off: u64, dst: &mut [u8]) -> usize {
         let data = file.data.read();
-        let start = off as usize;
-        if start >= data.len() || dst.is_empty() {
-            return 0;
-        }
-        let n = (data.len() - start).min(dst.len());
-        dst[..n].copy_from_slice(&data[start..start + n]);
-        n
+        data.read_at(off as usize, dst)
     }
 
     pub(crate) fn write_at(
@@ -620,31 +860,31 @@ impl Tmpfs {
         now_ns: u64,
     ) -> (usize, u64) {
         let mut data = file.data.write();
-        let old_len = data.len();
+        let old_len = data.len;
         let start = if append { old_len } else { off as usize };
-        let end = start.saturating_add(src.len());
-        if end > data.len() {
-            data.resize(end, 0);
-            self.total_bytes.fetch_add((end - old_len) as u64, Ordering::Relaxed);
+        let end = data.write_at(start, src);
+        let new_len = data.len;
+        if new_len > old_len {
+            self.total_bytes.fetch_add((new_len - old_len) as u64, Ordering::Relaxed);
         }
-        data[start..end].copy_from_slice(src);
+        file.size.store(new_len as u64, Ordering::Release);
         file.mtime_ns.store(now_ns, Ordering::Relaxed);
         (src.len(), end as u64)
     }
 
     pub(crate) fn truncate_file(&self, file: &TmpfsFile, new_len: u64, now_ns: u64) {
         let mut data = file.data.write();
-        let old_len = data.len();
+        let old_len = data.len;
         let target = new_len as usize;
+        data.truncate(target);
         if target < old_len {
-            data.truncate(target);
             let freed = (old_len - target) as u64;
             self.total_bytes
                 .fetch_sub(freed.min(self.total_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
         } else if target > old_len {
-            data.resize(target, 0);
             self.total_bytes.fetch_add((target - old_len) as u64, Ordering::Relaxed);
         }
+        file.size.store(data.len as u64, Ordering::Release);
         file.mtime_ns.store(now_ns, Ordering::Relaxed);
     }
 
