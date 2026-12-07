@@ -38,6 +38,13 @@ pub fn install_handlers(
 
 pub fn clear_handlers() {}
 
+pub fn install_pf_handler(
+    _handler: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64,
+) {
+}
+
+pub fn clear_pf_handler() {}
+
 pub fn read_fs_base() -> u64 {
     0
 }

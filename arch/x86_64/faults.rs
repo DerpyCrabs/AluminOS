@@ -89,6 +89,7 @@ const TSS_SELECTOR: u16 = 62 * 8;
 const CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
 const DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
 const STACK_BYTES: usize = 16 * 1024;
+const PF_STACK_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -156,6 +157,7 @@ fn final_gate(entry: u64, cs: u16, vector: usize) -> Gate {
             2 => 1,
             18 => 2,
             8 => 3,
+            14 => 5,
             _ => 0,
         },
     )
@@ -196,6 +198,8 @@ struct Descriptor {
 #[repr(C, align(4096))]
 struct Stack([u8; STACK_BYTES]);
 #[repr(C, align(4096))]
+struct PfStack([u8; PF_STACK_BYTES]);
+#[repr(C, align(4096))]
 struct Resources {
     gdt: [u64; GDT_ENTRIES],
     bootstrap_idt: [Gate; 256],
@@ -205,6 +209,7 @@ struct Resources {
     machine_check: Stack,
     double_fault: Stack,
     irq: Stack,
+    pf: PfStack,
 }
 
 #[cfg(not(test))]
@@ -241,6 +246,7 @@ mod hardware {
             machine_check: Stack([0; STACK_BYTES]),
             double_fault: Stack([0; STACK_BYTES]),
             irq: Stack([0; STACK_BYTES]),
+            pf: PfStack([0; PF_STACK_BYTES]),
         }),
     } }; FAULT_CPUS];
     global_asm!(
@@ -286,6 +292,8 @@ mod hardware {
     aluminos_x86_pf:
         cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
         jne aluminos_x86_win64_pf_entry
+        cmp qword ptr [rip + ALUMINOS_LINUX_PF_HANDLER],0
+        jne aluminos_x86_linux_pf_entry
         .global aluminos_x86_pf_fatal
     aluminos_x86_pf_fatal:
         push 14
@@ -634,6 +642,7 @@ mod hardware {
             tss.ist[1] = ptr::addr_of!((*storage).machine_check) as u64 + STACK_BYTES as u64;
             tss.ist[2] = ptr::addr_of!((*storage).double_fault) as u64 + STACK_BYTES as u64;
             tss.ist[3] = ptr::addr_of!((*storage).irq) as u64 + STACK_BYTES as u64;
+            tss.ist[4] = ptr::addr_of!((*storage).pf) as u64 + PF_STACK_BYTES as u64;
             ptr::write(ptr::addr_of_mut!((*storage).tss), tss);
             for vector in 0..256 {
                 ptr::write(
@@ -792,14 +801,16 @@ mod tests {
             offset_of!(Resources, machine_check),
             offset_of!(Resources, double_fault),
             offset_of!(Resources, irq),
+            offset_of!(Resources, pf),
         ] {
             assert_eq!(offset % 4096, 0);
         }
         assert_eq!(size_of::<Resources>() % 4096, 0);
+        assert!(size_of::<PfStack>() >= 128 * 1024);
     }
     #[test]
-    fn all_vectors_present_and_only_three_dedicated_ist_stacks() {
-        let mut counts = [0usize; 4];
+    fn all_vectors_present_and_only_dedicated_ist_stacks() {
+        let mut counts = [0usize; 6];
         for vector in 0..256 {
             let gate = final_gate(0xffff_ffff_8123_4567, 0x28, vector);
             assert_eq!(gate.access, 0x8e);
@@ -812,11 +823,12 @@ mod tests {
                     2 => 1,
                     18 => 2,
                     8 => 3,
+                    14 => 5,
                     _ => 0,
                 }
             );
         }
-        assert_eq!(counts, [253, 1, 1, 1]);
+        assert_eq!(counts, [252, 1, 1, 1, 0, 1]);
     }
 }
 

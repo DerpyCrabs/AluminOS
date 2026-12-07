@@ -17,6 +17,8 @@ static mut ENTRY_STACKS: EntryStacks = EntryStacks([[0u8; ENTRY_STACK_BYTES]; su
 
 #[unsafe(no_mangle)]
 static ALUMINOS_LINUX_SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static ALUMINOS_LINUX_PF_HANDLER: AtomicUsize = AtomicUsize::new(0);
 // [0] = syscall kstack lookup, [1] = preempt kstack lookup (+8 bytes)
 #[unsafe(no_mangle)]
 static ALUMINOS_LINUX_KSTACK_LOOKUP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -73,6 +75,16 @@ pub fn clear_handlers() {
     ALUMINOS_LINUX_SYSCALL_HANDLER.store(0, Ordering::Release);
     ALUMINOS_LINUX_KSTACK_LOOKUP[1].store(0, Ordering::Release);
     ALUMINOS_LINUX_KSTACK_LOOKUP[0].store(0, Ordering::Release);
+}
+
+pub fn install_pf_handler(
+    handler: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64,
+) {
+    ALUMINOS_LINUX_PF_HANDLER.store(handler as usize, Ordering::Release);
+}
+
+pub fn clear_pf_handler() {
+    ALUMINOS_LINUX_PF_HANDLER.store(0, Ordering::Release);
 }
 
 /// Configure IA32_EFER.SCE, IA32_STAR, IA32_LSTAR and IA32_FMASK on `cpu`
@@ -403,12 +415,110 @@ aluminos_linux_exit:
     pop rbx
     ret
 
+// Entered on this CPU's dedicated IST5 #PF stack with IF=0 and GS_BASE = kernel Cpu.
+// Hardware frame at [rsp]: error_code, rip, cs, rflags, old_rsp, ss.
+// Never touches the interrupted user/kernel stack or System V red zone.
+.global aluminos_x86_linux_pf_entry
+aluminos_x86_linux_pf_entry:
+    push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
+    mov r12, rsp
+    mov r13, cr2
+    mov r15, [rip + ALUMINOS_LINUX_PF_HANDLER]
+    test r15, r15
+    jz .Llinux_pf_declined
+    mov ecx, dword ptr [rip + {xsave_size}]
+    test ecx, ecx
+    jnz .Llinux_pf_xsave
+    xor r14d, r14d
+    and rsp, -16
+    sub rsp, 512
+    fxsave64 [rsp]
+    jmp .Llinux_pf_dispatch
+.Llinux_pf_xsave:
+    mov r14d, 1
+    sub rsp, rcx
+    and rsp, -64
+    xor eax, eax
+    mov [rsp + 512], rax
+    mov [rsp + 520], rax
+    mov [rsp + 528], rax
+    mov [rsp + 536], rax
+    mov [rsp + 544], rax
+    mov [rsp + 552], rax
+    mov [rsp + 560], rax
+    mov [rsp + 568], rax
+    mov eax, dword ptr [rip + {xsave_lo}]
+    mov edx, dword ptr [rip + {xsave_hi}]
+    xsave64 [rsp]
+.Llinux_pf_dispatch:
+    fninit
+    ldmxcsr [rip + aluminos_linux_default_mxcsr]
+    cld
+    call aluminos_linux_read_fs
+    mov rdi, r13            // arg0 = fault_addr (CR2)
+    mov rsi, [r12 + 120]    // arg1 = error_code
+    mov rdx, [r12 + 128]    // arg2 = rip
+    mov rcx, [r12 + 152]    // arg3 = old_rsp
+    mov r8,  [r12 + 144]    // arg4 = rflags
+    mov r9,  rax            // arg5 = fs_base
+    call r15
+    cli
+    cld
+    mov r15, rax
+    test r14d, r14d
+    jz .Llinux_pf_fxrestore
+    mov eax, dword ptr [rip + {xsave_lo}]
+    mov edx, dword ptr [rip + {xsave_hi}]
+    xrstor64 [rsp]
+    jmp .Llinux_pf_done
+.Llinux_pf_fxrestore:
+    fxrstor64 [rsp]
+.Llinux_pf_done:
+    mov rsp, r12
+    test r15, r15
+.Llinux_pf_declined:
+    pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    jz aluminos_x86_pf_fatal
+    add rsp, 8
+    iretq
+
 .section .rodata
 .balign 4
 aluminos_linux_default_mxcsr:
     .long 0x1f80
 "#,
     fast_base = sym aluminos_scheduler::context::FAST_BASE_READS,
+    xsave_size = sym super::preemption::XSAVE_SIZE,
+    xsave_lo = sym super::preemption::XSAVE_MASK_LO,
+    xsave_hi = sym super::preemption::XSAVE_MASK_HI,
 );
 
 #[cfg(test)]

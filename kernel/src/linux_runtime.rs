@@ -51,8 +51,9 @@ use crate::{
     acpi_host::BootstrapHost,
     arch::{
         linux_syscall::{
-            LinuxSyscallFrame, clear_handlers, enter_clone_child, enter_entry, exit_thread,
-            install_handlers, is_supported, read_fs_base, write_fs_base,
+            LinuxSyscallFrame, clear_handlers, clear_pf_handler, enter_clone_child, enter_entry,
+            exit_thread, install_handlers, install_pf_handler, is_supported, read_fs_base,
+            write_fs_base,
         },
         memory::owned::{OwnedReservation, ReservationAccess},
     },
@@ -104,6 +105,13 @@ static BACKEND_PTR: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 static LAUNCH_RUNNING: AtomicBool = AtomicBool::new(false);
 static PROCESSES: spin::Mutex<BTreeMap<i32, Arc<LinuxProcess>>> = spin::Mutex::new(BTreeMap::new());
 static NEXT_TID: AtomicI32 = AtomicI32::new(1001);
+static LINUX_LAZY_REGIONS_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LINUX_LAZY_RANGE_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+static LINUX_LAZY_RANGE_MAX: AtomicU64 = AtomicU64::new(0);
+static LINUX_PF_HUGE_COMMITS: AtomicU64 = AtomicU64::new(0);
+static LINUX_PF_BASE_COMMITS: AtomicU64 = AtomicU64::new(0);
+static LINUX_PF_RETRIES: AtomicU64 = AtomicU64::new(0);
+static NEXT_VM_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ThreadSlot {
     active: AtomicBool,
@@ -701,11 +709,15 @@ impl SharedBacking {
 }
 
 struct VmRegion {
+    id: u64,
     base: u64,
     len: u64,
     res: OwnedReservation,
     committed: Vec<(u64, u64)>,
     rw_ranges: Vec<(u64, u64)>,
+    /// Uncommitted offset intervals eligible for demand-zero #PF commit.
+    lazy_ranges: Vec<(u64, u64)>,
+    has_lazy_tracking: bool,
     is_anon: bool,
     /// When populated by a clean read-only file mapping (`!MAP_FIXED`, `PROT_READ`),
     /// records `(inode, file_base_offset)` so subsequent `ld.so` `MAP_FIXED` segment
@@ -722,11 +734,14 @@ impl VmRegion {
         let base = res.address();
         let len = res.bytes();
         Self {
+            id: NEXT_VM_REGION_ID.fetch_add(1, Ordering::Relaxed),
             base,
             len,
             res,
             committed: Vec::new(),
             rw_ranges: Vec::new(),
+            lazy_ranges: Vec::new(),
+            has_lazy_tracking: false,
             is_anon,
             source_file: None,
             shared_backing: None,
@@ -737,14 +752,150 @@ impl VmRegion {
         self.base + self.len
     }
 
+    fn add_lazy_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        merge_interval(&mut self.lazy_ranges, start, end);
+        if !self.has_lazy_tracking {
+            self.has_lazy_tracking = true;
+            LINUX_LAZY_REGIONS_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        LINUX_LAZY_RANGE_MIN.fetch_min(self.base, Ordering::Release);
+        LINUX_LAZY_RANGE_MAX.fetch_max(self.end(), Ordering::Release);
+    }
+
+    fn clear_lazy_range(&mut self, start: u64, end: u64) {
+        if !self.has_lazy_tracking || start >= end {
+            return;
+        }
+        subtract_interval(&mut self.lazy_ranges, start, end);
+        if self.lazy_ranges.is_empty() {
+            self.release_lazy_tracking();
+        }
+    }
+
+    fn release_lazy_tracking(&mut self) {
+        if self.has_lazy_tracking {
+            self.has_lazy_tracking = false;
+            self.lazy_ranges.clear();
+            if LINUX_LAZY_REGIONS_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
+                LINUX_LAZY_RANGE_MIN.store(u64::MAX, Ordering::Release);
+                LINUX_LAZY_RANGE_MAX.store(0, Ordering::Release);
+            }
+        }
+    }
+
     fn record_committed(&mut self, start: u64, end: u64) {
         merge_interval(&mut self.committed, start, end);
         merge_interval(&mut self.rw_ranges, start, end);
+        self.clear_lazy_range(start, end);
     }
 
     fn remove_committed(&mut self, start: u64, end: u64) {
         subtract_interval(&mut self.committed, start, end);
         subtract_interval(&mut self.rw_ranges, start, end);
+    }
+
+    fn lazy_interval_containing(&self, page_off: u64) -> Option<(u64, u64)> {
+        self.lazy_ranges
+            .iter()
+            .copied()
+            .find(|&(ls, le)| page_off >= ls && page_off < le)
+    }
+
+    fn plan_lazy_fault(&self, fault_off: u64) -> LazyFaultPlan {
+        let page_off = align_down(fault_off, PAGE_BYTES);
+        if page_off >= self.len {
+            return LazyFaultPlan::Decline;
+        }
+        if is_interval_covered(&self.committed, page_off, page_off + PAGE_BYTES) {
+            return if is_interval_covered(&self.rw_ranges, page_off, page_off + PAGE_BYTES) {
+                LazyFaultPlan::AlreadyCommitted
+            } else {
+                LazyFaultPlan::Decline
+            };
+        }
+        let Some((ls, le)) = self.lazy_interval_containing(page_off) else {
+            return LazyFaultPlan::Decline;
+        };
+        let huge_start = align_down(page_off, HUGEPAGE_BYTES);
+        let huge_end = huge_start.saturating_add(HUGEPAGE_BYTES);
+        if huge_start >= ls
+            && huge_end <= le
+            && huge_end <= self.len
+            && (self.base + huge_start) % HUGEPAGE_BYTES == 0
+        {
+            let gaps = self.uncommitted_gaps(huge_start, huge_end);
+            if gaps.len() == 1 && gaps[0] == (huge_start, huge_end) {
+                return LazyFaultPlan::Huge {
+                    chunk_off: huge_start,
+                    page_off,
+                    gap_lo: huge_start,
+                    gap_hi: huge_end,
+                };
+            }
+        }
+        let gaps = self.uncommitted_gaps(ls, le);
+        let Some((gs, ge)) = gaps.into_iter().find(|&(gs, ge)| page_off >= gs && page_off < ge) else {
+            return if is_interval_covered(&self.rw_ranges, page_off, page_off + PAGE_BYTES) {
+                LazyFaultPlan::AlreadyCommitted
+            } else {
+                LazyFaultPlan::Decline
+            };
+        };
+        LazyFaultPlan::Base {
+            page_off,
+            gap_lo: gs,
+            gap_hi: ge,
+        }
+    }
+
+    fn install_lazy_backing(
+        &mut self,
+        env: &HostEnv,
+        fault_off: u64,
+        chunk_off: u64,
+        backing: crate::frame_owner::Pages<'static>,
+        huge: bool,
+    ) -> bool {
+        let page_off = align_down(fault_off, PAGE_BYTES);
+        if page_off >= self.len {
+            return false;
+        }
+        if is_interval_covered(&self.committed, page_off, page_off + PAGE_BYTES) {
+            return is_interval_covered(&self.rw_ranges, page_off, page_off + PAGE_BYTES);
+        }
+        let Some((ls, le)) = self.lazy_interval_containing(page_off) else {
+            return false;
+        };
+        let bytes = backing.range().page_count() * PAGE_BYTES;
+        let end_off = chunk_off.saturating_add(bytes);
+        if chunk_off < ls || end_off > le || end_off > self.len {
+            // Geometry changed concurrently (e.g. partial mprotect/munmap); retry cleanly.
+            return true;
+        }
+        let gaps = self.uncommitted_gaps(chunk_off, end_off);
+        if gaps.len() != 1 || gaps[0] != (chunk_off, end_off) {
+            // Sibling thread partially/fully committed overlapping range; retry cleanly.
+            return true;
+        }
+        let ok = if huge {
+            env.host.commit_owned_huge(&mut self.res, chunk_off, backing).is_ok()
+        } else {
+            env.host.commit_owned(&mut self.res, chunk_off, backing).is_ok()
+        };
+        if ok {
+            self.record_committed(chunk_off, end_off);
+            if huge {
+                LINUX_PF_HUGE_COMMITS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                LINUX_PF_BASE_COMMITS.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn uncommitted_gaps(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
@@ -781,7 +932,7 @@ impl VmRegion {
         start_off: u64,
         len: u64,
         allow_huge: bool,
-        zero_fill: bool,
+        _zero_fill: bool,
     ) -> Result<(), i64> {
         let end_off = start_off.checked_add(len).ok_or(ENOMEM)?;
         if end_off > self.len {
@@ -794,25 +945,21 @@ impl VmRegion {
                 let rem = ge - cur;
                 let va = self.base + cur;
                 if allow_huge && (va % HUGEPAGE_BYTES == 0) && rem >= HUGEPAGE_BYTES {
-                    let huge_count = (rem / HUGEPAGE_BYTES).min(16);
-                    let pages = huge_count * HUGEPAGE_PAGES;
-                    let alloc_huge = env.frames.allocate(pages, HUGEPAGE_PAGES).ok().or_else(|| {
+                    // Allocate 1 x 2 MiB per step so Frames::allocate pops directly from
+                    // PREZERO_2M_POOL (which already guarantees zeroed pages, no re-zeroing).
+                    let alloc_huge = env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES).ok().or_else(|| {
                         if reclaim_memory_on_pressure(env) > 0 {
-                            env.frames.allocate(pages, HUGEPAGE_PAGES).ok()
+                            env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES).ok()
                         } else {
                             None
                         }
                     });
-                    if let Some(mut backing) = alloc_huge {
-                        if zero_fill {
-                            backing.as_bytes_mut().fill(0);
-                        }
-                        let chunk_bytes = pages * PAGE_BYTES;
+                    if let Some(backing) = alloc_huge {
                         env.host
                             .commit_owned_huge(&mut self.res, cur, backing)
                             .map_err(|_| ENOMEM)?;
-                        self.record_committed(cur, cur + chunk_bytes);
-                        cur += chunk_bytes;
+                        self.record_committed(cur, cur + HUGEPAGE_BYTES);
+                        cur += HUGEPAGE_BYTES;
                         continue;
                     }
                 }
@@ -826,7 +973,7 @@ impl VmRegion {
                 };
                 let mut pages = step_aligned / PAGE_BYTES;
                 let mut reclaimed_once = false;
-                let mut backing = loop {
+                let backing = loop {
                     match env.frames.allocate(pages, 1) {
                         Ok(b) => break b,
                         Err(_) if !reclaimed_once => {
@@ -840,9 +987,6 @@ impl VmRegion {
                     }
                 };
                 let actual_bytes = pages * PAGE_BYTES;
-                if zero_fill {
-                    backing.as_bytes_mut().fill(0);
-                }
                 env.host
                     .commit_owned(&mut self.res, cur, backing)
                     .map_err(|_| ENOMEM)?;
@@ -851,6 +995,13 @@ impl VmRegion {
             }
         }
         Ok(())
+    }
+}
+
+fn retire_region(env: &HostEnv, mut region: VmRegion) {
+    region.release_lazy_tracking();
+    if let Ok(retired) = env.host.retire_reserved(region.res) {
+        retired.release();
     }
 }
 
@@ -890,9 +1041,9 @@ fn reclaim_memory_on_pressure(env: &HostEnv) -> u64 {
 
 struct VmSpace {
     regions: Vec<VmRegion>,
-    va_cache_huge: Vec<VmRegion>,
+    va_cache_huge: BTreeMap<u64, Vec<VmRegion>>,
     va_cache_huge_bytes: u64,
-    va_cache_small: Vec<VmRegion>,
+    va_cache_small: BTreeMap<u64, Vec<VmRegion>>,
     va_cache_small_bytes: u64,
     brk_region_idx: Option<usize>,
     brk_base: u64,
@@ -904,9 +1055,9 @@ impl VmSpace {
     fn new() -> Self {
         Self {
             regions: Vec::new(),
-            va_cache_huge: Vec::new(),
+            va_cache_huge: BTreeMap::new(),
             va_cache_huge_bytes: 0,
-            va_cache_small: Vec::new(),
+            va_cache_small: BTreeMap::new(),
             va_cache_small_bytes: 0,
             brk_region_idx: None,
             brk_base: 0,
@@ -1008,21 +1159,49 @@ impl VmSpace {
         is_anon: bool,
         zero_fill: bool,
     ) -> Result<usize, i64> {
+        self.map_new_region_opts(
+            env, hint_addr, len, prot, fixed, allow_huge, is_anon, zero_fill, false,
+        )
+    }
+
+    fn map_new_region_opts(
+        &mut self,
+        env: &HostEnv,
+        hint_addr: u64,
+        len: u64,
+        prot: u32,
+        fixed: bool,
+        allow_huge: bool,
+        is_anon: bool,
+        zero_fill: bool,
+        allow_lazy: bool,
+    ) -> Result<usize, i64> {
         let aligned_len = align_up(len.max(PAGE_BYTES), PAGE_BYTES).ok_or(ENOMEM)?;
         if !fixed && is_anon && prot != PROT_NONE {
             let cached = if aligned_len >= HUGEPAGE_BYTES && aligned_len <= VA_CACHE_HUGE_ENTRY_MAX {
-                if let Some(pos) = self.va_cache_huge.iter().rposition(|r| r.len == aligned_len) {
-                    let reg = self.va_cache_huge.swap_remove(pos);
-                    self.va_cache_huge_bytes = self.va_cache_huge_bytes.saturating_sub(reg.len);
-                    Some(reg)
+                if let Some(bucket) = self.va_cache_huge.get_mut(&aligned_len) {
+                    let reg = bucket.pop();
+                    if bucket.is_empty() {
+                        self.va_cache_huge.remove(&aligned_len);
+                    }
+                    if let Some(ref r) = reg {
+                        let cbytes: u64 = r.committed.iter().map(|&(s, e)| e - s).sum();
+                        self.va_cache_huge_bytes = self.va_cache_huge_bytes.saturating_sub(cbytes);
+                    }
+                    reg
                 } else {
                     None
                 }
             } else if aligned_len < HUGEPAGE_BYTES {
-                if let Some(pos) = self.va_cache_small.iter().rposition(|r| r.len == aligned_len) {
-                    let reg = self.va_cache_small.swap_remove(pos);
-                    self.va_cache_small_bytes = self.va_cache_small_bytes.saturating_sub(reg.len);
-                    Some(reg)
+                if let Some(bucket) = self.va_cache_small.get_mut(&aligned_len) {
+                    let reg = bucket.pop();
+                    if bucket.is_empty() {
+                        self.va_cache_small.remove(&aligned_len);
+                    }
+                    if let Some(ref r) = reg {
+                        self.va_cache_small_bytes = self.va_cache_small_bytes.saturating_sub(r.len);
+                    }
+                    reg
                 } else {
                     None
                 }
@@ -1030,9 +1209,23 @@ impl VmSpace {
                 None
             };
             if let Some(mut region) = cached {
+                region.id = NEXT_VM_REGION_ID.fetch_add(1, Ordering::Relaxed);
                 region.source_file = None;
                 if zero_fill {
-                    let _ = zero_user_bytes(region.base, aligned_len as usize);
+                    for &(cs, ce) in &region.committed {
+                        let _ = zero_user_bytes(region.base + cs, (ce - cs) as usize);
+                    }
+                }
+                let gaps = region.uncommitted_gaps(0, region.len);
+                if !gaps.is_empty() {
+                    if allow_lazy {
+                        for (gs, ge) in gaps {
+                            region.add_lazy_range(gs, ge);
+                        }
+                    } else if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, allow_huge, false) {
+                        retire_region(env, region);
+                        return Err(e);
+                    }
                 }
                 let idx = self.regions.len();
                 self.regions.push(region);
@@ -1069,7 +1262,9 @@ impl VmSpace {
         };
         let mut region = VmRegion::new(res, is_anon);
         if prot != PROT_NONE {
-            if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, allow_huge, zero_fill) {
+            if allow_lazy {
+                region.add_lazy_range(0, aligned_len);
+            } else if let Err(e) = region.ensure_committed_mode(env, 0, aligned_len, allow_huge, zero_fill) {
                 if e == ENOMEM {
                     let freed = self.drain_va_caches(env)
                         .saturating_add(reclaim_memory_on_pressure(env));
@@ -1090,15 +1285,15 @@ impl VmSpace {
 
     fn drain_va_caches(&mut self, env: &HostEnv) -> u64 {
         let total = self.va_cache_huge_bytes.saturating_add(self.va_cache_small_bytes);
-        for region in self.va_cache_huge.drain(..) {
-            if let Ok(retired) = env.host.retire_reserved(region.res) {
-                retired.release();
+        for (_, bucket) in core::mem::take(&mut self.va_cache_huge) {
+            for region in bucket {
+                retire_region(env, region);
             }
         }
         self.va_cache_huge_bytes = 0;
-        for region in self.va_cache_small.drain(..) {
-            if let Ok(retired) = env.host.retire_reserved(region.res) {
-                retired.release();
+        for (_, bucket) in core::mem::take(&mut self.va_cache_small) {
+            for region in bucket {
+                retire_region(env, region);
             }
         }
         self.va_cache_small_bytes = 0;
@@ -1122,20 +1317,47 @@ impl VmSpace {
             let off = covered - region.base;
             let bytes = sub_end - covered;
             if prot != PROT_NONE {
-                let already_rw = access == ReservationAccess::ReadWrite
-                    && is_interval_covered(&region.rw_ranges, off, off + bytes);
-                region.ensure_committed(env, off, bytes, false)?;
-                if !already_rw {
-                    env.host
-                        .protect_reserved(&mut region.res, off, bytes, access)
-                        .map_err(|_| ENOMEM)?;
-                }
-                if access == ReservationAccess::ReadWrite {
-                    merge_interval(&mut region.rw_ranges, off, off + bytes);
+                if region.is_anon
+                    && access == ReservationAccess::ReadWrite
+                    && (prot & PROT_EXEC) == 0
+                    && bytes >= HUGEPAGE_BYTES
+                    && is_supported()
+                {
+                    // Upgrade already-committed slices to RW and mark uncommitted gaps as lazy
+                    // demand-zero ranges (so PROT_NONE -> mprotect(RW) arenas never eagerly zero).
+                    let committed_copy = region.committed.clone();
+                    for (cs, ce) in committed_copy {
+                        let os = cs.max(off);
+                        let oe = ce.min(off + bytes);
+                        if os < oe && !is_interval_covered(&region.rw_ranges, os, oe) {
+                            env.host
+                                .protect_reserved(&mut region.res, os, oe - os, ReservationAccess::ReadWrite)
+                                .map_err(|_| ENOMEM)?;
+                            merge_interval(&mut region.rw_ranges, os, oe);
+                        }
+                    }
+                    let gaps = region.uncommitted_gaps(off, off + bytes);
+                    for (gs, ge) in gaps {
+                        region.add_lazy_range(gs, ge);
+                    }
                 } else {
-                    subtract_interval(&mut region.rw_ranges, off, off + bytes);
+                    let already_rw = access == ReservationAccess::ReadWrite
+                        && is_interval_covered(&region.rw_ranges, off, off + bytes);
+                    let allow_huge = bytes >= HUGEPAGE_BYTES;
+                    region.ensure_committed(env, off, bytes, allow_huge)?;
+                    if !already_rw {
+                        env.host
+                            .protect_reserved(&mut region.res, off, bytes, access)
+                            .map_err(|_| ENOMEM)?;
+                    }
+                    if access == ReservationAccess::ReadWrite {
+                        merge_interval(&mut region.rw_ranges, off, off + bytes);
+                    } else {
+                        subtract_interval(&mut region.rw_ranges, off, off + bytes);
+                    }
                 }
             } else {
+                region.clear_lazy_range(off, off + bytes);
                 let committed_copy = region.committed.clone();
                 for (cs, ce) in committed_copy {
                     let os = cs.max(off);
@@ -1219,38 +1441,44 @@ impl VmSpace {
                 continue;
             }
             if r_base >= addr && r_end <= end && Some(i) != self.brk_region_idx {
-                let region = self.regions.remove(i);
+                let mut region = self.regions.remove(i);
                 if let Some(bidx) = self.brk_region_idx {
                     if bidx > i {
                         self.brk_region_idx = Some(bidx - 1);
                     }
                 }
-                let fully_rw_anon = region.is_anon
+                let clean_rw_anon = region.is_anon
+                    && region.shared_backing.is_none()
+                    && !region.committed.is_empty()
+                    && region.committed == region.rw_ranges;
+                let committed_bytes: u64 = region.committed.iter().map(|&(s, e)| e - s).sum();
+                let fully_rw_anon = clean_rw_anon
+                    && !region.has_lazy_tracking
                     && region.committed.len() == 1
-                    && region.committed[0] == (0, region.len)
-                    && region.rw_ranges.len() == 1
-                    && region.rw_ranges[0] == (0, region.len);
-                if fully_rw_anon
+                    && region.committed[0] == (0, region.len);
+                if clean_rw_anon
                     && region.len >= HUGEPAGE_BYTES
                     && region.len <= VA_CACHE_HUGE_ENTRY_MAX
                     && (region.base % HUGEPAGE_BYTES) == 0
-                    && va_cache_has_headroom(env, region.len)
+                    && va_cache_has_headroom(env, committed_bytes)
                 {
-                    self.va_cache_huge_bytes += region.len;
-                    self.va_cache_huge.push(region);
+                    region.release_lazy_tracking();
+                    self.va_cache_huge_bytes += committed_bytes;
+                    self.va_cache_huge.entry(region.len).or_default().push(region);
                 } else if fully_rw_anon
                     && region.len < HUGEPAGE_BYTES
                     && va_cache_has_headroom(env, region.len)
                 {
                     self.va_cache_small_bytes += region.len;
-                    self.va_cache_small.push(region);
-                } else if let Ok(retired) = env.host.retire_reserved(region.res) {
-                    retired.release();
+                    self.va_cache_small.entry(region.len).or_default().push(region);
+                } else {
+                    retire_region(env, region);
                 }
                 continue;
             }
             let sub_start = addr.max(r_base) - r_base;
             let sub_end = end.min(r_end) - r_base;
+            self.regions[i].clear_lazy_range(sub_start, sub_end);
             let committed_copy = self.regions[i].committed.clone();
             for (cs, ce) in committed_copy {
                 let os = cs.max(sub_start);
@@ -1270,12 +1498,350 @@ impl VmSpace {
     fn retire_all(&mut self, env: &HostEnv) {
         self.brk_region_idx = None;
         for region in self.regions.drain(..) {
-            if let Ok(retired) = env.host.retire_reserved(region.res) {
-                retired.release();
-            }
+            retire_region(env, region);
         }
         self.drain_va_caches(env);
     }
+
+    fn ensure_lazy_committed(&mut self, env: &HostEnv, addr: u64, len: u64) -> Result<(), i64> {
+        if len == 0 {
+            return Ok(());
+        }
+        let start = align_down(addr, PAGE_BYTES);
+        let end = align_up(addr.checked_add(len).ok_or(EFAULT)?, PAGE_BYTES).ok_or(EFAULT)?;
+        for region in &mut self.regions {
+            if !region.has_lazy_tracking || region.end() <= start || region.base >= end {
+                continue;
+            }
+            let sub_start = start.max(region.base) - region.base;
+            let sub_end = end.min(region.end()) - region.base;
+            let lazy_copy = region.lazy_ranges.clone();
+            for (ls, le) in lazy_copy {
+                let os = ls.max(sub_start);
+                let oe = le.min(sub_end);
+                if os < oe {
+                    // Expand to 2 MiB boundaries when aligned and fully inside the lazy interval
+                    // so kernel syscalls preserve 2 MiB huge-page layout too.
+                    let commit_lo = {
+                        let h = align_down(os, HUGEPAGE_BYTES);
+                        if h >= ls && (region.base + h) % HUGEPAGE_BYTES == 0 && (h + HUGEPAGE_BYTES) <= le {
+                            h
+                        } else {
+                            os
+                        }
+                    };
+                    let commit_hi = {
+                        let h = align_up(oe, HUGEPAGE_BYTES).unwrap_or(oe);
+                        if h <= le && (region.base + commit_lo) % HUGEPAGE_BYTES == 0 {
+                            h
+                        } else {
+                            oe
+                        }
+                    };
+                    let bytes = commit_hi - commit_lo;
+                    let allow_huge = bytes >= HUGEPAGE_BYTES;
+                    region.ensure_committed(env, commit_lo, bytes, allow_huge)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_committed_subranges(&self, addr: u64, len: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let Some(end) = addr.checked_add(len) else {
+            return out;
+        };
+        for region in &self.regions {
+            if region.end() <= addr || region.base >= end {
+                continue;
+            }
+            for &(cs, ce) in &region.committed {
+                let lo = addr.max(region.base.saturating_add(cs));
+                let hi = end.min(region.base.saturating_add(ce));
+                if lo < hi {
+                    out.push((lo, hi));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn prefault_lazy_slice(buf: &[u8]) {
+    if buf.is_empty() || LINUX_LAZY_REGIONS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let addr = buf.as_ptr() as u64;
+    let Some(end) = addr.checked_add(buf.len() as u64) else {
+        return;
+    };
+    if end <= LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire)
+        || addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut off = 0usize;
+    while off < buf.len() {
+        core::hint::black_box(buf[off]);
+        off = off.saturating_add(PAGE_BYTES as usize);
+    }
+    core::hint::black_box(buf[buf.len() - 1]);
+}
+
+fn ensure_lazy_committed(proc_ref: &LinuxProcess, addr: u64, len: u64) -> Result<(), i64> {
+    if len == 0 || LINUX_LAZY_REGIONS_COUNT.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return Err(EFAULT);
+    };
+    if end <= LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire)
+        || addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire)
+    {
+        return Ok(());
+    }
+    let Ok(env) = host_env() else {
+        return Err(ENOMEM);
+    };
+    let vm_arc = proc_ref.current_vm();
+    let mut vm = vm_arc.lock();
+    vm.ensure_lazy_committed(env, addr, len)
+}
+
+fn find_pid_for_pf(fs_base: u64, old_rsp: u64) -> Option<i32> {
+    let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
+    let slots = &THREAD_SLOTS[..hwm];
+    let kstack_span = LINUX_KERNEL_THREAD_STACK_BYTES as u64;
+    for slot in slots {
+        if slot.active.load(Ordering::Acquire) {
+            let ersp = slot.enter_rsp.load(Ordering::Acquire);
+            if ersp > kstack_span
+                && old_rsp >= ersp.saturating_sub(kstack_span)
+                && old_rsp <= ersp.saturating_add(8192)
+            {
+                return Some(slot.pid.load(Ordering::Acquire));
+            }
+        }
+    }
+    if fs_base != 0 {
+        let mut first_pid = None;
+        for slot in slots {
+            if slot.active.load(Ordering::Acquire)
+                && !slot.paused.load(Ordering::Acquire)
+                && slot.fs_base.load(Ordering::Acquire) == fs_base
+            {
+                let pid = slot.pid.load(Ordering::Acquire);
+                let lo = slot.user_stack_lo.load(Ordering::Acquire);
+                let hi = slot.user_stack_hi.load(Ordering::Acquire);
+                if lo != 0 && old_rsp >= lo && old_rsp <= hi {
+                    return Some(pid);
+                }
+                if first_pid.is_none() {
+                    first_pid = Some(pid);
+                }
+            }
+        }
+        if first_pid.is_some() {
+            return first_pid;
+        }
+    }
+    for slot in slots {
+        if slot.active.load(Ordering::Acquire) && !slot.paused.load(Ordering::Acquire) {
+            let lo = slot.user_stack_lo.load(Ordering::Acquire);
+            let hi = slot.user_stack_hi.load(Ordering::Acquire);
+            if lo != 0 && old_rsp >= lo && old_rsp <= hi {
+                return Some(slot.pid.load(Ordering::Acquire));
+            }
+        }
+    }
+    None
+}
+
+enum LazyFaultPlan {
+    AlreadyCommitted,
+    Decline,
+    Huge {
+        chunk_off: u64,
+        page_off: u64,
+        gap_lo: u64,
+        gap_hi: u64,
+    },
+    Base {
+        page_off: u64,
+        gap_lo: u64,
+        gap_hi: u64,
+    },
+}
+
+fn try_lock_vm_bounded<'a>(vm_arc: &'a spin::Mutex<VmSpace>) -> Option<spin::MutexGuard<'a, VmSpace>> {
+    if let Some(g) = vm_arc.try_lock() {
+        return Some(g);
+    }
+    for _ in 0..64 {
+        core::hint::spin_loop();
+        if let Some(g) = vm_arc.try_lock() {
+            return Some(g);
+        }
+    }
+    None
+}
+
+fn allocate_lazy_backing(
+    env: &HostEnv,
+    plan: LazyFaultPlan,
+) -> Option<(u64, crate::frame_owner::Pages<'static>, bool)> {
+    let (page_off, gs, ge) = match plan {
+        LazyFaultPlan::Huge { chunk_off, page_off, gap_lo, gap_hi } => {
+            if let Ok(backing) = env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES) {
+                return Some((chunk_off, backing, true));
+            }
+            (page_off, gap_lo, gap_hi)
+        }
+        LazyFaultPlan::Base { page_off, gap_lo, gap_hi } => (page_off, gap_lo, gap_hi),
+        LazyFaultPlan::AlreadyCommitted | LazyFaultPlan::Decline => return None,
+    };
+    const FALLBACK_CHUNK_BYTES: u64 = 64 * PAGE_BYTES; // 256 KiB clamped to [gs, ge)
+    let chunk_lo = align_down(page_off, FALLBACK_CHUNK_BYTES).max(gs);
+    let chunk_hi = chunk_lo.saturating_add(FALLBACK_CHUNK_BYTES).min(ge);
+    let mut pages = ((chunk_hi - chunk_lo) / PAGE_BYTES).max(1);
+    let mut base_off = chunk_lo;
+    loop {
+        if let Ok(backing) = env.frames.allocate(pages, 1) {
+            return Some((base_off, backing, false));
+        }
+        if pages <= 1 {
+            return None;
+        }
+        pages = (pages / 2).max(1);
+        let span = pages * PAGE_BYTES;
+        if page_off >= base_off + span {
+            base_off = align_down(page_off, span).max(gs);
+            if base_off + span > ge {
+                base_off = page_off;
+                pages = 1;
+            }
+        }
+    }
+}
+
+fn resolve_vm_lazy_fault(env: &HostEnv, vm_arc: &Arc<spin::Mutex<VmSpace>>, fault_addr: u64) -> u64 {
+    let (region_id, plan) = {
+        let Some(vm) = try_lock_vm_bounded(vm_arc) else {
+            LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
+            return 1;
+        };
+        let Some(region) = vm
+            .regions
+            .iter()
+            .find(|r| fault_addr >= r.base && fault_addr < r.end())
+        else {
+            return 0;
+        };
+        (region.id, region.plan_lazy_fault(fault_addr - region.base))
+    };
+    match plan {
+        LazyFaultPlan::AlreadyCommitted => return 1,
+        LazyFaultPlan::Decline => return 0,
+        _ => {}
+    }
+    // Allocate and zero physical pages OUTSIDE vm_arc lock (like Linux do_anonymous_page)
+    // so multi-threaded faults scale in parallel across all cores without serializing on VM lock.
+    let Some((chunk_off, backing, huge)) = allocate_lazy_backing(env, plan) else {
+        return 0;
+    };
+    let Some(mut vm) = try_lock_vm_bounded(vm_arc) else {
+        LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    };
+    let Some(region) = vm
+        .regions
+        .iter_mut()
+        .find(|r| r.id == region_id && fault_addr >= r.base && fault_addr < r.end())
+    else {
+        return 0;
+    };
+    if region.install_lazy_backing(env, fault_addr - region.base, chunk_off, backing, huge) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Demand-zero `#PF` handler invoked from `aluminos_x86_linux_pf_entry` on IST5 with IF=0.
+/// Returns `1` to resume/retry the faulting instruction, or `0` to decline into fatal `#PF`.
+extern "C" fn linux_pf_handler(
+    fault_addr: u64,
+    error_code: u64,
+    _rip: u64,
+    old_rsp: u64,
+    rflags: u64,
+    fs_base: u64,
+) -> u64 {
+    // Only handle not-present faults (bit 0 == 0) in canonical low-half userland,
+    // and only when the interrupted context had IF=1 (never inside MappingGuard /
+    // LocalMask / irq-masked allocator critical sections).
+    if (error_code & 1) != 0
+        || (rflags & 0x200) == 0
+        || fault_addr < PAGE_BYTES
+        || fault_addr >= 0x0000_8000_0000_0000
+    {
+        return 0;
+    }
+    if LINUX_LAZY_REGIONS_COUNT.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    if fault_addr < LINUX_LAZY_RANGE_MIN.load(Ordering::Acquire)
+        || fault_addr >= LINUX_LAZY_RANGE_MAX.load(Ordering::Acquire)
+    {
+        return 0;
+    }
+    let Some(env) = HOST_ENV.get() else {
+        return 0;
+    };
+    let Some(procs) = PROCESSES.try_lock() else {
+        LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    };
+    // Try the faulting thread's own process first; release PROCESSES before locking VM.
+    if let Some(pid) = find_pid_for_pf(fs_base, old_rsp) {
+        if let Some(proc_arc) = procs.get(&pid) {
+            let Some(vm_guard) = proc_arc.vm.try_lock() else {
+                LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
+                return 1;
+            };
+            let vm_arc = vm_guard.clone();
+            drop(vm_guard);
+            drop(procs);
+            return resolve_vm_lazy_fault(env, &vm_arc, fault_addr);
+        }
+    }
+    let mut found_vm: Option<Arc<spin::Mutex<VmSpace>>> = None;
+    let mut any_contended = false;
+    for proc_arc in procs.values() {
+        let Some(vm_guard) = proc_arc.vm.try_lock() else {
+            any_contended = true;
+            continue;
+        };
+        let Some(vm) = vm_guard.try_lock() else {
+            any_contended = true;
+            continue;
+        };
+        if vm.regions.iter().any(|r| fault_addr >= r.base && fault_addr < r.end()) {
+            found_vm = Some(vm_guard.clone());
+            break;
+        }
+    }
+    drop(procs);
+    if let Some(vm_arc) = found_vm {
+        return resolve_vm_lazy_fault(env, &vm_arc, fault_addr);
+    }
+    if any_contended {
+        LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
+    0
 }
 
 // --- Pipes, SocketPair, MemFd, EventFd, TimerFd, Epoll, Open File Descriptions ---
@@ -2859,6 +3425,7 @@ fn sys_read_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, dst_addr: u64, c
             let off = explicit_off.unwrap_or_else(|| reg.offset.load(Ordering::Acquire));
             let take = count.min(4 * 1024 * 1024);
             let slice = unsafe { core::slice::from_raw_parts_mut(dst_addr as *mut u8, take) };
+            prefault_lazy_slice(slice);
             match backend.read_at(&reg.file.0, off, slice) {
                 Ok(n) => {
                     if explicit_off.is_none() {
@@ -3061,6 +3628,7 @@ fn sys_write_desc(proc_ref: &LinuxProcess, open: &Arc<OpenDesc>, src_addr: u64, 
                 Ok(s) => s,
                 Err(e) => return e,
             };
+            prefault_lazy_slice(slice);
             match backend.write(&reg.file.0, pos, slice) {
                 Ok(res) => {
                     if explicit_off.is_none() {
@@ -3711,6 +4279,7 @@ fn sys_mmap(
                     }
                 } else if prot != PROT_NONE {
                     region.source_file = None;
+                    region.clear_lazy_range(off, off + aligned_len);
                     let zero_before = matches!(backing, MmapBacking::None | MmapBacking::MemFd(_));
                     let allow_huge = aligned_len >= HUGEPAGE_BYTES;
                     if let Err(e) = region.ensure_committed_mode(env, off, aligned_len, allow_huge, zero_before) {
@@ -3746,6 +4315,7 @@ fn sys_mmap(
                     }
                 } else {
                     region.source_file = None;
+                    region.clear_lazy_range(off, off + aligned_len);
                     let committed_copy = region.committed.clone();
                     for (cs, ce) in committed_copy {
                         let os = cs.max(off);
@@ -3779,9 +4349,26 @@ fn sys_mmap(
             }
         } else {
             let allow_huge = prot != PROT_NONE && aligned_len >= HUGEPAGE_BYTES;
+            let allow_lazy = is_supported()
+                && anon
+                && (flags & MAP_SHARED) == 0
+                && prot != PROT_NONE
+                && (prot & PROT_EXEC) == 0
+                && aligned_len >= HUGEPAGE_BYTES
+                && matches!(backing, MmapBacking::None);
             let init_prot = if prot == PROT_NONE { PROT_NONE } else { PROT_READ | PROT_WRITE };
             let zero_fill = !matches!(backing, MmapBacking::Regular(_));
-            let idx = match vm.map_new_region_mode(env, 0, aligned_len, init_prot, false, allow_huge, anon, zero_fill) {
+            let idx = match vm.map_new_region_opts(
+                env,
+                0,
+                aligned_len,
+                init_prot,
+                false,
+                allow_huge,
+                anon,
+                zero_fill,
+                allow_lazy,
+            ) {
                 Ok(i) => i,
                 Err(e) => return e,
             };
@@ -6261,9 +6848,20 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
             if new_va < 0 {
                 return new_va;
             }
-            let copy_len = old_size.min(new_size) as usize;
-            if user_addr_ok(old_addr, copy_len) {
-                unsafe { ptr::copy_nonoverlapping(old_addr as *const u8, new_va as *mut u8, copy_len) };
+            let copy_len = old_size.min(new_size);
+            if user_addr_ok(old_addr, copy_len as usize) {
+                let vm_arc = proc_arc.current_vm();
+                let committed = vm_arc.lock().collect_committed_subranges(old_addr, copy_len);
+                for (lo, hi) in committed {
+                    let off = lo - old_addr;
+                    let n = hi - lo;
+                    let dst = (new_va as u64).saturating_add(off);
+                    if ensure_lazy_committed(&proc_arc, dst, n).is_ok() {
+                        unsafe {
+                            ptr::copy_nonoverlapping(lo as *const u8, dst as *mut u8, n as usize);
+                        }
+                    }
+                }
             }
             let Ok(env) = host_env() else { return new_va };
             let vm_arc = proc_arc.current_vm();
@@ -7139,15 +7737,20 @@ fn run_linux_process(job: LinuxLaunchJob) {
     }
 
     LINUX_WORKER_POOL_SHUTDOWN.store(false, Ordering::Release);
+    let pf_huge_start = LINUX_PF_HUGE_COMMITS.load(Ordering::Relaxed);
+    let pf_base_start = LINUX_PF_BASE_COMMITS.load(Ordering::Relaxed);
+    let pf_retry_start = LINUX_PF_RETRIES.load(Ordering::Relaxed);
     PROCESSES.lock().insert(pid, proc_arc.clone());
     install_handlers(
         linux_syscall_dispatch,
         lookup_kstack_for_syscall,
         lookup_kstack_for_preempt,
     );
+    install_pf_handler(linux_pf_handler);
 
     let orig_fs = read_fs_base();
     let Some(main_slot) = alloc_thread_slot(pid, pid, 0, orig_fs, stack_lo, stack_hi, 0) else {
+        clear_pf_handler();
         clear_handlers();
         PROCESSES.lock().remove(&pid);
         proc_arc.current_vm().lock().retire_all(env);
@@ -7232,6 +7835,7 @@ fn run_linux_process(job: LinuxLaunchJob) {
         };
         if is_empty {
             drain_linux_worker_pool();
+            clear_pf_handler();
             clear_handlers();
         }
     }
@@ -7267,9 +7871,12 @@ fn run_linux_process(job: LinuxLaunchJob) {
     let final_code = proc_arc.exit_code.load(Ordering::Acquire);
     let reported_code = if final_code != 0 { final_code } else { exit_code };
     let syscalls = proc_arc.syscall_count.load(Ordering::Relaxed);
+    let pf_huge = LINUX_PF_HUGE_COMMITS.load(Ordering::Relaxed).saturating_sub(pf_huge_start);
+    let pf_base = LINUX_PF_BASE_COMMITS.load(Ordering::Relaxed).saturating_sub(pf_base_start);
+    let pf_retry = LINUX_PF_RETRIES.load(Ordering::Relaxed).saturating_sub(pf_retry_start);
     crate::application_runtime::log_line(format_args!(
-        "AluminOS: linux-run path={} exit={} elapsed_us={} syscalls={}",
-        job.exe_path, reported_code, elapsed_us, syscalls
+        "AluminOS: linux-run path={} exit={} elapsed_us={} syscalls={} pf_huge={} pf_base={} pf_retry={}",
+        job.exe_path, reported_code, elapsed_us, syscalls, pf_huge, pf_base, pf_retry
     ));
 }
 

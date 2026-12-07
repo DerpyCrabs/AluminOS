@@ -8,6 +8,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use core::ops::{Deref,DerefMut};
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::{PAGE_SIZE, PhysAddr, PhysRange};
 use spin::Mutex;
 
@@ -316,6 +317,8 @@ impl<const N: usize> State<N> {
 /// Forgotten or permanently retained leases remain unavailable.
 pub struct NumericFramePool<const N: usize> {
     state: Mutex<State<N>>,
+    total_bytes: u64,
+    free_bytes: AtomicU64,
 }
 
 impl<const N: usize> NumericFramePool<N> {
@@ -360,6 +363,7 @@ impl<const N: usize> NumericFramePool<N> {
         }
         // Select ranges in address order without a heap or an input-size bound.
         let mut previous_end = 0;
+        let mut total_bytes = 0u64;
         for _ in 0..usable.len() {
             let next = usable
                 .iter()
@@ -382,6 +386,7 @@ impl<const N: usize> NumericFramePool<N> {
                         cursor = covered_end;
                     } else {
                         state.append_free(cursor, next_start)?;
+                        total_bytes += next_start - cursor;
                         cursor = next_start;
                     }
                 }
@@ -390,23 +395,15 @@ impl<const N: usize> NumericFramePool<N> {
         }
         Ok(Self {
             state: Mutex::new(state),
+            total_bytes,
+            free_bytes: AtomicU64::new(total_bytes),
         })
     }
 
     /// Managed and currently free bytes, excluding permanent reservations.
-    /// This is a snapshot, not a promise that a contiguous allocation will fit.
+    /// Lock-free O(1) snapshot, not a promise that a contiguous allocation will fit.
     pub fn memory_budget(&self) -> (u64, u64) {
-        let state = self.state.lock();
-        let (mut total, mut free) = (0, 0);
-        let mut i = state.head;
-        while i != NONE {
-            let entry = state.node(i);
-            let bytes = entry.end - entry.start;
-            total += bytes;
-            if entry.free { free += bytes; }
-            i = entry.next;
-        }
-        (total, free)
+        (self.total_bytes, self.free_bytes.load(Ordering::Relaxed))
     }
 
     /// Numeric diagnostics only; no allocation or memory-access authority.
@@ -500,6 +497,7 @@ impl<const N: usize> NumericFramePool<N> {
             next,
             ..Extent::EMPTY
         };
+        self.free_bytes.fetch_sub(bytes, Ordering::Relaxed);
         Ok(FrameLease {
             pool: self,
             range,
@@ -563,6 +561,7 @@ impl<const N: usize> Drop for FrameLease<'_, N> {
         // The private stable slot remains occupied for this lease's lifetime.
         // Only its immediate physical neighbors can coalesce; no slot is needed.
         self.pool.state.lock().release(self.index);
+        self.pool.free_bytes.fetch_add(self.range.page_count() * PAGE_SIZE, Ordering::Relaxed);
     }
 }
 
@@ -660,5 +659,27 @@ mod indexed_tests {
             pool.state.lock().check_invariants();
         }
         assert_eq!(pool.availability(), (31, 0, 0));
+        assert_eq!(pool.memory_budget(), (93 * PAGE_SIZE, 0));
+    }
+
+    #[test]
+    fn lock_free_memory_budget_tracks_allocate_split_drop_and_retain() {
+        let usable = [PhysRange::new(PhysAddr::new(0x10_0000), 16 * PAGE_SIZE).unwrap()];
+        let reserved = [PhysRange::new(PhysAddr::new(0x10_4000), 2 * PAGE_SIZE).unwrap()];
+        let pool = NumericFramePool::<16>::new(&usable, &reserved).unwrap();
+        let total = 14 * PAGE_SIZE;
+        assert_eq!(pool.memory_budget(), (total, total));
+
+        let mut a = pool.allocate(6, 1).unwrap();
+        assert_eq!(pool.memory_budget(), (total, 8 * PAGE_SIZE));
+
+        let b = a.split_off(2).unwrap();
+        assert_eq!(pool.memory_budget(), (total, 8 * PAGE_SIZE));
+
+        drop(b);
+        assert_eq!(pool.memory_budget(), (total, 12 * PAGE_SIZE));
+
+        let _retained = a.retain();
+        assert_eq!(pool.memory_budget(), (total, 12 * PAGE_SIZE));
     }
 }

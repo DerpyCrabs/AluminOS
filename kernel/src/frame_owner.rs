@@ -209,7 +209,7 @@ mod owned {
         pub(crate) fn reserve_extent_slots(&self, slots: usize) -> Result<(), Error> {
             with_local_interrupts_masked(|| self.pool.reserve_extent_slots(slots)).map_err(Error::from)
         }
-        pub fn memory_budget(&self) -> (u64,u64) { with_local_interrupts_masked(||self.pool.memory_budget()) }
+        pub fn memory_budget(&self) -> (u64,u64) { self.pool.memory_budget() }
         /// Numeric extent count/free pages/largest free extent; no exposed lease.
         pub fn availability(&self) -> (usize,u64,u64) {with_local_interrupts_masked(||self.pool.availability())}
         /// Exact-size backing for a virtual view. Prefer large-leaf alignment

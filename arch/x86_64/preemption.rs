@@ -27,9 +27,9 @@ pub struct Hooks {
 #[unsafe(no_mangle)]
 static ALUMINOS_PREEMPT_HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
 
-static XSAVE_SIZE: AtomicU32 = AtomicU32::new(0);
-static XSAVE_MASK_LO: AtomicU32 = AtomicU32::new(0);
-static XSAVE_MASK_HI: AtomicU32 = AtomicU32::new(0);
+pub(crate) static XSAVE_SIZE: AtomicU32 = AtomicU32::new(0);
+pub(crate) static XSAVE_MASK_LO: AtomicU32 = AtomicU32::new(0);
+pub(crate) static XSAVE_MASK_HI: AtomicU32 = AtomicU32::new(0);
 static XSAVE_CHECK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static XSAVE_RECORDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static MIGRATION_ADMITTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);

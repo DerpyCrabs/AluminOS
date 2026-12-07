@@ -37,6 +37,32 @@ class QemuLinuxRunnerTest(unittest.TestCase):
         self.assertIn("--offline", preset)
         self.assertIn("--release", preset)
 
+    def test_patch_limine_conf_uses_module_string_and_is_idempotent(self):
+        sample = """timeout: 0
+
+/AluminOS
+    protocol: limine
+    path: boot():/EFI/AluminOS/kernel
+    module_path: boot():/EFI/AluminOS/launch-contract
+    module_string: aluminos-launch-v3
+    module_path: boot():/EFI/AluminOS/application-request
+    module_string: aluminos-application-v1
+    module_path: boot():/EFI/AluminOS/root-volume
+    module_string: aluminos-root-volume-v1
+"""
+        once = RUNNER.patch_limine_conf(sample)
+        self.assertNotIn("module_cmdline", once)
+        self.assertNotIn("application-request", once)
+        self.assertIn("launch-contract", once)
+        self.assertIn("aluminos-launch-v3", once)
+        self.assertIn("module_path: boot():/journal-key\n    module_string: aluminos-journal-key-v1", once)
+        self.assertIn("module_path: boot():/journal-peer\n    module_string: aluminos-journal-peer-v1", once)
+        self.assertEqual(once, RUNNER.patch_limine_conf(once))
+
+    def test_nvme_sets_bootindex_1(self):
+        argv = RUNNER.build_qemu_argv(Path("/tmp/nonexistent-qemu-selfhost"))
+        self.assertIn("nvme,serial=selfhost0,drive=nvme0,bootindex=1", argv)
+
 
 if __name__ == "__main__":
     unittest.main()

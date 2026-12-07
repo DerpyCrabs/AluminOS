@@ -239,9 +239,14 @@ impl Active {
             let m = chunk.mapping(owner.address(), at, Permissions::ReadWrite)?;
             // SAFETY: prepared disjoint subrange of this authentic reservation;
             // retained initialized Pages and exclusive table publication guard.
-            unsafe {
-                self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(m, true, None)
-            }.map_err(|_| "reservation commit publication failed")?;
+            let res = unsafe {
+                if !huge && m.virtual_range().page_count() <= 56 {
+                    self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(m, true, None)
+                } else {
+                    self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(m, true, None)
+                }
+            };
+            res.map_err(|_| "reservation commit publication failed")?;
         }
         owner.healthy = true;
         Ok(())
@@ -334,25 +339,47 @@ impl Active {
         let count = end_idx - start_idx;
         if count == 0 || retired.committed.capacity() < count { return Err("decommit not prepared"); }
         owner.healthy = false;
-        for chunk in &owner.committed[start_idx..end_idx] {
-            if chunk.offset + chunk.bytes() > end { return Err("decommit partition mismatch"); }
-            for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
-                // SAFETY: retained backing and exact owned extent; this completes
-                // all-CPU invalidation before any backing may become reusable.
-                let Some(old) = chunk.access.permissions() else { break; };
+        let mut unmap_err: Option<&'static str> = None;
+        let mut unmapped_lo = u64::MAX;
+        let mut unmapped_hi = 0u64;
+        // SAFETY: retained backing and exact owned extent; defer TLB invalidation
+        // until all chunks in [offset, end) are cleared so one shootdown covers the
+        // entire decommit, and always invalidate unconditionally even on partial failure.
+        unsafe {
+            'decommit: for chunk in &owner.committed[start_idx..end_idx] {
+                if chunk.offset + chunk.bytes() > end {
+                    unmap_err = Some("decommit partition mismatch");
+                    break;
+                }
+                let Some(old) = chunk.access.permissions() else { continue; };
                 let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
-                unsafe {
-                    self.change_owned_inner(
-                        chunk.mapping(owner.address(), at, old)?,
-                        ChangeMode::Update {
-                            access: None,
-                            hhdm: Some(hhdm),
-                            flush_tlb: true,
-                            target_mask: ShootdownMask::Static(u64::MAX),
-                        },
-                    )
-                }.map_err(|_| "decommit publication failed")?;
+                let chunk_va = owner.address() + chunk.offset;
+                unmapped_lo = unmapped_lo.min(chunk_va);
+                unmapped_hi = unmapped_hi.max(chunk_va + chunk.bytes());
+                for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
+                    let res = chunk.mapping(owner.address(), at, old).and_then(|m| {
+                        self.change_owned_inner(
+                            m,
+                            ChangeMode::Update {
+                                access: None,
+                                hhdm: Some(hhdm),
+                                flush_tlb: false,
+                                target_mask: ShootdownMask::Static(u64::MAX),
+                            },
+                        ).map_err(|_| "decommit publication failed")
+                    });
+                    if let Err(err) = res {
+                        unmap_err = Some(err);
+                        break 'decommit;
+                    }
+                }
             }
+            if unmapped_lo < unmapped_hi {
+                invalidate_range(self.root, unmapped_lo, (unmapped_hi - unmapped_lo) / PAGE_SIZE);
+            }
+        }
+        if let Some(err) = unmap_err {
+            return Err(err);
         }
         let range = VirtRange::new(VirtAddr::new(owner.address() + offset), bytes).map_err(|_| "decommit range")?;
         if !self._tables.as_ref().ok_or("decommit tables absent")?.intentions_vacant(range).map_err(|_| "decommit inspection")? {
@@ -371,24 +398,43 @@ impl Active {
         -> Result<RetiredReservation, &'static str> {
         owner.check(self)?;
         owner.healthy = false;
-        for chunk in &owner.committed {
-            for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
-                // SAFETY: exact retained owned mapping; change_owned_inner completes
-                // broadcast invalidation and root verification before return.
-                let Some(old) = chunk.access.permissions() else { break; };
+        let mut unmap_err: Option<&'static str> = None;
+        let mut unmapped_lo = u64::MAX;
+        let mut unmapped_hi = 0u64;
+        // SAFETY: exact retained owned mappings; defer TLB invalidation until all
+        // chunks are cleared so one shootdown retires the entire OwnedReservation,
+        // and always invalidate unconditionally even on partial failure.
+        unsafe {
+            'retire: for chunk in &owner.committed {
+                let Some(old) = chunk.access.permissions() else { continue; };
                 let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
-                unsafe {
-                    self.change_owned_inner(
-                        chunk.mapping(owner.address(), at, old)?,
-                        ChangeMode::Update {
-                            access: None,
-                            hhdm: Some(hhdm),
-                            flush_tlb: true,
-                            target_mask: ShootdownMask::Static(u64::MAX),
-                        },
-                    )
-                }.map_err(|_| "reservation retirement publication failed")?;
+                let chunk_va = owner.address() + chunk.offset;
+                unmapped_lo = unmapped_lo.min(chunk_va);
+                unmapped_hi = unmapped_hi.max(chunk_va + chunk.bytes());
+                for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
+                    let res = chunk.mapping(owner.address(), at, old).and_then(|m| {
+                        self.change_owned_inner(
+                            m,
+                            ChangeMode::Update {
+                                access: None,
+                                hhdm: Some(hhdm),
+                                flush_tlb: false,
+                                target_mask: ShootdownMask::Static(u64::MAX),
+                            },
+                        ).map_err(|_| "reservation retirement publication failed")
+                    });
+                    if let Err(err) = res {
+                        unmap_err = Some(err);
+                        break 'retire;
+                    }
+                }
             }
+            if unmapped_lo < unmapped_hi {
+                invalidate_range(self.root, unmapped_lo, (unmapped_hi - unmapped_lo) / PAGE_SIZE);
+            }
+        }
+        if let Some(err) = unmap_err {
+            return Err(err);
         }
         let range = VirtRange::new(VirtAddr::new(owner.address()), owner.bytes()).map_err(|_| "reservation retirement range")?;
         if !self._tables.as_ref().ok_or("reservation retirement poisoned")?.intentions_vacant(range)
