@@ -90,11 +90,22 @@ const SMALL_PHYS_MAX: u64 = 4 * 1024 * 1024;
 #[derive(Clone)]
 struct Block {
     len: usize,
+    max_phys_end: u64,
     items: [Option<Mapping>; BLOCK_CAP],
 }
 impl Block {
     const fn empty() -> Self {
-        Self { len: 0, items: [None; BLOCK_CAP] }
+        Self { len: 0, max_phys_end: 0, items: [None; BLOCK_CAP] }
+    }
+    fn recompute_max_phys_end(&mut self) {
+        let mut max_end = 0u64;
+        for item in &self.items[..self.len] {
+            let end = item.unwrap().physical_range.end().get();
+            if end > max_end {
+                max_end = end;
+            }
+        }
+        self.max_phys_end = max_end;
     }
 }
 
@@ -123,7 +134,9 @@ impl<K: Copy + Ord> SortedBlocks<K> {
     }
     fn alloc_block(&mut self) -> u32 {
         if let Some(idx) = self.free.pop() {
-            self.pool[idx as usize].len = 0;
+            let b = &mut self.pool[idx as usize];
+            b.len = 0;
+            b.max_phys_end = 0;
             idx
         } else {
             let idx = self.pool.len() as u32;
@@ -133,11 +146,13 @@ impl<K: Copy + Ord> SortedBlocks<K> {
     }
     fn insert(&mut self, mapping: Mapping, key_of: impl Fn(Mapping) -> K) {
         let k = key_of(mapping);
+        let p_end = mapping.physical_range.end().get();
         if self.order.is_empty() {
             let idx = self.alloc_block();
             let b = &mut self.pool[idx as usize];
             b.items[0] = Some(mapping);
             b.len = 1;
+            b.max_phys_end = p_end;
             self.order.push((k, idx));
             return;
         }
@@ -165,6 +180,8 @@ impl<K: Copy + Ord> SortedBlocks<K> {
                 b.items[pos] = Some(mapping);
                 b.len += 1;
             }
+            self.pool[idx].recompute_max_phys_end();
+            right.recompute_max_phys_end();
             let left_first = key_of(self.pool[idx].items[0].unwrap());
             let right_first = key_of(right.items[0].unwrap());
             self.pool[right_idx] = right;
@@ -175,6 +192,9 @@ impl<K: Copy + Ord> SortedBlocks<K> {
             b.items.copy_within(pos..b.len, pos + 1);
             b.items[pos] = Some(mapping);
             b.len += 1;
+            if p_end > b.max_phys_end {
+                b.max_phys_end = p_end;
+            }
             if pos == 0 {
                 self.order[bi].0 = k;
             }
@@ -194,10 +214,16 @@ impl<K: Copy + Ord> SortedBlocks<K> {
             b.len -= 1;
             b.items[b.len] = None;
             if b.len == 0 {
+                b.max_phys_end = 0;
                 let freed = self.order.remove(bi).1;
                 self.free.push(freed);
-            } else if pos == 0 {
-                self.order[bi].0 = key_of(b.items[0].unwrap());
+            } else {
+                if mapping.physical_range.end().get() == b.max_phys_end {
+                    b.recompute_max_phys_end();
+                }
+                if pos == 0 {
+                    self.order[bi].0 = key_of(b.items[0].unwrap());
+                }
             }
             true
         } else {
@@ -373,6 +399,10 @@ impl IndexedManifest {
                 break;
             }
             let b = &self.small_phys.pool[self.small_phys.order[bi].1 as usize];
+            if b.max_phys_end <= p_start {
+                bi += 1;
+                continue;
+            }
             let start_pos = if first_p < lo.0 {
                 b.items[..b.len].partition_point(|m| phys_key(m.unwrap()) < lo)
             } else {
@@ -715,7 +745,7 @@ impl<const N: usize> Manifest<N> {
         });
         if (mapping.permissions.executable()
             && (prior.permissions.writable() && !direct_ram
-                || executable_owner && prior.permissions.executable()))
+                || executable_owner && prior.permissions.executable() && hhdm.is_none()))
             || (mapping.permissions.writable() && prior.permissions.executable())
         {
             return Err(ManifestError::WritableExecutableAlias);
@@ -962,5 +992,33 @@ mod clone_tests {
         let fresh = mapping(0x0000_0600_0000_0000, 0x8000_0000, 16, Permissions::ReadWrite, MemoryKind::Normal);
         manifest.insert_owned_alias(fresh).unwrap();
         assert!(manifest.contains_exact(fresh));
+    }
+
+    #[test]
+    fn shared_executable_aliases_require_hhdm_and_preserve_wx_exclusion() {
+        let mut manifest = Manifest::<16>::new();
+        let hhdm_off = 0xffff_8000_0000_0000u64;
+        let hhdm = mapping(hhdm_off, 0x0, 2048, Permissions::ReadWrite, MemoryKind::Normal);
+        manifest.insert(hhdm).unwrap();
+        let rx1 = mapping(0x0000_0400_0000_0000, 0x0020_0000, 512, Permissions::ReadExecute, MemoryKind::Normal);
+        let rx2 = mapping(0x0000_0400_0040_0000, 0x0020_0000, 512, Permissions::ReadExecute, MemoryKind::Normal);
+        let ro2 = mapping(0x0000_0400_0080_0000, 0x0020_0000, 512, Permissions::ReadOnly, MemoryKind::Normal);
+        let rw_bad = mapping(0x0000_0400_00c0_0000, 0x0020_0000, 512, Permissions::ReadWrite, MemoryKind::Normal);
+
+        manifest.validate_owned_executable_update(None, Some(rx1), Some(hhdm_off)).unwrap();
+        manifest.append_prevalidated(rx1);
+
+        // Second RX alias of the same immutable physical extent is allowed when HHDM-backed,
+        // rejected when HHDM is absent, and any non-HHDM RW alias is strictly rejected (W^X).
+        manifest.validate_owned_executable_update(None, Some(rx2), Some(hhdm_off)).unwrap();
+        assert_eq!(
+            manifest.validate_owned_executable_update(None, Some(rx2), None),
+            Err(ManifestError::WritableExecutableAlias)
+        );
+        manifest.validate_owned_executable_update(None, Some(ro2), Some(hhdm_off)).unwrap();
+        assert_eq!(
+            manifest.validate_owned_executable_update(None, Some(rw_bad), Some(hhdm_off)),
+            Err(ManifestError::WritableExecutableAlias)
+        );
     }
 }

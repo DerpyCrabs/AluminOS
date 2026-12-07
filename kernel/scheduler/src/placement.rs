@@ -74,24 +74,29 @@ pub fn select_cpu(
 
     // 2. Low-utilization LP-E packing (e.g., idle blinking cursor browser, background daemons):
     //    keep on LP-E at full cadence so P/E cores stay in C10 and never lose turbo headroom.
+    //    Only pack onto an *idle* LP-E core: never stack multiple waking tasks onto LP-E when
+    //    faster L3-backed P/E cores are available!
     if topo.is_hybrid() && u_eff < LPE_PACKING_THRESHOLD && task.sched_class() != SchedClass::Critical
     {
-        let mut best_lpe: Option<(usize, u8, u16, bool)> = None;
+        let mut best_lpe: Option<(usize, u16, bool)> = None;
         for c in 0..n {
             if (cand & (1u64 << c)) == 0 || topo.cpu(c).tier != CpuTier::LowPower {
                 continue;
             }
             let s = snaps[c];
+            if !s.idle || s.nr_running != 0 {
+                continue;
+            }
             let cap = effective_cap(topo, snaps, c);
             if s.util_sum.saturating_add(u_eff) <= cap {
                 let not_prev = c != prev;
-                let key = (s.nr_running, s.util_sum, not_prev);
-                if best_lpe.is_none_or(|(_, bn, bu, bnp)| key < (bn, bu, bnp)) {
-                    best_lpe = Some((c, s.nr_running, s.util_sum, not_prev));
+                let key = (s.util_sum, not_prev);
+                if best_lpe.is_none_or(|(_, bu, bnp)| key < (bu, bnp)) {
+                    best_lpe = Some((c, s.util_sum, not_prev));
                 }
             }
         }
-        if let Some((c, _, _, _)) = best_lpe {
+        if let Some((c, _, _)) = best_lpe {
             return Some(c);
         }
     }

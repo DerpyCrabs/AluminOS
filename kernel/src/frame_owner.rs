@@ -325,6 +325,25 @@ mod owned {
             drop(drained);
             PREZERO_WAKE_PENDING.store(false, Ordering::Release);
         }
+        /// Recycle an untouched, already-zeroed 2 MiB-aligned page back into the
+        /// pre-zero pool (e.g. after a speculative `#PF` allocation loses a lock race).
+        pub(crate) fn recycle_zeroed_2m(page: Pages<'static>) {
+            if page.range().page_count() != HUGE_2M_PAGES
+                || (page.range().start().get() % (HUGE_2M_PAGES * PAGE_SIZE)) != 0
+            {
+                return;
+            }
+            let leftover = with_local_interrupts_masked(|| {
+                if let Some(mut q) = PREZERO_2M_POOL.try_lock() {
+                    if q.len() < PREZERO_2M_TARGET {
+                        q.push(page);
+                        return None;
+                    }
+                }
+                Some(page)
+            });
+            drop(leftover);
+        }
         pub fn allocate_wc(&self,pages:u64)->Result<Pages<'_>,Error>{
             self.allocate_wc_aligned(pages, 1)
         }

@@ -1,8 +1,37 @@
 //! Affine vacant VA and explicitly committed backing. No lazy fault authority.
 use super::*;
 use crate::frame_owner::Pages;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
+
+#[allow(dead_code)]
+pub struct SharedPhysExtent {
+    pages: Pages<'static>,
+}
+
+#[allow(dead_code)]
+impl SharedPhysExtent {
+    pub fn new(pages: Pages<'static>) -> Arc<Self> {
+        Arc::new(Self { pages })
+    }
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.pages.range().page_count() * PAGE_SIZE
+    }
+    #[inline]
+    pub fn phys_start(&self) -> u64 {
+        self.pages.range().start().get()
+    }
+    #[inline]
+    pub fn hhdm(&self) -> u64 {
+        self.pages.address() as u64 - self.pages.range().start().get()
+    }
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.pages.as_bytes()
+    }
+}
 
 // Partial decommit requires base-page leaves. Keep reservation publications
 // below a 2 MiB block; ordinary whole allocations retain block admission.

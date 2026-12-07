@@ -13,7 +13,8 @@ pub const RESERVATIONS_SUPPORTED: bool = true;
 mod reservations;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReservationAccess { NoAccess, ReadOnly, ReadWrite, ReadExecute }
-pub use reservations::{OwnedReservation, RetiredReservation};
+pub use reservations::{OwnedReservation, RetiredReservation, SharedPhysExtent};
+pub(crate) use reservations::CommitmentBacking;
 /// Bounded owned journal including ancestors and base-page fallback.
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
     range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
@@ -22,7 +23,7 @@ pub(super) fn overlaps_window(range: VirtRange) -> bool {
 mod bounds;
 use bounds::CHUNK_PAGES;
 pub use bounds::MAX_PAGES;
-pub(super) use bounds::{LOW_WINDOW_END, LOW_WINDOW_START, WINDOW_END, WINDOW_START};
+pub(super) use bounds::{HUGE_WINDOW_START, LOW_WINDOW_END, LOW_WINDOW_START, WINDOW_END, WINDOW_START};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,
@@ -131,8 +132,13 @@ impl Active {
         let block_bytes = PREFERRED_ALIGNMENT_PAGES * PAGE_SIZE;
         let span = match layout {
             Layout::Plain if length >= block_bytes && pages.range().start().get() % block_bytes == 0 => {
-                self.owned_ranges.reserve_aligned(bytes, block_bytes)
+                self.huge_owned_ranges.reserve_aligned(bytes, block_bytes)
+                    .or_else(|_| self.owned_ranges.reserve_aligned(bytes, block_bytes))
                     .or_else(|_| self.owned_ranges.reserve_aligned(bytes, PAGE_SIZE))
+            }
+            Layout::Aligned(value) if value >= block_bytes && bytes >= block_bytes => {
+                self.huge_owned_ranges.reserve_aligned(bytes, value)
+                    .or_else(|_| self.owned_ranges.reserve_aligned(bytes, value))
             }
             Layout::Aligned(value) => self.owned_ranges.reserve_aligned(bytes, value),
             Layout::Plain | Layout::Guarded => self.owned_ranges.reserve_aligned(bytes, PAGE_SIZE),
@@ -160,11 +166,13 @@ impl Active {
             access: Access::ReadWrite,
             healthy: false,
         };
+        let before = self.begin_checked_controls()?;
         for offset in (0..length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: genuine consumed Pages; no alias access escapes. Entire
             // exclusive reservation was vacant; Runtime owns execution boundary.
-            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, true, None) }?;
+            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, true, None, false) }?;
         }
+        self.finish_checked_controls(&before)?;
         owner.healthy = true;
         Ok(owner)
     }
@@ -175,6 +183,7 @@ impl Active {
     ) -> Result<(), Error> {
         owner.check(self)?;
         owner.healthy = false;
+        let before = self.begin_checked_controls()?;
         for offset in (0..owner.length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: exact privately recorded chunks of this authentic owner.
             unsafe {
@@ -186,9 +195,11 @@ impl Active {
                         flush_tlb: true,
                         target_mask: ShootdownMask::Static(u64::MAX),
                     },
+                    false,
                 )
             }?;
         }
+        self.finish_checked_controls(&before)?;
         owner.access = access;
         owner.healthy = true;
         Ok(())
@@ -199,6 +210,7 @@ impl Active {
     ) -> Result<Pages<'static>, Error> {
         owner.check(self)?;
         owner.healthy = false;
+        let before = self.begin_checked_controls()?;
         let mut unmap_err: Option<Error> = None;
         // SAFETY: unmapping only transitions present -> non-present PTEs while
         // MappingGuard holds the active root and IRQ mask. Defer global TLB
@@ -218,6 +230,7 @@ impl Active {
                                 flush_tlb: false,
                                 target_mask: ShootdownMask::Static(u64::MAX),
                             },
+                            false,
                         )
                     });
                 if let Err(err) = res {
@@ -230,6 +243,7 @@ impl Active {
         if let Some(err) = unmap_err {
             return Err(err);
         }
+        self.finish_checked_controls(&before)?;
         // Every chunk completed all-home invalidation and actual-entry readback.
         // Check retained intentions for the entire reservation, including guards,
         // before making any VA
@@ -243,30 +257,42 @@ impl Active {
         }
         // Full free metadata safely forgets only this vacant hole. It never
         // releases live reservations or weakens the physical lease contract.
-        let _remembered = self.owned_ranges.release(owner.reservation)?;
+        let _remembered = if owner.reservation.start() >= HUGE_WINDOW_START {
+            self.huge_owned_ranges.release(owner.reservation)?
+        } else {
+            self.owned_ranges.release(owner.reservation)?
+        };
         Ok(ManuallyDrop::into_inner(owner.pages))
     }
-    unsafe fn change_owned_inner(&mut self, original: Mapping, mode: ChangeMode) -> Result<(), Error> {
+    unsafe fn change_owned_inner(&mut self, original: Mapping, mode: ChangeMode, check_controls: bool) -> Result<(), Error> {
         let pages = original.virtual_range().page_count();
-        // Dispatch small leaf changes to tight stack-allocated plans so single-page
-        // VirtualProtect (RW <-> RX JIT W^X) avoids zeroing/copying a 22 KiB plan.
+        let is_huge_leaf = !matches!(mode, ChangeMode::DemoteBlock)
+            && pages == 512
+            && self
+                ._tables
+                .as_ref()
+                .is_some_and(|t| t.is_block_leaf(original.virtual_range().start()).unwrap_or(false));
+        // Dispatch small leaf changes and single 2 MiB PDE updates/unmaps to tight
+        // stack-allocated plans instead of zeroing/copying a 22 KiB 540-entry plan.
         unsafe {
-            if matches!(mode, ChangeMode::DemoteBlock) || pages > 32 {
-                self.change_owned_bounded::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, mode)
-            } else if pages <= 4 {
-                self.change_owned_bounded::<4>(original, mode)
+            if matches!(mode, ChangeMode::DemoteBlock) || (pages > 32 && !is_huge_leaf) {
+                self.change_owned_bounded::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, mode, check_controls)
+            } else if is_huge_leaf || pages <= 4 {
+                self.change_owned_bounded::<4>(original, mode, check_controls)
             } else {
-                self.change_owned_bounded::<32>(original, mode)
+                self.change_owned_bounded::<32>(original, mode, check_controls)
             }
         }
     }
     #[inline(never)]
-    unsafe fn change_owned_bounded<const W: usize>(&mut self, original: Mapping, mode: ChangeMode) -> Result<(), Error> {
+    unsafe fn change_owned_bounded<const W: usize>(&mut self, original: Mapping, mode: ChangeMode, check_controls: bool) -> Result<(), Error> {
         // This entry is private to authentic OwnedMapping/OwnedReservation methods:
         // no safe numeric caller can request removal/protection of kernel mappings.
-        self.verify_mapping_faults()?;
-        let before = mapping_capture_cached_mtrrs(self.mapping_snapshot);
-        self.check_mapping_state(&before)?;
+        let before = if check_controls {
+            Some(self.begin_checked_controls()?)
+        } else {
+            None
+        };
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
         let allocated = tables.report().table_pages;
@@ -324,19 +350,8 @@ impl Active {
             Ok(report)=>report,
             Err(_)=>{self._tables=None;return Err("owned change publication failed; quarantined".into());}
         };
-        let completed=(||->Result<(),Error>{
-            let after = mapping_capture_cached_mtrrs(self.mapping_snapshot);
-            self.check_mapping_state(&after)?;
-            if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
-                return Err("owned change controls changed".into());
-            }
-            self.verify_mapping_faults()?;
-            self._tables.as_ref().ok_or("owned change owner poisoned")?
-                .check_root_addresses(&[PhysAddr::new(after.root)])
-                .map_err(|_|Error::from("owned change root changed; quarantined"))
-        })();
-        if let Err(error)=completed {
-            self._tables=None;return Err(error);
+        if let Some(ref before) = before {
+            self.finish_checked_controls(before)?;
         }
         self.report = report;
         Ok(())

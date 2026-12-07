@@ -8,12 +8,88 @@
 //! interrupts, invokes the Rust handler, and returns in CPL0 via `popfq` +
 //! `mov rsp, saved_rsp` + `jmp rcx` (never SYSRET, which would drop to CPL3).
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const ENTRY_STACK_BYTES: usize = 8192;
 #[repr(C, align(4096))]
 struct EntryStacks([[u8; ENTRY_STACK_BYTES]; super::CPU_CAPACITY]);
 static mut ENTRY_STACKS: EntryStacks = EntryStacks([[0u8; ENTRY_STACK_BYTES]; super::CPU_CAPACITY]);
+
+#[repr(C, align(64))]
+struct FastSyscallCache {
+    fs_base: AtomicU64,    // +0
+    stack_lo: AtomicU64,   // +8
+    stack_hi: AtomicU64,   // +16
+    kstack_top: AtomicU64, // +24
+    pid: AtomicU64,        // +32
+    tid: AtomicU64,        // +40
+    _pad: [u64; 2],        // +48..64
+}
+
+impl FastSyscallCache {
+    const fn empty() -> Self {
+        Self {
+            fs_base: AtomicU64::new(0),
+            stack_lo: AtomicU64::new(0),
+            stack_hi: AtomicU64::new(0),
+            kstack_top: AtomicU64::new(0),
+            pid: AtomicU64::new(0),
+            tid: AtomicU64::new(0),
+            _pad: [0; 2],
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FastSyscallCache>() == 64);
+    assert!(core::mem::offset_of!(FastSyscallCache, fs_base) == 0);
+    assert!(core::mem::offset_of!(FastSyscallCache, stack_lo) == 8);
+    assert!(core::mem::offset_of!(FastSyscallCache, stack_hi) == 16);
+    assert!(core::mem::offset_of!(FastSyscallCache, kstack_top) == 24);
+    assert!(core::mem::offset_of!(FastSyscallCache, pid) == 32);
+    assert!(core::mem::offset_of!(FastSyscallCache, tid) == 40);
+};
+
+static ALUMINOS_LINUX_FAST_CACHE: [FastSyscallCache; super::CPU_CAPACITY] =
+    [const { FastSyscallCache::empty() }; super::CPU_CAPACITY];
+
+pub fn update_fast_cache(
+    cpu: usize,
+    fs_base: u64,
+    stack_lo: u64,
+    stack_hi: u64,
+    kstack_top: u64,
+    pid: i32,
+    tid: i32,
+) {
+    if fs_base == 0 || stack_lo == 0 || stack_hi <= stack_lo || kstack_top == 0 {
+        return;
+    }
+    if let Some(c) = ALUMINOS_LINUX_FAST_CACHE.get(cpu) {
+        c.fs_base.store(0, Ordering::Release);
+        c.stack_lo.store(stack_lo, Ordering::Relaxed);
+        c.stack_hi.store(stack_hi, Ordering::Relaxed);
+        c.kstack_top.store(kstack_top, Ordering::Relaxed);
+        c.pid.store(pid as i64 as u64, Ordering::Relaxed);
+        c.tid.store(tid as i64 as u64, Ordering::Relaxed);
+        c.fs_base.store(fs_base, Ordering::Release);
+    }
+}
+
+pub fn invalidate_fast_cache(fs_base: u64, stack_lo: u64) {
+    for c in &ALUMINOS_LINUX_FAST_CACHE {
+        let cur_fs = c.fs_base.load(Ordering::Acquire);
+        if cur_fs != 0 && (cur_fs == fs_base || (stack_lo != 0 && c.stack_lo.load(Ordering::Relaxed) == stack_lo)) {
+            c.fs_base.store(0, Ordering::Release);
+        }
+    }
+}
+
+pub fn clear_fast_cache() {
+    for c in &ALUMINOS_LINUX_FAST_CACHE {
+        c.fs_base.store(0, Ordering::Release);
+    }
+}
 
 #[unsafe(no_mangle)]
 static ALUMINOS_LINUX_SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
@@ -72,6 +148,7 @@ pub fn install_handlers(
 }
 
 pub fn clear_handlers() {
+    clear_fast_cache();
     ALUMINOS_LINUX_SYSCALL_HANDLER.store(0, Ordering::Release);
     ALUMINOS_LINUX_KSTACK_LOOKUP[1].store(0, Ordering::Release);
     ALUMINOS_LINUX_KSTACK_LOOKUP[0].store(0, Ordering::Release);
@@ -200,7 +277,106 @@ aluminos_linux_syscall_entry:
     // GS_BASE = &CPUS[cpu]: offset 104 = linux_scratch_rsp, offset 712 = linux_entry_sp.
     mov gs:[104], rsp
     mov rsp, gs:[712]
-    // Build a 400-byte LinuxSyscallFrame on this CPU's private 4 KiB entry stack.
+    // Stage 4 fast path: check per-CPU FastSyscallCache before saving XMM or touching kstack lookup.
+    cmp byte ptr [rip+{fast_base}], 0
+    je .Lslow_entry
+    push r11
+    push r10
+    push rdx
+    lea r11, [rip + {entry_stacks}]
+    mov r10, gs:[712]
+    sub r10, r11
+    sub r10, 8192
+    shr r10, 7              // (cpu * 8192) >> 7 == cpu * 64 == sizeof(FastSyscallCache)
+    lea r11, [rip + {fast_cache}]
+    add r10, r11
+    rdfsbase rdx
+    test rdx, rdx
+    jz .Lslow_pop
+    cmp rdx, [r10 + 0]      // fs_base match?
+    jne .Lslow_pop
+    mov r11, gs:[104]       // user_rsp
+    cmp r11, [r10 + 8]      // >= stack_lo?
+    jb .Lslow_pop
+    cmp r11, [r10 + 16]     // <= stack_hi?
+    ja .Lslow_pop
+    cmp rax, 39             // SYS_GETPID
+    je .Lfast_getpid
+    cmp rax, 186            // SYS_GETTID
+    je .Lfast_gettid
+    mov r11, [r10 + 24]     // kstack_top
+    test r11, r11
+    jz .Lslow_pop
+    sub r11, 400
+    and r11, -16
+    pop rdx
+    pop r10
+    mov [r11 + 0], rax
+    mov eax, 488
+    mov ss, ax
+    pop rax                 // original r11 (saved RFLAGS)
+    mov [r11 + 64], rax
+    mov rsp, r11            // build LinuxSyscallFrame ONCE directly on exclusive kstack (0 rep movsq!)
+    mov [rsp + 8], rdi
+    mov [rsp + 16], rsi
+    mov [rsp + 24], rdx
+    mov [rsp + 32], r10
+    mov [rsp + 40], r8
+    mov [rsp + 48], r9
+    mov [rsp + 56], rcx
+    mov rax, gs:[104]
+    mov [rsp + 72], rax
+    mov [rsp + 80], rbp
+    mov [rsp + 88], rbx
+    mov [rsp + 96], r12
+    mov [rsp + 104], r13
+    mov [rsp + 112], r14
+    mov [rsp + 120], r15
+    stmxcsr [rsp + 128]
+    movaps [rsp + 144], xmm0
+    movaps [rsp + 160], xmm1
+    movaps [rsp + 176], xmm2
+    movaps [rsp + 192], xmm3
+    movaps [rsp + 208], xmm4
+    movaps [rsp + 224], xmm5
+    movaps [rsp + 240], xmm6
+    movaps [rsp + 256], xmm7
+    movaps [rsp + 272], xmm8
+    movaps [rsp + 288], xmm9
+    movaps [rsp + 304], xmm10
+    movaps [rsp + 320], xmm11
+    movaps [rsp + 336], xmm12
+    movaps [rsp + 352], xmm13
+    movaps [rsp + 368], xmm14
+    movaps [rsp + 384], xmm15
+    ldmxcsr [rip + aluminos_linux_default_mxcsr]
+    jmp .Ldispatch_on_kstack
+
+.Lfast_getpid:
+    mov rax, [r10 + 32]
+    jmp .Lfast_leaf_ret
+.Lfast_gettid:
+    mov rax, [r10 + 40]
+.Lfast_leaf_ret:
+    // SYSCALL loaded SS = STAR[47:32] + 8 (0x30); restore kernel DATA (488 = 0x1e8)
+    // so subsequent interrupts / #PF MappingGuard::enter() always observe SS == DATA.
+    mov r10d, 488
+    mov ss, r10w
+    pop rdx
+    pop r10
+    pop r11
+    mov rsp, gs:[104]
+    test r11, 0x200
+    jz 9f
+    sti
+9:  jmp rcx
+
+.Lslow_pop:
+    pop rdx
+    pop r10
+    pop r11
+.Lslow_entry:
+    // Build a 400-byte LinuxSyscallFrame on this CPU's private 8 KiB entry stack.
     sub rsp, 400
     mov [rsp + 0], rax
     // Restore kernel DATA selector (61*8 = 488) into SS so faults::verify_current() passes during syscalls.
@@ -267,6 +443,7 @@ aluminos_linux_syscall_entry:
     rep movsq
     // Switch RSP onto thread's exclusive kstack; entry stack is now completely free!
     mov rsp, rax
+.Ldispatch_on_kstack:
     // Restore interrupts if caller had IF=1.
     test qword ptr [rsp + 64], 0x200
     jz .Lskip_sti
@@ -516,6 +693,8 @@ aluminos_linux_default_mxcsr:
     .long 0x1f80
 "#,
     fast_base = sym aluminos_scheduler::context::FAST_BASE_READS,
+    entry_stacks = sym ENTRY_STACKS,
+    fast_cache = sym ALUMINOS_LINUX_FAST_CACHE,
     xsave_size = sym super::preemption::XSAVE_SIZE,
     xsave_lo = sym super::preemption::XSAVE_MASK_LO,
     xsave_hi = sym super::preemption::XSAVE_MASK_HI,

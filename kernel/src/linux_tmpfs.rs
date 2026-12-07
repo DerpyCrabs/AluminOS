@@ -260,11 +260,59 @@ impl TmpfsData {
     }
 }
 
+const DIR_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct DirShard(spin::RwLock<BTreeMap<String, Arc<TmpfsNode>>>);
+
+impl DirShard {
+    fn new() -> Self {
+        Self(spin::RwLock::new(BTreeMap::new()))
+    }
+}
+
+#[inline]
+fn dir_shard_idx(name: &str) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (DIR_SHARDS - 1)
+}
+
 pub(crate) struct TmpfsDir {
     pub ino: u64,
     pub mode: AtomicU32,
     pub mtime_ns: AtomicU64,
-    pub entries: spin::RwLock<BTreeMap<String, Arc<TmpfsNode>>>,
+    dir_subdirs: AtomicU32,
+    shards: [DirShard; DIR_SHARDS],
+}
+
+impl TmpfsDir {
+    fn new(ino: u64, mode: u32, mtime_ns: u64) -> Self {
+        Self {
+            ino,
+            mode: AtomicU32::new(mode),
+            mtime_ns: AtomicU64::new(mtime_ns),
+            dir_subdirs: AtomicU32::new(0),
+            shards: core::array::from_fn(|_| DirShard::new()),
+        }
+    }
+
+    #[inline]
+    fn shard_read(&self, name: &str) -> spin::RwLockReadGuard<'_, BTreeMap<String, Arc<TmpfsNode>>> {
+        self.shards[dir_shard_idx(name)].0.read()
+    }
+
+    #[inline]
+    fn shard_write(&self, name: &str) -> spin::RwLockWriteGuard<'_, BTreeMap<String, Arc<TmpfsNode>>> {
+        self.shards[dir_shard_idx(name)].0.write()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.0.read().is_empty())
+    }
 }
 
 pub(crate) struct TmpfsFile {
@@ -273,6 +321,7 @@ pub(crate) struct TmpfsFile {
     pub nlink: AtomicU32,
     pub mtime_ns: AtomicU64,
     pub size: AtomicU64,
+    pub content_gen: AtomicU64,
     pub data: spin::RwLock<TmpfsData>,
 }
 
@@ -322,13 +371,7 @@ impl TmpfsNode {
                 let mtime = d.mtime_ns.load(Ordering::Relaxed);
                 let sec = (mtime / 1_000_000_000) as i64;
                 let nsec = (mtime % 1_000_000_000) as i64;
-                let nlink = 2u64.saturating_add(
-                    d.entries
-                        .read()
-                        .values()
-                        .filter(|n| n.is_dir())
-                        .count() as u64,
-                );
+                let nlink = 2u64.saturating_add(u64::from(d.dir_subdirs.load(Ordering::Relaxed)));
                 LinuxStat {
                     st_dev: TMPFS_DEV,
                     st_ino: d.ino,
@@ -464,12 +507,7 @@ fn resolve_symlink_target(parent_rel: &str, target: &str) -> Result<String, i64>
 impl Tmpfs {
     fn new() -> Self {
         Self {
-            root: Arc::new(TmpfsDir {
-                ino: TMPFS_ROOT_INO,
-                mode: AtomicU32::new(0o1777),
-                mtime_ns: AtomicU64::new(0),
-                entries: spin::RwLock::new(BTreeMap::new()),
-            }),
+            root: Arc::new(TmpfsDir::new(TMPFS_ROOT_INO, 0o1777, 0)),
             next_ino: AtomicU64::new(TMPFS_ROOT_INO + 1),
             total_bytes: AtomicU64::new(0),
         }
@@ -493,10 +531,23 @@ impl Tmpfs {
             return Ok(self.root.clone());
         }
         let mut cur = self.root.clone();
-        let mut walked = String::new();
-        for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+        let bytes = trimmed.as_bytes();
+        let mut pos = 0usize;
+        let mut walked_override: Option<String> = None;
+        while pos < bytes.len() {
+            while pos < bytes.len() && bytes[pos] == b'/' {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let seg_start = pos;
+            while pos < bytes.len() && bytes[pos] != b'/' {
+                pos += 1;
+            }
+            let seg = &trimmed[seg_start..pos];
             let child = {
-                let g = cur.entries.read();
+                let g = cur.shard_read(seg);
                 g.get(seg).cloned()
             };
             let Some(node) = child else {
@@ -504,16 +555,22 @@ impl Tmpfs {
             };
             match node.as_ref() {
                 TmpfsNode::Dir(d) => {
-                    if !walked.is_empty() {
-                        walked.push('/');
+                    if let Some(ref mut w) = walked_override {
+                        if !w.is_empty() {
+                            w.push('/');
+                        }
+                        w.push_str(seg);
                     }
-                    walked.push_str(seg);
                     cur = d.clone();
                 }
                 TmpfsNode::Symlink(s) => {
-                    let next_rel = resolve_symlink_target(&walked, &s.target)?;
+                    let parent_prefix = match walked_override {
+                        Some(ref w) => w.as_str(),
+                        None => trimmed[..seg_start].trim_end_matches('/'),
+                    };
+                    let next_rel = resolve_symlink_target(parent_prefix, &s.target)?;
                     cur = self.walk_dir(&next_rel, depth + 1)?;
-                    walked = next_rel;
+                    walked_override = Some(next_rel);
                 }
                 TmpfsNode::File(_) => return Err(ENOTDIR),
             }
@@ -536,7 +593,7 @@ impl Tmpfs {
         let (parent_rel, leaf) = split_parent_and_leaf(trimmed).ok_or(ENOENT)?;
         let parent = self.walk_dir(parent_rel, depth)?;
         let node = {
-            let g = parent.entries.read();
+            let g = parent.shard_read(leaf);
             g.get(leaf).cloned().ok_or(ENOENT)?
         };
         if follow_leaf {
@@ -580,10 +637,10 @@ impl Tmpfs {
         let (parent_rel, leaf) = split_parent_and_leaf(trimmed).ok_or(ENOENT)?;
         let parent = self.walk_dir(parent_rel, 0)?;
 
-        // Fast path for non-creating opens: only take directory read lock.
+        // Fast path for non-creating opens: only take directory shard read lock.
         if !create {
             let node = {
-                let g = parent.entries.read();
+                let g = parent.shard_read(leaf);
                 g.get(leaf).cloned().ok_or(ENOENT)?
             };
             let resolved = if let TmpfsNode::Symlink(s) = node.as_ref() {
@@ -598,7 +655,7 @@ impl Tmpfs {
             return self.finish_open(resolved, want_write, trunc, dir_only, now_ns);
         }
 
-        let mut entries = parent.entries.write();
+        let mut entries = parent.shard_write(leaf);
         if let Some(existing) = entries.get(leaf).cloned() {
             if excl {
                 return Err(EEXIST);
@@ -625,6 +682,7 @@ impl Tmpfs {
             nlink: AtomicU32::new(1),
             mtime_ns: AtomicU64::new(now_ns),
             size: AtomicU64::new(0),
+            content_gen: AtomicU64::new(1),
             data: spin::RwLock::new(TmpfsData::new()),
         });
         let node = Arc::new(TmpfsNode::File(file));
@@ -666,17 +724,13 @@ impl Tmpfs {
             return Err(EEXIST);
         };
         let parent = self.walk_dir(parent_rel, 0)?;
-        let mut entries = parent.entries.write();
+        let mut entries = parent.shard_write(leaf);
         if entries.contains_key(leaf) {
             return Err(EEXIST);
         }
-        let dir = Arc::new(TmpfsDir {
-            ino: self.alloc_ino(),
-            mode: AtomicU32::new(mode & 0o7777),
-            mtime_ns: AtomicU64::new(now_ns),
-            entries: spin::RwLock::new(BTreeMap::new()),
-        });
+        let dir = Arc::new(TmpfsDir::new(self.alloc_ino(), mode & 0o7777, now_ns));
         entries.insert(leaf.to_string(), Arc::new(TmpfsNode::Dir(dir)));
+        parent.dir_subdirs.fetch_add(1, Ordering::Relaxed);
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
         Ok(())
     }
@@ -686,19 +740,20 @@ impl Tmpfs {
             return Err(EBUSY);
         };
         let parent = self.walk_dir(parent_rel, 0)?;
-        let mut entries = parent.entries.write();
+        let mut entries = parent.shard_write(leaf);
         let Some(node) = entries.get(leaf) else {
             return Err(ENOENT);
         };
         match node.as_ref() {
             TmpfsNode::Dir(d) => {
-                if !d.entries.read().is_empty() {
+                if !d.is_empty() {
                     return Err(ENOTEMPTY);
                 }
             }
             _ => return Err(ENOTDIR),
         }
         entries.remove(leaf);
+        parent.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
         Ok(())
     }
@@ -708,7 +763,7 @@ impl Tmpfs {
             return Err(EISDIR);
         };
         let parent = self.walk_dir(parent_rel, 0)?;
-        let mut entries = parent.entries.write();
+        let mut entries = parent.shard_write(leaf);
         let Some(node) = entries.get(leaf) else {
             return Err(ENOENT);
         };
@@ -738,7 +793,7 @@ impl Tmpfs {
             return Err(EEXIST);
         };
         let dst_parent = self.walk_dir(dst_parent_rel, 0)?;
-        let mut entries = dst_parent.entries.write();
+        let mut entries = dst_parent.shard_write(dst_leaf);
         if entries.contains_key(dst_leaf) {
             return Err(EEXIST);
         }
@@ -753,7 +808,7 @@ impl Tmpfs {
             return Err(EEXIST);
         };
         let parent = self.walk_dir(parent_rel, 0)?;
-        let mut entries = parent.entries.write();
+        let mut entries = parent.shard_write(leaf);
         if entries.contains_key(leaf) {
             return Err(EEXIST);
         }
@@ -776,16 +831,18 @@ impl Tmpfs {
         };
         let src_dir = self.walk_dir(old_parent_rel, 0)?;
         let dst_dir = self.walk_dir(new_parent_rel, 0)?;
+        let src_sh = dir_shard_idx(old_leaf);
+        let dst_sh = dir_shard_idx(new_leaf);
 
-        let victim = if Arc::ptr_eq(&src_dir, &dst_dir) {
-            if old_leaf == new_leaf {
-                return if src_dir.entries.read().contains_key(old_leaf) {
-                    Ok(())
-                } else {
-                    Err(ENOENT)
-                };
-            }
-            let mut entries = src_dir.entries.write();
+        let same_dir = Arc::ptr_eq(&src_dir, &dst_dir);
+        let victim = if same_dir && old_leaf == new_leaf {
+            return if src_dir.shards[src_sh].0.read().contains_key(old_leaf) {
+                Ok(())
+            } else {
+                Err(ENOENT)
+            };
+        } else if same_dir && src_sh == dst_sh {
+            let mut entries = src_dir.shards[src_sh].0.write();
             let Some(src_node) = entries.get(old_leaf).cloned() else {
                 return Err(ENOENT);
             };
@@ -794,14 +851,19 @@ impl Tmpfs {
             }
             entries.remove(old_leaf);
             let replaced = entries.insert(new_leaf.to_string(), src_node);
+            if replaced.as_ref().is_some_and(|n| n.is_dir()) {
+                src_dir.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
+            }
             src_dir.mtime_ns.store(now_ns, Ordering::Relaxed);
             replaced
         } else {
-            // Deterministic lock ordering by inode number prevents cross-directory deadlocks.
-            let (mut g_first, mut g_second, src_is_first) = if src_dir.ino < dst_dir.ino {
-                (src_dir.entries.write(), dst_dir.entries.write(), true)
+            // Deterministic lock ordering by (dir.ino, shard_idx) prevents deadlocks.
+            let src_key = (src_dir.ino, src_sh);
+            let dst_key = (dst_dir.ino, dst_sh);
+            let (mut g_first, mut g_second, src_is_first) = if src_key < dst_key {
+                (src_dir.shards[src_sh].0.write(), dst_dir.shards[dst_sh].0.write(), true)
             } else {
-                (dst_dir.entries.write(), src_dir.entries.write(), false)
+                (dst_dir.shards[dst_sh].0.write(), src_dir.shards[src_sh].0.write(), false)
             };
             let (src_entries, dst_entries) = if src_is_first {
                 (&mut *g_first, &mut *g_second)
@@ -814,8 +876,17 @@ impl Tmpfs {
             if let Some(dst_node) = dst_entries.get(new_leaf) {
                 validate_rename_replace(&src_node, dst_node)?;
             }
+            let moving_dir = src_node.is_dir();
             src_entries.remove(old_leaf);
             let replaced = dst_entries.insert(new_leaf.to_string(), src_node);
+            if !same_dir && moving_dir {
+                src_dir.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
+                if replaced.as_ref().is_none_or(|n| !n.is_dir()) {
+                    dst_dir.dir_subdirs.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if same_dir && replaced.as_ref().is_some_and(|n| n.is_dir()) {
+                src_dir.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
+            }
             src_dir.mtime_ns.store(now_ns, Ordering::Relaxed);
             dst_dir.mtime_ns.store(now_ns, Ordering::Relaxed);
             replaced
@@ -868,6 +939,7 @@ impl Tmpfs {
             self.total_bytes.fetch_add((new_len - old_len) as u64, Ordering::Relaxed);
         }
         file.size.store(new_len as u64, Ordering::Release);
+        file.content_gen.fetch_add(1, Ordering::AcqRel);
         file.mtime_ns.store(now_ns, Ordering::Relaxed);
         (src.len(), end as u64)
     }
@@ -885,16 +957,19 @@ impl Tmpfs {
             self.total_bytes.fetch_add((target - old_len) as u64, Ordering::Relaxed);
         }
         file.size.store(data.len as u64, Ordering::Release);
+        file.content_gen.fetch_add(1, Ordering::AcqRel);
         file.mtime_ns.store(now_ns, Ordering::Relaxed);
     }
 
     pub(crate) fn readdir(dir: &TmpfsDir) -> Vec<(u64, u8, String)> {
-        let g = dir.entries.read();
-        let mut out = Vec::with_capacity(g.len() + 2);
+        let mut out = Vec::new();
         out.push((dir.ino, DT_DIR, String::from(".")));
         out.push((dir.ino, DT_DIR, String::from("..")));
-        for (name, node) in g.iter() {
-            out.push((node.ino(), node.dtype(), name.clone()));
+        for shard in &dir.shards {
+            let g = shard.0.read();
+            for (name, node) in g.iter() {
+                out.push((node.ino(), node.dtype(), name.clone()));
+            }
         }
         out
     }
@@ -911,7 +986,7 @@ impl Tmpfs {
 fn validate_rename_replace(src: &TmpfsNode, dst: &TmpfsNode) -> Result<(), i64> {
     match (src, dst) {
         (TmpfsNode::Dir(_), TmpfsNode::Dir(d)) => {
-            if !d.entries.read().is_empty() {
+            if !d.is_empty() {
                 return Err(ENOTEMPTY);
             }
             Ok(())

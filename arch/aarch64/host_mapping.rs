@@ -1,5 +1,6 @@
 //! Host-facing mapping ownership; see ADR0116.
-use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation}};
+use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation, SharedPhysExtent}};
+use alloc::sync::Arc;
 use crate::{arch::runtime::{Runtime, Error}, frame_owner::{Frames, Pages}};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 pub(crate) struct HostMappings(super::shared::SharedMappings);
@@ -16,6 +17,18 @@ impl HostMappings {
     pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.commit(owner, offset, pages)
     }
+    pub(crate) fn commit_shared(
+        &self,
+        _owner: &mut OwnedReservation,
+        _offset: u64,
+        _extent: Arc<SharedPhysExtent>,
+        _phys_offset: u64,
+        _bytes: u64,
+        _access: ReservationAccess,
+        _huge: bool,
+    ) -> Result<(), Error> {
+        Err(Error::OwnedMemory("shared commit unsupported".into()))
+    }
     pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: u64) -> Result<(), Error> {
         let _ = (owner, offset, bytes, access);
         Err(Error::OwnedMemory("unsupported".into()))
@@ -24,11 +37,30 @@ impl HostMappings {
         let _ = (owner, offset, bytes, access);
         Err(Error::OwnedMemory("unsupported".into()))
     }
+    #[allow(dead_code)]
     pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.decommit(owner, offset, bytes).map_err(Error::OwnedMemory)
     }
+    pub(crate) fn decommit_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, _cpu_mask: u64) -> Result<RetiredReservation, Error> {
+        self.decommit(owner, offset, bytes)
+    }
+    #[allow(dead_code)]
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.retire(owner).map_err(Error::OwnedMemory)
+    }
+    pub(crate) fn retire_masked(&self, owner: OwnedReservation, _cpu_mask: u64) -> Result<RetiredReservation, Error> {
+        self.retire(owner)
+    }
+    pub(crate) fn retire_batch_masked(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+        cpu_mask: u64,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        let mut retired = alloc::vec::Vec::with_capacity(owners.len());
+        for owner in owners.drain(..) {
+            retired.push(self.retire_masked(owner, cpu_mask)?);
+        }
+        Ok(retired)
     }
     pub(crate) fn metrics(&self) -> [u64; 7] { self.0.metrics() }
     pub(crate) fn table_pages(&self) -> (usize, usize) { self.0.table_pages() }

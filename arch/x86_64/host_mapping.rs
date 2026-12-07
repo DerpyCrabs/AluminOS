@@ -1,5 +1,7 @@
 //! Shared mapping facade with authenticated CPU-local vector boundaries (ADR0116).
-use super::{Active, owned::{Access, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation}};
+use super::{Active, owned::{Access, CommitmentBacking, Layout, ReservationAccess, OwnedMapping, OwnedReservation, RetiredReservation, SharedPhysExtent}};
+use alloc::sync::Arc;
+use core::mem::ManuallyDrop;
 use crate::{arch::runtime::{Runtime, Error, MappingContext}, frame_owner::{Frames, Pages}};
 use aluminos_memory::{Mapping, tables::InspectionReport};
 #[path="../../kernel/src/shared_mappings.rs"]
@@ -25,27 +27,73 @@ impl HostMappings {
             .map_err(|error| Error::OwnedMemory(error.into()))
     }
     pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
-        self.commit_with_mode(owner, offset, pages, false)
+        let len = pages.range().page_count() * 4096;
+        self.commit_backing_with_mode(
+            owner,
+            offset,
+            len,
+            CommitmentBacking::Owned(ManuallyDrop::new(pages)),
+            ReservationAccess::ReadWrite,
+            false,
+        )
     }
     pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
-        self.commit_with_mode(owner, offset, pages, true)
+        let len = pages.range().page_count() * 4096;
+        self.commit_backing_with_mode(
+            owner,
+            offset,
+            len,
+            CommitmentBacking::Owned(ManuallyDrop::new(pages)),
+            ReservationAccess::ReadWrite,
+            true,
+        )
     }
-    fn commit_with_mode(&self, owner: &mut OwnedReservation, offset: u64, mut pages: Pages<'static>, huge: bool) -> Result<(), Error> {
+    pub(crate) fn commit_shared(
+        &self,
+        owner: &mut OwnedReservation,
+        offset: u64,
+        extent: Arc<SharedPhysExtent>,
+        phys_offset: u64,
+        bytes: u64,
+        access: ReservationAccess,
+        huge: bool,
+    ) -> Result<(), Error> {
+        if bytes == 0 || (phys_offset | bytes) % 4096 != 0 || phys_offset.checked_add(bytes).is_none_or(|e| e > extent.bytes()) {
+            return Err(Error::OwnedMemory("shared extent geometry".into()));
+        }
+        self.commit_backing_with_mode(
+            owner,
+            offset,
+            bytes,
+            CommitmentBacking::Shared { extent, phys_offset, bytes },
+            access,
+            huge,
+        )
+    }
+    fn commit_backing_with_mode(
+        &self,
+        owner: &mut OwnedReservation,
+        offset: u64,
+        bytes: u64,
+        mut backing: CommitmentBacking,
+        access: ReservationAccess,
+        huge: bool,
+    ) -> Result<(), Error> {
         // Metadata allocation precedes the table lock: allocation may map pages.
-        owner.prepare_commit(offset, pages.range().page_count() * 4096)
+        owner.prepare_commit(offset, bytes)
             .map_err(|error| Error::OwnedMemory(error.into()))?;
-        let needed = crate::boot_store::worst_case_tables_for_mapping(pages.range().page_count(), huge);
+        let needed = crate::boot_store::worst_case_tables_for_mapping(bytes / 4096, huge);
         for _ in 0..8 {
             self.ensure_table_capacity(needed)?;
-            let mut slot = Some(pages);
+            let mut slot = Some(backing);
             let result = self.transaction_checked(|err: &(Error, bool)| err.1, |active| {
                 if active.table_headroom() < needed {
                     return Err((Error::OwnedMemory("table capacity retry".into()), false));
                 }
-                let pages = slot.take().ok_or((Error::OwnedMemory("missing pages".into()), true))?;
+                let backing = slot.take().ok_or((Error::OwnedMemory("missing backing".into()), true))?;
                 // SAFETY: authenticated local boundary and exclusive table owner;
                 // the reservation retains initialized backing before publication.
-                let res = unsafe { active.commit_owned_inner(owner, offset, pages, huge) }
+                let res = unsafe { active.commit_owned_inner(owner, offset, backing, access, huge) }
                     .map_err(|error| (Error::OwnedMemory(error.into()), true));
                 self.active.set_table_pages(active.report().table_pages);
                 res
@@ -55,7 +103,7 @@ impl HostMappings {
                 Err(owner::Error::Poisoned) => return Err(Error::Poisoned),
                 Err(owner::Error::Operation((_, false))) => {
                     if let Some(returned) = slot.take() {
-                        pages = returned;
+                        backing = returned;
                         continue;
                     }
                     return Err(Error::OwnedMemory("table capacity exhausted".into()));
@@ -128,22 +176,44 @@ impl HostMappings {
         }
         Err(Error::OwnedMemory("table capacity retries exhausted".into()))
     }
+    #[allow(dead_code)]
     pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {
+        self.decommit_masked(owner, offset, bytes, u64::MAX)
+    }
+    pub(crate) fn decommit_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, cpu_mask: u64) -> Result<RetiredReservation, Error> {
         self.demote_huge_boundaries(owner, offset, bytes)?;
         let retired = owner.prepare_decommit(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
         self.transaction(|active| {
             // SAFETY: authenticated boundary; caller ended all range accesses.
-            unsafe { active.decommit_owned_inner(owner, offset, bytes, retired) }
+            unsafe { active.decommit_owned_inner(owner, offset, bytes, retired, cpu_mask) }
                 .map_err(|error| Error::OwnedMemory(error.into()))
         })
     }
+    #[allow(dead_code)]
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
+        self.retire_masked(owner, u64::MAX)
+    }
+    pub(crate) fn retire_masked(&self, owner: OwnedReservation, cpu_mask: u64) -> Result<RetiredReservation, Error> {
+        let mut batch = alloc::vec![owner];
+        let mut retired = self.retire_batch_masked(&mut batch, cpu_mask)?;
+        retired.pop().ok_or_else(|| Error::OwnedMemory("retire batch returned empty".into()))
+    }
+    pub(crate) fn retire_batch_masked(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+        cpu_mask: u64,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        if owners.is_empty() {
+            return Ok(alloc::vec::Vec::new());
+        }
+        let mut retired = alloc::vec::Vec::with_capacity(owners.len());
         self.transaction(|active| {
-            // SAFETY: consumed affine reservation; the caller ended foreign
-            // accesses. Backing stays retained until all-home invalidation.
-            unsafe { active.retire_reserved_inner(owner) }
+            // SAFETY: consumed affine reservations; caller ended foreign accesses.
+            // Backing stays retained until one batched invalidation completes.
+            unsafe { active.retire_reserved_batch_inner(owners, &mut retired, cpu_mask) }
                 .map_err(|error| Error::OwnedMemory(error.into()))
-        })
+        })?;
+        Ok(retired)
     }
     /// # Safety
     /// Permanent exclusive owner, no surviving borrower. All CPUs must join the

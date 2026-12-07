@@ -46,6 +46,7 @@ pub mod owned;
 
 pub struct Active {
     owned_ranges: owned_ranges::Arena<128>,
+    huge_owned_ranges: owned_ranges::Arena<128>,
     low_owned_ranges: owned_ranges::Arena<16>,
     display: Option<super::display::Resource>,
     display_claimed: bool,
@@ -65,6 +66,7 @@ impl Active {
         self._tables.as_mut().ok_or("mapping owner poisoned")?
             .enable_memory_backed_metadata().map_err(|_|"mapping metadata allocation")?;
         self.owned_ranges.enable_memory_backed()?;
+        self.huge_owned_ranges.enable_memory_backed()?;
         self.low_owned_ranges.enable_memory_backed()
     }
 
@@ -305,10 +307,36 @@ impl Active {
         }
         // SAFETY: same caller contract; the native owned path separately owns
         // its whole reserved window and calls this private shared implementation.
-        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping, false, None) }
+        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping, false, None, true) }
+    }
+    fn begin_checked_controls(&self) -> Result<MappingState, Error> {
+        self.verify_mapping_faults()?;
+        let before = mapping_capture_cached_mtrrs(self.mapping_snapshot);
+        self.check_mapping_state(&before)?;
+        Ok(before)
+    }
+    fn finish_checked_controls(&mut self, before: &MappingState) -> Result<(), Error> {
+        let completed = (|| -> Result<(), Error> {
+            let after = mapping_capture_cached_mtrrs(self.mapping_snapshot);
+            self.check_mapping_state(&after)?;
+            if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
+                return Err("x86 controls changed during publication; owner poisoned".into());
+            }
+            self.verify_mapping_faults()?;
+            self._tables
+                .as_ref()
+                .ok_or("x86 extension owner poisoned")?
+                .check_root_addresses(&[PhysAddr::new(after.root)])
+                .map_err(|_| Error::from("x86 extension root changed; owner poisoned"))
+        })();
+        if let Err(error) = completed {
+            self.poison_tables();
+            return Err(error);
+        }
+        Ok(())
     }
     #[inline(never)]
-    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping, retired_absence: bool, owned_remap: Option<u64>) -> Result<InspectionReport, Error> {
+    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping, retired_absence: bool, owned_remap: Option<u64>, check_controls: bool) -> Result<InspectionReport, Error> {
         if self._tables.is_none() {
             return Err("x86 mapping owner poisoned".into());
         }
@@ -317,30 +345,36 @@ impl Active {
         } else {
             boot_store::extension_allowed_bounded::<W>(self.retained, mapping)?;
         }
-        self.verify_mapping_faults()?;
-        let before = if mapping.kind() == MemoryKind::Normal {
-            mapping_capture_cached_mtrrs(self.mapping_snapshot)
+        let check_now = check_controls || mapping.kind() != MemoryKind::Normal;
+        let before = if check_now {
+            self.verify_mapping_faults()?;
+            let s = if mapping.kind() == MemoryKind::Normal {
+                mapping_capture_cached_mtrrs(self.mapping_snapshot)
+            } else {
+                mapping_capture(self.mapping_snapshot)?
+            };
+            self.check_mapping_state(&s)?;
+            Some(s)
         } else {
-            mapping_capture(self.mapping_snapshot)?
+            None
         };
-        self.check_mapping_state(&before)?;
         let range = Range {
             start: mapping.physical_range().start().get(),
             end: mapping.physical_range().end().get(),
         };
-        let mtrrs = before.mtrrs.as_ref().unwrap_or(&self.mapping_mtrrs);
+        let mtrrs = before.as_ref().and_then(|b| b.mtrrs.as_ref()).unwrap_or(&self.mapping_mtrrs);
         if mapping.kind() == MemoryKind::Normal {
             mtrrs
                 .verify(&[range])
                 .map_err(|e| Error::State(e.into()))?;
         } else if mapping.kind() == MemoryKind::DeviceWriteCombining {
-            if (before.snapshot.pat >> 40) & 255 != 1 {
+            if (before.as_ref().unwrap().snapshot.pat >> 40) & 255 != 1 {
                 return Err("x86 WC device requires PAT5 WC".into());
             }
             mtrrs.verify_framebuffer(&[range])
                 .map_err(|e| Error::State(e.into()))?;
         } else {
-            device_cache(mtrrs, before.snapshot.pat, range)?;
+            device_cache(mtrrs, before.as_ref().unwrap().snapshot.pat, range)?;
         }
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
         let previous = tables.report();
@@ -373,23 +407,25 @@ impl Active {
             Ok(report)=>report,
             Err(_)=>{self.poison_tables();return Err("x86 publication failed; owner poisoned".into());}
         };
-        let completed=(||->Result<(),Error>{
-            let after = if mapping.kind() == MemoryKind::Normal {
-                mapping_capture_cached_mtrrs(self.mapping_snapshot)
-            } else {
-                mapping_capture(self.mapping_snapshot)?
-            };
-            self.check_mapping_state(&after)?;
-            if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
-                return Err("x86 controls changed during publication; owner poisoned".into());
+        if let Some(ref before) = before {
+            let completed=(||->Result<(),Error>{
+                let after = if mapping.kind() == MemoryKind::Normal {
+                    mapping_capture_cached_mtrrs(self.mapping_snapshot)
+                } else {
+                    mapping_capture(self.mapping_snapshot)?
+                };
+                self.check_mapping_state(&after)?;
+                if before.snapshot.cr0 != after.snapshot.cr0 || before.snapshot.cr4 != after.snapshot.cr4 {
+                    return Err("x86 controls changed during publication; owner poisoned".into());
+                }
+                self.verify_mapping_faults()?;
+                self._tables.as_ref().ok_or("x86 extension owner poisoned")?
+                    .check_root_addresses(&[PhysAddr::new(after.root)])
+                    .map_err(|_|Error::from("x86 extension root changed; owner poisoned"))
+            })();
+            if let Err(error)=completed {
+                self.poison_tables();return Err(error);
             }
-            self.verify_mapping_faults()?;
-            self._tables.as_ref().ok_or("x86 extension owner poisoned")?
-                .check_root_addresses(&[PhysAddr::new(after.root)])
-                .map_err(|_|Error::from("x86 extension root changed; owner poisoned"))
-        })();
-        if let Err(error)=completed {
-            self.poison_tables();return Err(error);
         }
         self.report = report;
         Ok(report)
@@ -676,7 +712,8 @@ pub unsafe fn takeover(
     let tables=unsafe { OwnedTables::admit(tables) }
         .map_err(|_|"x86 exclusive table admission")?;
     Ok(Active {
-        owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::WINDOW_END),
+        owned_ranges: owned_ranges::Arena::new(owned::WINDOW_START, owned::HUGE_WINDOW_START),
+        huge_owned_ranges: owned_ranges::Arena::new(owned::HUGE_WINDOW_START, owned::WINDOW_END),
         low_owned_ranges: owned_ranges::Arena::new(owned::LOW_WINDOW_START, owned::LOW_WINDOW_END),
         display: display_resource,
         display_claimed: false,

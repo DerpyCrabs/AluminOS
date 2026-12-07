@@ -287,6 +287,22 @@ fn placement_low_util_packs_lpe_boost_promotes_favored_p() {
         cpu_boosted == 2 || cpu_boosted == 3,
         "boosted interactive thread must promote to favored P-core 2/3, got cpu {cpu_boosted}"
     );
+
+    // Once LP-E cores are busy, additional low-util tasks must spill to idle P-cores
+    // instead of stacking multiple tasks onto 2.5 GHz no-L3 LP-E cores.
+    let mut busy_lpe = idle_snaps(&topo);
+    for c in 14..16 {
+        busy_lpe[c].idle = false;
+        busy_lpe[c].nr_running = 1;
+    }
+    let mut worker = SchedEntity::new(Affinity::Migratable { allowed: u64::MAX }, 14, 0);
+    worker.util = PeltUtil::new_fork(0, 0);
+    let spilled = select_cpu(&worker, &topo, &busy_lpe, 0, 500_000_000).unwrap();
+    assert_eq!(
+        topo.cpu(spilled).tier,
+        CpuTier::Performance,
+        "must not stack additional tasks onto busy LP-E when P-cores are idle, got cpu {spilled}"
+    );
 }
 
 #[test]

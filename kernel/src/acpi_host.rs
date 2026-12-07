@@ -1226,6 +1226,30 @@ pub(crate) mod native {
                 }
             })
         }
+        pub fn commit_shared_owned(
+            &self,
+            owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64,
+            extent: alloc::sync::Arc<crate::arch::memory::owned::SharedPhysExtent>,
+            phys_offset: u64,
+            bytes: u64,
+            access: crate::arch::memory::owned::ReservationAccess,
+            huge: bool,
+        ) -> Result<()> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.commit_shared(owner, offset, extent, phys_offset, bytes, access, huge).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("commit-shared-owned error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("commit-shared-owned error={error:?} tables={used}/{cap}"));
+                if is_recoverable_mapping_oom(&error) {
+                    HostError::NoMemory
+                } else {
+                    self.admission.poison();
+                    HostError::Denied
+                }
+            })
+        }
         pub fn protect_reserved(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess) -> Result<()> {
             self.protect_reserved_masked(owner, offset, bytes, access, u64::MAX)
@@ -1249,18 +1273,41 @@ pub(crate) mod native {
         }
         pub fn decommit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64) -> Result<crate::arch::memory::owned::RetiredReservation> {
+            self.decommit_owned_masked(owner, offset, bytes, u64::MAX)
+        }
+        pub fn decommit_owned_masked(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64, bytes: u64, cpu_mask: u64) -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
-            self.active.decommit(owner, offset, bytes).map_err(|_| HostError::Denied)
+            self.active.decommit_masked(owner, offset, bytes, cpu_mask).map_err(|_| HostError::Denied)
         }
         pub fn retire_reserved(&self, owner: crate::arch::memory::owned::OwnedReservation)
             -> Result<crate::arch::memory::owned::RetiredReservation> {
+            self.retire_reserved_masked(owner, u64::MAX)
+        }
+        pub fn retire_reserved_masked(&self, owner: crate::arch::memory::owned::OwnedReservation, cpu_mask: u64)
+            -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
-            self.active.retire(owner).map_err(|error| {
+            self.active.retire_masked(owner, cpu_mask).map_err(|error| {
                 let (used, cap) = self.active.table_pages();
                 crate::boot_journal::record_reason(format_args!("retire-reserved error={error:?} tables={used}/{cap}"));
                 crate::browser_guest::native_failure(format_args!("retire-reserved error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
+        }
+        pub fn retire_reserved_batch_masked(
+            &self,
+            owners: &mut alloc::vec::Vec<crate::arch::memory::owned::OwnedReservation>,
+            cpu_mask: u64,
+        ) -> Result<alloc::vec::Vec<crate::arch::memory::owned::RetiredReservation>> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.retire_batch_masked(owners, cpu_mask).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("retire-reserved-batch error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("retire-reserved-batch error={error:?} tables={used}/{cap}"));
                 self.admission.poison();
                 HostError::Denied
             })

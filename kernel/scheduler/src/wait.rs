@@ -84,6 +84,7 @@ struct Entry {
     waiting_tokens: WaitTokens,
     deadline: Option<u64>,
     outcome: Option<WaitResult>,
+    fork_reset: bool,
 }
 struct State {
     capacity: usize,
@@ -144,7 +145,7 @@ impl WaitDomain {
         if state.entries.contains_key(&id.get()) { return Err(Error::Busy); }
         if state.entries.len() >= state.capacity { return Err(Error::Capacity); }
         state.entries.insert(id.get(), Entry {
-            id, cpu, generation: 0, waiting_tokens: WaitTokens::Empty, deadline: None, outcome: None,
+            id, cpu, generation: 0, waiting_tokens: WaitTokens::Empty, deadline: None, outcome: None, fork_reset: false,
         });
         Ok(())
     }
@@ -186,9 +187,18 @@ impl WaitDomain {
         Ok(())
     }
     pub fn wake(&self, token: &WaitToken, all: bool) -> usize {
-        self.wake_n(token, if all { usize::MAX } else { 1 })
+        self.wake_n_opts(token, if all { usize::MAX } else { 1 }, false)
+    }
+    /// Wake one pooled worker thread and reset its PELT utilization to
+    /// `FORK_INITIAL_UTIL` before hybrid placement so newly dispatched work
+    /// lands on P/E cores rather than decayed-util LP-E cores.
+    pub fn wake_fork(&self, token: &WaitToken) -> usize {
+        self.wake_n_opts(token, 1, true)
     }
     pub fn wake_n(&self, token: &WaitToken, max: usize) -> usize {
+        self.wake_n_opts(token, max, false)
+    }
+    fn wake_n_opts(&self, token: &WaitToken, max: usize, fork_reset: bool) -> usize {
         if max == 0 { return 0; }
         let mut cpus = 0u64;
         let count;
@@ -208,6 +218,7 @@ impl WaitDomain {
                     }
                     entry.deadline = None;
                     entry.outcome = Some(WaitResult::Woken);
+                    entry.fork_reset = fork_reset;
                     self.pending_wakes[entry.cpu].fetch_add(1, Ordering::Release);
                     cpus |= 1u64 << entry.cpu;
                 }
@@ -218,6 +229,7 @@ impl WaitDomain {
                         detach_waiter(waiters, thread_key, &mut entry.waiting_tokens);
                         entry.deadline = None;
                         entry.outcome = Some(WaitResult::Woken);
+                        entry.fork_reset = fork_reset;
                         self.pending_wakes[entry.cpu].fetch_add(1, Ordering::Release);
                         cpus |= 1u64 << entry.cpu;
                     }
@@ -248,6 +260,9 @@ impl WaitDomain {
     /// Allocation/deallocation-free wake check for asynchronous preemption tails:
     /// consumes an already-published `WaitResult` without detaching timed waiters.
     pub(crate) fn take_woken(&self, id: ThreadId, cpu: usize) -> Option<WaitResult> {
+        self.take_woken_with_hint(id, cpu).map(|(r, _)| r)
+    }
+    pub(crate) fn take_woken_with_hint(&self, id: ThreadId, cpu: usize) -> Option<(WaitResult, bool)> {
         if self.pending_wakes[cpu].load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -256,14 +271,18 @@ impl WaitDomain {
         let entry = entries.get_mut(&id.get()).expect("registered thread");
         assert_eq!(entry.cpu, cpu, "wait result polled on non-parking CPU");
         let outcome = entry.outcome.take();
+        let fork_reset = core::mem::replace(&mut entry.fork_reset, false);
         if outcome == Some(WaitResult::Woken) {
             self.pending_wakes[cpu].fetch_sub(1, Ordering::AcqRel);
         }
-        outcome
+        outcome.map(|r| (r, fork_reset))
     }
     /// Called only by the CPU holding the parked task while its slot is Waiting.
     /// Wake and timeout arbitrate against the same current registration.
     pub(crate) fn result(&self, id: ThreadId, cpu: usize, now: u64) -> Option<WaitResult> {
+        self.result_with_hint(id, cpu, now).map(|(r, _)| r)
+    }
+    pub(crate) fn result_with_hint(&self, id: ThreadId, cpu: usize, now: u64) -> Option<(WaitResult, bool)> {
         let _lvl = crate::queues::lock_check::enter(crate::queues::LockLevel::WaitDomain);
         let State { entries, waiters, .. } = &mut *self.state.lock();
         let entry = entries.get_mut(&id.get()).expect("registered thread");
@@ -272,12 +291,14 @@ impl WaitDomain {
             detach_waiter(waiters, id.get(), &mut entry.waiting_tokens);
             entry.deadline = None;
             entry.outcome = Some(WaitResult::TimedOut);
+            entry.fork_reset = false;
         }
         let outcome = entry.outcome.take();
+        let fork_reset = core::mem::replace(&mut entry.fork_reset, false);
         if outcome == Some(WaitResult::Woken) {
             self.pending_wakes[cpu].fetch_sub(1, Ordering::AcqRel);
         }
-        outcome
+        outcome.map(|r| (r, fork_reset))
     }
 }
 

@@ -236,7 +236,7 @@ impl TableEncoder for Format {
     }
     fn owned_block_pages(&self, p: Permissions, k: MemoryKind) -> Option<u64> {
         (self.owned_blocks && k == MemoryKind::Normal
-            && matches!(p, Permissions::ReadWrite | Permissions::ReadOnly)).then_some(512)
+            && matches!(p, Permissions::ReadWrite | Permissions::ReadOnly | Permissions::ReadExecute)).then_some(512)
     }
     fn encode_block(&self, level: usize, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
         if level != 2 || (self.bootstrap_block_pages(p, k) != Some(512) && self.owned_block_pages(p, k) != Some(512)) { return Err(TableError::Descriptor); }

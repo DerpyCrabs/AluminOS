@@ -57,7 +57,7 @@ mod reserved;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReservationAccess { NoAccess, ReadOnly, ReadWrite, ReadExecute }
 #[cfg(not(test))]
-pub use reserved::{OwnedReservation, RetiredReservation};
+pub use reserved::{OwnedReservation, RetiredReservation, SharedPhysExtent};
 #[cfg(not(test))]
 mod hardware {
 use super::*;

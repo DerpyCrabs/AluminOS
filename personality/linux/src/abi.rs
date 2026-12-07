@@ -322,6 +322,7 @@ pub const MAP_PRIVATE: u32 = 0x02;
 pub const MAP_FIXED: u32 = 0x10;
 pub const MAP_ANONYMOUS: u32 = 0x20;
 pub const MAP_NORESERVE: u32 = 0x4000;
+pub const MAP_STACK: u32 = 0x20000;
 pub const MAP_FIXED_NOREPLACE: u32 = 0x100000;
 
 pub const MREMAP_MAYMOVE: u32 = 1;

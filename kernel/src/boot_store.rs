@@ -536,9 +536,14 @@ pub(crate) fn extension_allowed_bounded<const W: usize>(
     mapping: aluminos_memory::Mapping,
 ) -> Result<(), &'static str> {
     use aluminos_memory::{MemoryKind, Permissions};
+    let pages = mapping.virtual_range().page_count();
+    let is_single_2m_block = mapping.kind() == MemoryKind::Normal
+        && pages == 512
+        && mapping.virtual_range().start().get() % (512 * aluminos_memory::PAGE_SIZE) == 0
+        && mapping.physical_range().start().get() % (512 * aluminos_memory::PAGE_SIZE) == 0;
     if W == 0 || W > OWNED_EXTENSION_WRITES
         || mapping.permissions() != Permissions::ReadWrite
-        || mapping.virtual_range().page_count() > W as u64
+        || (pages > W as u64 && !(is_single_2m_block && W >= 4))
     {
         return Err("extension requires bounded RW/NX pages");
     }

@@ -38,6 +38,19 @@ pub fn install_handlers(
 
 pub fn clear_handlers() {}
 
+pub fn update_fast_cache(
+    _cpu: usize,
+    _fs_base: u64,
+    _stack_lo: u64,
+    _stack_hi: u64,
+    _kstack_top: u64,
+    _pid: i32,
+    _tid: i32,
+) {
+}
+
+pub fn invalidate_fast_cache(_fs_base: u64, _stack_lo: u64) {}
+
 pub fn install_pf_handler(
     _handler: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64,
 ) {

@@ -462,7 +462,12 @@ pub fn on_open(key: InodeKey) {
     shard.on_open(key);
 }
 
+#[allow(dead_code)]
 pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
+    let _ = on_open_with_gen_errseq(key, ext4_gen);
+}
+
+pub fn on_open_with_gen_errseq(key: InodeKey, ext4_gen: Option<u32>) -> u32 {
     // A virtual inode carries a placeholder generation, never a real on-disk
     // ext4 generation. If it was concurrently materialized and rekeyed to its
     // real inode with a real `ext4_gen`, passing the placeholder generation
@@ -476,13 +481,14 @@ pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
     {
         let (rkey, shard) = read_shard_resolved(key);
         if shard.try_on_open_shared(rkey, effective_gen) {
-            return;
+            return shard.errseq_snapshot(rkey);
         }
     }
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
     let (dd, cd) = shard.on_open_with_gen(key, effective_gen);
     let now_dirty = shard.is_dirty(key);
+    let errseq = shard.errseq_snapshot(key);
     if dd != 0 || cd != 0 {
         bump_clean_inval_epoch_for(key);
     }
@@ -490,6 +496,7 @@ pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
     track_dirty_inode(was_dirty, now_dirty);
     apply_delta(&DIRTY_BYTES, dd);
     apply_delta(&CLEAN_BYTES, cd);
+    errseq
 }
 
 pub fn seed_known_size(key: InodeKey, disk_size: u64) {
@@ -530,6 +537,18 @@ pub fn stat_overlay(key: InodeKey) -> InodeStatOverlay {
     shard.stat_overlay(key)
 }
 
+pub fn stat_overlay_and_prefix_cached(key: InodeKey, disk_size: u64) -> (InodeStatOverlay, bool) {
+    let (key, shard) = read_shard_resolved(key);
+    let ov = shard.stat_overlay(key);
+    let eff = if ov.pending {
+        ov.logical_size.unwrap_or(disk_size)
+    } else {
+        disk_size
+    };
+    let cached = eff == 0 || shard.has_prefix_cached(key, eff);
+    (ov, cached)
+}
+
 pub fn known_logical_size(key: InodeKey) -> Option<u64> {
     if !has_any_pending() {
         return None;
@@ -567,6 +586,7 @@ pub fn is_writeback_in_flight(key: InodeKey) -> bool {
     shard.is_writeback_in_flight(key)
 }
 
+#[allow(dead_code)]
 pub fn has_prefix_cached(key: InodeKey, size: u64) -> bool {
     if size == 0 {
         return true;
@@ -1015,6 +1035,7 @@ pub fn finish_writeback_and_recycle(
     }
 }
 
+#[allow(dead_code)]
 pub fn errseq_snapshot(key: InodeKey) -> u32 {
     let (key, shard) = read_shard_resolved(key);
     shard.errseq_snapshot(key)

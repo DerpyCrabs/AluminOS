@@ -874,6 +874,20 @@ impl<'a, H: Host> Scheduler<'a, H> {
         }
         updated
     }
+    /// Reset the currently running task's PELT utilization to `FORK_INITIAL_UTIL`
+    /// so a recycled worker dispatching a new userland process/thread is never
+    /// treated as a low-utilization LP-E background task.
+    pub fn reset_current_fork_util(&self) {
+        let (this, _mask) = self.active_masked();
+        this.locked(|c| {
+            if c.current.is_none() { return; }
+            let now = this.host.now_ns();
+            let util = pelt::PeltUtil::new_fork(entity::FORK_INITIAL_UTIL, now);
+            if let Some(ent) = c.current_entity_mut() {
+                ent.util = util;
+            }
+        });
+    }
     /// Update the scheduling class and nice value of the currently running task.
     pub fn set_current_priority(&self, class: entity::SchedClass, nice: i8) {
         let (this, _mask) = self.active_masked();
@@ -1120,6 +1134,24 @@ impl<'a, H: Host> Scheduler<'a, H> {
             })
         }
     }
+    /// Wake one pooled worker thread and reset its PELT utilization to
+    /// `FORK_INITIAL_UTIL` before hybrid placement so newly dispatched work
+    /// lands directly on P/E cores rather than decayed-util LP-E cores.
+    pub fn wake_fork(&self, token: &WaitToken) -> usize {
+        let (this, _mask) = self.active_masked();
+        if let Some((domain, _)) = &this.shared {
+            domain.wake_fork(token)
+        } else {
+            this.locked(|c| {
+                let now = this.host.now_ns();
+                let (count, preempt) = this.wake_local_waiters(c, token.0, false, now);
+                if preempt {
+                    this.need_resched.store(true, Ordering::Release);
+                }
+                count
+            })
+        }
+    }
     fn wake_local_waiters(
         &self,
         core: &mut Core<'a, H::Mask>,
@@ -1292,16 +1324,19 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 continue;
             }
             let id = core.waiting_mig[i].id;
-            let outcome = if expire_deadlines {
-                domain.result(id, cpu, now)
+            let res = if expire_deadlines {
+                domain.result_with_hint(id, cpu, now)
             } else {
-                domain.take_woken(id, cpu)
+                domain.take_woken_with_hint(id, cpu)
             };
-            if let Some(outcome) = outcome {
+            if let Some((outcome, fork_reset)) = res {
                 let mut m = core.waiting_mig.swap_remove(i);
                 m.set_state(State::Ready);
                 m.wake = outcome;
                 m.shared_wait = false;
+                if fork_reset {
+                    m.entity.util = pelt::PeltUtil::new_fork(entity::FORK_INITIAL_UTIL, now);
+                }
                 if let Some(q) = self.queues.get() {
                     q.apply_foreground_boost(&mut m.entity, now);
                     let dst = if m.entity.is_migratable() {

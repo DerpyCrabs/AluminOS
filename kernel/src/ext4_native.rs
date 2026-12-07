@@ -368,6 +368,16 @@ impl<'c,'h> Mount<'c,'h>{
         Ok(())
     }
     pub fn readlink(&self,path:&str,output:&mut[u8])->native::Result<usize>{
+        // Fast path: 99.9% of Linux readlink() calls come from fs::canonicalize()
+        // probing regular files/directories (EINVAL) or missing paths (ENOENT).
+        // Answer non-symlinks and negative dentries directly from vfs_cache without
+        // materialize_all_if_pending() or synchronous cross-CPU ext4-owner RPCs.
+        match self.path_metadata(path, false) {
+            Ok(meta) if meta.kind != FileKind::Symlink => return Err(Error::Invalid),
+            Err(Error::Missing) => return Err(Error::Missing),
+            Err(Error::NotDirectory) => return Err(Error::NotDirectory),
+            _ => {}
+        }
         self.materialize_all_if_pending()?;
         let (prefix,name)=Self::parent_name(path,true)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
@@ -377,6 +387,12 @@ impl<'c,'h> Mount<'c,'h>{
     pub fn relative_readlink(&self,parent:&File<'c,'h>,path:&str,output:&mut[u8])->native::Result<usize>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
         parent.directory_authority(false)?;
+        match self.relative_metadata(parent, path, false) {
+            Ok(meta) if meta.kind != FileKind::Symlink => return Err(Error::Invalid),
+            Err(Error::Missing) => return Err(Error::Missing),
+            Err(Error::NotDirectory) => return Err(Error::NotDirectory),
+            _ => {}
+        }
         self.materialize_all_if_pending()?;
         let (prefix,name)=Self::parent_name(path,false)?;
         let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
@@ -1533,7 +1549,8 @@ impl<'c,'h> Mount<'c,'h>{
                             let dac_ok = !options.access.readable() || grants.read;
                             if dac_ok {
                                 let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-                                let ov = crate::file_cache::stat_overlay(fc_key);
+                                let (ov, prefix_cached) =
+                                    crate::file_cache::stat_overlay_and_prefix_cached(fc_key, stat.size);
                                 let eff_opt = if ov.pending {
                                     ov.logical_size
                                 } else if ov.generation == hit.file_cache_gen
@@ -1544,7 +1561,7 @@ impl<'c,'h> Mount<'c,'h>{
                                     None
                                 };
                                 if let Some(eff_size) = eff_opt {
-                                    if crate::file_cache::has_prefix_cached(fc_key, eff_size) {
+                                    if prefix_cached {
                                         stat.size = eff_size;
                                         CachedReadOpen::Lazy(stat)
                                     } else {
@@ -1737,7 +1754,7 @@ impl<'c, 'h> File<'c, 'h> {
             let key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
             let ext4_gen = (!crate::file_cache::is_virtual_inode(stat.inode))
                 .then_some(stat.generation);
-            crate::file_cache::on_open_with_gen(key, ext4_gen);
+            let errseq = crate::file_cache::on_open_with_gen_errseq(key, ext4_gen);
             if stat.size == 0
                 && !crate::file_cache::is_virtual_inode(stat.inode)
                 && !crate::file_cache::is_dirty(key)
@@ -1745,7 +1762,7 @@ impl<'c, 'h> File<'c, 'h> {
             {
                 crate::file_cache::discard(key);
             }
-            crate::file_cache::errseq_snapshot(key)
+            errseq
         } else {
             0
         };

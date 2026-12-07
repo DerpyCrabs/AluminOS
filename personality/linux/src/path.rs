@@ -22,6 +22,8 @@ pub enum VirtualPath {
     ProcMeminfo,
     ProcStat,
     ProcUptime,
+    ProcSysVmOvercommitMemory,
+    ProcSysVmMaxMapCount,
     SysCpuDir,
     SysCpuOnline,
     SysCpuPossible,
@@ -85,6 +87,8 @@ pub fn classify_virtual_path(norm: &str) -> Option<VirtualPath> {
         "/proc/meminfo" => Some(VirtualPath::ProcMeminfo),
         "/proc/stat" => Some(VirtualPath::ProcStat),
         "/proc/uptime" => Some(VirtualPath::ProcUptime),
+        "/proc/sys/vm/overcommit_memory" => Some(VirtualPath::ProcSysVmOvercommitMemory),
+        "/proc/sys/vm/max_map_count" => Some(VirtualPath::ProcSysVmMaxMapCount),
         "/sys/devices/system/cpu" => Some(VirtualPath::SysCpuDir),
         "/sys/devices/system/cpu/online" => Some(VirtualPath::SysCpuOnline),
         "/sys/devices/system/cpu/possible" => Some(VirtualPath::SysCpuPossible),
@@ -207,6 +211,14 @@ mod tests {
         assert_eq!(overlay_fallback("/native/linux/bin/rg"), None);
         assert_eq!(overlay_fallback("/native/win64/apps/bench/corpus"), None);
         assert_eq!(classify_virtual_path("/proc/self/exe"), Some(VirtualPath::ProcSelfExe));
+        assert_eq!(
+            classify_virtual_path("/proc/sys/vm/overcommit_memory"),
+            Some(VirtualPath::ProcSysVmOvercommitMemory)
+        );
+        assert_eq!(
+            classify_virtual_path("/proc/sys/vm/max_map_count"),
+            Some(VirtualPath::ProcSysVmMaxMapCount)
+        );
         assert_eq!(classify_virtual_path("/dev/fd/2"), Some(VirtualPath::ProcSelfFd(2)));
         assert_eq!(classify_virtual_path("/sys/devices/system/cpu"), Some(VirtualPath::SysCpuDir));
         assert_eq!(classify_virtual_path("/sys/devices/system/cpu/cpu5"), Some(VirtualPath::SysCpuItemDir(5)));
