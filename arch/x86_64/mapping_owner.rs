@@ -273,7 +273,7 @@ impl Active {
         let (flush_tlb, target_mask, fence_before) = match mode {
             ChangeMode::Update { access, flush_tlb, target_mask, .. } => {
                 let mask = if access.is_some() { target_mask } else { ShootdownMask::Static(u64::MAX) };
-                (flush_tlb || access.is_some(), mask, false)
+                (flush_tlb, mask, false)
             }
             ChangeMode::DemoteBlock => (true, ShootdownMask::Static(u64::MAX), true),
         };

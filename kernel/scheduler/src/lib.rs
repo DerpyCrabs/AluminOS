@@ -1304,9 +1304,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 m.shared_wait = false;
                 if let Some(q) = self.queues.get() {
                     q.apply_foreground_boost(&mut m.entity, now);
-                    let dst = if m.entity.is_migratable()
-                        && (expire_deadlines || (m.entity.allowed & (1u64 << cpu)) == 0)
-                    {
+                    let dst = if m.entity.is_migratable() {
                         q.select_target_cpu(&m.entity, cpu, now)
                     } else {
                         cpu
@@ -1323,7 +1321,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             }
                             rq.curr().is_some() && rq.nr_queued_migratable() >= 1
                         });
-                        if expire_deadlines && overloaded && migratable {
+                        if overloaded && migratable {
                             q.kick_idle_peer(cpu, allowed);
                         }
                     }

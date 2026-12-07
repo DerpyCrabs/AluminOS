@@ -113,6 +113,7 @@ static LINUX_PF_BASE_COMMITS: AtomicU64 = AtomicU64::new(0);
 static LINUX_PF_RETRIES: AtomicU64 = AtomicU64::new(0);
 static NEXT_VM_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
+#[repr(align(64))]
 struct ThreadSlot {
     active: AtomicBool,
     paused: AtomicBool,
@@ -125,6 +126,7 @@ struct ThreadSlot {
     user_stack_lo: AtomicU64,
     user_stack_hi: AtomicU64,
     last_nr: AtomicU64,
+    syscall_count: AtomicU64,
 }
 
 impl ThreadSlot {
@@ -141,11 +143,39 @@ impl ThreadSlot {
             user_stack_lo: AtomicU64::new(0),
             user_stack_hi: AtomicU64::new(0),
             last_nr: AtomicU64::new(u64::MAX),
+            syscall_count: AtomicU64::new(0),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedProcSlot(spin::RwLock<Option<Arc<LinuxProcess>>>);
+
+impl AlignedProcSlot {
+    const fn new() -> Self {
+        Self(spin::RwLock::new(None))
+    }
+}
+
+#[repr(align(64))]
+struct PerCpuSlotCache {
+    fs_base: AtomicU64,
+    slot_idx: AtomicUsize,
+}
+
+impl PerCpuSlotCache {
+    const fn new() -> Self {
+        Self {
+            fs_base: AtomicU64::new(0),
+            slot_idx: AtomicUsize::new(usize::MAX),
         }
     }
 }
 
 static THREAD_SLOTS: [ThreadSlot; MAX_THREADS] = [const { ThreadSlot::new() }; MAX_THREADS];
+static THREAD_SLOT_PROCS: [AlignedProcSlot; MAX_THREADS] = [const { AlignedProcSlot::new() }; MAX_THREADS];
+static PER_CPU_SLOT_CACHE: [PerCpuSlotCache; crate::arch::CPU_CAPACITY] =
+    [const { PerCpuSlotCache::new() }; crate::arch::CPU_CAPACITY];
 static THREAD_SLOT_HWM: AtomicUsize = AtomicUsize::new(0);
 
 struct FutexWaiter {
@@ -390,6 +420,7 @@ fn user_atomic_u32_store(addr: u64, val: u32) -> Result<(), i64> {
 // --- Thread slot registry & kstack lookup ---
 
 fn alloc_thread_slot(
+    proc_arc: &Arc<LinuxProcess>,
     pid: i32,
     tid: i32,
     fs_base: u64,
@@ -404,6 +435,7 @@ fn alloc_thread_slot(
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            *THREAD_SLOT_PROCS[idx].0.write() = Some(proc_arc.clone());
             slot.pid.store(pid, Ordering::Release);
             slot.tid.store(tid, Ordering::Release);
             slot.paused.store(false, Ordering::Release);
@@ -413,6 +445,7 @@ fn alloc_thread_slot(
             slot.clear_child_tid.store(clear_child_tid, Ordering::Release);
             slot.user_stack_lo.store(user_stack_lo, Ordering::Release);
             slot.user_stack_hi.store(user_stack_hi, Ordering::Release);
+            slot.syscall_count.store(0, Ordering::Release);
             let need = idx + 1;
             let mut cur_hwm = THREAD_SLOT_HWM.load(Ordering::Acquire);
             while need > cur_hwm {
@@ -434,6 +467,7 @@ fn alloc_thread_slot(
 
 fn free_thread_slot(idx: usize) {
     if let Some(slot) = THREAD_SLOTS.get(idx) {
+        let count = slot.syscall_count.swap(0, Ordering::Relaxed);
         slot.paused.store(false, Ordering::Release);
         slot.fs_base.store(0, Ordering::Release);
         slot.enter_rsp.store(0, Ordering::Release);
@@ -443,11 +477,59 @@ fn free_thread_slot(idx: usize) {
         slot.pid.store(0, Ordering::Release);
         slot.tid.store(0, Ordering::Release);
         slot.active.store(false, Ordering::Release);
+        let old = THREAD_SLOT_PROCS[idx].0.write().take();
+        if count > 0 {
+            if let Some(ref proc_arc) = old {
+                proc_arc.syscall_count.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+#[inline]
+fn try_cached_slot(fs: u64, user_rsp: u64) -> Option<usize> {
+    if fs == 0 {
+        return None;
+    }
+    let cpu = crate::arch::runtime::current_cpu_index()?;
+    let cache = PER_CPU_SLOT_CACHE.get(cpu)?;
+    if cache.fs_base.load(Ordering::Relaxed) != fs {
+        return None;
+    }
+    let idx = cache.slot_idx.load(Ordering::Relaxed);
+    let slot = THREAD_SLOTS.get(idx)?;
+    if !slot.active.load(Ordering::Acquire)
+        || slot.paused.load(Ordering::Acquire)
+        || slot.fs_base.load(Ordering::Acquire) != fs
+    {
+        return None;
+    }
+    let lo = slot.user_stack_lo.load(Ordering::Acquire);
+    let hi = slot.user_stack_hi.load(Ordering::Acquire);
+    if lo != 0 && (user_rsp < lo || user_rsp > hi) {
+        return None;
+    }
+    Some(idx)
+}
+
+#[inline]
+fn record_cached_slot(fs: u64, idx: usize) {
+    if fs == 0 {
+        return;
+    }
+    if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
+        if let Some(cache) = PER_CPU_SLOT_CACHE.get(cpu) {
+            cache.slot_idx.store(idx, Ordering::Relaxed);
+            cache.fs_base.store(fs, Ordering::Relaxed);
+        }
     }
 }
 
 fn find_current_thread_slot(user_rsp: u64) -> Option<usize> {
     let fs = read_fs_base();
+    if let Some(idx) = try_cached_slot(fs, user_rsp) {
+        return Some(idx);
+    }
     let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
     let slots = &THREAD_SLOTS[..hwm];
     // Skip any slot currently paused in vfork/spawn so the child running on the
@@ -462,6 +544,7 @@ fn find_current_thread_slot(user_rsp: u64) -> Option<usize> {
                 let lo = slot.user_stack_lo.load(Ordering::Acquire);
                 let hi = slot.user_stack_hi.load(Ordering::Acquire);
                 if lo != 0 && user_rsp >= lo && user_rsp <= hi {
+                    record_cached_slot(fs, idx);
                     return Some(idx);
                 }
                 if first_fs_match.is_none() {
@@ -470,6 +553,7 @@ fn find_current_thread_slot(user_rsp: u64) -> Option<usize> {
             }
         }
         if let Some(idx) = first_fs_match {
+            record_cached_slot(fs, idx);
             return Some(idx);
         }
     }
@@ -497,11 +581,17 @@ fn find_current_thread_slot(user_rsp: u64) -> Option<usize> {
 /// Called with IF=0 from `aluminos_linux_syscall_entry` to find the current
 /// thread's exclusive 4 MiB kernel PageStack (lock-free, no allocation).
 extern "C" fn lookup_kstack_for_syscall(fs_base: u64, user_rsp: u64) -> u64 {
+    if let Some(idx) = try_cached_slot(fs_base, user_rsp) {
+        let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
+        if ersp > 4096 {
+            return (ersp - 64) & !15;
+        }
+    }
     let hwm = THREAD_SLOT_HWM.load(Ordering::Acquire).min(MAX_THREADS);
     let slots = &THREAD_SLOTS[..hwm];
     if fs_base != 0 {
-        let mut first_fs = 0u64;
-        for slot in slots {
+        let mut first_fs = (0u64, usize::MAX);
+        for (idx, slot) in slots.iter().enumerate() {
             if slot.active.load(Ordering::Acquire)
                 && !slot.paused.load(Ordering::Acquire)
                 && slot.fs_base.load(Ordering::Acquire) == fs_base
@@ -511,16 +601,18 @@ extern "C" fn lookup_kstack_for_syscall(fs_base: u64, user_rsp: u64) -> u64 {
                     let lo = slot.user_stack_lo.load(Ordering::Acquire);
                     let hi = slot.user_stack_hi.load(Ordering::Acquire);
                     if lo != 0 && user_rsp >= lo && user_rsp <= hi {
+                        record_cached_slot(fs_base, idx);
                         return (ersp - 64) & !15;
                     }
-                    if first_fs == 0 {
-                        first_fs = (ersp - 64) & !15;
+                    if first_fs.0 == 0 {
+                        first_fs = ((ersp - 64) & !15, idx);
                     }
                 }
             }
         }
-        if first_fs != 0 {
-            return first_fs;
+        if first_fs.0 != 0 {
+            record_cached_slot(fs_base, first_fs.1);
+            return first_fs.0;
         }
     }
     for slot in slots {
@@ -1301,6 +1393,17 @@ impl VmSpace {
     }
 
     fn protect(&mut self, env: &HostEnv, addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+        self.protect_masked(env, addr, len, prot, u64::MAX)
+    }
+
+    fn protect_masked(
+        &mut self,
+        env: &HostEnv,
+        addr: u64,
+        len: u64,
+        prot: u32,
+        cpu_mask: u64,
+    ) -> Result<(), i64> {
         if len == 0 {
             return Ok(());
         }
@@ -1331,7 +1434,7 @@ impl VmSpace {
                         let oe = ce.min(off + bytes);
                         if os < oe && !is_interval_covered(&region.rw_ranges, os, oe) {
                             env.host
-                                .protect_reserved(&mut region.res, os, oe - os, ReservationAccess::ReadWrite)
+                                .protect_reserved_masked(&mut region.res, os, oe - os, ReservationAccess::ReadWrite, cpu_mask)
                                 .map_err(|_| ENOMEM)?;
                             merge_interval(&mut region.rw_ranges, os, oe);
                         }
@@ -1347,7 +1450,7 @@ impl VmSpace {
                     region.ensure_committed(env, off, bytes, allow_huge)?;
                     if !already_rw {
                         env.host
-                            .protect_reserved(&mut region.res, off, bytes, access)
+                            .protect_reserved_masked(&mut region.res, off, bytes, access, cpu_mask)
                             .map_err(|_| ENOMEM)?;
                     }
                     if access == ReservationAccess::ReadWrite {
@@ -1679,10 +1782,16 @@ fn try_lock_vm_bounded<'a>(vm_arc: &'a spin::Mutex<VmSpace>) -> Option<spin::Mut
     if let Some(g) = vm_arc.try_lock() {
         return Some(g);
     }
-    for _ in 0..64 {
-        core::hint::spin_loop();
-        if let Some(g) = vm_arc.try_lock() {
-            return Some(g);
+    // TTAS (test-and-test-and-set) with pause backoff so contending #PF handlers
+    // read the lock line in Shared MESI state instead of RFO-starving the holder.
+    for _ in 0..256 {
+        for _ in 0..8 {
+            core::hint::spin_loop();
+        }
+        if !vm_arc.is_locked() {
+            if let Some(g) = vm_arc.try_lock() {
+                return Some(g);
+            }
         }
     }
     None
@@ -1800,6 +1909,22 @@ extern "C" fn linux_pf_handler(
     let Some(env) = HOST_ENV.get() else {
         return 0;
     };
+    // Lock-free per-CPU fast path: resolve faulting thread's VM directly from its
+    // ThreadSlot without contending on the global PROCESSES spinlock.
+    if let Some(sidx) = try_cached_slot(fs_base, old_rsp) {
+        if let Some(guard) = THREAD_SLOT_PROCS[sidx].0.try_read() {
+            if let Some(ref proc_arc) = *guard {
+                let Some(vm_guard) = proc_arc.vm.try_lock() else {
+                    LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
+                    return 1;
+                };
+                let vm_arc = vm_guard.clone();
+                drop(vm_guard);
+                drop(guard);
+                return resolve_vm_lazy_fault(env, &vm_arc, fault_addr);
+            }
+        }
+    }
     let Some(procs) = PROCESSES.try_lock() else {
         LINUX_PF_RETRIES.fetch_add(1, Ordering::Relaxed);
         return 1;
@@ -3092,8 +3217,13 @@ fn load_elf_file_into_vm(
         if access != ReservationAccess::ReadWrite {
             let off = (p as u64) * PAGE_BYTES;
             let len = ((q - p) as u64) * PAGE_BYTES;
+            // Fresh VM not yet exposed to any peer CPU: local-only TLB invalidation
+            // avoids all-CPU NMI shootdowns on every process execve().
+            let local_mask = crate::arch::runtime::current_cpu_index()
+                .map(|c| 1u64 << c)
+                .unwrap_or(u64::MAX);
             env.host
-                .protect_reserved(&mut vm.regions[idx].res, off, len, access)
+                .protect_reserved_masked(&mut vm.regions[idx].res, off, len, access, local_mask)
                 .map_err(|_| ENOMEM)?;
             subtract_interval(&mut vm.regions[idx].rw_ranges, off, off + len);
         }
@@ -3140,7 +3270,12 @@ fn prepare_fresh_vm_for_exec(
         (main_loaded.entry, 0)
     };
 
-    let stack_idx = match vm.map_new_region(
+    // Lazily back the 8 MiB stack via #PF demand paging and commit only the top 64 KiB
+    // immediately for initial argv/envp/auxv + entry frames, avoiding 2032 eager 4 KiB
+    // page allocations + zeroing on every process spawn.
+    const INITIAL_STACK_COMMIT: u64 = 64 * 1024;
+    let stack_lazy = is_supported() && LINUX_USER_STACK_BYTES > INITIAL_STACK_COMMIT;
+    let stack_idx = match vm.map_new_region_opts(
         env,
         0,
         LINUX_USER_STACK_BYTES,
@@ -3148,6 +3283,8 @@ fn prepare_fresh_vm_for_exec(
         false,
         false,
         true,
+        true,
+        stack_lazy,
     ) {
         Ok(i) => i,
         Err(e) => {
@@ -3155,6 +3292,13 @@ fn prepare_fresh_vm_for_exec(
             return Err(e);
         }
     };
+    if stack_lazy {
+        let commit_off = LINUX_USER_STACK_BYTES - INITIAL_STACK_COMMIT;
+        if let Err(e) = vm.regions[stack_idx].ensure_committed(env, commit_off, INITIAL_STACK_COMMIT, false) {
+            vm.retire_all(env);
+            return Err(e);
+        }
+    }
     let s_lo = vm.regions[stack_idx].base;
     let s_hi = vm.regions[stack_idx].end();
 
@@ -4068,6 +4212,14 @@ fn read_file_exact_at(
     Some(buf)
 }
 
+struct LibcSymCacheEntry {
+    path: String,
+    environ_vaddr: Option<u64>,
+    fork_pair: Option<(u64, u64)>,
+}
+
+static LIBC_SYM_CACHE: spin::Mutex<Option<LibcSymCacheEntry>> = spin::Mutex::new(None);
+
 fn maybe_record_libc_environ(
     proc_ref: &LinuxProcess,
     backend: &Backend,
@@ -4077,36 +4229,60 @@ fn maybe_record_libc_environ(
     if !reg.path.contains("/libc.so") {
         return;
     }
-    let Some(ehdr) = read_file_exact_at(backend, reg, 0, 64) else {
-        return;
+    let cached = {
+        let g = LIBC_SYM_CACHE.lock();
+        g.as_ref()
+            .filter(|e| e.path == reg.path)
+            .map(|e| (e.environ_vaddr, e.fork_pair))
     };
-    let Some(info) = parse_section_table_info(&ehdr) else {
-        return;
+    let (environ_vaddr, fork_pair) = if let Some(hit) = cached {
+        hit
+    } else {
+        let Some(ehdr) = read_file_exact_at(backend, reg, 0, 64) else {
+            return;
+        };
+        let Some(info) = parse_section_table_info(&ehdr) else {
+            return;
+        };
+        let sh_bytes = usize::from(info.e_shentsize).saturating_mul(usize::from(info.e_shnum));
+        if sh_bytes == 0 || sh_bytes > 256 * 1024 {
+            return;
+        }
+        let Some(shdrs) = read_file_exact_at(backend, reg, info.e_shoff, sh_bytes) else {
+            return;
+        };
+        let Some(locs) = find_dynsym_sections(&shdrs, info) else {
+            return;
+        };
+        let sym_len = usize::try_from(locs.sym_size).ok().filter(|&n| n <= 1024 * 1024);
+        let str_len = usize::try_from(locs.str_size).ok().filter(|&n| n <= 1024 * 1024);
+        let (Some(sym_len), Some(str_len)) = (sym_len, str_len) else {
+            return;
+        };
+        let Some(dynsym) = read_file_exact_at(backend, reg, locs.sym_off, sym_len) else {
+            return;
+        };
+        let Some(dynstr) = read_file_exact_at(backend, reg, locs.str_off, str_len) else {
+            return;
+        };
+        let env_v = find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__environ");
+        let fork_v =
+            find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__fork")
+                .or_else(|| find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"fork"));
+        let raw_fork_v =
+            find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"_Fork");
+        let fpair = match (fork_v, raw_fork_v) {
+            (Some(fv), Some(rfv)) if fv != rfv => Some((fv, rfv)),
+            _ => None,
+        };
+        *LIBC_SYM_CACHE.lock() = Some(LibcSymCacheEntry {
+            path: reg.path.clone(),
+            environ_vaddr: env_v,
+            fork_pair: fpair,
+        });
+        (env_v, fpair)
     };
-    let sh_bytes = usize::from(info.e_shentsize).saturating_mul(usize::from(info.e_shnum));
-    if sh_bytes == 0 || sh_bytes > 256 * 1024 {
-        return;
-    }
-    let Some(shdrs) = read_file_exact_at(backend, reg, info.e_shoff, sh_bytes) else {
-        return;
-    };
-    let Some(locs) = find_dynsym_sections(&shdrs, info) else {
-        return;
-    };
-    let sym_len = usize::try_from(locs.sym_size).ok().filter(|&n| n <= 1024 * 1024);
-    let str_len = usize::try_from(locs.str_size).ok().filter(|&n| n <= 1024 * 1024);
-    let (Some(sym_len), Some(str_len)) = (sym_len, str_len) else {
-        return;
-    };
-    let Some(dynsym) = read_file_exact_at(backend, reg, locs.sym_off, sym_len) else {
-        return;
-    };
-    let Some(dynstr) = read_file_exact_at(backend, reg, locs.str_off, str_len) else {
-        return;
-    };
-    if let Some(vaddr) =
-        find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__environ")
-    {
+    if let Some(vaddr) = environ_vaddr {
         if let Some(runtime_addr) = mapped_base.checked_add(vaddr) {
             let mut addrs = proc_ref.environ_addrs.lock();
             if !addrs.contains(&runtime_addr) {
@@ -4114,12 +4290,7 @@ fn maybe_record_libc_environ(
             }
         }
     }
-    let fork_vaddr =
-        find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"__fork")
-            .or_else(|| find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"fork"));
-    let raw_fork_vaddr =
-        find_defined_dynsym_vaddr(&dynsym, &dynstr, locs.sym_entsize as usize, b"_Fork");
-    if let (Some(fv), Some(rfv)) = (fork_vaddr, raw_fork_vaddr) {
+    if let Some((fv, rfv)) = fork_pair {
         if let (Some(f_va), Some(rf_va)) = (mapped_base.checked_add(fv), mapped_base.checked_add(rfv)) {
             if f_va != rf_va {
                 *proc_ref.libc_fork_redirect.lock() = Some((f_va, rf_va));
@@ -4447,7 +4618,14 @@ fn sys_mmap(
             }
         }
         let mut vm = vm_arc.lock();
-        if let Err(e) = vm.protect(env, mapped_va, aligned_len, prot) {
+        let mask = if (flags & MAP_FIXED) == 0 && proc_ref.live_workers.load(Ordering::Acquire) == 0 {
+            crate::arch::runtime::current_cpu_index()
+                .map(|c| 1u64 << c)
+                .unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        };
+        if let Err(e) = vm.protect_masked(env, mapped_va, aligned_len, prot, mask) {
             return e;
         }
     }
@@ -4731,6 +4909,7 @@ fn drain_linux_worker_pool() {
 
 fn execute_clone_child_job(job: CloneChildJob, orig_fs: u64) {
     let Some(slot_idx) = alloc_thread_slot(
+        &job.proc_arc,
         job.proc_arc.pid,
         job.tid,
         job.fs_base,
@@ -5802,10 +5981,125 @@ fn check_desc_ready(proc_ref: &LinuxProcess, num: i32, want: i16) -> i16 {
     rev
 }
 
+/// Register `tok` on `target`'s waitqueue and simultaneously recheck readiness under the
+/// same lock (eliminating lost-wakeup races). Returns `(revents, extra_deadline_ns, needs_net_poll)`.
+fn register_desc_waiter(
+    proc_ref: &LinuxProcess,
+    target: i32,
+    want: i16,
+    tok: &Arc<WaitToken>,
+) -> (i16, Option<u64>, bool) {
+    let Ok(slot) = proc_ref.get_desc(target) else {
+        return (POLLNVAL, None, false);
+    };
+    let mut rev: i16 = 0;
+    let mut extra_dl: Option<u64> = None;
+    let mut needs_net = false;
+    match &slot.open.kind {
+        DescKind::StdinNull
+        | DescKind::Console { .. }
+        | DescKind::Regular(_)
+        | DescKind::Virtual { .. }
+        | DescKind::MemFd(_) => {
+            if (want & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+            if (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+        }
+        DescKind::PipeRead(pipe) => {
+            let mut st = pipe.state.lock();
+            if !st.buf.is_empty() && (want & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+            if st.writers == 0 {
+                rev |= POLLHUP;
+            }
+            if rev == 0 {
+                st.waiters.push(tok.clone());
+            }
+        }
+        DescKind::PipeWrite(pipe) => {
+            let mut st = pipe.state.lock();
+            if st.readers == 0 {
+                rev |= POLLERR;
+            } else if st.buf.len() < PIPE_CAPACITY && (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+            if rev == 0 {
+                st.waiters.push(tok.clone());
+            }
+        }
+        DescKind::SocketPair { rx, tx } => {
+            {
+                let mut st = rx.state.lock();
+                if !st.buf.is_empty() && (want & POLLIN) != 0 {
+                    rev |= POLLIN;
+                }
+                if st.writers == 0 {
+                    rev |= POLLHUP;
+                }
+                if rev == 0 && (want & POLLIN) != 0 {
+                    st.waiters.push(tok.clone());
+                }
+            }
+            {
+                let mut st = tx.state.lock();
+                let mut wrev = 0i16;
+                if st.readers == 0 {
+                    wrev |= POLLERR;
+                } else if st.buf.len() < PIPE_CAPACITY && (want & POLLOUT) != 0 {
+                    wrev |= POLLOUT;
+                }
+                rev |= wrev;
+                if wrev == 0 && (want & POLLOUT) != 0 {
+                    st.waiters.push(tok.clone());
+                }
+            }
+        }
+        DescKind::EventFd(ev) => {
+            let mut st = ev.state.lock();
+            if st.counter > 0 && (want & POLLIN) != 0 {
+                rev |= POLLIN;
+            }
+            if (want & POLLOUT) != 0 {
+                rev |= POLLOUT;
+            }
+            if rev == 0 {
+                st.waiters.push(tok.clone());
+            }
+        }
+        DescKind::TimerFd(tf) => {
+            if let Ok(env) = host_env() {
+                let dl = tf.state.lock().next_deadline_ns;
+                if dl != 0 {
+                    if now_monotonic_ns(env) >= dl && (want & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    } else if (want & POLLIN) != 0 {
+                        extra_dl = Some(dl);
+                    }
+                }
+            }
+        }
+        DescKind::NetTcp(_) | DescKind::NetUdpDns(_) => {
+            rev = check_desc_ready(proc_ref, target, want);
+            if rev == 0 {
+                needs_net = true;
+            }
+        }
+        DescKind::SignalFd | DescKind::Epoll(_) => {}
+    }
+    (rev, extra_dl, needs_net)
+}
+
 // --- Master Linux x86_64 Syscall Dispatcher ---
 
-extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
-    let cur_slot = find_current_thread_slot(frame.rsp);
+fn dispatch_syscall_fallback(
+    cur_slot: Option<usize>,
+    frame: &mut LinuxSyscallFrame,
+    exit_req: &mut Option<(i32, u64)>,
+) -> i64 {
     let proc_arc = {
         let slot_pid = cur_slot
             .map(|i| THREAD_SLOTS[i].pid.load(Ordering::Acquire))
@@ -5828,20 +6122,64 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
         ));
         return ENOSYS;
     };
+    dispatch_syscall_inner(&proc_arc, cur_slot, frame, exit_req)
+}
+
+extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
+    let cur_slot = find_current_thread_slot(frame.rsp);
+    let mut exit_req: Option<(i32, u64)> = None;
+    let res = if let Some(sidx) = cur_slot {
+        let nr = frame.rax;
+        if nr == SYS_GETPID {
+            THREAD_SLOTS[sidx].syscall_count.fetch_add(1, Ordering::Relaxed);
+            return THREAD_SLOTS[sidx].pid.load(Ordering::Relaxed) as i64;
+        }
+        if nr == SYS_GETTID {
+            THREAD_SLOTS[sidx].syscall_count.fetch_add(1, Ordering::Relaxed);
+            return THREAD_SLOTS[sidx].tid.load(Ordering::Relaxed) as i64;
+        }
+        let guard = THREAD_SLOT_PROCS[sidx].0.read();
+        if let Some(ref proc_arc) = *guard {
+            let r = dispatch_syscall_inner(proc_arc, Some(sidx), frame, &mut exit_req);
+            drop(guard);
+            r
+        } else {
+            drop(guard);
+            dispatch_syscall_fallback(cur_slot, frame, &mut exit_req)
+        }
+    } else {
+        dispatch_syscall_fallback(cur_slot, frame, &mut exit_req)
+    };
+    if let Some((code, ersp)) = exit_req {
+        // SAFETY: all local locks and Arc guards have been dropped above before unwinding.
+        unsafe { exit_thread(code, ersp) };
+    }
+    res
+}
+
+fn dispatch_syscall_inner(
+    proc_arc: &Arc<LinuxProcess>,
+    cur_slot: Option<usize>,
+    frame: &mut LinuxSyscallFrame,
+    exit_req: &mut Option<(i32, u64)>,
+) -> i64 {
     if proc_arc.exiting.load(Ordering::Acquire) {
         if let Some(sidx) = cur_slot {
             let ersp = THREAD_SLOTS[sidx].enter_rsp.load(Ordering::Acquire);
             if ersp != 0 {
                 let code = proc_arc.exit_code.load(Ordering::Acquire);
-                unsafe { exit_thread(code, ersp) };
+                *exit_req = Some((code, ersp));
+                return 0;
             }
         }
     }
-    proc_arc.syscall_count.fetch_add(1, Ordering::Relaxed);
-    let nr = frame.rax;
     if let Some(sidx) = cur_slot {
-        THREAD_SLOTS[sidx].last_nr.store(nr, Ordering::Relaxed);
+        THREAD_SLOTS[sidx].syscall_count.fetch_add(1, Ordering::Relaxed);
+        THREAD_SLOTS[sidx].last_nr.store(frame.rax, Ordering::Relaxed);
+    } else {
+        proc_arc.syscall_count.fetch_add(1, Ordering::Relaxed);
     }
+    let nr = frame.rax;
     let a0 = frame.rdi;
     let a1 = frame.rsi;
     let a2 = frame.rdx;
@@ -5956,13 +6294,15 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
             match &slot.open.kind {
                 DescKind::Regular(reg) => {
                     let cur = reg.offset.load(Ordering::Acquire) as i64;
-                    let end = get_backend()
-                        .and_then(|b| b.metadata(&reg.file.0).map_err(map_native_err))
-                        .map_or(0, |m| m.length as i64);
                     let next = match whence {
                         SEEK_SET => delta,
                         SEEK_CUR => cur.saturating_add(delta),
-                        SEEK_END => end.saturating_add(delta),
+                        SEEK_END => {
+                            let end = get_backend()
+                                .and_then(|b| b.metadata(&reg.file.0).map_err(map_native_err))
+                                .map_or(0, |m| m.length as i64);
+                            end.saturating_add(delta)
+                        }
                         _ => return EINVAL,
                     };
                     if next < 0 {
@@ -7171,28 +7511,77 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
             } else {
                 Some(now_monotonic_ns(env).saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
             };
+            let mut pfds: Vec<LinuxPollFd> = Vec::with_capacity(nfds);
+            for i in 0..nfds {
+                let p = a0 + (i * size_of::<LinuxPollFd>()) as u64;
+                let Ok(pfd) = read_user_pod::<LinuxPollFd>(p) else { return EFAULT };
+                pfds.push(pfd);
+            }
+            let mut wait_tok: Option<Arc<WaitToken>> = None;
             loop {
                 let mut ready = 0i64;
-                for i in 0..nfds {
-                    let p = a0 + (i * size_of::<LinuxPollFd>()) as u64;
-                    let Ok(mut pfd) = read_user_pod::<LinuxPollFd>(p) else { return EFAULT };
+                for (i, pfd) in pfds.iter_mut().enumerate() {
                     let target = pfd.descriptor();
-                    pfd.revents = if target < 0 { 0 } else { check_desc_ready(&proc_arc, target, pfd.events) };
+                    pfd.revents = if target < 0 { 0 } else { check_desc_ready(proc_arc, target, pfd.events) };
                     if pfd.revents != 0 {
                         ready += 1;
                     }
-                    let _ = write_user_pod(p, pfd);
+                    let p = a0 + (i * size_of::<LinuxPollFd>()) as u64;
+                    let _ = write_user_pod(p, *pfd);
                 }
                 if ready > 0 || timeout_ms == 0 || proc_arc.exiting.load(Ordering::Acquire) {
                     return ready;
                 }
+                let now = now_monotonic_ns(env);
                 if let Some(dl) = deadline {
-                    if now_monotonic_ns(env) >= dl {
+                    if now >= dl {
                         return 0;
                     }
                 }
+                let tok = match wait_tok {
+                    Some(ref t) => t.clone(),
+                    None => {
+                        let Ok(t) = WaitToken::new() else {
+                            if let Ok(home) = crate::browser_smp::homes().current() {
+                                home.yield_now();
+                            }
+                            continue;
+                        };
+                        let t = Arc::new(t);
+                        wait_tok = Some(t.clone());
+                        t
+                    }
+                };
+                let mut eff_dl = deadline;
+                let mut needs_net = false;
+                let mut became_ready = false;
+                for pfd in &pfds {
+                    let target = pfd.descriptor();
+                    if target < 0 {
+                        continue;
+                    }
+                    let (rev, extra_dl, net) = register_desc_waiter(proc_arc, target, pfd.events, &tok);
+                    if rev != 0 {
+                        became_ready = true;
+                        break;
+                    }
+                    if let Some(edl) = extra_dl {
+                        eff_dl = Some(eff_dl.map_or(edl, |d| d.min(edl)));
+                    }
+                    if net {
+                        needs_net = true;
+                    }
+                }
+                if became_ready {
+                    continue;
+                }
+                if needs_net {
+                    wake_linux_net_worker();
+                    let cap = now.saturating_add(1_000_000);
+                    eff_dl = Some(eff_dl.map_or(cap, |d| d.min(cap)));
+                }
                 if let Ok(home) = crate::browser_smp::homes().current() {
-                    home.yield_now();
+                    let _ = home.wait(&tok, eff_dl, &mut || !proc_arc.exiting.load(Ordering::Acquire));
                 }
             }
         }
@@ -7310,21 +7699,24 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
             } else {
                 Some(now_monotonic_ns(env).saturating_add((timeout_ms as u64).saturating_mul(1_000_000)))
             };
+            let mut watched: Vec<(i32, u32, u64)> = Vec::new();
+            let mut wait_tok: Option<Arc<WaitToken>> = None;
             loop {
-                let watched: Vec<(i32, u32, u64)> = ep
-                    .entries
-                    .lock()
-                    .iter()
-                    .map(|(&k, &(ev, data))| (k, ev, data))
-                    .collect();
+                watched.clear();
+                {
+                    let guard = ep.entries.lock();
+                    for (&k, &(ev, data)) in guard.iter() {
+                        watched.push((k, ev, data));
+                    }
+                }
                 let mut count = 0usize;
-                for (target, events, data) in watched {
+                for &(target, events, data) in &watched {
                     if count >= max_ev {
                         break;
                     }
                     let want = (if (events & EPOLLIN) != 0 { POLLIN } else { 0 })
                         | (if (events & EPOLLOUT) != 0 { POLLOUT } else { 0 });
-                    let rev = check_desc_ready(&proc_arc, target, want);
+                    let rev = check_desc_ready(proc_arc, target, want);
                     if rev != 0 {
                         let out_ev = LinuxEpollEvent {
                             events: (if (rev & POLLIN) != 0 { EPOLLIN } else { 0 })
@@ -7340,13 +7732,54 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
                 if count > 0 || timeout_ms == 0 || proc_arc.exiting.load(Ordering::Acquire) {
                     return count as i64;
                 }
+                let now = now_monotonic_ns(env);
                 if let Some(dl) = deadline {
-                    if now_monotonic_ns(env) >= dl {
+                    if now >= dl {
                         return 0;
                     }
                 }
+                let tok = match wait_tok {
+                    Some(ref t) => t.clone(),
+                    None => {
+                        let Ok(t) = WaitToken::new() else {
+                            if let Ok(home) = crate::browser_smp::homes().current() {
+                                home.yield_now();
+                            }
+                            continue;
+                        };
+                        let t = Arc::new(t);
+                        wait_tok = Some(t.clone());
+                        t
+                    }
+                };
+                let mut eff_dl = deadline;
+                let mut needs_net = false;
+                let mut became_ready = false;
+                for &(target, events, _) in &watched {
+                    let want = (if (events & EPOLLIN) != 0 { POLLIN } else { 0 })
+                        | (if (events & EPOLLOUT) != 0 { POLLOUT } else { 0 });
+                    let (rev, extra_dl, net) = register_desc_waiter(proc_arc, target, want, &tok);
+                    if rev != 0 {
+                        became_ready = true;
+                        break;
+                    }
+                    if let Some(edl) = extra_dl {
+                        eff_dl = Some(eff_dl.map_or(edl, |d| d.min(edl)));
+                    }
+                    if net {
+                        needs_net = true;
+                    }
+                }
+                if became_ready {
+                    continue;
+                }
+                if needs_net {
+                    wake_linux_net_worker();
+                    let cap = now.saturating_add(1_000_000);
+                    eff_dl = Some(eff_dl.map_or(cap, |d| d.min(cap)));
+                }
                 if let Ok(home) = crate::browser_smp::homes().current() {
-                    home.yield_now();
+                    let _ = home.wait(&tok, eff_dl, &mut || !proc_arc.exiting.load(Ordering::Acquire));
                 }
             }
         }
@@ -7501,10 +7934,11 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
                     futex_wake_pid(target.pid);
                     wake_sleepers_for_pid(target.pid);
                     if target.pid == proc_arc.pid {
-                        if let Some(idx) = find_current_thread_slot(frame.rsp) {
+                        if let Some(idx) = cur_slot.or_else(|| find_current_thread_slot(frame.rsp)) {
                             let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
                             if ersp != 0 {
-                                unsafe { exit_thread(128 + sig, ersp) };
+                                *exit_req = Some((128 + sig, ersp));
+                                return 0;
                             }
                         }
                     }
@@ -7516,10 +7950,11 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
         }
         SYS_EXIT => {
             let code = a0 as i32;
-            if let Some(idx) = find_current_thread_slot(frame.rsp) {
+            if let Some(idx) = cur_slot.or_else(|| find_current_thread_slot(frame.rsp)) {
                 let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
                 if ersp != 0 {
-                    unsafe { exit_thread(code, ersp) };
+                    *exit_req = Some((code, ersp));
+                    return 0;
                 }
             }
             0
@@ -7531,10 +7966,11 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
             proc_arc.wake_all_desc_waiters();
             futex_wake_pid(proc_arc.pid);
             wake_sleepers_for_pid(proc_arc.pid);
-            if let Some(idx) = find_current_thread_slot(frame.rsp) {
+            if let Some(idx) = cur_slot.or_else(|| find_current_thread_slot(frame.rsp)) {
                 let ersp = THREAD_SLOTS[idx].enter_rsp.load(Ordering::Acquire);
                 if ersp != 0 {
-                    unsafe { exit_thread(code, ersp) };
+                    *exit_req = Some((code, ersp));
+                    return 0;
                 }
             }
             0
@@ -7559,7 +7995,8 @@ extern "C" fn linux_syscall_dispatch(frame: &mut LinuxSyscallFrame) -> i64 {
             let ersp = THREAD_SLOTS[sidx].enter_rsp.load(Ordering::Acquire);
             if ersp != 0 {
                 let code = proc_arc.exit_code.load(Ordering::Acquire);
-                unsafe { exit_thread(code, ersp) };
+                *exit_req = Some((code, ersp));
+                return 0;
             }
         }
     }
@@ -7749,7 +8186,7 @@ fn run_linux_process(job: LinuxLaunchJob) {
     install_pf_handler(linux_pf_handler);
 
     let orig_fs = read_fs_base();
-    let Some(main_slot) = alloc_thread_slot(pid, pid, 0, orig_fs, stack_lo, stack_hi, 0) else {
+    let Some(main_slot) = alloc_thread_slot(&proc_arc, pid, pid, 0, orig_fs, stack_lo, stack_hi, 0) else {
         clear_pf_handler();
         clear_handlers();
         PROCESSES.lock().remove(&pid);

@@ -223,7 +223,15 @@ impl<'c, 'h> File<'c, 'h> {
         let _mask=Mask::new(self.channel.host);
         let mut locks=self.channel.locks.lock();
         if !self.channel.admits(self.thread) || self.channel.sealed.load(Ordering::Acquire){return Err(aluminos_native_services::Error::BadHandle)}
-        operation(&mut locks)
+        let result = operation(&mut locks);
+        self.channel.has_locks.store(locks.entries().next().is_some(), Ordering::Release);
+        result
+    }
+    pub(super) fn has_any_locks(&self) -> bool {
+        self.channel.has_locks.load(Ordering::Acquire)
+    }
+    pub(super) fn is_admitted_and_open(&self) -> bool {
+        self.channel.admits(self.thread) && !self.channel.sealed.load(Ordering::Acquire)
     }
 
     pub(crate) fn belongs_to(&self,channel:&Channel<'h>)->bool{core::ptr::eq(self.channel,channel)}
@@ -489,6 +497,7 @@ pub struct Channel<'a> {
     mailbox: spin::Mutex<Mailbox>,
     retirement: spin::Mutex<Retirement>,
     locks: spin::Mutex<aluminos_filesystem::locks::Table<128>>,
+    has_locks: AtomicBool,
     requests: WaitToken,
     completion:Option<alloc::sync::Arc<crate::completion_event::Event>>,
     reply_lanes: [WaitToken; 8],
@@ -519,6 +528,7 @@ impl<'a> Channel<'a> {
         Ok(Self { mount_id, local_progress:spin::Once::new(),local_steps:AtomicUsize::new(0),local_replies:AtomicUsize::new(0),host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: alloc::vec::Vec::new(), error: None }),
             locks: spin::Mutex::new(Default::default()),
+            has_locks: AtomicBool::new(false),
             completion:None,
             requests: WaitToken::new().map_err(|_| Error::State)?,
             reply_lanes,

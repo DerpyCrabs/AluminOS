@@ -1755,6 +1755,9 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn release_locks(&self,owner:native::ComponentId)->native::Result<()>{
         if self.kind!=FileKind::Regular{return Ok(())}
+        if !self.inner.has_any_locks() {
+            return if self.inner.is_admitted_and_open() { Ok(()) } else { Err(Error::BadHandle) };
+        }
         let file=self.lock_identity()?;
         self.inner.with_locks(|table|{table.release_file(file,u64::from(owner.get()));Ok(())})
     }

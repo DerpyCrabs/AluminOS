@@ -293,32 +293,77 @@ impl Active {
         let end = offset + bytes;
         owner.healthy = false;
         let start_idx = owner.committed.partition_point(|c| c.offset + c.bytes() <= offset);
-        for chunk in &mut owner.committed[start_idx..] {
-            if chunk.offset >= end { break; }
-            if chunk.offset < offset || chunk.offset + chunk.bytes() > end { return Err("protection range not partitioned"); }
-            if chunk.access == access { continue; }
-            let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
-            for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
-                unsafe {
-                    if let Some(old) = chunk.access.permissions() {
-                        let mask = if access.permissions().is_some() { target_mask } else { ShootdownMask::Static(u64::MAX) };
-                        self.change_owned_inner(
-                            chunk.mapping(base, at, old)?,
-                            ChangeMode::Update {
-                                access: access.permissions(),
-                                hhdm: Some(hhdm),
-                                flush_tlb: true,
-                                target_mask: mask,
-                            },
-                        ).map_err(|_| "reservation protection publication failed")?;
-                    } else if let Some(new) = access.permissions() {
-                        let m = chunk.mapping(base, at, new)?;
-                        self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(m, true, Some(hhdm))
-                            .map_err(|_| "reservation remap failed")?;
+        let mut protect_err: Option<&'static str> = None;
+        let mut changed_lo = u64::MAX;
+        let mut changed_hi = 0u64;
+        let mut force_global = false;
+        // SAFETY: exclusive shared publication transaction; batch all chunk PTE
+        // permission updates and issue one single scoped/global TLB shootdown
+        // unconditionally at the end (even on partial error).
+        unsafe {
+            'protect: for chunk in &mut owner.committed[start_idx..] {
+                if chunk.offset >= end { break; }
+                if chunk.offset < offset || chunk.offset + chunk.bytes() > end {
+                    protect_err = Some("protection range not partitioned");
+                    break;
+                }
+                if chunk.access == access { continue; }
+                let hhdm = chunk.pages.address() as u64 - chunk.pages.range().start().get();
+                let chunk_va = base + chunk.offset;
+                if chunk.access.permissions().is_some() {
+                    changed_lo = changed_lo.min(chunk_va);
+                    changed_hi = changed_hi.max(chunk_va + chunk.bytes());
+                    if access.permissions().is_none() {
+                        force_global = true;
                     }
                 }
+                for at in (0..chunk.bytes()).step_by(chunk.chunk_step() as usize) {
+                    if let Some(old) = chunk.access.permissions() {
+                        let res = chunk.mapping(base, at, old).and_then(|m| {
+                            self.change_owned_inner(
+                                m,
+                                ChangeMode::Update {
+                                    access: access.permissions(),
+                                    hhdm: Some(hhdm),
+                                    flush_tlb: false,
+                                    target_mask,
+                                },
+                            ).map_err(|_| "reservation protection publication failed")
+                        });
+                        if let Err(err) = res {
+                            protect_err = Some(err);
+                            break 'protect;
+                        }
+                    } else if let Some(new) = access.permissions() {
+                        let res = chunk.mapping(base, at, new).and_then(|m| {
+                            self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(m, true, Some(hhdm))
+                                .map_err(|_| "reservation remap failed")
+                        });
+                        if let Err(err) = res {
+                            protect_err = Some(err);
+                            break 'protect;
+                        }
+                    }
+                }
+                chunk.access = access;
             }
-            chunk.access = access;
+            if changed_lo < changed_hi {
+                let mask = if force_global || protect_err.is_some() {
+                    u64::MAX
+                } else {
+                    match target_mask {
+                        ShootdownMask::Static(m) => m,
+                        ShootdownMask::Dynamic(atom) => {
+                            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                            atom.load(core::sync::atomic::Ordering::Acquire)
+                        }
+                    }
+                };
+                invalidate_range_masked(self.root, changed_lo, (changed_hi - changed_lo) / PAGE_SIZE, mask);
+            }
+        }
+        if let Some(err) = protect_err {
+            return Err(err);
         }
         owner.healthy = true;
         Ok(())
