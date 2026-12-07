@@ -22,9 +22,16 @@ pub enum VirtualPath {
     ProcMeminfo,
     ProcStat,
     ProcUptime,
+    SysCpuDir,
     SysCpuOnline,
     SysCpuPossible,
     SysCpuPresent,
+    SysCpuItemDir(u32),
+    SysCpuTopologyDir(u32),
+    SysCpuTopologyCoreId(u32),
+    SysCpuTopologyPackageId(u32),
+    SysCpuTopologyThreadSiblings(u32),
+    SysCpuTopologyCoreSiblings(u32),
     EtcResolvConf,
     EtcNsswitchConf,
     EtcHosts,
@@ -78,6 +85,7 @@ pub fn classify_virtual_path(norm: &str) -> Option<VirtualPath> {
         "/proc/meminfo" => Some(VirtualPath::ProcMeminfo),
         "/proc/stat" => Some(VirtualPath::ProcStat),
         "/proc/uptime" => Some(VirtualPath::ProcUptime),
+        "/sys/devices/system/cpu" => Some(VirtualPath::SysCpuDir),
         "/sys/devices/system/cpu/online" => Some(VirtualPath::SysCpuOnline),
         "/sys/devices/system/cpu/possible" => Some(VirtualPath::SysCpuPossible),
         "/sys/devices/system/cpu/present" => Some(VirtualPath::SysCpuPresent),
@@ -85,6 +93,34 @@ pub fn classify_virtual_path(norm: &str) -> Option<VirtualPath> {
         "/etc/nsswitch.conf" => Some(VirtualPath::EtcNsswitchConf),
         "/etc/hosts" => Some(VirtualPath::EtcHosts),
         _ => {
+            if let Some(rest) = norm.strip_prefix("/sys/devices/system/cpu/cpu") {
+                let mut parts = rest.split('/');
+                if let Some(cpu_str) = parts.next() {
+                    if !cpu_str.is_empty() && cpu_str.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(cpu) = cpu_str.parse::<u32>() {
+                            match (parts.next(), parts.next(), parts.next()) {
+                                (None, _, _) => return Some(VirtualPath::SysCpuItemDir(cpu)),
+                                (Some("topology"), None, _) => {
+                                    return Some(VirtualPath::SysCpuTopologyDir(cpu));
+                                }
+                                (Some("topology"), Some("core_id"), None) => {
+                                    return Some(VirtualPath::SysCpuTopologyCoreId(cpu));
+                                }
+                                (Some("topology"), Some("physical_package_id"), None) => {
+                                    return Some(VirtualPath::SysCpuTopologyPackageId(cpu));
+                                }
+                                (Some("topology"), Some("thread_siblings_list"), None) => {
+                                    return Some(VirtualPath::SysCpuTopologyThreadSiblings(cpu));
+                                }
+                                (Some("topology"), Some("core_siblings_list"), None) => {
+                                    return Some(VirtualPath::SysCpuTopologyCoreSiblings(cpu));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(rest) = norm.strip_prefix("/proc/self/fd/") {
                 if let Ok(fd) = rest.parse::<i32>() {
                     return Some(VirtualPath::ProcSelfFd(fd));
@@ -172,6 +208,12 @@ mod tests {
         assert_eq!(overlay_fallback("/native/win64/apps/bench/corpus"), None);
         assert_eq!(classify_virtual_path("/proc/self/exe"), Some(VirtualPath::ProcSelfExe));
         assert_eq!(classify_virtual_path("/dev/fd/2"), Some(VirtualPath::ProcSelfFd(2)));
+        assert_eq!(classify_virtual_path("/sys/devices/system/cpu"), Some(VirtualPath::SysCpuDir));
+        assert_eq!(classify_virtual_path("/sys/devices/system/cpu/cpu5"), Some(VirtualPath::SysCpuItemDir(5)));
+        assert_eq!(
+            classify_virtual_path("/sys/devices/system/cpu/cpu5/topology/core_id"),
+            Some(VirtualPath::SysCpuTopologyCoreId(5))
+        );
         assert_eq!(redirect_tmp_path("/tmp").as_deref(), Some("/native/linux/tmp"));
         assert_eq!(redirect_tmp_path("/var/tmp/etilqs_1").as_deref(), Some("/native/linux/tmp/etilqs_1"));
         assert_eq!(redirect_tmp_path("/native/linux/tmp/a"), None);

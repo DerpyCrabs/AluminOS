@@ -97,15 +97,15 @@ fn mode_epp(mode: ProfileMode, tier: u8) -> u64 {
             _ => 0xc8u64,
         },
         ProfileMode::SingleCoreBurst => match tier {
-            3 => 0x10u64,
+            3 => 0x00u64,
             1 => 0xa0u64,
             _ => 0x80u64,
         },
         ProfileMode::MultiCoreBurst => match tier {
-            // Tier-weighted EPP (P=0x20, E=0x80, LP-E=0xa0): favors L3-backed
+            // Tier-weighted EPP (P=0x10, E=0x80, LP-E=0xa0): favors L3-backed
             // P-cores while keeping E-cores at balanced 0x80 so idle transitions
             // never leave E-cores blocking deep Package C-states (PC2/PC10).
-            3 => 0x20u64,
+            3 => 0x10u64,
             1 => 0xa0u64,
             _ => 0x80u64,
         },
@@ -713,20 +713,20 @@ mod tests {
         assert_eq!((p >> 32) & 0x3ff, 0x123);
         assert_eq!((p >> 48) & 0xff, 0x5a);
 
-        // SingleCoreBurst lowers P-core EPP to 0x10, keeps E at 0x80, raises LP-E to 0xa0.
+        // SingleCoreBurst lowers P-core EPP to 0x00, keeps E at 0x80, raises LP-E to 0xa0.
         let p_sc = autonomous_request(caps, prev, true, 3, ProfileMode::SingleCoreBurst).unwrap();
         let e_sc = autonomous_request(caps, prev, true, 2, ProfileMode::SingleCoreBurst).unwrap();
         let lpe_sc = autonomous_request(caps, prev, true, 1, ProfileMode::SingleCoreBurst).unwrap();
-        assert_eq!((p_sc >> 24) & 0xff, 0x10);
+        assert_eq!((p_sc >> 24) & 0xff, 0x00);
         assert_eq!((e_sc >> 24) & 0xff, 0x80);
         assert_eq!((lpe_sc >> 24) & 0xff, 0xa0);
         assert_eq!((p_sc >> 8) & 0xff, 82);
 
-        // MultiCoreBurst uses tier-weighted EPP (P=0x20, E=0x80, LP-E=0xa0).
+        // MultiCoreBurst uses tier-weighted EPP (P=0x10, E=0x80, LP-E=0xa0).
         let p_mc = autonomous_request(caps, prev, true, 3, ProfileMode::MultiCoreBurst).unwrap();
         let e_mc = autonomous_request(caps, prev, true, 2, ProfileMode::MultiCoreBurst).unwrap();
         let lpe_mc = autonomous_request(caps, prev, true, 1, ProfileMode::MultiCoreBurst).unwrap();
-        assert_eq!((p_mc >> 24) & 0xff, 0x20);
+        assert_eq!((p_mc >> 24) & 0xff, 0x10);
         assert_eq!((e_mc >> 24) & 0xff, 0x80);
         assert_eq!((lpe_mc >> 24) & 0xff, 0xa0);
         assert_eq!((p_mc >> 8) & 0xff, 82);

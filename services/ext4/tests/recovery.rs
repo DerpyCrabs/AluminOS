@@ -6989,3 +6989,165 @@ fn batch_stat_inodes_returns_verified_metadata_and_enforces_authority_and_bounds
     let _ = run(&mut owner, Request::Close(root)).unwrap();
     assert!(!owner.failed());
 }
+
+#[test]
+fn uninit_block_and_inode_groups_initialize_and_pass_e2fsck() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, Error, OpenKind, ReadMount, SessionEvent,
+        owner::{Owner, Request},
+    };
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/ext4-port/test-uninit-bg");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image_path = dir.join("disk.raw");
+    let file = File::create(&image_path).unwrap();
+    // 768 MiB = 6 block groups (0..5). Under sparse_super, groups 0, 1, 3, 5 hold
+    // backup superblocks and group 2 holds the journal; interior group 4 starts with
+    // BLOCK_UNINIT | INODE_UNINIT | ITABLE_ZEROED.
+    file.set_len(768 * 1024 * 1024).unwrap();
+    drop(file);
+    let mk = std::process::Command::new("mke2fs")
+        .args([
+            "-t", "ext4", "-F", "-q", "-b", "4096", "-I", "256", "-J", "size=8",
+            "-O", "none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize",
+            "-E", "lazy_itable_init=0,lazy_journal_init=0",
+        ])
+        .arg(&image_path)
+        .output()
+        .expect("mke2fs");
+    assert!(mk.status.success(), "mke2fs failed: {}", String::from_utf8_lossy(&mk.stderr));
+    let prep = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sys, pathlib; sys.path.insert(0, sys.argv[1]); import namespace_oracle; namespace_oracle.prepare(pathlib.Path(sys.argv[2]))",
+        ])
+        .arg(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../toolchains/ext4"))
+        .arg(&image_path)
+        .output()
+        .expect("prepare journal");
+    assert!(prep.status.success(), "prepare journal failed: {}", String::from_utf8_lossy(&prep.stderr));
+
+    let uninit_group: usize = {
+        let mut f = File::open(&image_path).unwrap();
+        let mut found = None;
+        for g in 0..6usize {
+            let mut gd = [0u8; 64];
+            f.seek(SeekFrom::Start(4096 + (g as u64) * 64)).unwrap();
+            f.read_exact(&mut gd).unwrap();
+            let flags = u16::from_le_bytes(gd[18..20].try_into().unwrap());
+            if (flags & 2) != 0 && (flags & 1) != 0 && (flags & 4) != 0 {
+                found = Some(g);
+                break;
+            }
+        }
+        found.expect("expected at least one BLOCK_UNINIT | INODE_UNINIT | ITABLE_ZEROED group")
+    };
+
+    let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+    let disk = Disk {
+        file: File::open(&image_path).unwrap(),
+        state: state.clone(),
+        queue: Vec::new(),
+        delay: false,
+        reads: 0,
+        readonly: false,
+        flush: true,
+    };
+    let cache = Cache::new(disk, 4 * 1024 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop {
+        if let Some(s) = mount.poll().unwrap() { break s; }
+    };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_lazy_checkpoint();
+    let mut owner = Owner::new(session).ok().unwrap();
+
+    let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+        let id = owner.submit(req).map_err(|(e, _)| e)?;
+        for _ in 0..500_000 {
+            owner.poll();
+            if let Some((done, res)) = owner.take() {
+                assert_eq!(done, id);
+                return res;
+            }
+        }
+        panic!("owner request timeout");
+    };
+
+    let SessionEvent::Opened(root, _) = run(
+        &mut owner,
+        Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true },
+    ).unwrap() else { panic!("root") };
+
+    // Write 520 MiB (52 x 10 MiB) — the four initialized groups together hold < 512 MiB,
+    // so allocation MUST initialize `uninit_group`'s BLOCK_UNINIT bitmap cleanly.
+    let file_opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+    let SessionEvent::Opened(big, _) = run(
+        &mut owner,
+        Request::CreateOpen { directory: root, name: "spill.bin".into(), options: file_opts },
+    ).unwrap() else { panic!("create spill.bin") };
+    for chunk_idx in 0u64..52 {
+        let byte = 0x30u8.wrapping_add(chunk_idx as u8);
+        let res = run(
+            &mut owner,
+            Request::Write {
+                file: big,
+                offset: Some(chunk_idx * (10 * 1024 * 1024)),
+                bytes: vec![byte; 10 * 1024 * 1024],
+                seconds: 123459300 + chunk_idx,
+                nanos: 0,
+            },
+        );
+        match res {
+            Ok(SessionEvent::Written { .. }) => {}
+            Ok(_) => panic!("unexpected event for chunk {chunk_idx}"),
+            Err(e) => panic!("chunk {chunk_idx} failed: {e:?}"),
+        }
+    }
+    // Verify last chunk reads back intact from the formerly BLOCK_UNINIT group.
+    let SessionEvent::Read(tail) = run(
+        &mut owner,
+        Request::Read { file: big, offset: 51 * (10 * 1024 * 1024), length: 4096 },
+    ).unwrap() else { panic!("read tail") };
+    assert!(tail.as_ref().iter().all(|&b| b == 0x30u8.wrapping_add(51)));
+
+    let _ = run(&mut owner, Request::Close(big)).unwrap();
+    let _ = run(&mut owner, Request::Close(root)).unwrap();
+    if owner.begin_checkpoint(true).unwrap() {
+        for _ in 0..500_000 {
+            if !owner.checkpoint_active() { break; }
+            let _ = owner.poll();
+        }
+    }
+    assert!(!owner.failed());
+    let session = owner.into_session().ok().unwrap();
+    let cache = session.release().ok().unwrap();
+    let _disk = cache.into_inner().ok().unwrap();
+
+    // Flush all durable writes back to image_path and verify with e2fsck -fn.
+    {
+        let mut out = std::fs::OpenOptions::new().read(true).write(true).open(&image_path).unwrap();
+        for (&sector, bytes) in &state.borrow().stable {
+            out.seek(SeekFrom::Start(sector * 512)).unwrap();
+            out.write_all(bytes).unwrap();
+        }
+        out.sync_all().unwrap();
+        let mut gd = [0u8; 64];
+        out.seek(SeekFrom::Start(4096 + (uninit_group as u64) * 64)).unwrap();
+        out.read_exact(&mut gd).unwrap();
+        let flags_after = u16::from_le_bytes(gd[18..20].try_into().unwrap());
+        assert_eq!(flags_after & 2, 0, "group {uninit_group} BLOCK_UNINIT must be cleared after spill allocation");
+    }
+
+    let fsck = std::process::Command::new("e2fsck").args(["-fn"]).arg(&image_path).output().expect("e2fsck");
+    assert!(
+        fsck.status.success(),
+        "e2fsck -fn failed:\n{}\n{}",
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

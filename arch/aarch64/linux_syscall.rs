@@ -32,6 +32,7 @@ pub fn is_supported() -> bool {
 pub fn install_handlers(
     _dispatch: extern "C" fn(&mut LinuxSyscallFrame) -> i64,
     _lookup_kstack: extern "C" fn(u64, u64) -> u64,
+    _lookup_preempt_kstack: extern "C" fn(u64, u64) -> u64,
 ) {
 }
 

@@ -22,10 +22,14 @@ fn current() -> Option<&'static Boundary> {
     BOUNDARIES.get(arch::runtime::current_cpu_index()?)
 }
 pub(crate) fn unwinding() -> bool {
-    current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0 && b.panicking.load(Ordering::Acquire))
+    arch::runtime::with_local_interrupts_masked(|| {
+        current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0 && b.panicking.load(Ordering::Acquire))
+    })
 }
 pub(crate) fn active() -> bool {
-    current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0)
+    arch::runtime::with_local_interrupts_masked(|| {
+        current().is_some_and(|b| b.task.load(Ordering::Acquire) != 0)
+    })
 }
 /// Private trusted entry: every call site must consume owned operation state;
 /// never call C/C++, schedule, or resume borrowed partially mutated state.

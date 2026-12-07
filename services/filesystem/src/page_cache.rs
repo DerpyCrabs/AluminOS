@@ -2876,4 +2876,58 @@ mod tests {
         assert_eq!(taken, 19);
         assert_eq!(plan.runs[0].1.as_slice(), b"hello virtual world");
     }
+
+    #[test]
+    fn bounded_read_miss_chunk_never_zeroes_beyond_requested_window() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 77);
+        shard.on_open(key);
+        // Logical size is 2 MiB with a dirty tail write at 1.5 MiB.
+        let tail_off = 1536 * 1024u64;
+        shard.stage_write(key, tail_off, &[0xAB; 4096], Some(2 * 1024 * 1024), 10);
+
+        // Simulate a caller reading a 2 MiB file in bounded 1 MiB `MAX_READ_BYTES` chunks.
+        let chunk_len = 1024 * 1024usize;
+        let mut full = alloc::vec![0x55u8; 2 * chunk_len];
+        // First bounded 1 MiB chunk read from disk returns 1 MiB of 0x11 bytes.
+        full[..chunk_len].fill(0x11);
+        let (n0, _) = shard.finish_read_miss(key, 0, &mut full[..chunk_len], chunk_len, 0);
+        assert_eq!(n0, chunk_len);
+        assert!(full[..chunk_len].iter().all(|&b| b == 0x11));
+        // Untouched second half of caller's buffer must NOT be zero-filled.
+        assert!(full[chunk_len..].iter().all(|&b| b == 0x55));
+
+        // Second bounded 1 MiB chunk returns 1 MiB of 0x22 from disk + dirty 0xAB overlay at 1.5 MiB.
+        full[chunk_len..].fill(0x22);
+        let (n1, _) = shard.finish_read_miss(key, chunk_len as u64, &mut full[chunk_len..], chunk_len, 0);
+        assert_eq!(n1, chunk_len);
+        let rel = (tail_off as usize) - chunk_len;
+        assert!(full[chunk_len..chunk_len + rel].iter().all(|&b| b == 0x22));
+        assert!(full[chunk_len + rel..chunk_len + rel + 4096].iter().all(|&b| b == 0xAB));
+        assert!(full[chunk_len + rel + 4096..].iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    fn open_after_virtual_rekey_with_none_gen_preserves_dirty_data() {
+        let mut old_shard = FileCacheShard::new();
+        let mut new_shard = FileCacheShard::new();
+        let vino_key = InodeKey::new(1, VIRTUAL_INODE_BIT | 19);
+        let real_key = InodeKey::new(1, 512);
+
+        old_shard.on_open_with_gen(vino_key, None);
+        old_shard.stage_write(vino_key, 0, b"\x7fELFobject-payload", Some(0), 100);
+
+        let extracted = old_shard.take_for_rekey(vino_key, real_key);
+        let _ = new_shard.absorb_rekeyed(real_key, 0x4000_0055, extracted);
+
+        // A concurrent reader that resolved `vino_key` just before materialization
+        // follows the rekey redirect to `real_key` with `ext4_gen = None` and must
+        // preserve all staged dirty bytes and logical size.
+        let (dd, cd) = new_shard.on_open_with_gen(real_key, None);
+        assert_eq!((dd, cd), (0, 0));
+        let mut out = [0u8; 18];
+        let rd = new_shard.try_read(real_key, 0, &mut out);
+        assert!(rd.hit);
+        assert_eq!(&out[..rd.bytes], b"\x7fELFobject-payload");
+    }
 }

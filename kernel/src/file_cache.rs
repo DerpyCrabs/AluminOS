@@ -463,9 +463,19 @@ pub fn on_open(key: InodeKey) {
 }
 
 pub fn on_open_with_gen(key: InodeKey, ext4_gen: Option<u32>) {
+    // A virtual inode carries a placeholder generation, never a real on-disk
+    // ext4 generation. If it was concurrently materialized and rekeyed to its
+    // real inode with a real `ext4_gen`, passing the placeholder generation
+    // through `write_shard_resolved` would falsely trigger inode-reuse eviction
+    // and discard all dirty data!
+    let effective_gen = if is_virtual_inode(key.inode) {
+        None
+    } else {
+        ext4_gen
+    };
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
-    let (dd, cd) = shard.on_open_with_gen(key, ext4_gen);
+    let (dd, cd) = shard.on_open_with_gen(key, effective_gen);
     let now_dirty = shard.is_dirty(key);
     if dd != 0 || cd != 0 {
         bump_clean_inval_epoch_for(key);

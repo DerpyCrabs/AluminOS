@@ -115,6 +115,36 @@ aluminos_preempt_redirect_x86:
     test qword ptr [rdx+16],512
     jz 9f
     mov rax,[rdx+24]
+    test rax,rax
+    js 8f
+    cmp qword ptr [rip+ALUMINOS_LINUX_KSTACK_LOOKUP+8],0
+    je 8f
+    cmp qword ptr [rip+ALUMINOS_WIN64_GS_ACTIVE],0
+    jne 8f
+    mov rax,qword ptr gs:[712]
+    test rax,rax
+    jz 8f
+    // Linux userland stack (bit 63 == 0): never write onto a user or Go
+    // goroutine stack. Stage the 5-qword IRET frame on this CPU's private
+    // 8 KiB entry stack (guaranteed free because IF=1 was set on entry) with
+    // IF=0 until relocated onto the thread's exclusive 4 MiB kernel stack.
+    sub rax,40
+    mov rcx,[rdx]
+    mov [rax],rcx
+    mov rcx,[rdx+8]
+    mov [rax+8],rcx
+    mov rcx,[rdx+16]
+    mov [rax+16],rcx
+    mov rcx,[rdx+24]
+    mov [rax+24],rcx
+    mov rcx,[rdx+32]
+    mov [rax+32],rcx
+    mov [rdx+24],rax
+    lea rcx,[rip+aluminos_preempt_tail_linux_x86]
+    mov [rdx],rcx
+    and qword ptr [rdx+16],-513
+    ret
+8:  mov rax,[rdx+24]
     sub rax,256
     // This return frame is below both the old task SP and the same-stack IRQ
     // frame. The latter can also be on IST4; never retain that shared stack.
@@ -134,6 +164,91 @@ aluminos_preempt_redirect_x86:
     and qword ptr [rdx+16],-513
 9:  ret
 .size aluminos_preempt_redirect_x86,.-aluminos_preempt_redirect_x86
+
+.type aluminos_preempt_tail_linux_x86,@function
+aluminos_preempt_tail_linux_x86:
+    // Entered with IF=0 on this CPU's private 8 KiB ENTRY_STACKS[cpu] - 40.
+    // Save all 15 GPRs and full XSAVE/FXSAVE state before any Rust lookup.
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    xor r14d,r14d
+    mov r12,rsp
+    mov ecx, dword ptr [rip + {xsave_size}]
+    test ecx, ecx
+    jnz 24f
+    and rsp,-16
+    sub rsp,512
+    fxsave64 [rsp]
+    mov r15d,512
+    jmp 25f
+24: and rsp,-64
+    sub rsp,rcx
+    xor eax,eax
+    mov [rsp+512],rax
+    mov [rsp+520],rax
+    mov [rsp+528],rax
+    mov [rsp+536],rax
+    mov [rsp+544],rax
+    mov [rsp+552],rax
+    mov [rsp+560],rax
+    mov [rsp+568],rax
+    mov eax, dword ptr [rip + {xsave_lo}]
+    mov edx, dword ptr [rip + {xsave_hi}]
+    xsave64 [rsp]
+    mov r15d, dword ptr [rip + {xsave_size}]
+25: fninit
+    ldmxcsr [rip+aluminos_preempt_mxcsr]
+    cld
+    mov rbx,rsp
+    call aluminos_linux_read_fs
+    mov rdi,rax
+    mov rsi,[r12+144]
+    mov rax,[rip+ALUMINOS_LINUX_KSTACK_LOOKUP+8]
+    test rax,rax
+    jz 26f
+    call rax
+    test rax,rax
+    jnz 27f
+26: // Not a Linux userland thread (e.g. browser thread or Linux thread already
+    // on its 4 MiB kernel stack): relocate onto interrupted_rsp - 256 so
+    // ENTRY_STACKS[cpu] is freed before enabling interrupts.
+    mov rax,[r12+144]
+    sub rax,256
+27: // Relocate 160-byte (15 GPRs + 5-qword IRET) frame and XSAVE/FXSAVE state
+    // onto target stack before enabling IF.
+    sub rax,160
+    and rax,-16
+    mov r13,rax
+    mov rdi,r13
+    mov rsi,r12
+    mov rcx,20
+    cld
+    rep movsq
+    mov rdx,r13
+    sub rdx,r15
+    and rdx,-64
+    mov rdi,rdx
+    mov rsi,rbx
+    mov rcx,r15
+    shr rcx,3
+    rep movsq
+    mov r12,r13
+    mov rsp,rdx
+    jmp .Lpreempt_body
+.size aluminos_preempt_tail_linux_x86,.-aluminos_preempt_tail_linux_x86
 
 .type aluminos_preempt_tail_x86,@function
 aluminos_preempt_tail_x86:
@@ -189,6 +304,7 @@ aluminos_preempt_tail_x86:
 5:  fninit
     ldmxcsr [rip+aluminos_preempt_mxcsr]
     cld
+.Lpreempt_body:
     mov rdi,[r12+120]
     call {record_preempt_rip}
     mov r13,[rip+ALUMINOS_PREEMPT_HOOKS]
@@ -203,7 +319,9 @@ aluminos_preempt_tail_x86:
     // this same full-state frame, with IRQs masked and no recursive tail.
     test eax,eax
     jnz 2b
-1:  mov ecx, dword ptr [rip + {xsave_size}]
+1:
+.Lpreempt_restore:
+    mov ecx, dword ptr [rip + {xsave_size}]
     test ecx, ecx
     jnz 6f
     fxrstor64 [rsp]

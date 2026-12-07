@@ -81,7 +81,13 @@ pub(crate) fn audio_worker() -> Option<ThreadId> {
     (id != initial().id).then_some(id)
 }
 fn context_ok() -> bool {
-    thread_context().is_ok()
+    match thread_context() {
+        Ok(()) => true,
+        Err(reason) => {
+            native_failure(format_args!("context-fail reason={reason} cpu={:?}", arch::runtime::current_cpu_index()));
+            false
+        }
+    }
 }
 
 fn thread_context() -> Result<(), &'static str> {

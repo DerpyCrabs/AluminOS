@@ -268,7 +268,7 @@ impl<'c,'h> Mount<'c,'h>{
                         }
                     }
                 }
-            } else if path.contains("..") {
+            } else {
                 self.materialize_all_if_pending()?;
             }
         }
@@ -476,7 +476,7 @@ impl<'c,'h> Mount<'c,'h>{
                         return Err(Error::DirectoryNotEmpty);
                     }
                 }
-            } else if path.contains("..") {
+            } else {
                 self.materialize_all_if_pending()?;
             }
         }
@@ -858,9 +858,7 @@ impl<'c,'h> Mount<'c,'h>{
                 let stat = outcome?;
                 return metadata(stat, self.storage, self.grants(stat));
             }
-            if path.contains("..") {
-                self.materialize_all_if_pending()?;
-            }
+            self.materialize_all_if_pending()?;
         }
 
         for attempt in 0..4u8 {
@@ -1231,7 +1229,7 @@ impl<'c,'h> Mount<'c,'h>{
                             }
                         }
                     }
-                } else if path.contains("..") {
+                } else {
                     self.materialize_all_if_pending()?;
                 }
             }
@@ -1325,7 +1323,7 @@ impl<'c,'h> Mount<'c,'h>{
                             .map_err(|e| error(e))?;
                         parent_meta = self.ensure_path_cached_meta(parent, true);
                     }
-                } else if path.contains("..") {
+                } else {
                     self.materialize_all_if_pending()?;
                 }
             }
@@ -1426,18 +1424,18 @@ impl<'c,'h> Mount<'c,'h>{
                 crate::vfs_cache::ResolveOutcome::NotFound => return Err(Error::Missing),
                 crate::vfs_cache::ResolveOutcome::NotDirectory => return Err(Error::NotDirectory),
                 crate::vfs_cache::ResolveOutcome::Denied => return Err(Error::Denied),
-                crate::vfs_cache::ResolveOutcome::Miss if path.contains("..") => {
+                crate::vfs_cache::ResolveOutcome::Miss => {
                     self.materialize_all_if_pending()?;
                 }
                 _ => {}
             }
         }
-        // Zero-IPC lazy read-only open fast path for cached small regular files:
-        // when dcache+icache resolve the path, DAC grants permit the requested
-        // read-only access, and the entire file prefix is already resident in
-        // `file_cache`, skip the ext4 owner open/close round-trips completely.
+        // Zero-IPC lazy read-only open fast path for cached regular files and
+        // directories: when dcache+icache resolve the path, DAC grants permit
+        // the requested read-only access, and (for regular files) the entire
+        // file prefix is already resident in `file_cache`, skip the ext4 owner
+        // open/close round-trips completely.
         if !options.truncate
-            && !options.directory
             && !options.access.writable()
             && self.channel.is_open_for(self.thread)
         {
@@ -1463,7 +1461,8 @@ impl<'c,'h> Mount<'c,'h>{
                 ) {
                     crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
                         let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
-                        if (stat.mode & 0xf000) == 0x8000 {
+                        let mode_kind = stat.mode & 0xf000;
+                        if mode_kind == 0x8000 && !options.directory {
                             let grants = self.grants(stat);
                             let dac_ok = !options.access.readable() || grants.read;
                             if dac_ok {
@@ -1488,6 +1487,16 @@ impl<'c,'h> Mount<'c,'h>{
                                 } else {
                                     CachedReadOpen::Miss
                                 }
+                            } else {
+                                CachedReadOpen::Miss
+                            }
+                        } else if mode_kind == 0x4000
+                            && !crate::file_cache::is_virtual_inode(stat.inode)
+                        {
+                            let grants = self.grants(stat);
+                            let dac_ok = !options.access.readable() || grants.read;
+                            if dac_ok {
+                                CachedReadOpen::Lazy(stat)
                             } else {
                                 CachedReadOpen::Miss
                             }
@@ -1607,6 +1616,7 @@ pub struct File<'c, 'h> {
     errseq_seen: core::cell::Cell<u32>,
     ra_expected_folio: core::sync::atomic::AtomicU64,
     ra_window: core::sync::atomic::AtomicUsize,
+    known_size: core::sync::atomic::AtomicU64,
     seq_next_off: core::cell::Cell<u64>,
     seq_streak: core::cell::Cell<u8>,
     seq_window: core::cell::RefCell<SeqFolioWindow>,
@@ -1659,7 +1669,9 @@ impl<'c, 'h> File<'c, 'h> {
         let errseq_seen = if kind == FileKind::Regular {
             let _mask = crate::ext4_channel::Mask::new(inner.host());
             let key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-            crate::file_cache::on_open_with_gen(key, Some(stat.generation));
+            let ext4_gen = (!crate::file_cache::is_virtual_inode(stat.inode))
+                .then_some(stat.generation);
+            crate::file_cache::on_open_with_gen(key, ext4_gen);
             if stat.size == 0
                 && !crate::file_cache::is_virtual_inode(stat.inode)
                 && !crate::file_cache::is_dirty(key)
@@ -1683,6 +1695,7 @@ impl<'c, 'h> File<'c, 'h> {
             errseq_seen: core::cell::Cell::new(errseq_seen),
             ra_expected_folio: core::sync::atomic::AtomicU64::new(u64::MAX),
             ra_window: core::sync::atomic::AtomicUsize::new(1),
+            known_size: core::sync::atomic::AtomicU64::new(stat.size),
             seq_next_off: core::cell::Cell::new(0),
             seq_streak: core::cell::Cell::new(0),
             seq_window: core::cell::RefCell::new(SeqFolioWindow::empty()),
@@ -2091,7 +2104,9 @@ impl<'c, 'h> File<'c, 'h> {
         let folio_idx = offset / folio_bytes;
         let folio_base = folio_idx * folio_bytes;
         let rel = (offset - folio_base) as usize;
-        let known_size = cached.logical_size.unwrap_or_else(|| self.inner.opened_metadata().size);
+        let known_size = cached
+            .logical_size
+            .unwrap_or_else(|| self.known_size.load(core::sync::atomic::Ordering::Relaxed));
         // Cache individual 64 KiB folios for positional/buffered reads
         // (`<= FOLIO_BYTES`) regardless of total file size, so large archives,
         // databases, and shared libraries get full page-cache acceleration.
@@ -2272,7 +2287,7 @@ impl<'c, 'h> File<'c, 'h> {
         }
         if !cached.has_dirty
             && rel == 0
-            && cached.logical_size.is_some()
+            && known_size > 0
             && folio_want > 0
             && output.len() >= folio_want
             && output.len() <= crate::file_cache::FOLIO_BYTES
@@ -2398,17 +2413,24 @@ impl<'c, 'h> File<'c, 'h> {
                 return Ok(copy);
             }
         }
-        let got = self.inner.read_at(offset, output).map_err(|e| error(e))?;
-        if output.len() >= 1024 * 1024 && !cached.has_dirty && !crate::file_cache::has_any_pending() {
+        // Bound the slice handed to `finish_read_miss` to the exact `MAX_READ_BYTES`
+        // window requested from `ext4_channel`: otherwise a bounded 1 MiB disk read on
+        // a larger buffer (e.g. a 19 MiB `mmap` read) would look like short disk EOF
+        // and cause `finish_read_miss` to zero-fill `[1 MiB..19 MiB)`.
+        let out_len = output.len();
+        let req_len = out_len.min(aluminos_ext4::MAX_READ_BYTES);
+        let req_out = &mut output[..req_len];
+        let got = self.inner.read_at(offset, req_out).map_err(|e| error(e))?;
+        if out_len >= 1024 * 1024 && !cached.has_dirty && !crate::file_cache::has_any_pending() {
             return Ok(got);
         }
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
         let (final_len, can_cache_clean) =
-            crate::file_cache::finish_read_miss(key, offset, output, got, cached.generation);
+            crate::file_cache::finish_read_miss(key, offset, req_out, got, cached.generation);
         if can_cache_clean
             && !cached.has_dirty
             && final_len >= crate::file_cache::FOLIO_BYTES
-            && output.len() < 1024 * 1024
+            && out_len < 1024 * 1024
             && crate::folio_pool::is_initialized()
         {
             let end = offset.saturating_add(final_len as u64);
@@ -2421,7 +2443,7 @@ impl<'c, 'h> File<'c, 'h> {
                 {
                     if fb.set_len(crate::file_cache::FOLIO_BYTES) {
                         fb.as_mut_slice().copy_from_slice(
-                            &output[slice_off..slice_off + crate::file_cache::FOLIO_BYTES],
+                            &req_out[slice_off..slice_off + crate::file_cache::FOLIO_BYTES],
                         );
                         crate::file_cache::put_clean_folio_bytes_if_gen(
                             key,
@@ -2434,6 +2456,7 @@ impl<'c, 'h> File<'c, 'h> {
                 pos = pos.saturating_add(folio_bytes);
             }
         }
+        self.seq_next_off.set(offset.saturating_add(final_len as u64));
         Ok(final_len)
     }
 
@@ -2667,6 +2690,8 @@ impl<'c, 'h> File<'c, 'h> {
                 staged.ok_or(Error::Overflow)?
             }
         };
+        self.known_size
+            .fetch_max(next, core::sync::atomic::Ordering::Relaxed);
         crate::ext4_channel::record_written_bytes(count);
         if should_wake {
             self.inner.notify_owner();
@@ -2677,6 +2702,8 @@ impl<'c, 'h> File<'c, 'h> {
         if !self.access.writable() { return Err(Error::Denied) }
         if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
         if size > MAX_EXT4_FILE_SIZE || now.seconds as u64 > 0x7fffffff { return Err(Error::Unsupported) }
+        self.known_size
+            .store(size, core::sync::atomic::Ordering::Relaxed);
         if self.kind == FileKind::Regular {
             let key = self.cache_key();
             if crate::file_cache::is_virtual_inode(key.inode) {

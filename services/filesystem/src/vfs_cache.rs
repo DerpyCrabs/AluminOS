@@ -2166,9 +2166,6 @@ impl PendingNamespace {
                 if child.child_count > 0 {
                     return Err(VfsPendingError::NotEmpty);
                 }
-                if child.open_handles > 0 {
-                    return Err(VfsPendingError::OpenDirectory);
-                }
             }
             (true, _) => return Err(VfsPendingError::NotDirectory),
             (false, EntryKind::Directory) => return Err(VfsPendingError::IsDirectory),
@@ -2176,8 +2173,8 @@ impl PendingNamespace {
         }
 
         let child_kind = child.kind;
-        let retain_open =
-            child_kind == EntryKind::Regular && (child.open_handles > 0 || external_open_handles);
+        let retain_open = child.open_handles > 0
+            || (child_kind == EntryKind::Regular && external_open_handles);
         if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
             map.remove(&compact);
             if map.is_empty() {

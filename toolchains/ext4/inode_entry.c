@@ -335,6 +335,82 @@ int aluminos_ext4_bitmap_change(void *super,size_t slen,uint64_t capacity,
     return 0;
 }
 
+/* Initialize an EXT4_BG_BLOCK_UNINIT group's block bitmap in private buffers
+ * from the volume owner's complete reserved-range predicate. Verifies the
+ * resulting free-block count matches the group descriptor before clearing
+ * EXT4_BG_BLOCK_UNINIT and updating bitmap/descriptor checksums. */
+int aluminos_ext4_bitmap_init_uninit(const void *super,size_t slen,uint64_t capacity,
+                                     uint32_t group,void *descriptor,size_t dlen,
+                                     void *data,size_t length,
+                                     int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(!super||!descriptor||!data||!valid||dlen!=64||length!=4096)return -EINVAL;
+    uint64_t table,blocks;
+    int error=aluminos_ext4_group(super,slen,capacity,group,descriptor,dlen,&table);
+    if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    struct ext4_group_desc gd;__builtin_memcpy(&gd,descriptor,64);
+    if(!(gd.bg_flags&2)||es.s_clusters_per_group%8)return -EOPNOTSUPP;
+    uint64_t base=(uint64_t)group*es.s_blocks_per_group;
+    uint32_t bits=(blocks-base<es.s_blocks_per_group)?(uint32_t)(blocks-base):es.s_blocks_per_group;
+    union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
+    __builtin_memset(bitmap.bytes,0,4096);
+    uint32_t free=0;
+    for(uint32_t i=0;i<bits;i++) {
+        if(!valid(owner,base+i,1)) {
+            bitmap.bytes[i/8]|=(unsigned char)(1u<<(i%8));
+        } else {
+            free++;
+        }
+    }
+    for(uint32_t i=bits;i<32768;i++) {
+        bitmap.bytes[i/8]|=(unsigned char)(1u<<(i%8));
+    }
+    if(free!=ext4_free_group_clusters(&sb,&gd))return -EOPNOTSUPP;
+    gd.bg_flags&=(uint16_t)~2u;
+    struct buffer_head bh={bitmap.bytes};
+    ext4_block_bitmap_csum_set(&sb,&gd,&bh);
+    ext4_group_desc_csum_set(&sb,group,&gd);
+    __builtin_memcpy(descriptor,&gd,64);
+    __builtin_memcpy(data,bitmap.bytes,4096);
+    return 0;
+}
+
+/* Initialize an EXT4_BG_INODE_UNINIT group's inode bitmap in private buffers
+ * when EXT4_BG_ITABLE_ZEROED guarantees the on-disk inode table is already
+ * zeroed. Verifies counters match an empty group before clearing INODE_UNINIT. */
+int aluminos_ext4_inode_bitmap_init_uninit(const void *super,size_t slen,uint64_t capacity,
+                                           uint32_t group,void *descriptor,size_t dlen,
+                                           void *data,size_t length) {
+    if(!super||!descriptor||!data||dlen!=64||length!=4096)return -EINVAL;
+    uint64_t table,blocks;
+    int error=aluminos_ext4_group(super,slen,capacity,group,descriptor,dlen,&table);
+    if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    struct ext4_group_desc gd;__builtin_memcpy(&gd,descriptor,64);
+    if(!(gd.bg_flags&1)||!(gd.bg_flags&4))return -EOPNOTSUPP;
+    unsigned bits=es.s_inodes_per_group;
+    uint64_t base=(uint64_t)group*bits;
+    if(!bits||bits>32768||bits%8||base>=es.s_inodes_count)return -EINVAL;
+    unsigned count=es.s_inodes_count-base<bits?(unsigned)(es.s_inodes_count-base):bits;
+    if(base+1<es.s_first_ino||(es.s_journal_inum>base&&es.s_journal_inum<=base+count))return -EOPNOTSUPP;
+    if(ext4_free_inodes_count(&sb,&gd)!=count||ext4_itable_unused_count(&sb,&gd)!=count||
+       ext4_used_dirs_count(&sb,&gd)!=0)return -EOPNOTSUPP;
+    union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
+    __builtin_memset(bitmap.bytes,0,4096);
+    for(unsigned i=count;i<32768;i++) {
+        bitmap.bytes[i/8]|=(unsigned char)(1u<<(i%8));
+    }
+    gd.bg_flags&=(uint16_t)~1u;
+    struct buffer_head bh={bitmap.bytes};
+    ext4_inode_bitmap_csum_set(&sb,&gd,&bh);
+    ext4_group_desc_csum_set(&sb,group,&gd);
+    __builtin_memcpy(descriptor,&gd,64);
+    __builtin_memcpy(data,bitmap.bytes,4096);
+    return 0;
+}
+
 /* Release only an already retired regular inode or symlink. The native transaction owner
  * must remove its last name, reclaim all data/tree blocks, detach any orphan
  * entry and retire all open handles before publishing these staged buffers.

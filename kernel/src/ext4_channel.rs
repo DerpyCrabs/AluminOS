@@ -177,10 +177,15 @@ impl<'c, 'h> File<'c, 'h> {
                             let _ = self.channel.close(self.thread, fid);
                         }
                     }
+                    let open_kind = if (self.opened_metadata.mode & 0xf000) == 0x4000 {
+                        aluminos_ext4::OpenKind::Directory
+                    } else {
+                        aluminos_ext4::OpenKind::Regular
+                    };
                     self.channel.open_authorized(
                         self.thread,
                         path,
-                        aluminos_ext4::OpenKind::Regular,
+                        open_kind,
                         *follow,
                         Some(*access),
                     )
@@ -283,12 +288,18 @@ impl<'c, 'h> File<'c, 'h> {
         match result? { SessionEvent::ReadLink(bytes) => { let length=bytes.len().min(output.len()); output[..length].copy_from_slice(&bytes[..length]); Ok(length) }, _ => Err(Error::Corrupt) }
     }
     pub fn remove_checked(&self,name:&str,directory_entry:bool,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
+        if directory_entry {
+            self.channel.drain_pending_closes(self.thread);
+        }
         let dir_id = self.ensure_id()?;
         let request={let _mask=Mask::new(self.channel.host);Request::RemoveChecked{directory:dir_id,name:entry_name(name)?,directory_entry,seconds,nanos,access}};
         let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
         match result?{SessionEvent::Unlinked{directory} if directory==dir_id=>Ok(()),_=>Err(Error::Corrupt)}
     }
     pub fn remove(&self, name: &str, directory_entry: bool, seconds: u64, nanos: u32) -> Result<(), Error> {
+        if directory_entry {
+            self.channel.drain_pending_closes(self.thread);
+        }
         let dir_id = self.ensure_id()?;
         let request = { let _mask = Mask::new(self.channel.host); Request::Remove { directory: dir_id, name: entry_name(name)?, directory_entry, seconds, nanos } };
         let result = self.channel.call(self.thread, request);
@@ -344,7 +355,7 @@ impl<'c, 'h> File<'c, 'h> {
         // bumps the session directory version. Retry cleanly from the start so
         // callers scanning an actively modified directory get a consistent
         // snapshot instead of a spurious `Error::State`.
-        'retry: for attempt in 0..16 {
+        'retry: for attempt in 0..128 {
             let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Vec::new(), length: 0 };
             let mut cursor = None;
             loop {
@@ -352,7 +363,7 @@ impl<'c, 'h> File<'c, 'h> {
                 if snapshot.pages.len() == 128 { return Err(Error::Io(aluminos_block::Error::Resources)) }
                 let page = match self.read_directory(cursor) {
                     Ok(page) => page,
-                    Err(Error::State) if cursor.is_some() && attempt + 1 < 16 => {
+                    Err(Error::State) if cursor.is_some() && attempt + 1 < 128 => {
                         continue 'retry;
                     }
                     Err(error) => return Err(error),
@@ -424,6 +435,7 @@ impl Drop for File<'_, '_> {
             let mut retirement = self.channel.retirement.lock();
             assert!(matches!(retirement.slots[slot], Lease::Live(cur) if cur == id));
             retirement.slots[slot] = Lease::Closing(id);
+            self.channel.pending_close_count.fetch_add(1, Ordering::AcqRel);
         }
         self.channel.notify_owner(self.thread);
     }
@@ -484,6 +496,7 @@ pub struct Channel<'a> {
     owner_wait_state: AtomicU8,
     capacity: WaitToken,
     capacity_waiters: AtomicUsize,
+    pending_close_count: AtomicUsize,
     local_outstanding: AtomicUsize,
     request_epoch: AtomicU64,
     reply_epoch: AtomicU64,
@@ -512,6 +525,7 @@ impl<'a> Channel<'a> {
             reply_lane_waiters: core::array::from_fn(|_| AtomicUsize::new(0)),
             owner_wait_state: AtomicU8::new(OWNER_ACTIVE),
             capacity: WaitToken::new().map_err(|_| Error::State)?, capacity_waiters: AtomicUsize::new(0),
+            pending_close_count: AtomicUsize::new(0),
             local_outstanding: AtomicUsize::new(0),
             request_epoch: AtomicU64::new(0), reply_epoch: AtomicU64::new(0),
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
@@ -546,6 +560,11 @@ impl<'a> Channel<'a> {
             None=>thread.scheduler_id()==self.home,
         }
     }
+    #[inline]
+    fn close_backpressure(&self, mailbox: &Mailbox) -> bool {
+        self.pending_close_count.load(Ordering::Acquire) >= 512
+            && mailbox.outstanding() >= aluminos_ext4::owner::MAX_REQUESTS.saturating_sub(16)
+    }
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
     pub fn call(&self, thread: &dyn Thread, mut request: Request) -> Result<SessionEvent, Error> {
@@ -570,11 +589,15 @@ impl<'a> Channel<'a> {
                 if !self.admits(thread) { drop(request); return Err(Error::State) }
                 let mut mailbox=self.mailbox.lock();
                 if self.sealed.load(Ordering::Acquire){drop(mailbox);drop(request);return Err(Error::State)}
-                match mailbox.submit(request) {
-                    Ok(ticket) => Ok(ticket),
-                    Err((Error::Io(aluminos_block::Error::Resources), req))
-                        if mailbox.temporarily_full(&req) => Err(req),
-                    Err((error, req)) => { drop(mailbox); drop(req); return Err(error) }
+                if self.close_backpressure(&mailbox) {
+                    Err(request)
+                } else {
+                    match mailbox.submit(request) {
+                        Ok(ticket) => Ok(ticket),
+                        Err((Error::Io(aluminos_block::Error::Resources), req))
+                            if mailbox.temporarily_full(&req) => Err(req),
+                        Err((error, req)) => { drop(mailbox); drop(req); return Err(error) }
+                    }
                 }
             };
             match outcome {
@@ -590,7 +613,11 @@ impl<'a> Channel<'a> {
                     self.notify_owner(thread);
                     self.waits.fetch_add(1, Ordering::Relaxed);
                     thread.wait(&self.capacity, None, &mut || {
-                        !self.sealed.load(Ordering::Acquire) && self.mailbox.lock().temporarily_full(&request)
+                        if self.sealed.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        let mb = self.mailbox.lock();
+                        mb.temporarily_full(&request) || self.close_backpressure(&mb)
                     });
                 }
             }
@@ -700,7 +727,10 @@ impl<'a> Channel<'a> {
             for slot in retirement.slots.iter_mut() {
                 if let Lease::Closing(file) = *slot {
                     match mailbox.submit(Request::Close(file)) {
-                        Ok(ticket) => *slot = Lease::Submitted(file, ticket),
+                        Ok(ticket) => {
+                            *slot = Lease::Submitted(file, ticket);
+                            self.pending_close_count.fetch_sub(1, Ordering::AcqRel);
+                        }
                         Err(_) => break,
                     }
                 }
@@ -754,6 +784,20 @@ impl<'a> Channel<'a> {
         false
     }
     fn pending_closes(&self) -> bool { self.retirement.lock().slots.iter().any(|s| matches!(s, Lease::Closing(_) | Lease::Submitted(..))) }
+    fn drain_pending_closes(&self, thread: &dyn Thread) {
+        let deadline = self.host.now_ns().saturating_add(500_000_000);
+        while self.host.now_ns() < deadline {
+            let busy = {
+                let _mask = Mask::new(self.host);
+                self.pending_closes()
+            };
+            if !busy {
+                break;
+            }
+            self.notify_owner(thread);
+            thread.yield_now();
+        }
+    }
     pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); !self.pending_closes() && self.mailbox.lock().outstanding() == 0 }
     /// Permanently close admission before the caller joins the device owner.
     /// Idle alone is insufficient: a live file can submit more I/O or queue a
@@ -1130,6 +1174,9 @@ impl<'a> Channel<'a> {
     ) -> Result<(), Error> {
         if parent.len() > 4096 {
             return Err(Error::Unsupported);
+        }
+        if directory_entry {
+            self.drain_pending_closes(thread);
         }
         let request = {
             let _mask = Mask::new(self.host);

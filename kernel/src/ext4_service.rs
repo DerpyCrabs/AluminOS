@@ -413,9 +413,14 @@ impl WritebackJob {
                     self.group_fallback = true;
                 }
                 Err(e) => {
+                    let st = crate::file_cache::stats();
                     crate::application_runtime::log_line(format_args!(
-                        "AluminOS: ext4-wb-err action=batch count={} err={e:?}",
-                        indices.len()
+                        "AluminOS: ext4-wb-err action=batch count={} err={e:?} heap_used={} heap_cap={} dirty={} clean={}",
+                        indices.len(),
+                        crate::HEAP.used_bytes(),
+                        crate::HEAP.capacity_bytes(),
+                        st.dirty_bytes,
+                        st.clean_bytes,
                     ));
                     for idx in indices {
                         let item = &mut self.items[idx];
@@ -787,6 +792,20 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 || crate::file_cache::has_any_dirty()
                 || is_stopping
             {
+                if mat_job.is_none() && wb_job.is_none() {
+                    let cap = crate::HEAP.capacity_bytes();
+                    let used = crate::HEAP.used_bytes();
+                    let need_grow = cap.saturating_sub(used) < 128 * 1024 * 1024
+                        || core::alloc::Layout::array::<u8>(16 * 1024 * 1024)
+                            .is_ok_and(|l| !crate::HEAP.can_allocate(l));
+                    if need_grow {
+                        if let Some(svc) = crate::application_runtime::services() {
+                            if crate::heap_growth::ensure_bytes(svc.frames, 128 * 1024 * 1024).is_err() {
+                                let _ = crate::heap_growth::ensure_bytes(svc.frames, 32 * 1024 * 1024);
+                            }
+                        }
+                    }
+                }
                 let now = self.host.now_ns();
                 let _mask = crate::ext4_channel::Mask::new(self.host);
                 let mut wb_borrowed = self.worker.borrow_mut();

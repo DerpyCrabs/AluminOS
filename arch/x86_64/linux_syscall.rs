@@ -10,15 +10,16 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-const ENTRY_STACK_BYTES: usize = 4096;
+const ENTRY_STACK_BYTES: usize = 8192;
 #[repr(C, align(4096))]
 struct EntryStacks([[u8; ENTRY_STACK_BYTES]; super::CPU_CAPACITY]);
 static mut ENTRY_STACKS: EntryStacks = EntryStacks([[0u8; ENTRY_STACK_BYTES]; super::CPU_CAPACITY]);
 
 #[unsafe(no_mangle)]
 static ALUMINOS_LINUX_SYSCALL_HANDLER: AtomicUsize = AtomicUsize::new(0);
+// [0] = syscall kstack lookup, [1] = preempt kstack lookup (+8 bytes)
 #[unsafe(no_mangle)]
-static ALUMINOS_LINUX_KSTACK_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static ALUMINOS_LINUX_KSTACK_LOOKUP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -61,14 +62,17 @@ pub fn is_supported() -> bool {
 pub fn install_handlers(
     dispatch: extern "C" fn(&mut LinuxSyscallFrame) -> i64,
     lookup_kstack: extern "C" fn(u64, u64) -> u64,
+    lookup_preempt_kstack: extern "C" fn(u64, u64) -> u64,
 ) {
-    ALUMINOS_LINUX_KSTACK_LOOKUP.store(lookup_kstack as usize, Ordering::Release);
+    ALUMINOS_LINUX_KSTACK_LOOKUP[0].store(lookup_kstack as usize, Ordering::Release);
+    ALUMINOS_LINUX_KSTACK_LOOKUP[1].store(lookup_preempt_kstack as usize, Ordering::Release);
     ALUMINOS_LINUX_SYSCALL_HANDLER.store(dispatch as usize, Ordering::Release);
 }
 
 pub fn clear_handlers() {
     ALUMINOS_LINUX_SYSCALL_HANDLER.store(0, Ordering::Release);
-    ALUMINOS_LINUX_KSTACK_LOOKUP.store(0, Ordering::Release);
+    ALUMINOS_LINUX_KSTACK_LOOKUP[1].store(0, Ordering::Release);
+    ALUMINOS_LINUX_KSTACK_LOOKUP[0].store(0, Ordering::Release);
 }
 
 /// Configure IA32_EFER.SCE, IA32_STAR, IA32_LSTAR and IA32_FMASK on `cpu`

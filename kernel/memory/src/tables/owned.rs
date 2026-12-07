@@ -217,6 +217,30 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
         if mapping.kind() != MemoryKind::Normal { return Err(TableError::Mismatch); }
         self.prepare(None, Some(mapping), mapping, true, Some(hhdm))
     }
+    /// Return whether `va` is currently mapped by a level-2 (2 MiB) block leaf.
+    /// A 2 MiB reservation committed over a previously used 4 KiB page-table
+    /// slot lawfully falls back to 512 x 4 KiB leaves (`Decoded::Table`); callers
+    /// must check this before invoking `prepare_owned_demote_block`.
+    pub fn is_block_leaf(&self, va: VirtAddr) -> Result<bool, TableError> {
+        self.ready()?;
+        let t = &self.verified.tables;
+        let loc = location(&t.encoder, va, t.root_count)?;
+        let mut table = t.roots[loc.root];
+        let mut context = t.encoder.root_context(loc.root);
+        for level in 0..2 {
+            let raw = t.store.read(table, loc.indices[level])?;
+            match t.encoder.decode(level, raw, context)? {
+                Decoded::Table { address, context: next } => {
+                    table = self.resolve(address, t.allocated)?;
+                    context = next;
+                }
+                _ => return Ok(false),
+            }
+        }
+        let pd_raw = t.store.read(table, loc.indices[2])?;
+        Ok(matches!(t.encoder.decode(2, pd_raw, context)?, Decoded::Leaf { .. }))
+    }
+
     /// Atomically demote an exact 2 MiB (512-page) normal block leaf into a new
     /// level-3 page table containing 512 identical 4 KiB leaves. Preserves VA->PA
     /// translations and permissions across every page so concurrent readers never

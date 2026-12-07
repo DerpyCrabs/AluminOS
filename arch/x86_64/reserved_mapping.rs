@@ -262,10 +262,16 @@ impl Active {
                 return Err("huge demote geometry mismatch");
             }
             if let Some(old) = chunk.access.permissions() {
-                // SAFETY: exclusive table transaction; replaces 2 MiB leaf PDE with
-                // pre-populated 4 KiB PT of identical translations + global shootdown.
-                unsafe { self.change_owned_inner(chunk.mapping(base, 0, old)?, ChangeMode::DemoteBlock) }
-                    .map_err(|_| "huge reservation demotion failed")?;
+                let mapping = chunk.mapping(base, 0, old)?;
+                let is_block = self._tables.as_ref().ok_or("x86 mapping owner poisoned")?
+                    .is_block_leaf(mapping.virtual_range().start())
+                    .map_err(|_| "huge reservation inspection failed")?;
+                if is_block {
+                    // SAFETY: exclusive table transaction; replaces 2 MiB leaf PDE with
+                    // pre-populated 4 KiB PT of identical translations + global shootdown.
+                    unsafe { self.change_owned_inner(mapping, ChangeMode::DemoteBlock) }
+                        .map_err(|_| "huge reservation demotion failed")?;
+                }
             }
             chunk.huge = false;
         }

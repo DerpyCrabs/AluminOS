@@ -325,3 +325,29 @@ fn demote_2mib_block_to_512_4kib_pages_preserves_translations_and_allows_subpage
     assert!(owner.covers(mapping(0x4000_0000 + 8 * 4096, 0x2000_0000 + 8 * 4096, 504, ReadOnly)));
     owner.audit().unwrap();
 }
+
+#[test]
+fn is_block_leaf_distinguishes_2mib_block_from_reused_4kib_pt_fallback() {
+    use Permissions::{ReadOnly, ReadWrite};
+    let (mut owner, mut store) = fixture(x86().with_owned_blocks(), 64, mapping(0x0020_0000, 0x0020_0000, 1, ReadOnly));
+    // 1. Map and unmap a 4 KiB page at 0x4000_0000, leaving an empty level-3 PT in PD.
+    let small = mapping(0x4000_0000, 0x1000_0000, 1, ReadWrite);
+    publish(owner.prepare_extension::<8>(small).unwrap(), |w| apply(&mut store, w)).unwrap();
+    publish(owner.prepare_change::<1>(small, None).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert_eq!(owner.is_block_leaf(VirtAddr::new(0x4000_0000)), Ok(false));
+
+    // 2. Map a 2 MiB span over the reused VA: lawfully falls back to 512 x 4 KiB PTEs.
+    let reused_huge = mapping(0x4000_0000, 0x2000_0000, 512, ReadWrite);
+    let r1 = publish(owner.prepare_extension::<520>(reused_huge).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert_eq!(r1.block_leaves, 0);
+    assert_eq!(owner.is_block_leaf(VirtAddr::new(0x4000_0000)), Ok(false));
+
+    // 3. Map a 2 MiB span over a fresh VA: becomes a genuine 2 MiB block leaf until demoted.
+    let fresh_huge = mapping(0x4020_0000, 0x2020_0000, 512, ReadWrite);
+    let r2 = publish(owner.prepare_extension::<8>(fresh_huge).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert_eq!(r2.block_leaves, 1);
+    assert_eq!(owner.is_block_leaf(VirtAddr::new(0x4020_0000)), Ok(true));
+    publish(owner.prepare_owned_demote_block::<520>(fresh_huge).unwrap(), |w| apply(&mut store, w)).unwrap();
+    assert_eq!(owner.is_block_leaf(VirtAddr::new(0x4020_0000)), Ok(false));
+    owner.audit().unwrap();
+}

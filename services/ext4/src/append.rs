@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_bitmap_find(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,data:*const c_void,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,out:*mut u64)->c_int;
+    fn aluminos_ext4_bitmap_init_uninit(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_bitmap_change(s:*mut c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,first:u32,count:u32,allocate:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_insert(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_inode_grow_many(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
@@ -495,15 +496,8 @@ impl<D:BlockDevice> Append<D> {
             let desc = &self.descriptor[offset..offset + 64];
             let mut zones = [0u64; 8];
             status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,desc.as_ptr().cast(),zones.as_mut_ptr())})?;
-            let bg_flags = u16::from_le_bytes(desc[18..20].try_into().unwrap());
             let free_blocks = u32::from(u16::from_le_bytes(desc[12..14].try_into().unwrap()))
                 | (u32::from(u16::from_le_bytes(desc[44..46].try_into().unwrap())) << 16);
-            if (bg_flags & 2) != 0 {
-                self.fragmented = true;
-                self.groups_scanned += 1;
-                self.group = if self.group + 1 < self.groups { self.group + 1 } else { 0 };
-                continue;
-            }
             if free_blocks < self.allocation_count {
                 if free_blocks > 0 {
                     self.fragmented = true;
@@ -728,8 +722,26 @@ impl<D:BlockDevice> Append<D> {
             4=>if let Some(data)=self.read()?{self.descriptor=data;self.descriptor_block=Some(self.expected/8);self.bitmap_read()?;},
             5=>if let Some(mut data)=self.read()? {
                 let offset=(self.group as usize%64)*64;let count=self.allocation_count;
+                let bg_flags=u16::from_le_bytes(self.descriptor[offset+18..offset+20].try_into().unwrap());
                 let view=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,data_runs:&self.data_runs,metadata:&self.metadata};let owner=(&view as *const AllocationView<'_>).cast_mut().cast();
-                let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),count,alloc_valid,owner,&mut self.physical)};
+                let mut desc_tmp=[0u8;64];
+                let mut bmp_tmp=Vec::new();
+                let (result, initialized) = unsafe {
+                    if (bg_flags & 2) != 0 {
+                        desc_tmp.copy_from_slice(&self.descriptor[offset..offset+64]);
+                        bmp_tmp.try_reserve_exact(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                        bmp_tmp.resize(4096, 0);
+                        let ranges_owner=(&self.ranges as *const ReservedRanges).cast_mut().cast();
+                        let init_rc=aluminos_ext4_bitmap_init_uninit(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,desc_tmp.as_mut_ptr().cast(),64,bmp_tmp.as_mut_ptr().cast(),4096,valid,ranges_owner);
+                        if init_rc != 0 {
+                            (init_rc, false)
+                        } else {
+                            (aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,desc_tmp.as_ptr().cast(),bmp_tmp.as_ptr().cast(),count,alloc_valid,owner,&mut self.physical), true)
+                        }
+                    } else {
+                        (aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),count,alloc_valid,owner,&mut self.physical), false)
+                    }
+                };
                 if result==-28||result==-95 {
                     self.fragmented|=result==-95;
                     self.groups_scanned+=1;
@@ -738,6 +750,10 @@ impl<D:BlockDevice> Append<D> {
                     return Ok(None);
                 }
                 status(result)?;
+                if initialized {
+                    self.descriptor[offset..offset+64].copy_from_slice(&desc_tmp);
+                    data = bmp_tmp;
+                }
                 self.last_allocated_group=Some(self.group);
                 self.group_hint=self.group;
                 let per_group=u32::from_le_bytes(self.superpage[1024+32..1024+36].try_into().unwrap());

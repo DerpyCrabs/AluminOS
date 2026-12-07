@@ -33,7 +33,7 @@ impl Parked {
         Ok(Self{inode:self.inode.clone(),depth:self.depth,cache})
     }
 }
-struct Entry {id:u64,file:Option<Parked>,sequential:readahead::Sequential}
+struct Entry {id:u64,file:Option<Parked>,sequential:readahead::Sequential,dir_version:u64}
 struct RefreshSet {numbers:[u32;MAX_GROUP_INODES],next:usize,event:SessionEvent}
 impl RefreshSet {
     fn one(number:u32,event:SessionEvent)->Self {
@@ -846,7 +846,7 @@ impl<D:BlockDevice> ReadSession<D> {
         let mut session=Self::empty(device,ranges)?;
         let id=FileId{session:session.identity,id:session.next};session.next+=1;
         session.files.try_reserve_exact(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        session.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(file)});
+        session.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(file),dir_version:0});
         Ok((session,id))
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
@@ -1105,13 +1105,14 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn read_directory(&mut self,id:FileId,cursor:Option<crate::DirectoryCursor>)->Result<(),Error>{
         if !matches!(self.state,State::Idle){return Err(Error::State)}
         let index=self.index(id)?;if self.kind(id)?!=FileKind::Directory{return Err(Error::Unsupported)}
-        let offset=if let Some(cursor)=cursor{if cursor.file!=id||cursor.version!=self.version{return Err(Error::State)}cursor.offset}else{0};
+        let dir_version=self.files[index].dir_version;
+        let offset=if let Some(cursor)=cursor{if cursor.file!=id||cursor.version!=dir_version{return Err(Error::State)}cursor.offset}else{0};
         let file=self.files[index].file.as_ref().ok_or(Error::State)?;
         if offset>=file.inode.size||file.inode.size%4096!=0{return Err(Error::Corrupt)}
         if let Some((number,block,bytes))=&self.directory_cache{if *number==file.inode.number&&*block==offset/4096{
             let (entries,next)=crate::listing::page(bytes,&file.inode,self.mux.ranges.inodes,(offset%4096) as u32)?;
             let next=offset/4096*4096+u64::from(next);
-            let event=SessionEvent::Directory{file:id,entries,next:if next<file.inode.size{Some(crate::DirectoryCursor{file:id,version:self.version,offset:next})}else{None}};
+            let event=SessionEvent::Directory{file:id,entries,next:if next<file.inode.size{Some(crate::DirectoryCursor{file:id,version:dir_version,offset:next})}else{None}};
             self.state=State::DirectoryReady(event);self.active_conflict=ActiveConflict::None;return Ok(())
         }}
         let (port,ranges)=self.mux.open_foreground()?;
@@ -1169,6 +1170,22 @@ impl<D:BlockDevice> ReadSession<D> {
         self.files.swap_remove(index);Ok(())
     }
 
+    fn bump_directory_versions(&mut self, refresh: &RefreshSet) -> Result<(), Error> {
+        if !refresh.mutates_directory() {
+            return Ok(());
+        }
+        self.version = self.version.checked_add(1).ok_or(Error::State)?;
+        for entry in &mut self.files {
+            if let Some(ref parked) = entry.file {
+                let ino = parked.inode.number;
+                if ino != 0 && refresh.numbers.contains(&ino) {
+                    entry.dir_version = entry.dir_version.wrapping_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn after_commit(&mut self, done: crate::Committed<MuxPort>, refresh: RefreshSet, freed_blocks: bool) -> Result<Option<SessionEvent>, Error> {
         if done.is_deferred() {
             let (mut image, blocks) = done.into_deferred();
@@ -1176,9 +1193,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 image.pending_has_freed = true;
             }
             self.mux.update_overlay(&blocks);
-            if refresh.mutates_directory() {
-                self.version = self.version.checked_add(1).ok_or(Error::State)?;
-            }
+            self.bump_directory_versions(&refresh)?;
             let (port, mut journal) = image.lease();
             journal.compound_tx = self.compound_tx;
             if refresh.numbers[0] == 0 {
@@ -1324,9 +1339,7 @@ impl<D:BlockDevice> ReadSession<D> {
                         self.mux.clear_overlay();
                     }
                     image.compound_tx=self.compound_tx;
-                    if refresh.mutates_directory() {
-                        self.version=self.version.checked_add(1).ok_or(Error::State)?;
-                    }
+                    self.bump_directory_versions(&refresh)?;
                     if image.pending_tx.is_empty() && image.ring_needs_checkpoint() {
                         self.active_conflict=ActiveConflict::JournalFlush;
                         self.state=State::FlushRing(image,false,Some(refresh),false);
@@ -1445,9 +1458,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Checkpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
                 Some(done)=>{
-                    if refresh.mutates_directory() {
-                        self.version=self.version.checked_add(1).ok_or(Error::State)?;
-                    }
+                    self.bump_directory_versions(&refresh)?;
                     self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,Some(refresh))}else{State::Finishing(done.finish()?,Some(refresh))};Ok(None)
                 },
             },
@@ -1504,7 +1515,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
                     let metadata=inode.metadata();
                     self.read_ahead.reset_inode_on_open(number);
-                    self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()})});
+                    self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()}),dir_version:0});
                     drop(port);self.return_idle();
                     self.prefetch_inode_chunk(number);
                     Ok(Some(SessionEvent::Opened(id,metadata)))
@@ -1524,7 +1535,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
                     let metadata=inode.metadata();
                     self.read_ahead.reset_inode_on_open(number);
-                    self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()})});
+                    self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()}),dir_version:0});
                     drop(port);self.return_idle();
                     self.prefetch_inode_chunk(number);
                     Ok(Some(SessionEvent::Opened(id,metadata)))
@@ -1578,14 +1589,14 @@ impl<D:BlockDevice> ReadSession<D> {
                     let next=offset/4096*4096+u64::from(next);let size=handle.len();
                     self.directory_cache=Some((handle.reader.inode.number,offset/4096,bytes));
                     let (port,_,file)=park(handle)?;
-                    let index=self.index(id)?;self.files[index].file=Some(file);
+                    let index=self.index(id)?;let dir_version=self.files[index].dir_version;self.files[index].file=Some(file);
                     drop(port);self.return_idle();
                     for entry in &entries {
                         if entry.name.as_slice()!=b"."&&entry.name.as_slice()!=b".." {
                             self.prefetch_inode_chunk(entry.inode);
                         }
                     }
-                    Ok(Some(SessionEvent::Directory{file:id,entries,next:if next<size{Some(crate::DirectoryCursor{file:id,version:self.version,offset:next})}else{None}}))
+                    Ok(Some(SessionEvent::Directory{file:id,entries,next:if next<size{Some(crate::DirectoryCursor{file:id,version:dir_version,offset:next})}else{None}}))
                 },
             },
             State::Reading(mut handle,id)=>match handle.poll_read()? {
