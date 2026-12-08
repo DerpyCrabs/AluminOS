@@ -1,7 +1,7 @@
 use alloc::collections::VecDeque;
-use aluminos_net::{Frame, FrameRef, FrameSink, MAX_FRAME_LEN};
+use aluminos_net::{ChecksumOffload, Frame, FrameRef, FrameSink, MAX_FRAME_LEN};
 use smoltcp::{
-    phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
 
@@ -11,15 +11,28 @@ pub(crate) struct Adapter {
     pub rx: VecDeque<Frame>,
     pub tx: VecDeque<Frame>,
     pub remaining: usize,
+    pub offload: ChecksumOffload,
 }
 impl Adapter {
+    #[cfg(test)]
     pub fn new() -> Result<Self, crate::Error> {
+        Self::with_offload(ChecksumOffload::default())
+    }
+    pub fn with_offload(offload: ChecksumOffload) -> Result<Self, crate::Error> {
         let queue = || -> Result<VecDeque<Frame>, crate::Error> {
             let mut queue = VecDeque::new();
             queue.try_reserve_exact(FRAMES).map_err(|_| crate::Error::Capacity)?;
             Ok(queue)
         };
-        Ok(Self { rx: queue()?, tx: queue()?, remaining: 0 })
+        Ok(Self { rx: queue()?, tx: queue()?, remaining: 0, offload })
+    }
+}
+fn checksum_mode(rx_offload: bool, tx_offload: bool) -> Checksum {
+    match (rx_offload, tx_offload) {
+        (true, true) => Checksum::None,
+        (true, false) => Checksum::Tx,
+        (false, true) => Checksum::Rx,
+        (false, false) => Checksum::Both,
     }
 }
 impl FrameSink for Adapter {
@@ -75,6 +88,9 @@ impl Device for Adapter {
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = MAX_FRAME_LEN;
         caps.max_burst_size = Some(FRAMES);
+        caps.checksum.ipv4 = checksum_mode(self.offload.rx_ipv4, self.offload.tx_ipv4);
+        caps.checksum.tcp = checksum_mode(self.offload.rx_tcp_udp, self.offload.tx_tcp_udp);
+        caps.checksum.udp = checksum_mode(self.offload.rx_tcp_udp, self.offload.tx_tcp_udp);
         caps
     }
 }
@@ -103,5 +119,14 @@ mod tests {
         assert!(Device::receive(&mut a, Instant::from_millis(0)).is_some());
         assert!(Device::receive(&mut a, Instant::from_millis(0)).is_none());
         assert!(Device::transmit(&mut a, Instant::from_millis(0)).is_none());
+        assert!(a.capabilities().checksum.tcp.rx() && a.capabilities().checksum.tcp.tx());
+        assert!(a.capabilities().checksum.ipv4.rx() && a.capabilities().checksum.ipv4.tx());
+        a.offload = ChecksumOffload { rx_ipv4: false, rx_tcp_udp: true, tx_ipv4: false, tx_tcp_udp: true };
+        assert!(!a.capabilities().checksum.tcp.rx() && !a.capabilities().checksum.tcp.tx());
+        assert!(!a.capabilities().checksum.udp.rx() && !a.capabilities().checksum.udp.tx());
+        assert!(a.capabilities().checksum.ipv4.rx() && a.capabilities().checksum.ipv4.tx());
+        a.offload = ChecksumOffload { rx_ipv4: false, rx_tcp_udp: false, tx_ipv4: false, tx_tcp_udp: true };
+        assert!(a.capabilities().checksum.tcp.rx() && !a.capabilities().checksum.tcp.tx());
+        assert!(a.capabilities().checksum.udp.rx() && !a.capabilities().checksum.udp.tx());
     }
 }

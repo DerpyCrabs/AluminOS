@@ -1,7 +1,7 @@
 //! Exclusive NetworkDevice client and USB/Wi-Fi owner exchange CPU-owned frames only.
 //! Locks never span controller access, consumer callbacks or notifications.
 use alloc::{collections::VecDeque, sync::Arc};
-use aluminos_net::{Error, Frame, FrameRef, FrameSink, MacAddress, NetworkDevice};
+use aluminos_net::{ChecksumOffload, Error, Frame, FrameRef, FrameSink, MacAddress, NetworkDevice};
 pub const RX_CAPACITY: usize = 8;
 pub trait Notify: Send + Sync {
     fn request(&self);
@@ -27,6 +27,12 @@ pub struct Owner {
 pub struct Client {
     shared: Arc<Shared>,
     mac: MacAddress,
+    offload: ChecksumOffload,
+}
+impl Client {
+    pub fn set_checksum_offload(&mut self, offload: ChecksumOffload) {
+        self.offload = offload;
+    }
 }
 pub fn pair(mac: MacAddress, notify: Arc<dyn Notify>) -> (Owner, Client) {
     let shared = Arc::new(Shared {
@@ -42,7 +48,7 @@ pub fn pair(mac: MacAddress, notify: Arc<dyn Notify>) -> (Owner, Client) {
         }),
         notify,
     });
-    (Owner { shared: shared.clone() }, Client { shared, mac })
+    (Owner { shared: shared.clone() }, Client { shared, mac, offload: ChecksumOffload::default() })
 }
 /// High-throughput pipelined channel for multi-hundred-Mbps Wi-Fi and USB NICs.
 /// Supports multiple queued/in-flight TX frames and deep RX buffering with
@@ -68,7 +74,7 @@ pub fn pair_pipelined(
         }),
         notify,
     });
-    (Owner { shared: shared.clone() }, Client { shared, mac })
+    (Owner { shared: shared.clone() }, Client { shared, mac, offload: ChecksumOffload::default() })
 }
 impl Shared {
     fn close(&self) {
@@ -219,6 +225,9 @@ impl Client {
 impl NetworkDevice for Client {
     fn mac_address(&self) -> MacAddress {
         self.mac
+    }
+    fn checksum_offload(&self) -> ChecksumOffload {
+        self.offload
     }
     fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), Error> {
         self.enqueue_tx(frame, true)

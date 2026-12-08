@@ -24,6 +24,8 @@ pub struct Driver<T: Transport, const N: usize = 64> {
     generation: u8,
     failed: bool,
     interrupts: bool,
+    tx_csum: bool,
+    rx_csum: bool,
     tx_pending_doorbell: bool,
     diagnostic: [u64; 3],
 }
@@ -61,6 +63,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             transport.notify(0, rx_notify)?;
             Ok((rx, tx, rx_notify, tx_notify, mac, generation))
         })();
+        let negotiated = transport.negotiated_low();
         match result {
             Ok((rx, tx, rx_notify, tx_notify, mac, generation)) => Ok(Self {
                 transport,
@@ -72,6 +75,8 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                 generation,
                 failed: false,
                 interrupts: false,
+                tx_csum: (negotiated & (1 << 0)) != 0,
+                rx_csum: (negotiated & (1 << 1)) != 0,
                 tx_pending_doorbell: false,
                 diagnostic: [0; 3],
             }),
@@ -109,8 +114,15 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             return Err(Error::Status);
         }
         let id = self.tx.free_id().ok_or(Error::Busy)?;
-        self.tx.write_payload(id, 0, &[0u8; HEADER_LEN])?;
         let payload = frame.bytes();
+        let tx_offload = if self.tx_csum { ipv4_l4_tx_offload(payload) } else { None };
+        let mut hdr = [0u8; HEADER_LEN];
+        if let Some((csum_start, csum_offset, _)) = tx_offload {
+            hdr[0] = 1; // VIRTIO_NET_HDR_F_NEEDS_CSUM
+            hdr[6..8].copy_from_slice(&csum_start.to_le_bytes());
+            hdr[8..10].copy_from_slice(&csum_offset.to_le_bytes());
+        }
+        self.tx.write_payload(id, 0, &hdr)?;
         let aligned = payload.len() & !3;
         if aligned != 0 {
             self.tx.write_payload(id, HEADER_LEN, &payload[..aligned])?;
@@ -125,6 +137,14 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                 Width::U32,
                 u64::from(u32::from_le_bytes(tail)),
             )?;
+        }
+        if let Some((csum_start, csum_offset, pseudo_be)) = tx_offload {
+            // VirtIO 1.2 §5.1.6.2: store the uncomplemented IPv4 pseudo-header
+            // checksum in big-endian at csum_start + csum_offset.
+            let field_off = HEADER_LEN + usize::from(csum_start) + usize::from(csum_offset);
+            let le_word = u16::from_le_bytes(pseudo_be.to_be_bytes());
+            self.tx
+                .write_buffer(id, field_off, Width::U16, u64::from(le_word))?;
         }
         self.tx
             .submit(id, (HEADER_LEN + payload.len()) as u32, false)?;
@@ -182,13 +202,20 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             if !(HEADER_LEN + MIN_FRAME_LEN..=BUFFER_LEN).contains(&(c.len as usize)) {
                 return Err(Error::Queue);
             }
-            // flags and gso_type must both be zero without receive offloads.
-            // Other offload fields are ignored, as required when not applicable.
+            // Without GUEST_CSUM, both flags and gso_type must be zero. With
+            // GUEST_CSUM negotiated, NEEDS_CSUM (bit 0) and DATA_VALID (bit 1)
+            // are valid RX header flags while gso_type must remain zero.
             let flags_gso = self.rx.read_buffer(c.id, 0, Width::U16)?;
             let buffers = self.rx.read_buffer(c.id, 10, Width::U16)?;
             self.diagnostic = [5, flags_gso, buffers];
-            if flags_gso != 0 || buffers != 1
-            {
+            let rx_flags = (flags_gso & 0xff) as u8;
+            let rx_gso = (flags_gso >> 8) as u8;
+            let flags_ok = if self.rx_csum {
+                rx_gso == 0 && (rx_flags & !0x03) == 0
+            } else {
+                flags_gso == 0
+            };
+            if !flags_ok || buffers != 1 {
                 return Err(Error::Queue);
             }
             let len = c.len as usize - HEADER_LEN;
@@ -205,7 +232,12 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             }
             // Copy completed bytes before re-publication. No live DMA borrow escapes.
             self.rx.submit(c.id, BUFFER_LEN as u32, true)?;
-            sink.receive(FrameRef::new(&bytes[..len]).map_err(|_| Error::Queue)?);
+            // If GUEST_CSUM is advertised to the stack but the host did not mark
+            // this frame validated, verify IPv4 TCP/UDP L4 checksum in software.
+            let l4_valid = !self.rx_csum || (rx_flags & 0x03) != 0 || verify_ipv4_l4_rx(&bytes[..len]);
+            if l4_valid {
+                sink.receive(FrameRef::new(&bytes[..len]).map_err(|_| Error::Queue)?);
+            }
             count += 1;
             received += 1;
         }
@@ -260,6 +292,14 @@ impl<T: Transport, const N: usize> Driver<T, N> {
 impl<T: Transport, const N: usize> NetworkDevice for Driver<T, N> {
     fn mac_address(&self) -> MacAddress {
         self.mac
+    }
+    fn checksum_offload(&self) -> aluminos_net::ChecksumOffload {
+        aluminos_net::ChecksumOffload {
+            rx_ipv4: false,
+            rx_tcp_udp: self.rx_csum,
+            tx_ipv4: false,
+            tx_tcp_udp: self.tx_csum,
+        }
     }
     fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), aluminos_net::Error> {
         match self.send_inner(frame, true) {
@@ -327,4 +367,111 @@ fn read_mac<T: Transport>(transport: &mut Modern<T>) -> Result<(MacAddress, u8),
         return Ok((MacAddress(mac), generation));
     }
     Err(Error::Config)
+}
+
+fn fold_ones_complement(mut sum: u32) -> u16 {
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+fn ipv4_pseudo_sum(ip: &[u8], proto: u8, l4_len: u16) -> u32 {
+    let mut sum = u32::from(u16::from_be_bytes([ip[12], ip[13]]));
+    sum += u32::from(u16::from_be_bytes([ip[14], ip[15]]));
+    sum += u32::from(u16::from_be_bytes([ip[16], ip[17]]));
+    sum += u32::from(u16::from_be_bytes([ip[18], ip[19]]));
+    sum += u32::from(proto);
+    sum += u32::from(l4_len);
+    sum
+}
+
+/// For an unfragmented IPv4 TCP/UDP Ethernet frame, return
+/// `(csum_start, csum_offset, pseudo_header_sum)` for VirtIO TX checksum offload.
+fn ipv4_l4_tx_offload(frame: &[u8]) -> Option<(u16, u16, u16)> {
+    if frame.len() < 34 || frame[12..14] != [0x08, 0x00] {
+        return None;
+    }
+    let ip = &frame[14..];
+    if (ip[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = usize::from(ip[0] & 0x0f) * 4;
+    if ihl < 20 || ip.len() < ihl {
+        return None;
+    }
+    let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if total_len < ihl || total_len > ip.len() {
+        return None;
+    }
+    if (u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff) != 0 {
+        return None;
+    }
+    let l4_len = total_len - ihl;
+    let proto = ip[9];
+    let csum_offset = match proto {
+        6 if l4_len >= 20 => 16u16,
+        17 if l4_len >= 8 => 6u16,
+        _ => return None,
+    };
+    let pseudo = fold_ones_complement(ipv4_pseudo_sum(ip, proto, l4_len as u16));
+    Some(((14 + ihl) as u16, csum_offset, pseudo))
+}
+
+/// Software fallback for unflagged RX frames when `VIRTIO_NET_F_GUEST_CSUM` is negotiated.
+fn verify_ipv4_l4_rx(frame: &[u8]) -> bool {
+    let Some((csum_start, csum_offset, _)) = ipv4_l4_tx_offload(frame) else {
+        return true;
+    };
+    let ip = &frame[14..];
+    let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    let ihl = usize::from(csum_start) - 14;
+    let l4 = &ip[ihl..total_len];
+    let proto = ip[9];
+    if proto == 17 && l4[usize::from(csum_offset)..usize::from(csum_offset) + 2] == [0, 0] {
+        // IPv4 UDP checksum 0 means checksum unused (RFC 768).
+        return true;
+    }
+    let mut sum = ipv4_pseudo_sum(ip, proto, l4.len() as u16);
+    let mut chunks = l4.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum += u32::from(u16::from_be_bytes([last, 0]));
+    }
+    fold_ones_complement(sum) == 0xffff
+}
+
+#[cfg(test)]
+mod csum_tests {
+    use super::*;
+    #[test]
+    fn ipv4_tcp_tx_offload_and_rx_fallback_verify() {
+        // Minimal 14B Ethernet + 20B IPv4 + 20B TCP + 4B payload = 58B
+        let mut frame = [0u8; 58];
+        frame[12..14].copy_from_slice(&[0x08, 0x00]);
+        frame[14] = 0x45;
+        frame[16..18].copy_from_slice(&44u16.to_be_bytes()); // total_len = 20 + 24
+        frame[23] = 6; // TCP
+        frame[26..30].copy_from_slice(&[192, 168, 8, 130]);
+        frame[30..34].copy_from_slice(&[192, 168, 8, 150]);
+        frame[34..36].copy_from_slice(&50000u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&19876u16.to_be_bytes());
+        frame[46] = 0x50; // data offset = 20B
+        frame[54..58].copy_from_slice(b"TEST");
+        let (start, off, pseudo) = ipv4_l4_tx_offload(&frame).unwrap();
+        assert_eq!((start, off), (34, 16));
+        // Compute full TCP checksum from pseudo + L4 body and verify RX fallback accepts it
+        let mut sum = u32::from(pseudo);
+        for pair in frame[34..58].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+        }
+        let csum = !fold_ones_complement(sum);
+        frame[50..52].copy_from_slice(&csum.to_be_bytes());
+        assert!(verify_ipv4_l4_rx(&frame));
+        // Flip one payload bit -> fallback rejects corrupt packet
+        frame[55] ^= 0x01;
+        assert!(!verify_ipv4_l4_rx(&frame));
+    }
 }

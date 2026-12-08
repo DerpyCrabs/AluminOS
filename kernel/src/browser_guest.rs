@@ -1125,6 +1125,29 @@ pub unsafe fn run(
         crate::arch::runtime::cpu_performance_rank,
     );
     let disk_running=require(disk.start(host,frames,scheduler,disk_clients,require(running.service_destination(disk_cpu))));
+    if let Some(radio) = wifi.as_mut() {
+        match running.primary_service_destination() {
+            Ok(primary_dest) => match radio.enable_irq(host, primary_dest, frames) {
+                Ok((home, intid)) => {
+                    let msg = alloc::format!("wifi-irq route=ready home={home} intid={intid}");
+                    crate::wifi_network::set_irq_summary(msg);
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: WIFI-IRQ ROUTE-READY home={home} intid={intid} source=enabled"
+                    ));
+                }
+                Err(error) => {
+                    let msg = alloc::format!("wifi-irq route=fallback error={error:?}");
+                    crate::wifi_network::set_irq_summary(msg);
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: WIFI-IRQ fallback-poll error={error:?}"
+                    ));
+                }
+            },
+            Err(reason) => {
+                crate::wifi_network::set_irq_summary(alloc::format!("wifi-irq route=none reason={reason}"));
+            }
+        }
+    }
     let identity = require(scheduler.prepare_thread());
     // Google startup constructs the larger owned libc ledger in a measured
     // 3.56 MiB temporary frame; retain the 2 MiB mapping headroom underneath it.
@@ -1152,7 +1175,10 @@ pub unsafe fn run(
         // Exactly one switch: Exit cannot be followed by another child in the
         // same scheduler batch. Terminal branch uses no Host/reap/fini calls.
         let observed=crate::browser_smp::epoch();
-        let irq_observed=home_services.irq_observations();
+        let mut irq_observed=home_services.irq_observations();
+        if let Some(irq) = wifi.as_ref().and_then(|device| device.irq()) {
+            assert!(irq_observed.add(irq.observe()));
+        }
         home_services.before_run();
         crate::smp_runtime::set_irq_observations(0, irq_observed);
         let result = require(scheduler.run(1));

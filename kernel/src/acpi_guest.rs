@@ -71,6 +71,7 @@ pub struct WifiBoot {
     pub backend: crate::virtio_device::Backend,
     pub memory: crate::dma::DeviceBuffer<'static,'static,'static,'static>,
     pub context: aluminos_iwlwifi::context::BootContext,
+    pub(crate) irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
 }
 
 impl WifiBoot {
@@ -300,7 +301,7 @@ pub unsafe fn start(
                     firmware.command_version(5, 0x17),
                     firmware.command_version(5, 0x16)).ok();
                 let station_address = WifiBoot::read_station_address(&mut backend).map_err(Error::Input)?;
-                let mut wifi = WifiBoot { rescan: None, pending_scan: None, profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), rx_baid_supported: firmware.command_version(5, 0x16).is_some(), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: false, tx_sequence: 0, data_tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, data_queue: None, data_tail: 0, data_inflight: 0, data_retired_pending: 0, data_slot_frames: Vec::new(), rx_released: 0, rx_free_write: aluminos_iwlwifi::context::RX0_BUFFERS, rx1_released: 0, rx1_free_write: aluminos_iwlwifi::context::RX1_BUFFERS, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new() };
+                let mut wifi = WifiBoot { rescan: None, pending_scan: None, profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), rx_baid_supported: firmware.command_version(5, 0x16).is_some(), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: false, tx_sequence: 0, data_tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, data_queue: None, data_tail: 0, data_inflight: 0, data_retired_pending: 0, data_slot_frames: Vec::new(), rx_released: 0, rx_free_write: aluminos_iwlwifi::context::RX0_BUFFERS, rx1_released: 0, rx1_free_write: aluminos_iwlwifi::context::RX1_BUFFERS, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new(), irq_route: None };
                 let started = wifi.start_rom(host);
                 let received = started.and_then(|_| wifi.receive_boot(host));
                 let status = wifi.boot_status();

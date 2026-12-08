@@ -685,6 +685,9 @@ impl Running {
         Ok(StartedRedistributor { home, affinity: CPUS[home].affinity.load(Ordering::Acquire),
             address: self.boot.redist[home] })
     }
+    pub(crate) fn primary_service_destination(&self) -> Result<StartedRedistributor, &'static str> {
+        Err("primary service destination")
+    }
     pub(crate) fn primary_counter(&self)->&'static aluminos_platform::Binding{self.primary_sgi}
     pub fn finish(self,out:&mut impl Write)->Result<(),&'static str>{
         let count=self.boot.count;

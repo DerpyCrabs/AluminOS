@@ -66,7 +66,9 @@ pub(crate) fn prepare_service_irq(
     // `add_service_irq` callers (e.g. additional USB controllers in the same
     // setup sequence) share that home; x86_64 direct LAPIC MSI-X routes
     // independently to any admitted AP home.
-    HOME.store(home, Ordering::Release);
+    if home != 0 {
+        HOME.store(home, Ordering::Release);
+    }
     route(host, source, target)
 }
 pub(crate) fn add_service_irq(

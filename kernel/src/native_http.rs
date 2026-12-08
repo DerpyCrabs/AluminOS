@@ -91,6 +91,7 @@ impl Net{
 }
 impl aluminos_net::NetworkDevice for Net{
     fn mac_address(&self)->aluminos_net::MacAddress{match self{Self::Virtio(n)=>n.mac_address(),Self::Wifi{device,..}=>device.mac_address(),Self::Usb{device,..}=>device.mac_address()}}
+    fn checksum_offload(&self)->aluminos_net::ChecksumOffload{match self{Self::Virtio(n)=>n.checksum_offload(),Self::Wifi{device,..}=>device.checksum_offload(),Self::Usb{device,..}=>device.checksum_offload()}}
     fn transmit(&mut self,frame:aluminos_net::FrameRef<'_>)->Result<(),aluminos_net::Error>{
         if !self.check_home(){return Err(aluminos_net::Error::Device);}
         match self{Self::Virtio(n)=>n.transmit(frame),Self::Wifi{device,..}=>device.transmit(frame),Self::Usb{device,..}=>device.transmit(frame)}

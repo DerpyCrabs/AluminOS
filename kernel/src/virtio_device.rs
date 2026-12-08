@@ -74,7 +74,10 @@ pub(crate) fn interrupts_disabled(
         seen[next] = true;
         let kind = read(next, Width::U8)?;
         if kind == 5 && read(next + 2, Width::U16)? & 1 != 0
-            || kind == 0x11 && read(next + 2, Width::U16)? & 0x8000 != 0
+            || kind == 0x11 && {
+                let control = read(next + 2, Width::U16)?;
+                (control & 0x8000) != 0 && (control & 0x4000) == 0
+            }
         {
             return Err(Error::Status);
         }
@@ -143,8 +146,10 @@ mod native {
         pub(crate) fn enable_service_msi(&self, route: &crate::arch::irq_boot::ServiceRoute) -> Result<(), Error> {
             self.device.enable_service_msi(route.message).map_err(|_| Error::Backend)
         }
-        /// Enable PCIe MSI-X with all table vectors masked for polling devices
-        /// whose firmware requires MSI-X mode (e.g. Intel BZ Wi-Fi).
+        /// Enable PCIe MSI-X with Function Mask (`0x4000`) and all table vectors
+        /// masked for devices whose firmware requires MSI-X mode during early
+        /// boot (e.g. Intel BZ Wi-Fi). Live delivery begins only after
+        /// `program_msix_vector0` programs vector 0 and clears Function Mask.
         pub(crate) fn enable_masked_msix(&mut self) -> Result<u16, Error> {
             if self.runtime().is_some() || self.msix.is_some()
                 || crate::arch::runtime::current_cpu_index() != Some(0) {
@@ -159,8 +164,45 @@ mod native {
                     return Err(Error::Config);
                 }
             }
-            self.device.activate_msix(&layout).map_err(|_| Error::Backend)?;
-            Ok(layout.entries)
+            let entries = layout.entries;
+            self.msix = Some(layout);
+            Ok(entries)
+        }
+        /// Program and unmask MSI-X table entry 0 and clear Function Mask on a
+        /// device previously prepared with `enable_masked_msix`.
+        pub(crate) fn program_msix_vector0(
+            &mut self,
+            route: &crate::arch::irq_boot::ServiceRoute,
+        ) -> Result<(), Error> {
+            if self.runtime().is_some() || crate::arch::runtime::current_cpu_index() != Some(0) {
+                return Err(Error::Backend);
+            }
+            let layout = self.msix.take().ok_or(Error::Config)?;
+            if layout.entries == 0 {
+                return Err(Error::Config);
+            }
+            let _mask = Mask::new(self.host);
+            let bar = layout.table_bar;
+            let base = layout.table_offset;
+            self.bar_write(bar, base + 12, Width::U32, 1)?;
+            if self.bar_read(bar, base + 12, Width::U32)? != 1 {
+                return Err(Error::Config);
+            }
+            for (offset, value) in [
+                (0u64, route.message.address as u32),
+                (4, (route.message.address >> 32) as u32),
+                (8, route.message.data),
+            ] {
+                self.bar_write(bar, base + offset, Width::U32, u64::from(value))?;
+                if self.bar_read(bar, base + offset, Width::U32)? != u64::from(value) {
+                    return Err(Error::Config);
+                }
+            }
+            self.bar_write(bar, base + 12, Width::U32, 0)?;
+            if self.bar_read(bar, base + 12, Width::U32)? != 0 {
+                return Err(Error::Config);
+            }
+            self.device.activate_msix(&layout).map_err(|_| Error::Backend)
         }
         /// Shared PCI/DMA allocation for protocol drivers with non-virtio rings.
         /// Publication retains the pages permanently, including on driver failure.

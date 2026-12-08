@@ -7,6 +7,19 @@ pub const MAX_FRAME_LEN: usize = 1514;
 pub const MIN_FRAME_LEN: usize = 14;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacAddress(pub [u8; 6]);
+/// Hardware checksum offload capabilities advertised by a `NetworkDevice`.
+/// When a TX offload flag is set, the stack may omit computing that protocol's
+/// checksum (leaving zero in the header field) and the driver guarantees
+/// hardware or driver-assisted checksum generation before transmission.
+/// When an RX offload flag is set, the driver guarantees every delivered frame
+/// of that protocol has already passed hardware or fallback checksum validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChecksumOffload {
+    pub rx_ipv4: bool,
+    pub rx_tcp_udp: bool,
+    pub tx_ipv4: bool,
+    pub tx_tcp_udp: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Device,
@@ -69,6 +82,10 @@ pub trait FrameSink {
 }
 pub trait NetworkDevice {
     fn mac_address(&self) -> MacAddress;
+    /// Hardware checksum offload capabilities supported by this device.
+    fn checksum_offload(&self) -> ChecksumOffload {
+        ChecksumOffload::default()
+    }
     /// Copy one fully checksummed Ethernet frame into bounded driver storage.
     /// Success means queued, not delivered. Busy leaves the caller's frame intact.
     fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), Error>;

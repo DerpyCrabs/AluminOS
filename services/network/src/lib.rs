@@ -200,7 +200,7 @@ impl Network {
         let now = instant(now_ms)?;
         let mac = device.mac_address();
         if mac.0 == [0; 6] || mac.0[0] & 1 != 0 { return Err(Error::InvalidConfig); }
-        let mut adapter = Adapter::new()?;
+        let mut adapter = Adapter::with_offload(device.checksum_offload())?;
         let mut cfg = InterfaceConfig::new(EthernetAddress(mac.0).into());
         cfg.random_seed = config.random_seed;
         let mut interface = Interface::new(cfg, &mut adapter, now);
@@ -657,6 +657,7 @@ impl Network {
         if device.mac_address() != self.mac {
             return Err(Error::InvalidConfig);
         }
+        self.adapter.offload = device.checksum_offload();
         let queued=self.adapter.rx.len();
         device
             .poll(WORK, &mut self.adapter)

@@ -133,6 +133,21 @@ pub fn data_transfer(
     antennas: u32,
     firmware_data_rate: bool,
 ) -> Option<DataTransfer> {
+    data_transfer_csum(base, queue, write, frame, channel, antennas, firmware_data_rate, false)
+}
+
+/// Build TX_CMD v10/v11 for a pipelined data queue with optional hardware
+/// IPv4 L4 (and L3 for A-MSDU) checksum offload matching `iwl_mvm_tx_csum`.
+pub fn data_transfer_csum(
+    base: u64,
+    queue: u16,
+    write: u16,
+    frame: &[u8],
+    channel: u8,
+    antennas: u32,
+    firmware_data_rate: bool,
+    ipv4_l4_csum: bool,
+) -> Option<DataTransfer> {
     let qos = frame.first().copied() == Some(0x88);
     let mac_hdr = if qos { 26usize } else { 24usize };
     if !(1..512).contains(&queue)
@@ -155,13 +170,21 @@ pub fn data_transfer(
     header[6] = if firmware_data_rate { 0 } else { 1 };
     let amsdu = qos && frame.get(24).is_some_and(|qc| qc & 0x80 != 0);
     let offload_words = (mac_hdr / 2) as u32;
-    let offload_flags = if amsdu {
+    let mut offload_flags = if amsdu {
         1u32 << 14 // TX_CMD_OFFLD_AMSDU (no PAD; 14-byte A-MSDU subframe header aligns payload)
     } else if mac_hdr % 4 != 0 {
         1u32 << 13 // TX_CMD_OFFLD_PAD
     } else {
         0
     };
+    if ipv4_l4_csum {
+        // TX_CMD_OFFLD_IP_HDR = 4 words (8B SNAP), TX_CMD_OFFLD_L4_EN = BIT(6),
+        // and TX_CMD_OFFLD_L3_EN = BIT(7) for IPv4 A-MSDU (matching mvm/tx.c:103-116).
+        offload_flags |= (4u32 << 0) | (1u32 << 6);
+        if amsdu {
+            offload_flags |= 1u32 << 7;
+        }
+    }
     header[8..12].copy_from_slice(&((offload_words << 8) | offload_flags).to_le_bytes());
     if !firmware_data_rate {
         let rate = (antenna << 14) | (u32::from(channel > 14) << 8);
@@ -237,6 +260,18 @@ fn authentication_transfer_preserves_mpdu_and_command_layout() {
     assert_eq!(atx.header_len, 60);
     assert_eq!(u16::from_le_bytes(atx.descriptor[12..14].try_into().unwrap()), 38);
     assert_eq!(u16::from_le_bytes(atx.descriptor[22..24].try_into().unwrap()), 14);
+    // Hardware TX L4 (+ L3 for A-MSDU) checksum offload flags matching iwlmvm
+    let atx_csum = data_transfer_csum(0x100000, 2, 1, &qos, 36, 3, true, true).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(atx_csum.header[8..12].try_into().unwrap()),
+        (13 << 8) | (1 << 14) | (4 << 0) | (1 << 6) | (1 << 7)
+    );
+    qos[24] = 0x00;
+    let qtx_csum = data_transfer_csum(0x100000, 2, 0, &qos, 36, 3, true, true).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(qtx_csum.header[8..12].try_into().unwrap()),
+        (13 << 8) | (1 << 13) | (4 << 0) | (1 << 6)
+    );
     // Verify 4 KiB RB pool and 512x6 KiB TX slots fit comfortably inside the 12 MiB DMA arena.
     assert_eq!(RX_BUF_BYTES, 4096);
     assert!(IMAGE + 2 * 1024 * 1024 < PNVM_DESCRIPTOR);

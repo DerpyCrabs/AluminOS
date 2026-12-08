@@ -222,6 +222,7 @@ impl<T: Transport> Modern<T> {
             self.common.write(&mut *self.backend, 0, Width::U32, 0)?;
             let offered=self.common.read(&mut *self.backend, 4, Width::U32)?;
             if self.kind == DeviceKind::Block { low |= offered & ((1 << 5) | (1 << 9)); }
+            if self.kind == DeviceKind::Network { low |= offered & ((1 << 0) | (1 << 1)); }
             if offered & low != low {
                 return Err(Error::Features);
             }

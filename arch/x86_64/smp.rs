@@ -1386,7 +1386,7 @@ pub(crate) fn install_service_msi(
     home: usize,
     binding: &'static aluminos_platform::Binding,
 ) -> Result<ServiceIrq, &'static str> {
-    native::destination(home)?;
+    native::destination_including_primary(home)?;
     if !(160..224).contains(&binding.id()) {
         return Err("service vector range");
     }

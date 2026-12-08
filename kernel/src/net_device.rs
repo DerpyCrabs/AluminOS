@@ -137,6 +137,7 @@ mod native {
     }
     impl NetworkDevice for FixedNet {
         fn mac_address(&self) -> MacAddress { self.net.driver.mac_address() }
+        fn checksum_offload(&self) -> aluminos_net::ChecksumOffload { self.net.driver.checksum_offload() }
         fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), aluminos_net::Error> {
             self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
             let result = self.net.transmit(frame);
@@ -174,6 +175,9 @@ mod native {
     impl NetworkDevice for NativeNet {
         fn mac_address(&self) -> MacAddress {
             self.driver.mac_address()
+        }
+        fn checksum_offload(&self) -> aluminos_net::ChecksumOffload {
+            self.driver.checksum_offload()
         }
         fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), aluminos_net::Error> {
             let _mask = Mask::new(self.host);

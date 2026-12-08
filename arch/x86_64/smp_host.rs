@@ -122,10 +122,10 @@ impl ServiceDestination {
         if current_cpu_index() != Some(0)
             || !WORK.load(Ordering::Acquire)
             || STOP.load(Ordering::Acquire)
-            || self.home == 0
             || self.home >= cpu_count()
             || CPUS[self.home].ready.load(Ordering::Acquire) == 0
             || CPUS[self.home].failed.load(Ordering::Acquire) != 0
+            || CPUS[self.home].irq_base.load(Ordering::Acquire) == 0
         {
             return Err("service destination no longer live");
         }
@@ -137,14 +137,20 @@ impl ServiceDestination {
     }
 }
 pub(super) fn destination(home: usize) -> Result<ServiceDestination, &'static str> {
+    if home == 0 {
+        return Err("service destination admission");
+    }
+    destination_including_primary(home)
+}
+pub(super) fn destination_including_primary(home: usize) -> Result<ServiceDestination, &'static str> {
     let result = ServiceDestination { home };
     if current_cpu_index() != Some(0)
         || !WORK.load(Ordering::Acquire)
         || STOP.load(Ordering::Acquire)
-        || home == 0
         || home >= cpu_count()
         || CPUS[home].ready.load(Ordering::Acquire) == 0
         || CPUS[home].failed.load(Ordering::Acquire) != 0
+        || CPUS[home].irq_base.load(Ordering::Acquire) == 0
     {
         return Err("service destination admission");
     }
@@ -336,6 +342,9 @@ impl Running {
         home: usize,
     ) -> Result<ServiceDestination, &'static str> {
         destination(home)
+    }
+    pub(crate) fn primary_service_destination(&self) -> Result<ServiceDestination, &'static str> {
+        destination_including_primary(0)
     }
     pub(crate) fn report_start(&self, out: &mut impl Write) -> Result<(), &'static str> {
         if !WORK.load(Ordering::Acquire) || STOP.load(Ordering::Acquire) {

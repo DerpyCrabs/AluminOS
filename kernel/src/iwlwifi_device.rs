@@ -1,6 +1,7 @@
 //! Boot the BZ ROM using the retained context and the requester's DMA domain.
 use crate::acpi_guest::WifiBoot;
 use aluminos_acpi::host::Host;
+use aluminos_net::FrameSink;
 use aluminos_virtio::{Error, Transport, Width};
 
 const HW_IF: u64 = 0;
@@ -167,7 +168,7 @@ impl WifiBoot {
             self.write(0xc, (1<<31) | 1)?;
         }
         let _ = msix;
-        self.backend.bar_write(0, 4, Width::U8, 0x40)?; // CSR_INT_COALESCING (matching iwlwifi)
+        self.backend.bar_write(0, 4, Width::U8, 0x04)?; // CSR_INT_COALESCING: 4 * 32us = 128us (low-latency MSI-X)
         self.address(0x118, self.context.context_address)?;
         self.address(0x120, self.context.loader.address)?;
         self.write(0x128, self.context.loader.length as u32)?;
@@ -740,6 +741,44 @@ impl WifiBoot {
         Ok(use_qos)
     }
 
+    pub fn enable_irq(
+        &mut self,
+        host: &'static crate::acpi_host::BootstrapHost,
+        destination: crate::arch::smp::ServiceDestination,
+        frames: &'static crate::frame_owner::Frames,
+    ) -> Result<(usize, u32), Error> {
+        if self.irq_route.is_some() {
+            return Err(Error::Status);
+        }
+        let source = self.backend.service_source()?;
+        let route = crate::arch::irq_boot::prepare_service_irq(host, source, destination, frames)
+            .map_err(|_| Error::Backend)?;
+        self.backend.program_msix_vector0(&route)?;
+        let home = route.notification.home();
+        let id = route.notification.id();
+        self.irq_route = Some(route);
+        self.rearm_irq();
+        Ok((home, id))
+    }
+
+    pub fn irq(&self) -> Option<crate::arch::smp::ServiceIrq> {
+        self.irq_route.as_ref().map(|route| route.notification)
+    }
+
+    fn rearm_irq(&mut self) {
+        let Some(route) = self.irq_route.as_ref() else { return };
+        crate::wifi_network::observe_irq_count(route.notification.count());
+        if let Ok(fh) = self.csr(0x2800) && fh != 0 && fh != u32::MAX {
+            let _ = self.write(0x2800, fh);
+        }
+        if let Ok(hw) = self.csr(0x2808) && hw != 0 && hw != u32::MAX {
+            let _ = self.write(0x2808, hw);
+        }
+        // Clear MSI-X automask bit for vector 0 (CSR_MSIX_AUTOMASK_ST_AD) so the
+        // next RX/TX completion immediately raises vector 0 on CPU 0.
+        let _ = self.write(0x2810, 1);
+    }
+
     pub fn poll_interval_ns(&self, now_ns: u64, win64_or_exclusive: bool) -> Option<u64> {
         if self.scanning() {
             return Some(4_000_000);
@@ -748,13 +787,18 @@ impl WifiBoot {
         if state.network.is_none() {
             return Some(1_000_000);
         }
+        if self.irq_route.is_some()
+            && state.network.as_ref().is_some_and(|n| !n.can_receive())
+        {
+            return Some(50_000);
+        }
         if self.data_inflight > 0
             || state.data_pending
             || state.pending_tx.is_some()
             || state.network.as_ref().is_some_and(|n| n.has_request())
             || now_ns.saturating_sub(state.last_activity_ns) < 250_000_000
         {
-            return Some(25_000);
+            return Some(if self.irq_route.is_some() { 2_000_000 } else { 25_000 });
         }
         Some(if win64_or_exclusive {
             50_000_000
@@ -764,7 +808,30 @@ impl WifiBoot {
     }
 
     pub fn poll_association(&mut self, host: &crate::acpi_host::BootstrapHost) -> Result<Option<u16>, Error> {
-        let result = self.poll_association_inner(host);
+        let mut result = self.poll_association_inner(host);
+        if self.irq_route.is_some() && result.is_ok() {
+            self.rearm_irq();
+            // Recheck RX Q0 head after clearing causes & automask so frames
+            // arriving across the drain/rearm window are never stranded.
+            let can_drain = self
+                .association
+                .as_ref()
+                .is_some_and(|state| state.network.as_ref().is_none_or(|n| n.can_receive()));
+            if can_drain
+                && self
+                    .rx_head_q(0)
+                    .ok()
+                    .is_some_and(|head| usize::from(head) != self.rx_released)
+            {
+                let second = self.poll_association_inner(host);
+                self.rearm_irq();
+                match (result, second) {
+                    (Ok(None), other) => result = other,
+                    (first, Ok(_)) => result = first,
+                    (_, Err(err)) => result = Err(err),
+                }
+            }
+        }
         let connected = self.association.as_ref().filter(|state| state.network.is_some()).map(|state| state.bssid);
         crate::shell_native::publish_wifi_link(connected);
         result
@@ -1186,7 +1253,8 @@ impl WifiBoot {
             && state.pending_keys.is_none()
             && now >= *state.ready_at.get_or_insert_with(|| now.saturating_add(60_000_000))
         {
-            let net = state.network.get_or_insert_with(|| crate::wifi_network::publish(self.station_address));
+            let has_data_queue = self.data_queue.is_some();
+            let net = state.network.get_or_insert_with(|| crate::wifi_network::publish(self.station_address, has_data_queue));
             if state.data_pending && !self.management_pending {
                 net.transmitted().map_err(|_| Error::Backend)?;
                 state.data_pending = false;
@@ -1203,10 +1271,11 @@ impl WifiBoot {
                     let mut tx_amsdu_sent = 0u64;
                     while self.data_inflight < aluminos_iwlwifi::context::DATA_TX_SLOTS {
                         let Some(first) = state.pending_tx.take().or_else(|| net.take_transmit()) else { break };
-                        let (first_len, can_amsdu) = {
+                        let (first_len, first_csum, can_amsdu) = {
                             let fb = first.as_ref().bytes();
                             (
                                 fb.len(),
+                                aluminos_iwlwifi::station::is_ipv4_l4_csum_frame(fb),
                                 max_amsdu >= 3200
                                     && fb.len() >= 14
                                     && (fb[0] & 1) == 0
@@ -1225,6 +1294,7 @@ impl WifiBoot {
                                 if nb.len() >= 14
                                     && (nb[0] & 1) == 0
                                     && nb[6..12] == self.station_address
+                                    && aluminos_iwlwifi::station::is_ipv4_l4_csum_frame(nb) == first_csum
                                     && est_len + sub_est <= max_amsdu
                                 {
                                     est_len += (sub_est + 3) & !3;
@@ -1240,14 +1310,15 @@ impl WifiBoot {
                                 for i in 0..count {
                                     refs[i] = batch[i].as_ref().unwrap().as_ref().bytes();
                                 }
-                                let n = aluminos_iwlwifi::station::ethernet_amsdu_to_ap(
+                                let n = aluminos_iwlwifi::station::ethernet_amsdu_to_ap_csum(
                                     state.bssid,
                                     self.station_address,
                                     &refs[..count],
+                                    first_csum,
                                     &mut state.tx_scratch,
                                 )
                                 .ok_or(Error::Bounds)?;
-                                self.enqueue_data_tx(channel, &state.tx_scratch[..n], count as u8)?;
+                                self.enqueue_data_tx(channel, &state.tx_scratch[..n], count as u8, first_csum)?;
                                 tx_amsdu_sent += 1;
                                 sent += 1;
                                 continue;
@@ -1260,7 +1331,7 @@ impl WifiBoot {
                                 &mut state.tx_scratch,
                             )
                             .ok_or(Error::Bounds)?;
-                            self.enqueue_data_tx(channel, &state.tx_scratch[..n], 1)?;
+                            self.enqueue_data_tx(channel, &state.tx_scratch[..n], 1, first_csum)?;
                             sent += 1;
                         } else {
                             let first_bytes = first.as_ref().bytes();
@@ -1273,7 +1344,7 @@ impl WifiBoot {
                                     state.bssid, self.station_address, first_bytes, &mut state.tx_scratch,
                                 )
                             }.ok_or(Error::Bounds)?;
-                            self.enqueue_data_tx(channel, &state.tx_scratch[..n], 1)?;
+                            self.enqueue_data_tx(channel, &state.tx_scratch[..n], 1, first_csum)?;
                             sent += 1;
                         }
                     }
@@ -1475,11 +1546,11 @@ impl WifiBoot {
         self.write(0x460, (u32::from(queue) << 16) | u32::from(next))
     }
 
-    fn enqueue_data_tx(&mut self, channel: u8, frame: &[u8], frame_count: u8) -> Result<(), Error> {
-        use aluminos_iwlwifi::context::data_transfer;
+    fn enqueue_data_tx(&mut self, channel: u8, frame: &[u8], frame_count: u8, ipv4_l4_csum: bool) -> Result<(), Error> {
+        use aluminos_iwlwifi::context::data_transfer_csum;
         let (queue, write) = self.data_queue.ok_or(Error::Config)?;
         let radio = self.radio.as_ref().ok_or(Error::Config)?;
-        let mut transfer = data_transfer(
+        let mut transfer = data_transfer_csum(
             self.memory.address().get(),
             queue,
             write,
@@ -1487,6 +1558,7 @@ impl WifiBoot {
             channel,
             radio.tx_chains,
             self.legacy_tlc_v4,
+            ipv4_l4_csum,
         ).ok_or(Error::Config)?;
         transfer.header[54..56].copy_from_slice(&(self.data_tx_sequence << 4).to_le_bytes());
         self.data_tx_sequence = self.data_tx_sequence.wrapping_add(1) & 0xfff;

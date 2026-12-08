@@ -1063,9 +1063,50 @@ pub fn ethernet_to_ap_qos(ap: [u8; 6], station: [u8; 6], ethernet: &[u8], frame:
     Some(out.len())
 }
 
+/// Return true if an Ethernet frame is an unfragmented IPv4 TCP or UDP datagram
+/// eligible for Intel AX211/BZ hardware TX L4 checksum offload (`TX_CMD_OFFLD_L4_EN`).
+pub fn is_ipv4_l4_csum_frame(ethernet: &[u8]) -> bool {
+    if ethernet.len() < 34 || ethernet[12..14] != [0x08, 0x00] {
+        return false;
+    }
+    let ip = &ethernet[14..];
+    if (ip[0] >> 4) != 4 {
+        return false;
+    }
+    let ihl = usize::from(ip[0] & 0x0f) * 4;
+    if ihl < 20 || ip.len() < ihl {
+        return false;
+    }
+    let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+    if total_len < ihl || total_len > ip.len() {
+        return false;
+    }
+    if (u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff) != 0 {
+        return false;
+    }
+    let l4_len = total_len - ihl;
+    match ip[9] {
+        6 => l4_len >= 20,
+        17 => l4_len >= 8,
+        _ => false,
+    }
+}
+
 /// Encapsulate 2+ unicast Ethernet frames into a single IEEE 802.11 QoS A-MSDU
 /// (ToDS, Protected, TID 0, QoS Control bit 7 = A-MSDU Present, Addr3 = BSSID).
 pub fn ethernet_amsdu_to_ap(ap: [u8; 6], station: [u8; 6], frames: &[&[u8]], out: &mut [u8]) -> Option<usize> {
+    ethernet_amsdu_to_ap_csum(ap, station, frames, false, out)
+}
+
+/// Encapsulate 2+ unicast Ethernet frames into a QoS A-MSDU, optionally clearing
+/// each subframe's IPv4 header checksum when hardware `TX_CMD_OFFLD_L3_EN` is enabled.
+pub fn ethernet_amsdu_to_ap_csum(
+    ap: [u8; 6],
+    station: [u8; 6],
+    frames: &[&[u8]],
+    zero_ipv4_csum: bool,
+    out: &mut [u8],
+) -> Option<usize> {
     if frames.len() < 2 || out.len() < 26 {
         return None;
     }
@@ -1100,6 +1141,9 @@ pub fn ethernet_amsdu_to_ap(ap: [u8; 6], station: [u8; 6], frames: &[&[u8]], out
         out[pos + 14..pos + 20].copy_from_slice(&EAPOL_SNAP[..6]);
         out[pos + 20..pos + 22].copy_from_slice(&header[12..14]);
         out[pos + 22..pos + 22 + payload.len()].copy_from_slice(payload);
+        if zero_ipv4_csum && header[12..14] == [0x08, 0x00] && payload.len() >= 20 {
+            out[pos + 22 + 10..pos + 22 + 12].fill(0);
+        }
         if pad > 0 {
             out[pos + sub_len..end].fill(0);
         }
