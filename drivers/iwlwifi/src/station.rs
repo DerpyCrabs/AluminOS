@@ -61,15 +61,38 @@ fn station_address_uses_network_order_and_rejects_unprogrammed_values() {
     assert_eq!(hardware_address(0x01000002, 3), None);
 }
 
-/// `POWER_TABLE_CMD` (`group=0, opcode=0x77`, `iwl_device_power_cmd`): CAM mode (power save disabled).
+/// `POWER_TABLE_CMD` (`group=0, opcode=0x77`, `iwl_device_power_cmd`): power table matching iwlmvm.
 pub fn device_power_cmd() -> [u8; 4] {
-    [0; 4]
+    [1, 0, 0, 0]
 }
 
-/// `MAC_PM_POWER_TABLE` (`group=0, opcode=0xa9`, `iwl_mac_power_cmd`): MAC 0 CAM mode, 25s keep-alive.
+/// `REDUCE_TX_POWER_CMD` (`group=1, opcode=0x9f`, 108 bytes): default max TX power (`0x7fff`).
+pub fn reduce_tx_power_cmd() -> [u8; 108] {
+    let mut cmd = [0u8; 108];
+    cmd[8..10].copy_from_slice(&0x7fffu16.to_le_bytes());
+    cmd
+}
+
+/// `MAC_PM_POWER_TABLE` (`group=0, opcode=0xa9`, `iwl_mac_power_cmd`):
+/// MAC 0 power table matching Mind Linux `iwlmvm` (`reassoc[99]` when idle / `reassoc[123]` when associated).
 pub fn mac_power_cmd() -> [u8; 40] {
     let mut cmd = [0u8; 40];
-    cmd[6..8].copy_from_slice(&25u16.to_le_bytes()); // keep_alive_seconds = POWER_KEEP_ALIVE_PERIOD_SEC
+    cmd[4..6].copy_from_slice(&0x0001u16.to_le_bytes()); // POWER_FLAGS_POWER_SAVE_ENA_MSK (matching reassoc[78]/[99])
+    cmd[6..8].copy_from_slice(&25u16.to_le_bytes()); // keep_alive_seconds = 25
+    cmd
+}
+
+/// Associated `MAC_PM_POWER_TABLE` matching Mind Linux `iwlmvm` (`reassoc[123]`).
+pub fn mac_power_assoc_cmd() -> [u8; 40] {
+    let mut cmd = [0u8; 40];
+    cmd[4..8].copy_from_slice(&0x0019_1803u32.to_le_bytes());
+    cmd[8..12].copy_from_slice(&100_000u32.to_le_bytes());
+    cmd[12..16].copy_from_slice(&100_000u32.to_le_bytes());
+    cmd[16..20].copy_from_slice(&50_000u32.to_le_bytes());
+    cmd[20..24].copy_from_slice(&50_000u32.to_le_bytes());
+    cmd[24..28].copy_from_slice(&75u32.to_le_bytes());
+    cmd[32..36].copy_from_slice(&0x0814_0000u32.to_le_bytes());
+    cmd[36..40].copy_from_slice(&0x0000_3232u32.to_le_bytes());
     cmd
 }
 
@@ -882,6 +905,22 @@ pub fn eapol_to_ap(ap: [u8; 6], station: [u8; 6], packet: &[u8], frame: &mut [u8
     station_data(ap, station, ap, [0x88, 0x8e], packet, false, frame)
 }
 
+/// Encapsulate an EAPOL handshake frame as a QoS Data (TID 7, unencrypted) 802.11 frame,
+/// matching Linux mac80211/iwlmvm (`0x88, 0x01`, QoS control `0x0007`).
+pub fn eapol_to_ap_qos(ap: [u8; 6], station: [u8; 6], packet: &[u8], frame: &mut [u8]) -> Option<usize> {
+    let out = frame.get_mut(..34usize.checked_add(packet.len())?)?;
+    out[..26].fill(0);
+    out[..2].copy_from_slice(&[0x88, 0x01]); // QoS Data, ToDS, Unprotected
+    out[4..10].copy_from_slice(&ap);
+    out[10..16].copy_from_slice(&station);
+    out[16..22].copy_from_slice(&ap);
+    out[24] = 7; // TID 7 (Voice / EAPOL priority, matching mac80211)
+    out[26..32].copy_from_slice(&EAPOL_SNAP[..6]);
+    out[32..34].copy_from_slice(&[0x88, 0x8e]);
+    out[34..].copy_from_slice(packet);
+    Some(out.len())
+}
+
 /// Encapsulate an Ethernet II packet for transmission through the associated AP.
 /// The firmware inserts the CCMP header and MIC for protected data frames.
 pub fn ethernet_to_ap(ap: [u8; 6], station: [u8; 6], ethernet: &[u8], frame: &mut [u8]) -> Option<usize> {
@@ -1024,14 +1063,59 @@ pub fn ethernet_to_ap_qos(ap: [u8; 6], station: [u8; 6], ethernet: &[u8], frame:
     Some(out.len())
 }
 
+/// Encapsulate 2+ unicast Ethernet frames into a single IEEE 802.11 QoS A-MSDU
+/// (ToDS, Protected, TID 0, QoS Control bit 7 = A-MSDU Present, Addr3 = BSSID).
+pub fn ethernet_amsdu_to_ap(ap: [u8; 6], station: [u8; 6], frames: &[&[u8]], out: &mut [u8]) -> Option<usize> {
+    if frames.len() < 2 || out.len() < 26 {
+        return None;
+    }
+    out[..26].fill(0);
+    out[..2].copy_from_slice(&[0x88, 0x41]); // QoS Data, ToDS, Protected
+    out[4..10].copy_from_slice(&ap);
+    out[10..16].copy_from_slice(&station);
+    out[16..22].copy_from_slice(&ap); // IEEE 802.11 Table 9-30: ToDS A-MSDU Addr3 = BSSID
+    out[24] = 0x80; // TID 0 | A-MSDU Present
+    let mut pos = 26usize;
+    for (idx, ethernet) in frames.iter().enumerate() {
+        let (header, payload) = ethernet.split_first_chunk::<14>()?;
+        if (header[0] & 1) != 0
+            || header[6..12] != station
+            || u16::from_be_bytes([header[12], header[13]]) < 0x600
+        {
+            return None;
+        }
+        let msdu_len = 8usize.checked_add(payload.len())?;
+        if msdu_len > usize::from(u16::MAX) {
+            return None;
+        }
+        let sub_len = 14usize.checked_add(msdu_len)?;
+        let pad = if idx + 1 < frames.len() { (4 - (sub_len % 4)) % 4 } else { 0 };
+        let end = pos.checked_add(sub_len)?.checked_add(pad)?;
+        if end > out.len() {
+            return None;
+        }
+        out[pos..pos + 6].copy_from_slice(&header[..6]);
+        out[pos + 6..pos + 12].copy_from_slice(&header[6..12]);
+        out[pos + 12..pos + 14].copy_from_slice(&(msdu_len as u16).to_be_bytes());
+        out[pos + 14..pos + 20].copy_from_slice(&EAPOL_SNAP[..6]);
+        out[pos + 20..pos + 22].copy_from_slice(&header[12..14]);
+        out[pos + 22..pos + 22 + payload.len()].copy_from_slice(payload);
+        if pad > 0 {
+            out[pos + sub_len..end].fill(0);
+        }
+        pos = end;
+    }
+    Some(pos)
+}
+
 /// Apply AP WMM EDCA parameters, protection flags, short slot, and HE params to
 /// `LINK_CONFIG_CMD` (matching `iwlmvm` v7 wire layout).
 /// Returns the `modify_mask` bits populated beyond `ACTIVE | RATES_INFO`.
 pub fn apply_bss_to_link(link: &mut [u8; 208], bss: &Bss) -> u32 {
     let mut mask = 0u32;
     if bss.channel > 14 {
-        // cck_short_preamble (44..48) and short_slot (48..52), matching iwlmvm
-        link[44..48].copy_from_slice(&1u32.to_le_bytes());
+        // cck_short_preamble (44..48) = 0 on 5 GHz, short_slot (48..52) = 1 (matching iwlmvm)
+        link[44..48].copy_from_slice(&0u32.to_le_bytes());
         link[48..52].copy_from_slice(&1u32.to_le_bytes());
         mask |= 1 << 1; // LINK_CONTEXT_MODIFY_RATES_INFO
     }
@@ -1071,8 +1155,8 @@ pub fn apply_bss_to_link(link: &mut [u8; 208], bss: &Bss) -> u32 {
         link[167] = 1;
         if bss.he_bss_color_disabled || bss.he_bss_color == 0 {
             flags |= 1;
-            mask |= 1 << 6; // LINK_CONTEXT_MODIFY_BSS_COLOR_DISABLE
         }
+        mask |= 1 << 6; // LINK_CONTEXT_MODIFY_BSS_COLOR_DISABLE (explicitly set enabled/disabled)
         link[148..152].copy_from_slice(&flags.to_le_bytes());
         mask |= 1 << 5; // LINK_CONTEXT_MODIFY_HE_PARAMS
     }
@@ -1264,13 +1348,19 @@ pub fn decapsulate_amsdu(
 /// Decapsulate a firmware-authenticated CCMP unicast QoS data frame without
 /// advancing the monotonic replay counter yet, returning `(tid, sn, pn, len)`
 /// so an active Block Ack reorder buffer can deliver frames strictly in order.
-pub fn decapsulate_for_reorder(
+/// When `hw_amsdu` is true, the AX211 hardware already de-aggregated an A-MSDU
+/// subframe into a single 802.11+SNAP frame while leaving the QoS A-MSDU bit set.
+/// When `allow_same_pn` is true (subframe index > 0 of a hardware-split A-MSDU),
+/// equal packet numbers are permitted.
+pub fn decapsulate_qos_mpdu(
     mpdu: &[u8],
     padded: bool,
     status: u32,
     ap: [u8; 6],
     station: [u8; 6],
     min_pn: u64,
+    hw_amsdu: bool,
+    allow_same_pn: bool,
     out: &mut [u8],
 ) -> Option<(u8, u16, u64, usize)> {
     let h = mpdu.first_chunk::<24>()?;
@@ -1281,7 +1371,7 @@ pub fn decapsulate_for_reorder(
         return None;
     }
     let q = *mpdu.get(24)?;
-    if q & 0x80 != 0 {
+    if !hw_amsdu && q & 0x80 != 0 {
         return None;
     }
     let tid = q & 15;
@@ -1292,7 +1382,11 @@ pub fn decapsulate_for_reorder(
         return None;
     }
     let pn = u64::from_le_bytes([iv[0], iv[1], iv[4], iv[5], iv[6], iv[7], 0, 0]);
-    if pn <= min_pn {
+    if allow_same_pn {
+        if pn < min_pn {
+            return None;
+        }
+    } else if pn <= min_pn {
         return None;
     }
     let payload = mpdu
@@ -1308,6 +1402,18 @@ pub fn decapsulate_for_reorder(
     Some((tid, sn, pn, out.len()))
 }
 
+pub fn decapsulate_for_reorder(
+    mpdu: &[u8],
+    padded: bool,
+    status: u32,
+    ap: [u8; 6],
+    station: [u8; 6],
+    min_pn: u64,
+    out: &mut [u8],
+) -> Option<(u8, u16, u64, usize)> {
+    decapsulate_qos_mpdu(mpdu, padded, status, ap, station, min_pn, false, false, out)
+}
+
 pub const REORDER_SLOTS: usize = 256;
 
 struct ReorderEntry {
@@ -1316,16 +1422,20 @@ struct ReorderEntry {
     ts_ns: u64,
     len: u16,
     data: [u8; 1514],
+    extra: alloc::vec::Vec<alloc::vec::Vec<u8>>,
 }
 
 impl ReorderEntry {
-    const EMPTY: Self = Self {
-        occupied: false,
-        pn: 0,
-        ts_ns: 0,
-        len: 0,
-        data: [0; 1514],
-    };
+    fn empty() -> Self {
+        Self {
+            occupied: false,
+            pn: 0,
+            ts_ns: 0,
+            len: 0,
+            data: [0; 1514],
+            extra: alloc::vec::Vec::new(),
+        }
+    }
 }
 
 /// 256-slot IEEE 802.11 Block Ack RX reorder buffer for one TID (heap-backed).
@@ -1341,7 +1451,7 @@ pub struct RxReorder {
 impl RxReorder {
     pub fn new() -> Self {
         let mut entries = alloc::vec::Vec::with_capacity(REORDER_SLOTS);
-        entries.resize_with(REORDER_SLOTS, || ReorderEntry::EMPTY);
+        entries.resize_with(REORDER_SLOTS, ReorderEntry::empty);
         Self {
             active: false,
             tid: 0,
@@ -1363,6 +1473,7 @@ impl RxReorder {
     pub fn clear(&mut self) {
         for e in &mut self.entries {
             e.occupied = false;
+            e.extra.clear();
         }
         self.stored = 0;
         self.active = false;
@@ -1373,22 +1484,118 @@ impl RxReorder {
         a.wrapping_sub(b) & 0x0fff
     }
 
+    #[inline]
+    fn sn_less(a: u16, b: u16) -> bool {
+        let d = b.wrapping_sub(a) & 0x0fff;
+        d != 0 && d < 2048
+    }
+
+    fn emit_slot(entry: &mut ReorderEntry, last_pn: &mut u64, emit: &mut impl FnMut(&[u8])) -> usize {
+        entry.occupied = false;
+        let len = usize::from(entry.len);
+        let mut count = 0usize;
+        if entry.pn > *last_pn {
+            *last_pn = entry.pn;
+            emit(&entry.data[..len]);
+            count += 1;
+            for sub in entry.extra.drain(..) {
+                emit(&sub);
+                count += 1;
+            }
+        } else {
+            entry.extra.clear();
+        }
+        count
+    }
+
     /// Release any contiguous frames starting at `head_sn`.
-    fn drain_contiguous(&mut self, last_pn: &mut u64, emit: &mut impl FnMut(&[u8])) {
+    fn drain_contiguous(&mut self, last_pn: &mut u64, emit: &mut impl FnMut(&[u8])) -> usize {
+        let mut released = 0usize;
         while self.stored > 0 {
             let idx = usize::from(self.head_sn) % REORDER_SLOTS;
             if !self.entries[idx].occupied {
                 break;
             }
-            let entry = &mut self.entries[idx];
-            entry.occupied = false;
             self.stored -= 1;
-            let len = usize::from(entry.len);
-            if entry.pn > *last_pn {
-                *last_pn = entry.pn;
-                emit(&entry.data[..len]);
-            }
+            released += Self::emit_slot(&mut self.entries[idx], last_pn, emit);
             self.head_sn = (self.head_sn + 1) & 0x0fff;
+        }
+        released
+    }
+
+    /// Hardware-assisted reorder matching Linux `iwl_mvm_reorder` (`mvm/rxmq.c`):
+    /// uses hardware `nssn` to immediately release frames and handles hardware-split
+    /// A-MSDU subframes that share the same `(sn, pn)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_nssn(
+        &mut self,
+        sn: u16,
+        nssn: u16,
+        pn: u64,
+        bytes: &[u8],
+        now_ns: u64,
+        hw_amsdu: bool,
+        last_subframe: bool,
+        allow_same_pn: bool,
+        last_pn: &mut u64,
+        mut emit: impl FnMut(&[u8]),
+    ) {
+        let sn = sn & 0x0fff;
+        let nssn = nssn & 0x0fff;
+        if bytes.len() > 1514 {
+            return;
+        }
+        // Fast path (matching mvm/rxmq.c:878-900): no buffered holes and allowed by nssn or head_sn.
+        if self.stored == 0 && (Self::sn_less(sn, nssn) || sn == self.head_sn) {
+            let pn_ok = if allow_same_pn { pn >= *last_pn } else { pn > *last_pn };
+            if pn_ok {
+                *last_pn = pn;
+                emit(bytes);
+            }
+            if !hw_amsdu || last_subframe {
+                self.head_sn = if Self::sn_less(sn, nssn) {
+                    nssn
+                } else {
+                    (self.head_sn + 1) & 0x0fff
+                };
+            }
+            return;
+        }
+        let diff = Self::sn_diff(sn, self.head_sn);
+        // Old/duplicate frame behind head_sn (in the upper half of mod-4096 space).
+        if diff >= 2048 {
+            return;
+        }
+        // Frame past the end of the reorder window: advance head_sn to bring it in.
+        if diff >= self.win_size {
+            let target_head = sn.wrapping_sub(self.win_size - 1) & 0x0fff;
+            while self.head_sn != target_head {
+                let idx = usize::from(self.head_sn) % REORDER_SLOTS;
+                if self.entries[idx].occupied {
+                    self.stored -= 1;
+                    let _ = Self::emit_slot(&mut self.entries[idx], last_pn, &mut emit);
+                }
+                self.head_sn = (self.head_sn + 1) & 0x0fff;
+            }
+            let _ = self.drain_contiguous(last_pn, &mut emit);
+        }
+        let idx = usize::from(sn) % REORDER_SLOTS;
+        if !self.entries[idx].occupied {
+            self.entries[idx].occupied = true;
+            self.entries[idx].pn = pn;
+            self.entries[idx].ts_ns = now_ns;
+            self.entries[idx].len = bytes.len() as u16;
+            self.entries[idx].data[..bytes.len()].copy_from_slice(bytes);
+            self.entries[idx].extra.clear();
+            self.stored += 1;
+        } else if hw_amsdu && self.entries[idx].pn == pn {
+            self.entries[idx].extra.push(bytes.to_vec());
+        }
+        if !hw_amsdu || last_subframe {
+            let _ = self.release_to(nssn, last_pn, &mut emit);
+            let _ = self.drain_contiguous(last_pn, &mut emit);
+        } else if self.stored == 1 {
+            self.head_sn = nssn;
         }
     }
 
@@ -1401,64 +1608,9 @@ impl RxReorder {
         bytes: &[u8],
         now_ns: u64,
         last_pn: &mut u64,
-        mut emit: impl FnMut(&[u8]),
+        emit: impl FnMut(&[u8]),
     ) {
-        let sn = sn & 0x0fff;
-        if bytes.len() > 1514 {
-            return;
-        }
-        let diff = Self::sn_diff(sn, self.head_sn);
-        // Fast path: in-order frame right at head_sn (zero extra copy!).
-        if diff == 0 {
-            if pn > *last_pn {
-                *last_pn = pn;
-                emit(bytes);
-            }
-            self.head_sn = (self.head_sn + 1) & 0x0fff;
-            self.drain_contiguous(last_pn, &mut emit);
-            return;
-        }
-        // Old/duplicate frame behind head_sn (in the upper half of mod-4096 space).
-        if diff >= 2048 {
-            return;
-        }
-        // Frame past the end of the reorder window: advance head_sn to bring it in.
-        if diff >= self.win_size {
-            let target_head = sn.wrapping_sub(self.win_size - 1) & 0x0fff;
-            while self.head_sn != target_head {
-                let idx = usize::from(self.head_sn) % REORDER_SLOTS;
-                if self.entries[idx].occupied {
-                    let entry = &mut self.entries[idx];
-                    entry.occupied = false;
-                    self.stored -= 1;
-                    let len = usize::from(entry.len);
-                    if entry.pn > *last_pn {
-                        *last_pn = entry.pn;
-                        emit(&entry.data[..len]);
-                    }
-                }
-                self.head_sn = (self.head_sn + 1) & 0x0fff;
-            }
-            self.drain_contiguous(last_pn, &mut emit);
-            if sn == self.head_sn {
-                if pn > *last_pn {
-                    *last_pn = pn;
-                    emit(bytes);
-                }
-                self.head_sn = (self.head_sn + 1) & 0x0fff;
-                self.drain_contiguous(last_pn, &mut emit);
-                return;
-            }
-        }
-        let idx = usize::from(sn) % REORDER_SLOTS;
-        if !self.entries[idx].occupied {
-            self.entries[idx].occupied = true;
-            self.entries[idx].pn = pn;
-            self.entries[idx].ts_ns = now_ns;
-            self.entries[idx].len = bytes.len() as u16;
-            self.entries[idx].data[..bytes.len()].copy_from_slice(bytes);
-            self.stored += 1;
-        }
+        self.insert_with_nssn(sn, self.head_sn, pn, bytes, now_ns, false, true, false, last_pn, emit);
     }
 
     /// Flush frames stalled behind a genuinely lost MPDU after `timeout_ns` (e.g. 40 ms).
@@ -1480,11 +1632,11 @@ impl RxReorder {
         }
         if let Some(step) = oldest_step {
             self.head_sn = (self.head_sn + step) & 0x0fff;
-            self.drain_contiguous(last_pn, &mut emit);
+            let _ = self.drain_contiguous(last_pn, &mut emit);
         }
     }
 
-    /// Release all buffered frames before `nssn` (from FW `FRAME_RELEASE` / `BAR_FRAME_RELEASE`).
+    /// Release all buffered frames before `nssn` (from FW `FRAME_RELEASE` / `BAR_FRAME_RELEASE` / MPDU `nssn`).
     pub fn release_to(&mut self, nssn: u16, last_pn: &mut u64, mut emit: impl FnMut(&[u8])) -> usize {
         if !self.active {
             return 0;
@@ -1498,22 +1650,12 @@ impl RxReorder {
         while self.head_sn != nssn {
             let idx = usize::from(self.head_sn) % REORDER_SLOTS;
             if self.entries[idx].occupied {
-                let entry = &mut self.entries[idx];
-                entry.occupied = false;
                 self.stored -= 1;
-                let len = usize::from(entry.len);
-                if entry.pn > *last_pn {
-                    *last_pn = entry.pn;
-                    emit(&entry.data[..len]);
-                    released += 1;
-                }
+                released += Self::emit_slot(&mut self.entries[idx], last_pn, &mut emit);
             }
             self.head_sn = (self.head_sn + 1) & 0x0fff;
         }
-        self.drain_contiguous(last_pn, &mut |b| {
-            emit(b);
-            released += 1;
-        });
+        released += self.drain_contiguous(last_pn, &mut emit);
         released
     }
 }
@@ -1651,7 +1793,8 @@ fn wifi6_160mhz_beacon_negotiates_he_wide_channel_tlc_and_addba() {
     let mut link = bind_station_link([2; 6], 100, 0x0f, 0x15);
     let mask = apply_bss_to_link(&mut link, &bss_colored);
     assert_eq!(mask & (1 << 7), 0); // no illegal EHT modify bit
-    assert_eq!(mask & (1 << 6), 0); // no BSS_COLOR_DISABLE when color active
+    assert_ne!(mask & (1 << 6), 0); // BSS_COLOR_DISABLE bit modifies flags BIT(0) = 0
+    assert_eq!(u32::from_le_bytes(link[148..152].try_into().unwrap()) & 1, 0); // color enabled
     assert_ne!(mask & (1 << 5), 0); // HE_PARAMS set
     assert_eq!(link[165], 53);
     assert_eq!(link[167], 1); // ul_mu_data_disable
@@ -1717,4 +1860,87 @@ fn wifi6_160mhz_beacon_negotiates_he_wide_channel_tlc_and_addba() {
     ).unwrap();
     assert_eq!(res, (0, 10, 500, 2));
     assert_eq!(got, [(9, 18), (8, 16)]);
+
+    // Verify TX A-MSDU encapsulation (2 and 3 unicast subframes) and multicast rejection
+    let mut eth1 = [0u8; 18];
+    eth1[..6].fill(0x22);
+    eth1[6..12].fill(2);
+    eth1[12..14].copy_from_slice(&[0x08, 0x00]);
+    eth1[14..18].copy_from_slice(&[10, 11, 12, 13]);
+    let mut eth2 = [0u8; 16];
+    eth2[..6].fill(0x34);
+    eth2[6..12].fill(2);
+    eth2[12..14].copy_from_slice(&[0x08, 0x00]);
+    eth2[14..16].copy_from_slice(&[20, 21]);
+    let mut eth3 = [0u8; 19];
+    eth3[..6].fill(0x44);
+    eth3[6..12].fill(2);
+    eth3[12..14].copy_from_slice(&[0x08, 0x00]);
+    eth3[14..19].copy_from_slice(&[30, 31, 32, 33, 34]);
+    let mut tx_buf = [0u8; 256];
+    let tx_len = ethernet_amsdu_to_ap(bss_colored.bssid, [2; 6], &[&eth1, &eth2, &eth3], &mut tx_buf).unwrap();
+    assert_eq!(&tx_buf[..2], &[0x88, 0x41]);
+    assert_eq!(&tx_buf[16..22], &bss_colored.bssid); // ToDS A-MSDU Addr3 = BSSID
+    assert_eq!(tx_buf[24], 0x80); // TID 0 | A-MSDU Present
+    // Subframe 1: 14+8+4=26 + 2B pad = 28; Subframe 2: 14+8+2=24 + 0B pad = 24; Subframe 3: 14+8+5=27 (no trailing pad)
+    assert_eq!(tx_len, 26 + 28 + 24 + 27);
+    assert_eq!(&tx_buf[26..32], &[0x22; 6]);
+    assert_eq!(u16::from_be_bytes([tx_buf[38], tx_buf[39]]), 12);
+    assert_eq!(&tx_buf[54..60], &[0x34; 6]);
+    assert_eq!(u16::from_be_bytes([tx_buf[66], tx_buf[67]]), 10);
+    assert_eq!(&tx_buf[78..84], &[0x44; 6]);
+    assert_eq!(u16::from_be_bytes([tx_buf[90], tx_buf[91]]), 13);
+    let mut mcast = eth1;
+    mcast[0] = 0x01;
+    assert!(ethernet_amsdu_to_ap(bss_colored.bssid, [2; 6], &[&mcast, &eth2], &mut tx_buf).is_none());
+
+    // Verify AX211 hardware-split A-MSDU decapsulation and NSSN-driven RxReorder
+    let mut hw_sub = [0u8; 64];
+    hw_sub[0] = 0x88;
+    hw_sub[1] = 0x42;
+    hw_sub[4..10].fill(2);
+    hw_sub[10..16].copy_from_slice(&bss_colored.bssid);
+    hw_sub[16..22].fill(9);
+    hw_sub[22..24].copy_from_slice(&(200u16 << 4).to_le_bytes()); // sn = 200
+    hw_sub[24] = 0x80; // HW leaves A-MSDU bit set after splitting
+    hw_sub[26] = 0x05; // PN = 5
+    hw_sub[29] = 0x20; // ExtIV
+    hw_sub[34..40].copy_from_slice(&EAPOL_SNAP[..6]);
+    hw_sub[40..42].copy_from_slice(&[0x08, 0x00]);
+    hw_sub[42..46].copy_from_slice(&[1, 2, 3, 4]);
+    let mut eth_out = [0u8; 64];
+    let d0 = decapsulate_qos_mpdu(&hw_sub[..46], false, 0xa43, bss_colored.bssid, [2; 6], 4, true, false, &mut eth_out).unwrap();
+    assert_eq!(d0, (0, 200, 5, 18));
+    // Second HW-split subframe shares identical (sn, pn): allowed only when allow_same_pn=true
+    assert!(decapsulate_qos_mpdu(&hw_sub[..46], false, 0xa43, bss_colored.bssid, [2; 6], 5, true, false, &mut eth_out).is_none());
+    let d1 = decapsulate_qos_mpdu(&hw_sub[..46], false, 0xa43, bss_colored.bssid, [2; 6], 5, true, true, &mut eth_out).unwrap();
+    assert_eq!(d1, (0, 200, 5, 18));
+
+    let mut reord = RxReorder::new();
+    reord.start(0, 200, 64);
+    let mut pn = 0u64;
+    let mut seq_out = [0u8; 6];
+    let mut sc = 0usize;
+    // Out-of-order sn=201 with 2 HW-split A-MSDU subframes sharing (sn=201, pn=6), then nssn=202 releases both!
+    reord.insert_with_nssn(201, 200, 6, &[11; 20], 1, true, false, false, &mut pn, |b| { seq_out[sc] = b[0]; sc += 1; });
+    reord.insert_with_nssn(201, 200, 6, &[12; 20], 1, true, true, true, &mut pn, |b| { seq_out[sc] = b[0]; sc += 1; });
+    assert_eq!(sc, 0);
+    // In-order sn=200 (2 subframes) while sn=201 is buffered: held until last_subframe, then releases sn=200 + sn=201!
+    reord.insert_with_nssn(200, 200, 5, &[1; 20], 2, true, false, false, &mut pn, |b| { seq_out[sc] = b[0]; sc += 1; });
+    assert_eq!(sc, 0);
+    assert_eq!(reord.head_sn, 200); // head_sn must not advance before last_subframe
+    reord.insert_with_nssn(200, 201, 5, &[2; 20], 2, true, true, true, &mut pn, |b| { seq_out[sc] = b[0]; sc += 1; });
+    assert_eq!(sc, 4);
+    assert_eq!(&seq_out[..4], &[1, 2, 11, 12]);
+    assert_eq!(reord.head_sn, 202);
+    assert_eq!(pn, 6);
+    // Zero-copy fast path when stored == 0: sn=202 (2 HW-split subframes) emits each subframe immediately.
+    reord.insert_with_nssn(202, 202, 7, &[21; 20], 3, true, false, false, &mut pn, |b| { seq_out[sc] = b[0]; sc += 1; });
+    assert_eq!(sc, 5);
+    assert_eq!(reord.head_sn, 202);
+    reord.insert_with_nssn(202, 203, 7, &[22; 20], 3, true, true, true, &mut pn, |b| { seq_out[sc] = b[0]; sc += 1; });
+    assert_eq!(sc, 6);
+    assert_eq!(&seq_out[..6], &[1, 2, 11, 12, 21, 22]);
+    assert_eq!(reord.head_sn, 203);
+    assert_eq!(pn, 7);
 }

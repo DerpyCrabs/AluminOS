@@ -322,6 +322,13 @@ def main(argv=None):
                     print(f"--- {step.name} ({row['result']}, {row['seconds']}s) ---", *tail, sep="\n", file=sys.stderr)
     except ERRORS as error:
         report["errors"].append(str(error))
+    if attempted_boot and report["status"] is not None:
+        try:
+            final_st = guest.query("status", time.monotonic() + 5).decode(errors="replace").strip()
+            report["final_status"] = final_st
+            print(f"Final status:\n{final_st}", file=sys.stderr)
+        except ERRORS:
+            pass
     if attempted_boot and options.reboot_linux:
         try:
             linux_checks(guest, options, report)

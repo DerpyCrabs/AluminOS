@@ -453,7 +453,9 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
     let cap = pcie.ok_or(HostError::Unsupported)?;
     if c.read(cap + 4, false)? & (1 << 28) == 0 { return Err(HostError::Unsupported); }
     let identity = c.read(0, false)?;
+    let pcie_ver = c.read(cap + 2, true)? & 0xf;
     let control = c.read(cap + 8, true)?;
+    let control2 = if pcie_ver >= 2 && cap + 0x28 <= 0xfc { Some(c.read(cap + 0x28, true)?) } else { None };
     if identity & 0xffff == 0xffff || control & 0x8000 != 0 { return Err(HostError::Denied); }
     // Containment first: clearing BME alone is deliberately NOT completion.
     let command = c.read(4, true)?;
@@ -486,6 +488,11 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
     if c.read(0, false)? != identity || c.read(4, true)? & 7 != 0
         || c.read(cap + 8, true)? & 0x8000 != 0 || c.read(cap + 10, true)? & 0x20 != 0 {
         return Err(HostError::Denied);
+    }
+    // Restore PCIe DevCtl and DevCtl2 (LTR, CTO, ExtTag, Relaxed Ordering) preserved across FLR.
+    c.write(cap + 8, true, control & !0x8000)?;
+    if let Some(ctl2) = control2 {
+        c.write(cap + 0x28, true, ctl2)?;
     }
     Ok(())
 }

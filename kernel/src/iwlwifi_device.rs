@@ -24,10 +24,14 @@ pub struct Association {
     counters: [[u64; 16]; 2],
     rx_reorder: aluminos_iwlwifi::station::RxReorder,
     rx_scratch: alloc::vec::Vec<u8>,
+    tx_scratch: alloc::vec::Vec<u8>,
+    tx_amsdu_max_len: u16,
+    pending_tx: Option<aluminos_net::Frame>,
     baid_tids: u16,
     baid_tid0: Option<u8>,
     pending_addba_resps: alloc::collections::VecDeque<([u8; 36], usize)>,
     handshake: Option<aluminos_network::wifi::PendingHandshake>,
+    pending_keys: Option<aluminos_network::wifi::AcceptedKeys>,
     completed: Option<(alloc::vec::Vec<u8>, [u8; 99])>,
     last_activity_ns: u64,
 }
@@ -134,15 +138,35 @@ impl WifiBoot {
         self.set(HW_IF, 1<<19)?;
         self.set(0x3c, 2)?; // CSR_GIO_REG_VAL_L0S_DISABLED (matching iwl_pcie_apm_config)
         self.wake_mac(host)?;
-        // Multi-queue BZ must select the NIC interrupt mode even when the
-        // boot owner polls interrupt causes before installing its IRQ route.
-        self.write(0x444, 0x03d05c00)?;
-        self.write(0x44c, 1 << 24)?;
         self.set(0xa8, 0x800fffff)?;
         self.memory.before_doorbell();
         self.backend.enable_dma()?;
-        self.write(8, u32::MAX)?;
-        self.write(0xc, (1<<31) | 1)?;
+        let msix = self.backend.enable_masked_msix();
+        if msix.is_ok() {
+            // Match Linux iwl_pcie_conf_msix_hw for BZ-100: UREG_CHICK_MSIX_ENABLE + IVAR + masks.
+            self.write(0x444, 0x03d05c00)?;
+            self.write(0x44c, 1 << 25)?;
+            let _ = self.backend.bar_write(0, 0x2880, Width::U8, 0x80); // RX Q0 -> vec 0 (non-auto-clear)
+            let _ = self.backend.bar_write(0, 0x2881, Width::U8, 0x81); // RX Q1 -> vec 1 (non-auto-clear)
+            for off in [
+                0x2890u64, 0x2891, 0x2893, 0x2895, // FH non-RX causes (D2S_CH0/1, S2D, FH_ERR)
+                0x28a0, 0x28a1, 0x28a2, 0x28a3, 0x28a5, 0x28a6, 0x28a7, 0x28a8, // HW causes (ALIVE..PERIODIC)
+                0x28ba, 0x28bb, 0x28bd, 0x28be, // HW causes (SCD, FH_TX, HW_ERR, HAP)
+            ] {
+                let _ = self.backend.bar_write(0, off, Width::U8, 0x80);
+            }
+            self.write(0x2800, u32::MAX)?;
+            self.write(0x2808, u32::MAX)?;
+            self.write(0x2804, !0x002b_0001)?; // unmask Q0, D2S_CH0/1, S2D, FH_ERR
+            self.write(0x280c, !0x6c00_01ef)?; // unmask ALIVE, IML/WAKEUP, RESET, TOP_FATAL, SW_ERR_BZ, CT/RF_KILL, PERIODIC, SCD, FH_TX, HW_ERR, HAP
+        } else {
+            // Multi-queue BZ must select the NIC interrupt mode even when polling.
+            self.write(0x444, 0x03d05c00)?;
+            self.write(0x44c, 1 << 24)?;
+            self.write(8, u32::MAX)?;
+            self.write(0xc, (1<<31) | 1)?;
+        }
+        let _ = msix;
         self.backend.bar_write(0, 4, Width::U8, 0x40)?; // CSR_INT_COALESCING (matching iwlwifi)
         self.address(0x118, self.context.context_address)?;
         self.address(0x120, self.context.loader.address)?;
@@ -168,11 +192,6 @@ impl WifiBoot {
             core::hint::spin_loop();
         }
         Err(Error::Backend)
-    }
-
-    pub fn ring_rx1_initial(&mut self) -> Result<(), Error> {
-        self.memory.before_doorbell();
-        self.write(0x460, (513 << 16) | aluminos_iwlwifi::context::INITIAL_RX1_WRITE)
     }
 
     pub fn boot_packet(&self, index: usize) -> Result<(u32,u32,u32), Error> {
@@ -266,7 +285,7 @@ impl WifiBoot {
         Err(Error::Backend)
     }
 
-    /// Wait for `INIT_COMPLETE_NOTIF` (opcode `0x09`) after `NVM_ACCESS_COMPLETE` (matching `mvm/fw.c:693`).
+    /// Wait for `INIT_COMPLETE_NOTIF` (opcode `0x04`) after `NVM_ACCESS_COMPLETE` (matching `mvm/fw.c:693`).
     pub fn wait_init_complete(&mut self, host: &crate::acpi_host::BootstrapHost, start_slot: usize) -> bool {
         use aluminos_iwlwifi::context::next_rx_slot;
         let mut read = start_slot;
@@ -276,7 +295,7 @@ impl WifiBoot {
             let head = usize::from(head);
             while read != head {
                 if let Ok((_, header, _)) = self.boot_packet(read)
-                    && (header & 0xffff) == 0x0009
+                    && (header & 0xffff) == 0x0004
                 {
                     return true;
                 }
@@ -296,19 +315,23 @@ impl WifiBoot {
         let sequence = write as u8;
         let (slot, buffer) = command_slot(write);
         if data.len() > 4092 || data.len() % 4 != 0 { return Err(Error::Bounds); }
-        let mut first = [0u8; 20];
+        let mut first = [0u8; 64];
         first[..4].copy_from_slice(&[opcode,group,sequence,0]);
         first[4..6].copy_from_slice(&(data.len() as u16).to_le_bytes());
-        let prefix = data.len().min(12);
+        let (prefix, first_len) = if data.len() <= 56 {
+            (data.len(), 8 + data.len())
+        } else {
+            (12, 20)
+        };
         first[8..8+prefix].copy_from_slice(&data[..prefix]);
         let tail = &data[prefix..];
         let base = self.memory.address().get();
         let mut descriptor = [0; 24];
         descriptor[..2].copy_from_slice(&(if tail.is_empty() {1u16} else {2}).to_le_bytes());
-        descriptor[2..4].copy_from_slice(&((8+prefix) as u16).to_le_bytes());
+        descriptor[2..4].copy_from_slice(&(first_len as u16).to_le_bytes());
         descriptor[4..12].copy_from_slice(&(base+buffer as u64).to_le_bytes());
         unsafe {
-            self.memory.write_owned_payload(buffer, &first).map_err(|_| Error::Bounds)?;
+            self.memory.write_owned_payload(buffer, &first[..first_len]).map_err(|_| Error::Bounds)?;
             if !tail.is_empty() {
                 let offset = aluminos_iwlwifi::context::COMMAND_TAIL;
                 self.memory.write_owned_payload(offset, tail).map_err(|_| Error::Bounds)?;
@@ -358,6 +381,75 @@ impl WifiBoot {
         self.recycle_q_before(0, end)
     }
 
+    fn retire_data_slots(&mut self, diff: usize) {
+        let mask = aluminos_iwlwifi::context::DATA_TFD_ENTRIES - 1;
+        let mut frames = 0usize;
+        for step in 0..diff {
+            let slot = (usize::from(self.data_tail) + step) & mask;
+            frames += usize::from(self.data_slot_frames.get(slot).copied().unwrap_or(1));
+        }
+        self.data_tail = self.data_tail.wrapping_add(diff as u16);
+        self.data_inflight -= diff;
+        self.data_retired_pending += frames;
+    }
+
+    fn handle_tx_completion(&mut self, index: usize, len: u32, header: u32) -> Result<(), Error> {
+        use aluminos_iwlwifi::context::{completion_slot_q, receive_buffer};
+        let is_tx_rsp = header as u8 == 0x1c && matches!((header >> 8) as u8, 0 | 1) && len >= 52;
+        let is_ba_notif = header as u16 == 0xc5 && len >= 36 && self.data_inflight > 0;
+        if !(is_tx_rsp || is_ba_notif) || !(self.management_pending || self.data_inflight > 0) {
+            return Ok(());
+        }
+        let slot = completion_slot_q(0, index).ok_or(Error::Bounds)?;
+        let mut reply = [0u8; 512];
+        let copy_len = ((len as usize - 4).min(reply.len())).next_multiple_of(4).min(reply.len());
+        unsafe {
+            let id = self.memory.read_u16(slot).map_err(|_| Error::Bounds)?;
+            let buffer = receive_buffer(id).ok_or(Error::Bounds)?;
+            self.memory.read_owned_payload(buffer + 8, &mut reply[..copy_len]).map_err(|_| Error::Bounds)?;
+        }
+        let mask = (aluminos_iwlwifi::context::DATA_TFD_ENTRIES as u16) - 1;
+        if is_tx_rsp {
+            let mut handled = false;
+            if self.management_pending
+                && let Some((queue, next)) = self.management_queue
+                && let Some(report) = aluminos_iwlwifi::context::management_completion(&reply[..copy_len], queue, next)
+            {
+                self.management_status = Some(report.status);
+                if reply[34..36] == [8, 0x41] || reply[34..36] == [0x88, 0x41] {
+                    crate::wifi_network::observe_tx(report);
+                }
+                self.management_pending = false;
+                handled = true;
+            }
+            if !handled
+                && self.data_inflight > 0
+                && let Some((d_queue, _)) = self.data_queue
+                && let Some((ssn, report)) = aluminos_iwlwifi::context::data_completion(&reply[..copy_len], d_queue)
+            {
+                let diff = usize::from(ssn.wrapping_sub(self.data_tail) & mask);
+                if diff > 0 && diff <= self.data_inflight {
+                    self.retire_data_slots(diff);
+                }
+                crate::wifi_network::observe_tx(report);
+            }
+        } else if let Some((d_queue, _)) = self.data_queue
+            && let Some((tfd_index, rate_flags, txed, done)) = aluminos_iwlwifi::context::compressed_ba_completion(&reply[..copy_len], d_queue)
+        {
+            let diff = usize::from(tfd_index.wrapping_sub(self.data_tail) & mask);
+            if diff > 0 && diff <= self.data_inflight {
+                self.retire_data_slots(diff);
+            }
+            crate::wifi_network::observe_tx(aluminos_iwlwifi::context::TxReport {
+                status: if done > 0 { 1 } else { 0x80 },
+                rate_flags,
+                retries: txed.saturating_sub(done).min(255) as u8,
+                airtime_us: 0,
+            });
+        }
+        Ok(())
+    }
+
     fn recycle_q_before(&mut self, queue: u8, end: usize) -> Result<(), Error> {
         use aluminos_iwlwifi::context::{completion_slot_q, free_slot_q, next_rx_slot, receive_buffer};
         if completion_slot_q(queue, end).is_none() { return Err(Error::Bounds); }
@@ -370,60 +462,6 @@ impl WifiBoot {
             // The caller consumed this completion before transferring ownership.
             let id = unsafe { self.memory.read_u16(used) }.map_err(|_| Error::Bounds)?;
             let buffer = receive_buffer(id).ok_or(Error::Bounds)?;
-            if queue == 0 && (self.management_pending || self.data_inflight > 0) {
-                let (len, header, _) = self.boot_packet_q(0, released)?;
-                let is_tx_rsp = header as u8 == 0x1c && matches!((header >> 8) as u8, 0 | 1) && len >= 52;
-                let is_ba_notif = header as u16 == 0xc5 && len >= 36 && self.data_inflight > 0;
-                if is_tx_rsp || is_ba_notif {
-                    let mut reply = [0u8; 512];
-                    let copy_len = ((len as usize - 4).min(reply.len())).next_multiple_of(4).min(reply.len());
-                    unsafe { self.memory.read_owned_payload(buffer + 8, &mut reply[..copy_len]) }.map_err(|_| Error::Bounds)?;
-                    if is_tx_rsp {
-                        let mut handled = false;
-                        if self.management_pending
-                            && let Some((queue, next)) = self.management_queue
-                            && let Some(report) = aluminos_iwlwifi::context::management_completion(&reply[..copy_len], queue, next)
-                        {
-                            self.management_status = Some(report.status);
-                            if reply[34..36] == [8, 0x41] || reply[34..36] == [0x88, 0x41] {
-                                crate::wifi_network::observe_tx(report);
-                            }
-                            self.management_pending = false;
-                            handled = true;
-                        }
-                        if !handled
-                            && self.data_inflight > 0
-                            && let Some((d_queue, _)) = self.data_queue
-                        {
-                            if let Some((ssn, report)) = aluminos_iwlwifi::context::data_completion(&reply[..copy_len], d_queue) {
-                                let diff = usize::from(ssn.wrapping_sub(self.data_tail));
-                                if diff > 0 && diff <= self.data_inflight {
-                                    self.data_tail = ssn;
-                                    self.data_inflight -= diff;
-                                    self.data_retired_pending += diff;
-                                }
-                                crate::wifi_network::observe_tx(report);
-                            }
-                        }
-                    } else if let Some((d_queue, _)) = self.data_queue
-                        && let Some((tfd_index, rate_flags, txed, done)) = aluminos_iwlwifi::context::compressed_ba_completion(&reply[..copy_len], d_queue)
-                    {
-                        let mask = (aluminos_iwlwifi::context::DATA_TFD_ENTRIES as u16) - 1;
-                        let diff = usize::from(tfd_index.wrapping_sub(self.data_tail) & mask);
-                        if diff > 0 && diff <= self.data_inflight {
-                            self.data_tail = self.data_tail.wrapping_add(diff as u16);
-                            self.data_inflight -= diff;
-                            self.data_retired_pending += diff;
-                        }
-                        crate::wifi_network::observe_tx(aluminos_iwlwifi::context::TxReport {
-                            status: if done > 0 { 1 } else { 0x80 },
-                            rate_flags,
-                            retries: txed.saturating_sub(done).min(255) as u8,
-                            airtime_us: 0,
-                        });
-                    }
-                }
-            }
             let address = self.memory.address().get() + buffer as u64;
             let mut descriptor = [0; 16];
             descriptor[..2].copy_from_slice(&id.to_le_bytes());
@@ -541,6 +579,9 @@ impl WifiBoot {
         let channel = bss.channel;
         let cfg = bss.channel_config();
         let (cck, ofdm) = bss.link_ack_rates();
+        let legacy_tlc = if self.legacy_tlc_v4 {
+            self.radio.as_ref().and_then(|r| bss.legacy_rate_config(r.tx_chains))
+        } else { None };
         let mut link = aluminos_iwlwifi::station::bind_station_link(self.station_address, bss.beacon_interval, cck, ofdm);
         let frame = bss.authentication(self.station_address);
         let mut phy20 = self.radio.as_ref()
@@ -562,7 +603,17 @@ impl WifiBoot {
         link[24] = 3; // LINK_CONTEXT_MODIFY_ACTIVE | LINK_CONTEXT_MODIFY_RATES_INFO
         link[28] = 1;
         self.command(host, 3, 9, &link)?;
+        let _ = self.command(host, 1, 0xa9, &aluminos_iwlwifi::station::mac_power_cmd());
+        if cfg.mode == aluminos_iwlwifi::station::WifiMode::He {
+            let mut mac = aluminos_iwlwifi::station::add_station_mac(self.station_address);
+            mac[4] = 2; // FW_CTXT_ACTION_MODIFY (matching reassoc[79]: he_support=1 before Auth)
+            mac[24..26].copy_from_slice(&1u16.to_le_bytes());
+            let _ = self.command(host, 3, 8, &mac);
+        }
         let _ = self.configure_peer(host, bssid, 0, false, self.explicit_mfp)?;
+        if let Some(legacy) = legacy_tlc {
+            let _ = self.command(host, 5, 15, &legacy); // reassoc[82]
+        }
         let mut protection = [0; 24]; // reserve airtime for association
         protection[4] = 1;
         protection[12..16].copy_from_slice(&(4_000_000u32 / 1024).to_le_bytes());
@@ -571,7 +622,7 @@ impl WifiBoot {
         self.submit_management(channel, &frame)?;
         let now = host.now_ns();
         self.association = Some(Association { bssid, deadline: now.saturating_add(2_000_000_000),
-            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, use_wide_caps: true, assoc_reject: None, protection: Default::default(), aid: None, use_qos: false, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], rx_reorder: aluminos_iwlwifi::station::RxReorder::new(), rx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::RX_BUF_BYTES], baid_tids: 0, baid_tid0: None, pending_addba_resps: alloc::collections::VecDeque::new(), handshake: None, completed: None, ready_at: None, last_activity_ns: now });
+            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, use_wide_caps: true, assoc_reject: None, protection: Default::default(), aid: None, use_qos: false, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], rx_reorder: aluminos_iwlwifi::station::RxReorder::new(), rx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::RX_BUF_BYTES], tx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::DATA_PACKET_STRIDE], tx_amsdu_max_len: 0, pending_tx: None, baid_tids: 0, baid_tid0: None, pending_addba_resps: alloc::collections::VecDeque::new(), handshake: None, pending_keys: None, completed: None, ready_at: None, last_activity_ns: now });
         Ok(())
     }
 
@@ -623,42 +674,65 @@ impl WifiBoot {
                 applied_width = cfg.width;
             }
         }
-        // Match Linux iwl_mvm_sta_state_auth_to_assoc order:
-        // 1) MAC_CONFIG_CMD (is_assoc=1, he_support=1, aid)
-        // 2) LINK_CONFIG_CMD (with BEACON_TIMING after is_assoc=1, NO illegal EHT bit when eht_support=0)
-        // 3) TLC_MNG_CONFIG_CMD
-        // 4) STA_CONFIG_CMD
+        // Match Linux reassoc[85..102] exact sequence:
+        // [85] MAC(is_assoc=0, aid) -> [86] LINK(RATES|PROT|QOS|BEACON_TIMING|BSS_COLOR_DIS, NO HE_PARAMS yet)
+        // -> [87] TLC(bw=0) -> [88] STA(mfp=1, mimo=1, ampdu, pkt_ext, htc)
+        // -> [89] MAC(is_assoc=1, aid, data_policy=0x20)
+        // -> [95] LINK(RATES|QOS|HE_PARAMS, short_slot=1, bss_color=53)
+        // -> [96] MAC(is_assoc=1, aid, data_policy=0x20)
+        // -> [101] LINK(HE_PARAMS, cck_short_preamble=1, short_slot=1)
         let mut mac = aluminos_iwlwifi::station::add_station_mac(self.station_address);
         mac[4] = 2; // FW_CTXT_ACTION_MODIFY
-        mac[20..24].copy_from_slice(&4u32.to_le_bytes()); // ACCEPT_GRP only after assoc (matching iwlmvm)
         if he_supported {
             mac[24..26].copy_from_slice(&1u16.to_le_bytes()); // he_support = 1
         }
-        mac[36] = 1; // client.is_assoc = 1
         mac[40..42].copy_from_slice(&aid.to_le_bytes());
-        mac[44] = 0x20; // pre-authorized assoc flag (cleared after 4-way handshake)
-        self.command(host, 3, 8, &mac)?;
-        if link_mask != 0 {
-            link[24..28].copy_from_slice(&link_mask.to_le_bytes());
-            link[28] = 1;
-            self.command(host, 3, 9, &link)?;
+        let _ = self.command(host, 3, 8, &mac); // reassoc[85]
+        let pre_mask = link_mask & !(1 << 5); // without HE_PARAMS first (reassoc[86])
+        if pre_mask != 0 {
+            let mut link_pre = link;
+            link_pre[24..28].copy_from_slice(&pre_mask.to_le_bytes());
+            link_pre[28] = 1;
+            link_pre[48..52].fill(0);
+            link_pre[100..136].fill(0);
+            link_pre[144..172].fill(0);
+            let _ = self.command(host, 3, 9, &link_pre);
         }
-        if let Some(mut config) = rate_config {
+        let tlc1_st = if let Some(mut config) = rate_config {
             if wide_caps {
                 config[4] = 0;
             }
-            self.command(host, 5, 15, &config)?;
-        }
-        let _ = self.configure_peer(host, bssid, aid, wide_caps, self.explicit_mfp)?;
+            self.command(host, 5, 15, &config).ok().and_then(|i| self.boot_packet(i).ok()).map(|(l, _, w)| (l, w))
+        } else { None };
+        let sta1_st = self.configure_peer(host, bssid, aid, wide_caps, self.explicit_mfp)?;
+        mac[20..24].copy_from_slice(&4u32.to_le_bytes()); // ACCEPT_GRP
+        mac[36] = 1; // client.is_assoc = 1
+        mac[44] = 0x20; // IWL_MAC_DATA_POLICY_NON_AUTH
+        let mac1_idx = self.command(host, 3, 8, &mac)?; // reassoc[89]
+        let mac1_st = self.boot_packet(mac1_idx).ok().map(|(l, _, w)| (l, w));
+        let lnk1_st = if link_mask != 0 {
+            let post_mask = (link_mask & ((1 << 1) | (1 << 3) | (1 << 5))) | if he_supported { 1 << 5 } else { 0 };
+            link[24..28].copy_from_slice(&post_mask.to_le_bytes()); // reassoc[95]: 0x2a
+            link[28] = 1;
+            let st = self.command(host, 3, 9, &link).ok().and_then(|i| self.boot_packet(i).ok()).map(|(l, _, w)| (l, w));
+            let _ = self.command(host, 3, 8, &mac); // reassoc[96]
+            st
+        } else { None };
         let mut remove_prot = [0u8; 24];
         remove_prot[4] = 3; // FW_CTXT_ACTION_REMOVE for association airtime protection
         let _ = self.command(host, 3, 5, &remove_prot);
-        let _ = self.command(host, 1, 0xa9, &aluminos_iwlwifi::station::mac_power_cmd());
         let _ = self.command(host, 1, 0xd2, &aluminos_iwlwifi::station::beacon_filter_cmd(true));
+        let _ = self.command(host, 1, 0xa9, &aluminos_iwlwifi::station::mac_power_cmd());
+        if he_supported {
+            link[24..28].copy_from_slice(&(1u32 << 5).to_le_bytes()); // reassoc[101]: 0x20
+            link[44..48].copy_from_slice(&1u32.to_le_bytes()); // cck_short_preamble = 1 (matching reassoc[101])
+            let _ = self.command(host, 3, 9, &link);
+            let _ = self.command(host, 3, 8, &mac); // reassoc[102]
+        }
         let _ = self.command(host, 1, 0xd0, &aluminos_iwlwifi::station::mcast_filter_cmd(bssid));
         let width_mhz = match applied_width { 3 => 160, 2 => 80, 1 => 40, _ => 20 };
         let summary = alloc::format!(
-            "wifi-link aid={aid} ch={channel} wide={wide_caps} reject={assoc_reject:?} mode={:?} width={width_mhz}MHz ctrl={} color={he_color}(dis={he_color_dis}) qos={use_qos}",
+            "wifi-link aid={aid} ch={channel} wide={wide_caps} reject={assoc_reject:?} mode={:?} width={width_mhz}MHz ctrl={} color={he_color}(dis={he_color_dis}) qos={use_qos} st=(mac={mac1_st:x?},lnk={lnk1_st:x?},tlc={tlc1_st:x?},sta={sta1_st:#x})",
             cfg.mode, cfg.ctrl_pos
         );
         crate::browser_guest::native_observation(format_args!("{summary}"));
@@ -676,10 +750,11 @@ impl WifiBoot {
         }
         if self.data_inflight > 0
             || state.data_pending
+            || state.pending_tx.is_some()
             || state.network.as_ref().is_some_and(|n| n.has_request())
             || now_ns.saturating_sub(state.last_activity_ns) < 250_000_000
         {
-            return Some(50_000);
+            return Some(25_000);
         }
         Some(if win64_or_exclusive {
             50_000_000
@@ -700,8 +775,7 @@ impl WifiBoot {
             station::{management_reply, ManagementReply}};
         let Some(mut state) = self.association.take() else { return Ok(None) };
         let head0 = usize::from(self.rx_head_q(0)?);
-        let head1 = usize::from(self.rx_head_q(1)?);
-        let had_rx = self.rx_released != head0 || self.rx1_released != head1;
+        let had_rx = self.rx_released != head0;
         let now_rx = host.now_ns();
         let mut associated = None;
         let mut eth_frame = [0u8; aluminos_net::MAX_FRAME_LEN];
@@ -712,7 +786,8 @@ impl WifiBoot {
         let mut max_rx_rate = 0u32;
         let mut rx_retries = 0u64;
         let mut last_rx_energy = (0u8, 0u8);
-        for (queue, head) in [(0u8, head0), (1u8, head1)] {
+        let mut rx_ampdu = 0u64;
+        for (queue, head) in [(0u8, head0)] {
         let mut unrecycled = 0usize;
         let mut cursor = if queue == 0 { self.rx_released } else { self.rx1_released };
         while cursor != head {
@@ -723,24 +798,41 @@ impl WifiBoot {
                 || (header as u16 == 0xc5 && len >= 36)
             {
                 // Process TX/BA completions immediately so `management_pending` and
-                // `data_inflight` are up to date before any subsequent RX frame
-                // (such as EAPOL message 1/3 right behind an assoc/EAPOL TX ack).
-                self.recycle_q_before(queue, next_cursor)?;
-                unrecycled = 0;
+                // `data_inflight` are up to date before any subsequent RX frame.
+                self.handle_tx_completion(index, len, header)?;
                 cursor = next_cursor;
+                unrecycled += 1;
+                if unrecycled >= 32 {
+                    self.recycle_q_before(queue, cursor)?;
+                    unrecycled = 0;
+                }
                 continue;
             }
             let hdr16 = header as u16;
-            if (hdr16 == 0x3fb && len >= 20) || (hdr16 == 0x00c3 && len >= 8) || (hdr16 == 0x00c2 && len >= 12) {
+            if (hdr16 == 0x05f7 && len >= 24) || (hdr16 == 0x3fb && len >= 20) || (hdr16 == 0x00c3 && len >= 8) || (hdr16 == 0x00c2 && len >= 12) {
                 let slot = completion_slot_q(queue, index).ok_or(Error::Bounds)?;
-                let mut notification = [0u8; 20];
+                let mut notification = [0u8; 28];
                 let copy = ((len as usize - 4).min(notification.len())).next_multiple_of(4).min(notification.len());
                 unsafe {
                     let id = self.memory.read_u16(slot).map_err(|_| Error::Bounds)?;
                     let buffer = receive_buffer(id).ok_or(Error::Bounds)?;
                     self.memory.read_owned_payload(buffer + 8, &mut notification[..copy]).map_err(|_| Error::Bounds)?;
                 }
-                if hdr16 == 0x3fb {
+                if hdr16 == 0x05f7 {
+                    // TLC_MNG_UPDATE_NOTIF: flags at 4..8, amsdu_size at 12..16, amsdu_enabled at 16..20
+                    let flags = u32::from_le_bytes(notification[4..8].try_into().unwrap());
+                    if (flags & 2) != 0 {
+                        let amsdu_size = u32::from_le_bytes(notification[12..16].try_into().unwrap());
+                        let amsdu_enabled = u32::from_le_bytes(notification[16..20].try_into().unwrap());
+                        let max_len = if (amsdu_enabled & 1) != 0 {
+                            amsdu_size.min(u32::from(u16::MAX)) as u16
+                        } else {
+                            0
+                        };
+                        state.tx_amsdu_max_len = max_len;
+                        crate::wifi_network::observe_tx_amsdu(0, max_len);
+                    }
+                } else if hdr16 == 0x3fb {
                     if let Some(chunk) = notification.first_chunk::<16>() {
                         state.protection.notification(chunk);
                     }
@@ -789,6 +881,9 @@ impl WifiBoot {
                     self.memory.read_owned_payload(buffer + 8, payload).map_err(|_| Error::Bounds)?;
                 }
                 let size = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+                if (bytes[5] & 0x20) != 0 {
+                    rx_ampdu += 1;
+                }
                 if size >= 30 && size <= len as usize - 68 {
                     if state.aid.is_some() && bytes[12] & 3 == 3
                         && state.protection.associated_beacon(&bytes[64..64+size], state.bssid) {
@@ -835,6 +930,10 @@ impl WifiBoot {
                             if let Some(cmd) = aluminos_iwlwifi::context::rx_baid_add(0, req.tid, req.ssn, win) {
                                 self.recycle_q_before(queue, next_cursor)?;
                                 unrecycled = 0;
+                                // Ensure PTK/GTK and AUTHORIZED STA/MAC/TLC/SCD_Q are installed before RX_BAID.
+                                if !self.management_pending && let Some(keys) = state.pending_keys.take() {
+                                    self.install_authorized_keys(host, &mut state, &keys)?;
+                                }
                                 if let Ok(rsp_idx) = self.command(host, 5, 0x16, &cmd) {
                                     let (_, _, baid_word) = self.boot_packet(rsp_idx).unwrap_or((0, 0, 0xdead));
                                     state.baid_tids |= 1u16 << req.tid;
@@ -852,6 +951,20 @@ impl WifiBoot {
                                             win,
                                         ),
                                     );
+                                    if let Some(aid) = state.aid {
+                                        let he_supported = state.use_wide_caps
+                                            && self.networks.iter().find(|b| b.bssid == state.bssid)
+                                                .is_some_and(|b| b.channel_config().mode == aluminos_iwlwifi::station::WifiMode::He);
+                                        let mut mac = aluminos_iwlwifi::station::add_station_mac(self.station_address);
+                                        mac[4] = 2;
+                                        mac[20..24].copy_from_slice(&4u32.to_le_bytes());
+                                        if he_supported {
+                                            mac[24..26].copy_from_slice(&1u16.to_le_bytes());
+                                        }
+                                        mac[36] = 1;
+                                        mac[40..42].copy_from_slice(&aid.to_le_bytes());
+                                        let _ = self.command(host, 3, 8, &mac);
+                                    }
                                 }
                                 cursor = next_cursor;
                                 break;
@@ -861,6 +974,9 @@ impl WifiBoot {
                     if let Some(net) = state.network.as_mut() {
                         use aluminos_net::{FrameSink, FrameRef};
                         if let Some(end) = size.checked_sub(usize::from(bytes[2] >> 4)*2) {
+                            if !net.can_receive() && rx_pushed > 0 {
+                                net.flush_rx();
+                            }
                             let tx_outstanding = self.management_pending || self.data_inflight > 0;
                             if aluminos_iwlwifi::context::defer_rx_data(!net.can_receive(), tx_outstanding) && !net.closed()
                                 && aluminos_iwlwifi::station::addressed_ap_data(&bytes[64..64+end], state.bssid, self.station_address) {
@@ -870,8 +986,17 @@ impl WifiBoot {
                             }
                             if net.can_receive() {
                                 let mpdu = &bytes[64..64+end];
-                                let padded = bytes[3] & 32 != 0;
+                                let padded = bytes[3] & 0x20 != 0;
+                                let hw_amsdu = bytes[3] & 0x40 != 0;
+                                let amsdu_info = bytes[4];
+                                let subframe_idx = amsdu_info & 0x7f;
+                                let last_subframe = (amsdu_info & 0x80) != 0;
                                 let rx_status = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                                let reord = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                                let reord_nssn = (reord & 0x0fff) as u16;
+                                let reord_baid = ((reord >> 24) & 0x3f) as u8;
+                                let reord_old_sn = (reord & 0x8000_0000) != 0;
+                                let hw_dup = (rx_status & (1 << 22)) != 0;
                                 if aluminos_iwlwifi::station::addressed_ap_data(mpdu, state.bssid, self.station_address) {
                                     if mpdu.get(1).is_some_and(|fc1| fc1 & 0x08 != 0) {
                                         rx_retries += 1;
@@ -883,7 +1008,8 @@ impl WifiBoot {
                                     }
                                     last_rx_energy = (bytes[40], bytes[41]);
                                 }
-                                let is_amsdu = mpdu.len() >= 26
+                                let is_sw_amsdu = !hw_amsdu
+                                    && mpdu.len() >= 26
                                     && mpdu[0] == 0x88
                                     && (mpdu[4] & 1) == 0
                                     && (mpdu[24] & 0x80) != 0;
@@ -892,7 +1018,7 @@ impl WifiBoot {
                                     && mpdu[0] == 0x88
                                     && (mpdu[4] & 1) == 0
                                     && (mpdu[24] & 15) == state.rx_reorder.tid;
-                                if is_amsdu {
+                                if is_sw_amsdu {
                                     rx_amsdu += 1;
                                     let tid_idx = usize::from(mpdu[24] & 15);
                                     let min_pn = state.counters[0][tid_idx];
@@ -919,23 +1045,33 @@ impl WifiBoot {
                                         }
                                     }
                                 } else if is_ba_qos {
-                                    let tid_idx = usize::from(state.rx_reorder.tid);
-                                    let min_pn = state.counters[0][tid_idx];
-                                    if let Some((_, sn, pn, n)) = aluminos_iwlwifi::station::decapsulate_for_reorder(
-                                        mpdu, padded, rx_status, state.bssid, self.station_address, min_pn, &mut eth_frame,
-                                    ) {
-                                        state.rx_reorder.insert(
-                                            sn, pn, &eth_frame[..n], now_rx,
-                                            &mut state.counters[0][tid_idx],
-                                            |eth| {
-                                                if let Ok(fr) = FrameRef::new(eth)
-                                                    && net.receive_coalesced(fr)
-                                                {
-                                                    rx_pushed += 1;
-                                                    rx_ba_pushed += 1;
-                                                }
-                                            },
-                                        );
+                                    let baid_match = state.baid_tid0 == Some(reord_baid);
+                                    if !hw_dup && !(baid_match && reord_old_sn) {
+                                        if hw_amsdu {
+                                            rx_amsdu += 1;
+                                        }
+                                        let tid_idx = usize::from(state.rx_reorder.tid);
+                                        let min_pn = state.counters[0][tid_idx];
+                                        let allow_same_pn = hw_amsdu && subframe_idx > 0;
+                                        if let Some((_, sn, pn, n)) = aluminos_iwlwifi::station::decapsulate_qos_mpdu(
+                                            mpdu, padded, rx_status, state.bssid, self.station_address,
+                                            min_pn, hw_amsdu, allow_same_pn, &mut eth_frame,
+                                        ) {
+                                            let nssn = if baid_match { reord_nssn } else { state.rx_reorder.head_sn };
+                                            state.rx_reorder.insert_with_nssn(
+                                                sn, nssn, pn, &eth_frame[..n], now_rx,
+                                                hw_amsdu, last_subframe, allow_same_pn,
+                                                &mut state.counters[0][tid_idx],
+                                                |eth| {
+                                                    if let Ok(fr) = FrameRef::new(eth)
+                                                        && net.receive_coalesced(fr)
+                                                    {
+                                                        rx_pushed += 1;
+                                                        rx_ba_pushed += 1;
+                                                    }
+                                                },
+                                            );
+                                        }
                                     }
                                 } else if let Some(n) = aluminos_iwlwifi::station::ethernet_from_ap(
                                     mpdu, padded, rx_status, state.bssid, self.station_address,
@@ -944,6 +1080,9 @@ impl WifiBoot {
                                     if net.receive_coalesced(FrameRef::new(&eth_frame[..n]).map_err(|_| Error::Bounds)?) {
                                         rx_pushed += 1;
                                     }
+                                }
+                                if rx_pushed > 0 && (rx_pushed & 31) == 0 {
+                                    net.flush_rx();
                                 }
                             }
                         }
@@ -985,11 +1124,12 @@ impl WifiBoot {
             if rx_pushed > 0 {
                 net.flush_rx();
             }
-            if rx_pushed > 0 || last_rx_rate != 0 {
+            if rx_pushed > 0 || rx_ampdu > 0 || last_rx_rate != 0 {
                 crate::wifi_network::observe_rx(
                     rx_pushed as u64,
                     rx_ba_pushed,
                     rx_amsdu,
+                    rx_ampdu,
                     rx_retries,
                     last_rx_rate,
                     max_rx_rate,
@@ -1028,6 +1168,12 @@ impl WifiBoot {
             }
             state.retry_at = now.saturating_add(250_000_000);
         }
+        // Once EAPOL message 4 TX completes, install PTK/GTK and transition STA to AUTHORIZED (matching iwlmvm).
+        if !self.management_pending && state.pending_keys.is_some() {
+            if let Some(keys) = state.pending_keys.take() {
+                self.install_authorized_keys(host, &mut state, &keys)?;
+            }
+        }
         // Transmit pending ADDBA Responses over the management queue as soon as idle.
         if !self.management_pending
             && let Some((resp, resp_len)) = state.pending_addba_resps.pop_front()
@@ -1035,8 +1181,9 @@ impl WifiBoot {
         {
             let _ = self.submit_management(channel, &resp[..resp_len]);
         }
-        // Give the AP time to open its controlled port after EAPOL message 4.
+        // Give the AP time to open its controlled port after EAPOL message 4 & key install.
         if state.completed.is_some()
+            && state.pending_keys.is_none()
             && now >= *state.ready_at.get_or_insert_with(|| now.saturating_add(60_000_000))
         {
             let net = state.network.get_or_insert_with(|| crate::wifi_network::publish(self.station_address));
@@ -1046,21 +1193,92 @@ impl WifiBoot {
             }
             if let Some(channel) = self.networks.iter().find(|b| b.bssid == state.bssid).map(|b| b.channel) {
                 if self.data_queue.is_some() {
-                    let mut tx_frame = [0u8; 1600];
+                    let max_amsdu = if state.use_qos && state.tx_amsdu_max_len >= 3200 {
+                        usize::from(state.tx_amsdu_max_len)
+                            .min(aluminos_iwlwifi::context::DATA_PACKET_STRIDE - 64)
+                    } else {
+                        0
+                    };
                     let mut sent = 0usize;
+                    let mut tx_amsdu_sent = 0u64;
                     while self.data_inflight < aluminos_iwlwifi::context::DATA_TX_SLOTS {
-                        let Some(packet) = net.take_transmit() else { break };
-                        let n = if state.use_qos {
-                            aluminos_iwlwifi::station::ethernet_to_ap_qos(
-                                state.bssid, self.station_address, packet.as_ref().bytes(), &mut tx_frame,
+                        let Some(first) = state.pending_tx.take().or_else(|| net.take_transmit()) else { break };
+                        let (first_len, can_amsdu) = {
+                            let fb = first.as_ref().bytes();
+                            (
+                                fb.len(),
+                                max_amsdu >= 3200
+                                    && fb.len() >= 14
+                                    && (fb[0] & 1) == 0
+                                    && fb[6..12] == self.station_address,
                             )
+                        };
+                        if can_amsdu {
+                            let mut batch: [Option<aluminos_net::Frame>; 3] = [Some(first), None, None];
+                            let mut count = 1usize;
+                            // 26B QoS header + 14B subframe header + 8B SNAP + payload (eth.len() - 14) = eth.len() + 8
+                            let mut est_len = 26 + (((first_len + 8) + 3) & !3);
+                            while count < batch.len() {
+                                let Some(next_pkt) = net.take_transmit() else { break };
+                                let nb = next_pkt.as_ref().bytes();
+                                let sub_est = nb.len() + 8;
+                                if nb.len() >= 14
+                                    && (nb[0] & 1) == 0
+                                    && nb[6..12] == self.station_address
+                                    && est_len + sub_est <= max_amsdu
+                                {
+                                    est_len += (sub_est + 3) & !3;
+                                    batch[count] = Some(next_pkt);
+                                    count += 1;
+                                } else {
+                                    state.pending_tx = Some(next_pkt);
+                                    break;
+                                }
+                            }
+                            if count >= 2 {
+                                let mut refs: [&[u8]; 3] = [&[]; 3];
+                                for i in 0..count {
+                                    refs[i] = batch[i].as_ref().unwrap().as_ref().bytes();
+                                }
+                                let n = aluminos_iwlwifi::station::ethernet_amsdu_to_ap(
+                                    state.bssid,
+                                    self.station_address,
+                                    &refs[..count],
+                                    &mut state.tx_scratch,
+                                )
+                                .ok_or(Error::Bounds)?;
+                                self.enqueue_data_tx(channel, &state.tx_scratch[..n], count as u8)?;
+                                tx_amsdu_sent += 1;
+                                sent += 1;
+                                continue;
+                            }
+                            let pkt = batch[0].take().unwrap();
+                            let n = aluminos_iwlwifi::station::ethernet_to_ap_qos(
+                                state.bssid,
+                                self.station_address,
+                                pkt.as_ref().bytes(),
+                                &mut state.tx_scratch,
+                            )
+                            .ok_or(Error::Bounds)?;
+                            self.enqueue_data_tx(channel, &state.tx_scratch[..n], 1)?;
+                            sent += 1;
                         } else {
-                            aluminos_iwlwifi::station::ethernet_to_ap(
-                                state.bssid, self.station_address, packet.as_ref().bytes(), &mut tx_frame,
-                            )
-                        }.ok_or(Error::Bounds)?;
-                        self.enqueue_data_tx(channel, &tx_frame[..n])?;
-                        sent += 1;
+                            let first_bytes = first.as_ref().bytes();
+                            let n = if state.use_qos {
+                                aluminos_iwlwifi::station::ethernet_to_ap_qos(
+                                    state.bssid, self.station_address, first_bytes, &mut state.tx_scratch,
+                                )
+                            } else {
+                                aluminos_iwlwifi::station::ethernet_to_ap(
+                                    state.bssid, self.station_address, first_bytes, &mut state.tx_scratch,
+                                )
+                            }.ok_or(Error::Bounds)?;
+                            self.enqueue_data_tx(channel, &state.tx_scratch[..n], 1)?;
+                            sent += 1;
+                        }
+                    }
+                    if tx_amsdu_sent > 0 {
+                        crate::wifi_network::observe_tx_amsdu(tx_amsdu_sent, 0);
                     }
                     if sent > 0 {
                         self.ring_data_doorbell()?;
@@ -1081,8 +1299,93 @@ impl WifiBoot {
         Ok(associated)
     }
 
-    fn handle_key_packet(&mut self, host: &crate::acpi_host::BootstrapHost, state: &mut Association, packet: &[u8]) -> Result<(), Error> {
-        use aluminos_iwlwifi::station::{Bss, eapol_to_ap};
+    fn install_authorized_keys(
+        &mut self,
+        host: &crate::acpi_host::BootstrapHost,
+        state: &mut Association,
+        keys: &aluminos_network::wifi::AcceptedKeys,
+    ) -> Result<(), Error> {
+        for (index, flags, key, counter) in [
+            (0, 2, &keys.pairwise, [0; 6]),
+            (keys.group_index, 0x42, &keys.group, keys.group_receive_counter),
+        ] {
+            let mut command = [0; 80]; // SEC_KEY_ADD, CCMP-128, station zero
+            command[0] = 1;
+            command[4] = 1;
+            command[8] = index;
+            command[12] = flags;
+            command[16..32].copy_from_slice(&key[..]);
+            command[64..70].copy_from_slice(&counter);
+            self.command(host, 5, 0x18, &command)?; // SEC_KEY_CMD
+        }
+        state.group_key = keys.group_index;
+        let mut rsc = [0; 8];
+        rsc[..6].copy_from_slice(&keys.group_receive_counter);
+        state.counters[1].fill(u64::from_le_bytes(rsc));
+        // Station is now authorized: update LINK/MAC/STA/TLC and allocate TID 0 data queue (matching iwlmvm).
+        if let Some(aid) = state.aid {
+            let bss_opt = self.networks.iter().find(|b| b.bssid == state.bssid);
+            let he_supported = state.use_wide_caps
+                && bss_opt.is_some_and(|b| b.channel_config().mode == aluminos_iwlwifi::station::WifiMode::He);
+            if state.use_wide_caps && let Some(bss) = bss_opt {
+                let (cck, ofdm) = bss.link_ack_rates();
+                let mut link = aluminos_iwlwifi::station::bind_station_link(self.station_address, bss.beacon_interval, cck, ofdm);
+                let _ = aluminos_iwlwifi::station::apply_bss_to_link(&mut link, bss);
+                if let Some(period) = bss.dtim_period {
+                    let interval = u32::from(period) * u32::from(bss.beacon_interval);
+                    link[140..144].copy_from_slice(&interval.to_le_bytes());
+                }
+                if he_supported {
+                    link[24..28].copy_from_slice(&(1u32 << 5).to_le_bytes()); // LINK_CONTEXT_MODIFY_HE_PARAMS
+                    link[28] = 1;
+                    link[44..48].copy_from_slice(&1u32.to_le_bytes()); // cck_short_preamble = 1 (reassoc[106])
+                    let _ = self.command(host, 3, 9, &link);
+                }
+            }
+            let mut mac = aluminos_iwlwifi::station::add_station_mac(self.station_address);
+            mac[4] = 2; // FW_CTXT_ACTION_MODIFY
+            mac[20..24].copy_from_slice(&4u32.to_le_bytes());
+            if he_supported {
+                mac[24..26].copy_from_slice(&1u16.to_le_bytes());
+            }
+            mac[36] = 1;
+            mac[40..42].copy_from_slice(&aid.to_le_bytes());
+            let m2 = self.command(host, 3, 8, &mac).ok().and_then(|i| self.boot_packet(i).ok()).map(|(l, _, w)| (l, w));
+            let s2 = self.configure_peer(host, state.bssid, aid, state.use_wide_caps, false).ok();
+            let mut t2 = None;
+            if state.use_wide_caps && self.legacy_tlc_v4 {
+                if let (Some(bss), Some(radio)) = (
+                    self.networks.iter().find(|b| b.bssid == state.bssid),
+                    self.radio.as_ref(),
+                ) {
+                    if let Some(config) = bss.rate_config(radio.tx_chains) {
+                        t2 = self.command(host, 5, 15, &config).ok().and_then(|i| self.boot_packet(i).ok()).map(|(l, _, w)| (l, w));
+                    }
+                }
+            }
+            let _ = self.command(host, 1, 0x77, &[0, 0, 0, 0]);
+            let mut pm0 = [0u8; 40];
+            pm0[6..8].copy_from_slice(&25u16.to_le_bytes());
+            let _ = self.command(host, 1, 0xa9, &pm0);
+            let _ = self.command(host, 3, 8, &mac);
+            crate::browser_guest::native_observation(format_args!("wifi-auth2 mac={m2:x?} sta={s2:x?} tlc={t2:x?}"));
+        }
+        let _ = self.command(host, 1, 0x9f, &aluminos_iwlwifi::station::reduce_tx_power_cmd());
+        let _ = self.command(host, 1, 0x77, &[0, 0, 0, 0]);
+        let mut pm_cam = [0u8; 40];
+        pm_cam[6..8].copy_from_slice(&25u16.to_le_bytes());
+        let _ = self.command(host, 1, 0xa9, &pm_cam);
+        let _ = self.command(host, 1, 0xd2, &aluminos_iwlwifi::station::beacon_filter_cmd(true));
+        let _ = self.command(host, 1, 0xd0, &aluminos_iwlwifi::station::mcast_filter_cmd(state.bssid));
+        let _ = self.command(host, 1, 0x03, &[]); // ECHO_CMD sync
+        if state.use_wide_caps && self.data_queue.is_none() {
+            let _ = self.allocate_data_queue(host);
+        }
+        Ok(())
+    }
+
+    fn handle_key_packet(&mut self, _host: &crate::acpi_host::BootstrapHost, state: &mut Association, packet: &[u8]) -> Result<(), Error> {
+        use aluminos_iwlwifi::station::{Bss, eapol_to_ap, eapol_to_ap_qos};
         let bss = self.networks.iter().find(|b| b.bssid == state.bssid).ok_or(Error::Config)?;
         let channel = bss.channel;
         let reply = if let Some((install, ack)) = &state.completed {
@@ -1090,60 +1393,11 @@ impl WifiBoot {
             ack.to_vec()
         } else if let Some(exchange) = &mut state.handshake {
             let Some(keys) = exchange.accept_install(packet, bss.advertised_rsn()) else { return Ok(()) };
-            for (index, flags, key, counter) in [
-                (0, 2, &keys.pairwise, [0; 6]),
-                (keys.group_index, 0x42, &keys.group, keys.group_receive_counter)
-            ] {
-                let mut command = [0; 80]; // SEC_KEY_ADD, CCMP-128, station zero
-                command[0] = 1;
-                command[4] = 1;
-                command[8] = index;
-                command[12] = flags;
-                command[16..32].copy_from_slice(&key[..]);
-                command[64..70].copy_from_slice(&counter);
-                self.command(host, 5, 0x18, &command)?; // SEC_KEY_CMD
-            }
-            state.group_key = keys.group_index;
-            let mut rsc = [0;8];
-            rsc[..6].copy_from_slice(&keys.group_receive_counter);
-            state.counters[1].fill(u64::from_le_bytes(rsc));
-            // Station is now authorized: clear pre-auth MAC flag & explicit MFP, upgrade TLC
-            // to full bandwidth, and allocate TID 0 data queue (matching iwlmvm).
-            if let Some(aid) = state.aid {
-                let he_supported = state.use_wide_caps
-                    && self.networks.iter().find(|b| b.bssid == state.bssid)
-                        .is_some_and(|b| b.channel_config().mode == aluminos_iwlwifi::station::WifiMode::He);
-                let mut mac = aluminos_iwlwifi::station::add_station_mac(self.station_address);
-                mac[4] = 2; // FW_CTXT_ACTION_MODIFY
-                mac[20..24].copy_from_slice(&4u32.to_le_bytes());
-                if he_supported {
-                    mac[24..26].copy_from_slice(&1u16.to_le_bytes());
-                }
-                mac[36] = 1;
-                mac[40..42].copy_from_slice(&aid.to_le_bytes());
-                let _ = self.command(host, 3, 8, &mac);
-                let _ = self.configure_peer(host, state.bssid, aid, state.use_wide_caps, false);
-            }
-            if state.use_wide_caps && self.legacy_tlc_v4 {
-                if let (Some(bss), Some(radio)) = (
-                    self.networks.iter().find(|b| b.bssid == state.bssid),
-                    self.radio.as_ref(),
-                ) {
-                    if let Some(config) = bss.rate_config(radio.tx_chains) {
-                        let _ = self.command(host, 5, 15, &config);
-                    }
-                }
-            }
-            let _ = self.command(host, 1, 0x77, &aluminos_iwlwifi::station::device_power_cmd());
-            let _ = self.command(host, 1, 0xa9, &aluminos_iwlwifi::station::mac_power_cmd());
-            let _ = self.command(host, 1, 0xd2, &aluminos_iwlwifi::station::beacon_filter_cmd(true));
-            let _ = self.command(host, 1, 0xd0, &aluminos_iwlwifi::station::mcast_filter_cmd(state.bssid));
-            if state.use_wide_caps && self.data_queue.is_none() {
-                let _ = self.allocate_data_queue(host);
-            }
-            state.completed = Some((packet.to_vec(), keys.acknowledgement));
+            let ack = keys.acknowledgement;
+            state.completed = Some((packet.to_vec(), ack));
+            state.pending_keys = Some(keys);
             state.deadline = u64::MAX;
-            keys.acknowledgement.to_vec()
+            ack.to_vec()
         } else {
             let mut nonce = [0; 32];
             crate::arch::entropy::fill(&mut nonce).map_err(|_| Error::Backend)?;
@@ -1153,7 +1407,11 @@ impl WifiBoot {
             reply
         };
         let mut frame = [0; 256];
-        let n = eapol_to_ap(state.bssid, self.station_address, &reply, &mut frame).ok_or(Error::Bounds)?;
+        let n = if state.use_qos {
+            eapol_to_ap_qos(state.bssid, self.station_address, &reply, &mut frame)
+        } else {
+            eapol_to_ap(state.bssid, self.station_address, &reply, &mut frame)
+        }.ok_or(Error::Bounds)?;
         self.submit_management(channel, &frame[..n])?;
         crate::browser_guest::native_failure(format_args!("Wi-Fi EAPOL message {} submitted", if state.completed.is_some() { 4 } else { 2 }));
         Ok(())
@@ -1202,8 +1460,8 @@ impl WifiBoot {
         self.tx_sequence = self.tx_sequence.wrapping_add(1) & 0xfff;
         self.write_tx_dma(
             MGMT_PACKET,
-            &transfer.header,
-            &frame[24..],
+            &transfer.header[..transfer.header_len],
+            &frame[transfer.mac_header_len..],
             transfer.slot,
             &transfer.descriptor,
             transfer.count,
@@ -1217,7 +1475,7 @@ impl WifiBoot {
         self.write(0x460, (u32::from(queue) << 16) | u32::from(next))
     }
 
-    fn enqueue_data_tx(&mut self, channel: u8, frame: &[u8]) -> Result<(), Error> {
+    fn enqueue_data_tx(&mut self, channel: u8, frame: &[u8], frame_count: u8) -> Result<(), Error> {
         use aluminos_iwlwifi::context::data_transfer;
         let (queue, write) = self.data_queue.ok_or(Error::Config)?;
         let radio = self.radio.as_ref().ok_or(Error::Config)?;
@@ -1241,6 +1499,10 @@ impl WifiBoot {
             transfer.count,
             frame.len() as u16,
         )?;
+        let slot_idx = usize::from(write) & (aluminos_iwlwifi::context::DATA_TFD_ENTRIES - 1);
+        if let Some(slot) = self.data_slot_frames.get_mut(slot_idx) {
+            *slot = frame_count;
+        }
         let next = write.wrapping_add(1);
         self.data_queue = Some((queue, next));
         self.data_inflight += 1;
@@ -1284,6 +1546,7 @@ impl WifiBoot {
         self.data_tail = queue.1;
         self.data_inflight = 0;
         self.data_retired_pending = 0;
+        self.data_slot_frames = alloc::vec![1u8; aluminos_iwlwifi::context::DATA_TFD_ENTRIES];
         Ok(queue)
     }
 

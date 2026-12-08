@@ -15,15 +15,19 @@ struct TxStats {
     rx_frames: u64,
     rx_ba_frames: u64,
     rx_amsdu: u64,
+    rx_ampdu: u64,
     rx_retries: u64,
     last_rx_rate: u32,
     max_rx_rate: u32,
     last_rx_energy: (u8, u8),
+    tx_amsdu: u64,
+    tx_amsdu_max: u16,
 }
 static TX: LocalLock<TxStats> = LocalLock::new(TxStats {
     packets: 0, failures: 0, retries: 0, airtime_us: 0, last_rate: None, last_failure: None,
-    rx_frames: 0, rx_ba_frames: 0, rx_amsdu: 0, rx_retries: 0,
+    rx_frames: 0, rx_ba_frames: 0, rx_amsdu: 0, rx_ampdu: 0, rx_retries: 0,
     last_rx_rate: 0, max_rx_rate: 0, last_rx_energy: (0, 0),
+    tx_amsdu: 0, tx_amsdu_max: 0,
 });
 static LINK_SUMMARY: LocalLock<alloc::string::String> = LocalLock::new(alloc::string::String::new());
 pub(crate) fn set_link_summary(summary: alloc::string::String) {
@@ -33,6 +37,7 @@ pub(crate) fn observe_rx(
     frames: u64,
     ba_frames: u64,
     amsdu: u64,
+    ampdu: u64,
     rx_retries: u64,
     rx_rate: u32,
     max_rx_rate: u32,
@@ -42,6 +47,7 @@ pub(crate) fn observe_rx(
         stats.rx_frames += frames;
         stats.rx_ba_frames += ba_frames;
         stats.rx_amsdu += amsdu;
+        stats.rx_ampdu += ampdu;
         stats.rx_retries += rx_retries;
         if rx_rate != 0 {
             stats.last_rx_rate = rx_rate;
@@ -49,6 +55,14 @@ pub(crate) fn observe_rx(
             if (max_rx_rate & 0x07ff) > (stats.max_rx_rate & 0x07ff) {
                 stats.max_rx_rate = max_rx_rate;
             }
+        }
+    });
+}
+pub(crate) fn observe_tx_amsdu(count: u64, max_len: u16) {
+    TX.with(|stats| {
+        stats.tx_amsdu += count;
+        if max_len > 0 {
+            stats.tx_amsdu_max = max_len;
         }
     });
 }
@@ -76,9 +90,9 @@ pub(crate) fn describe_tx(out: &mut alloc::string::String) {
     if stats.packets != 0 || stats.rx_frames != 0 {
         let _ = writeln!(
             out,
-            "wifi tx-completed={} failed={} retries={} airtime-us={} last-rate-flags={:x?} last-failure={:x?} rx-frames={} rx-ba={} rx-amsdu={} rx-ret={} rx-rate={:#x}(max={:#x}) rssi=({},{})",
-            stats.packets, stats.failures, stats.retries, stats.airtime_us, stats.last_rate, stats.last_failure,
-            stats.rx_frames, stats.rx_ba_frames, stats.rx_amsdu, stats.rx_retries,
+            "wifi tx-completed={} tx-amsdu={}(max={}) failed={} retries={} airtime-us={} last-rate-flags={:x?} last-failure={:x?} rx-frames={} rx-ba={} rx-amsdu={} rx-ampdu={} rx-ret={} rx-rate={:#x}(max={:#x}) rssi=({},{})",
+            stats.packets, stats.tx_amsdu, stats.tx_amsdu_max, stats.failures, stats.retries, stats.airtime_us, stats.last_rate, stats.last_failure,
+            stats.rx_frames, stats.rx_ba_frames, stats.rx_amsdu, stats.rx_ampdu, stats.rx_retries,
             stats.last_rx_rate, stats.max_rx_rate, stats.last_rx_energy.0, stats.last_rx_energy.1
         );
     }
@@ -110,7 +124,7 @@ impl Notify for Wake {
     fn completion(&self) { PENDING.completion(); flush(); }
 }
 pub(crate) fn publish(mac: [u8; 6]) -> Owner {
-    let (owner, client) = channel::pair_pipelined(MacAddress(mac), Arc::new(Wake), 256, 256);
+    let (owner, client) = channel::pair_pipelined(MacAddress(mac), Arc::new(Wake), 2048, 1024);
     let old = CLIENT.with(|slot| slot.replace((client, None)));
     drop(old);
     Wake.completion();

@@ -143,6 +143,25 @@ mod native {
         pub(crate) fn enable_service_msi(&self, route: &crate::arch::irq_boot::ServiceRoute) -> Result<(), Error> {
             self.device.enable_service_msi(route.message).map_err(|_| Error::Backend)
         }
+        /// Enable PCIe MSI-X with all table vectors masked for polling devices
+        /// whose firmware requires MSI-X mode (e.g. Intel BZ Wi-Fi).
+        pub(crate) fn enable_masked_msix(&mut self) -> Result<u16, Error> {
+            if self.runtime().is_some() || self.msix.is_some()
+                || crate::arch::runtime::current_cpu_index() != Some(0) {
+                return Err(Error::Backend);
+            }
+            let _mask = Mask::new(self.host);
+            let layout = self.device.prepare_msix().map_err(|_| Error::Backend)?;
+            for index in 0..layout.entries {
+                let offset = layout.table_offset + u64::from(index) * 16 + 12;
+                self.bar_write(layout.table_bar, offset, Width::U32, 1)?;
+                if self.bar_read(layout.table_bar, offset, Width::U32)? != 1 {
+                    return Err(Error::Config);
+                }
+            }
+            self.device.activate_msix(&layout).map_err(|_| Error::Backend)?;
+            Ok(layout.entries)
+        }
         /// Shared PCI/DMA allocation for protocol drivers with non-virtio rings.
         /// Publication retains the pages permanently, including on driver failure.
         pub(crate) fn allocate_dma(&mut self, bytes:usize) -> Result<DeviceBuffer<'static,'static,'static,'static>,Error> {

@@ -2,7 +2,7 @@
 use crate::firmware::{self, Error, Firmware, Loader};
 
 const PAGE: usize = 4096;
-pub const RX_BUF_BYTES: usize = 4 * PAGE;
+pub const RX_BUF_BYTES: usize = PAGE;
 const SCRATCH: usize = PAGE;
 const INFO: usize = 2 * PAGE;
 const HEAD: usize = 3 * PAGE;
@@ -13,13 +13,13 @@ const USED1: usize = FREE1 + RX_ENTRIES * 16;
 const COMMAND: usize = USED1 + RX_ENTRIES * 4;
 const COMMAND_ENTRIES: usize = 128;
 const RX_ENTRIES: usize = 4096;
-// 64 default-queue + 384 RSS data-queue 16 KiB receive buffers (> 256 BA window),
-// leaving >3 MiB for BZ firmware staging in the 12 MiB DMA arena.
-pub const RX0_BUFFERS: usize = 64;
-pub const RX1_BUFFERS: usize = 384;
+// 1536 default-queue 4 KiB receive buffers (matching Linux default amsdu_size=0 -> IWL_AMSDU_4K),
+// leaving >3.5 MiB for BZ firmware staging in the 12 MiB DMA arena.
+pub const RX0_BUFFERS: usize = 1536;
+pub const RX1_BUFFERS: usize = 0;
 const RX_BUFFERS: usize = RX0_BUFFERS + RX1_BUFFERS;
 pub const INITIAL_RX_WRITE: u32 = ((RX0_BUFFERS as u32 - 1) / 8) * 8;
-pub const INITIAL_RX1_WRITE: u32 = ((RX1_BUFFERS as u32 - 1) / 8) * 8;
+pub const INITIAL_RX1_WRITE: u32 = if RX1_BUFFERS > 0 { ((RX1_BUFFERS as u32 - 1) / 8) * 8 } else { 0 };
 pub const BOOT_STAGE_MIRROR: usize = INFO;
 pub const SCRATCH_MAC_ID: usize = SCRATCH;
 pub const RX_HEAD: usize = HEAD;
@@ -43,10 +43,11 @@ const MGMT_TFD: usize = RECEIVE + RX_BUFFERS * RX_BUF_BYTES;
 const MGMT_COUNTS: usize = MGMT_TFD + 128 * 256;
 // One synchronous management transmission may be outstanding.
 pub const MGMT_PACKET: usize = MGMT_COUNTS + 2 * PAGE;
-// Dedicated QoS data TX ring (TID 0) with 1024 TFDs (cb_size=7, matching iwlmvm) and 256 pipelined 2 KiB slots.
+// Dedicated QoS data TX ring (TID 0) with 1024 TFDs (cb_size=7, matching iwlmvm)
+// and 512 pipelined 6 KiB slots (supporting up to 3-subframe TX A-MSDUs).
 pub const DATA_TFD_ENTRIES: usize = 1024;
-pub const DATA_TX_SLOTS: usize = 256;
-pub const DATA_PACKET_STRIDE: usize = 2048;
+pub const DATA_TX_SLOTS: usize = 512;
+pub const DATA_PACKET_STRIDE: usize = 6144;
 const DATA_TFD: usize = MGMT_PACKET + PAGE;
 const DATA_COUNTS: usize = DATA_TFD + DATA_TFD_ENTRIES * 256;
 pub const DATA_PACKETS: usize = DATA_COUNTS + 2 * PAGE;
@@ -57,7 +58,9 @@ pub fn data_packet_offset(write: u16) -> usize {
 }
 
 pub struct ManagementTransfer {
-    pub header: [u8; 56],
+    pub header: [u8; 60],
+    pub header_len: usize,
+    pub mac_header_len: usize,
     pub descriptor: [u8; 32],
     pub slot: usize,
     pub count: usize,
@@ -73,44 +76,50 @@ pub struct DataTransfer {
     pub count: usize,
 }
 
-/// Build TX_CMD v10/v11 for open authentication, association, or Action frames.
+/// Build TX_CMD v10/v11 for open authentication, association, Action, or EAPOL frames.
 /// The first twenty bytes include the firmware's writable security bookkeeping.
 /// The remaining command and MAC header form TB1, and the frame body forms TB2.
 pub fn management_transfer(base: u64, queue: u16, write: u16, frame: &[u8], channel: u8,
                            antennas: u32, firmware_data_rate: bool) -> Option<ManagementTransfer> {
-    if !(1..512).contains(&queue) || !(25..=PAGE-64+24).contains(&frame.len())
-        || !matches!((frame[0], frame[1]), (0 | 0xb0 | 0xd0, 0) | (8, 1 | 0x41)) || channel == 0 { return None; }
+    let qos = frame.first().copied() == Some(0x88);
+    let mac_hdr = if qos { 26usize } else { 24usize };
+    if !(1..512).contains(&queue) || frame.len() <= mac_hdr || frame.len() > PAGE - 64 + mac_hdr
+        || !matches!((frame[0], frame[1]), (0 | 0xb0 | 0xd0, 0) | (8, 1 | 0x41) | (0x88, 1)) || channel == 0 { return None; }
     let antennas = antennas & 3;
     if antennas == 0 { return None; }
     let antenna = 1u32 << antennas.trailing_zeros();
     let index = usize::from(write) % 128;
-    let mut header = [0; 56];
+    let mut header = [0u8; 60];
     header[..4].copy_from_slice(&[0x1c, 0, index as u8, (queue & 31) as u8]);
     header[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
     header[6] = if frame[1] & 0x40 != 0 { 1 } else { 3 }; // host rate; firmware encrypts protected frames
-    header[8..12].copy_from_slice(&(12u32 << 8).to_le_bytes());
+    let offload_words = (mac_hdr / 2) as u32;
+    let offload_pad = if mac_hdr % 4 != 0 { 1u32 << 13 } else { 0 }; // TX_CMD_OFFLD_PAD
+    header[8..12].copy_from_slice(&((offload_words << 8) | offload_pad).to_le_bytes());
     let rate = (antenna << 14) | (u32::from(channel > 14) << 8);
     if firmware_data_rate && frame[1] & 0x40 != 0 {
         header[6] = 0; // Protected data uses the associated station's TLC table.
-    } else if firmware_data_rate && frame[0] == 0xd0 {
-        // Action frames (e.g. ADDBA Response) use ENCRYPT_DIS | HIGH_PRI with FW rate selection (matching iwlmvm).
+    } else if firmware_data_rate && matches!(frame[0], 0 | 0xd0 | 0x88) {
+        // AssocReq, Action (ADDBA Resp), and QoS EAPOL use ENCRYPT_DIS | HIGH_PRI with FW rate selection (matching iwlmvm).
         header[6] = 6;
     } else {
         header[20..24].copy_from_slice(&rate.to_le_bytes());
     }
-    header[32..].copy_from_slice(&frame[..24]);
+    header[32..32 + mac_hdr].copy_from_slice(&frame[..mac_hdr]);
+    let header_len = (32 + mac_hdr).next_multiple_of(4);
+    let tb1_len = (header_len - 20) as u16;
     let mut descriptor = [0; 32];
     descriptor[0] = 3;
     let packet = base.checked_add(MGMT_PACKET as u64)?;
     for (entry, (offset, len)) in descriptor[2..].chunks_exact_mut(10)
-        .zip([(0, 20u16), (20, 36), (64, (frame.len()-24) as u16)]) {
+        .zip([(0, 20u16), (20, tb1_len), (64, (frame.len() - mac_hdr) as u16)]) {
         let address = packet.checked_add(offset)?;
         if address >> 32 != address.checked_add(u64::from(len)-1)? >> 32 { return None; }
         entry[..2].copy_from_slice(&len.to_le_bytes());
         entry[2..].copy_from_slice(&address.to_le_bytes());
     }
-    Some(ManagementTransfer { header, descriptor, slot: MGMT_TFD + index * 256,
-                              count: MGMT_COUNTS + index * 2 })
+    Some(ManagementTransfer { header, header_len, mac_header_len: mac_hdr, descriptor,
+                              slot: MGMT_TFD + index * 256, count: MGMT_COUNTS + index * 2 })
 }
 
 /// Build TX_CMD v10/v11 for a pipelined data queue (TID 0) supporting both
@@ -144,17 +153,28 @@ pub fn data_transfer(
     header[..4].copy_from_slice(&[0x1c, 0, index as u8, (queue & 31) as u8]);
     header[4..6].copy_from_slice(&(frame.len() as u16).to_le_bytes());
     header[6] = if firmware_data_rate { 0 } else { 1 };
+    let amsdu = qos && frame.get(24).is_some_and(|qc| qc & 0x80 != 0);
     let offload_words = (mac_hdr / 2) as u32;
-    let offload_pad = if mac_hdr % 4 != 0 { 1u32 << 13 } else { 0 }; // TX_CMD_OFFLD_PAD
-    header[8..12].copy_from_slice(&((offload_words << 8) | offload_pad).to_le_bytes());
+    let offload_flags = if amsdu {
+        1u32 << 14 // TX_CMD_OFFLD_AMSDU (no PAD; 14-byte A-MSDU subframe header aligns payload)
+    } else if mac_hdr % 4 != 0 {
+        1u32 << 13 // TX_CMD_OFFLD_PAD
+    } else {
+        0
+    };
+    header[8..12].copy_from_slice(&((offload_words << 8) | offload_flags).to_le_bytes());
     if !firmware_data_rate {
         let rate = (antenna << 14) | (u32::from(channel > 14) << 8);
         header[20..24].copy_from_slice(&rate.to_le_bytes());
     }
     header[32..32 + mac_hdr].copy_from_slice(&frame[..mac_hdr]);
-    // Pad TB1 to 4-byte boundary when mac_hdr is 26 bytes (QoS Data), matching TX_CMD_OFFLD_PAD.
-    let header_len = (32 + mac_hdr).next_multiple_of(4); // 56 (non-QoS) or 60 (QoS + 2B pad)
-    let tb1_len = (header_len - 20) as u16;
+    // Write 4-byte aligned header_len to DMA, while TB1 omits the 2-byte pad for A-MSDU.
+    let header_len = (32 + mac_hdr).next_multiple_of(4); // 56 (non-QoS) or 60 (QoS)
+    let tb1_len = if amsdu {
+        (32 + mac_hdr - 20) as u16 // 38 bytes (20B TB0 + 38B TB1 = 58B = 32B cmd + 26B QoS hdr)
+    } else {
+        (header_len - 20) as u16
+    };
     let body_len = (frame.len() - mac_hdr) as u16;
     let packet_offset = data_packet_offset(write);
     let packet = base.checked_add(packet_offset as u64)?;
@@ -189,7 +209,8 @@ fn authentication_transfer_preserves_mpdu_and_command_layout() {
     let transfer = management_transfer(0x100000, 1, 128, &frame, 36, 2, true).unwrap();
     assert_eq!(&transfer.header[..8], &[0x1c,0,0,1,30,0,3,0]);
     assert_eq!(&transfer.header[20..24], &0x8100u32.to_le_bytes());
-    assert_eq!(&transfer.header[32..], &frame[..24]);
+    assert_eq!(transfer.header_len, 56);
+    assert_eq!(&transfer.header[32..56], &frame[..24]);
     assert_eq!(transfer.descriptor[22..24], [6,0]);
     assert_eq!(transfer.count, MGMT_COUNTS);
     assert_eq!(transfer.slot, MGMT_TFD);
@@ -203,11 +224,22 @@ fn authentication_transfer_preserves_mpdu_and_command_layout() {
     // QoS Data frame (26-byte MAC header) sets TX_CMD_OFFLD_MH_SIZE=13 | TX_CMD_OFFLD_PAD (bit 13) and 40B TB1
     let mut qos = [0x55u8; 40];
     qos[..2].copy_from_slice(&[0x88, 0x41]);
+    qos[24] = 0x00; // TID 0, non-A-MSDU
     let qtx = data_transfer(0x100000, 2, 0, &qos, 36, 3, true).unwrap();
     assert_eq!(u32::from_le_bytes(qtx.header[8..12].try_into().unwrap()), (13 << 8) | (1 << 13));
     assert_eq!(qtx.header_len, 60);
     assert_eq!(u16::from_le_bytes(qtx.descriptor[12..14].try_into().unwrap()), 40);
     assert_eq!(u16::from_le_bytes(qtx.descriptor[22..24].try_into().unwrap()), 14);
+    // QoS A-MSDU frame sets TX_CMD_OFFLD_AMSDU (bit 14), clears PAD, and uses 38B unpadded TB1
+    qos[24] = 0x80; // TID 0 | A-MSDU Present
+    let atx = data_transfer(0x100000, 2, 1, &qos, 36, 3, true).unwrap();
+    assert_eq!(u32::from_le_bytes(atx.header[8..12].try_into().unwrap()), (13 << 8) | (1 << 14));
+    assert_eq!(atx.header_len, 60);
+    assert_eq!(u16::from_le_bytes(atx.descriptor[12..14].try_into().unwrap()), 38);
+    assert_eq!(u16::from_le_bytes(atx.descriptor[22..24].try_into().unwrap()), 14);
+    // Verify 4 KiB RB pool and 512x6 KiB TX slots fit comfortably inside the 12 MiB DMA arena.
+    assert_eq!(RX_BUF_BYTES, 4096);
+    assert!(IMAGE + 2 * 1024 * 1024 < PNVM_DESCRIPTOR);
 }
 
 
@@ -421,12 +453,14 @@ pub struct BootContext {
 pub fn prepare(firmware: &Firmware<'_>, revision: u16, base: u64, arena: &mut [u8])
     -> Result<BootContext, Error>
 {
-    if base == 0 || base % PAGE as u64 != 0 || arena.len() < IMAGE {
+    if base == 0 || base % PAGE as u64 != 0 || arena.len() < PNVM_DATA {
         return Err(Error::DmaRange);
     }
     let end = base.checked_add(IMAGE as u64 - 1).ok_or(Error::DmaRange)?;
     if base >> 32 != end >> 32 { return Err(Error::DmaRange); }
-    let (control, images) = arena.get_mut(..PNVM_DESCRIPTOR).ok_or(Error::DmaRange)?.split_at_mut(IMAGE);
+    let (head_area, pnvm_area) = arena.split_at_mut(PNVM_DESCRIPTOR);
+    pnvm_area[..PAGE].fill(0);
+    let (control, images) = head_area.split_at_mut(IMAGE);
     let mut map = [[0; 512]; 3];
     let loader = firmware::stage(firmware, end.checked_add(1).ok_or(Error::DmaRange)?, images, &mut map)?;
     control.fill(0);
@@ -441,8 +475,8 @@ pub fn prepare(firmware: &Firmware<'_>, revision: u16, base: u64, arena: &mut [u
     let scratch = &mut control[SCRATCH..SCRATCH+SCRATCH_FULL];
     scratch[..2].copy_from_slice(&revision.to_le_bytes());
     scratch[4..6].copy_from_slice(&((SCRATCH_FULL/4) as u16).to_le_bytes());
-    // 12 KiB RB mode (16 KiB host buffers, matching Linux amsdu_size=3), MTR mode, 256B TFDs.
-    scratch[8..12].copy_from_slice(&0x00af_0000u32.to_le_bytes());
+    // 4 KiB RB mode (matching Linux default amsdu_size=0 -> IWL_AMSDU_4K), MTR mode, 256B TFDs.
+    scratch[8..12].copy_from_slice(&0x000f_0000u32.to_le_bytes());
     scratch[48..56].copy_from_slice(&addr(FREE));
     for (slot, bank) in scratch[DRAM_MAP..SCRATCH_COMMON].chunks_exact_mut(512).zip(map) {
         slot.copy_from_slice(&bank);
