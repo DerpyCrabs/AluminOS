@@ -64,8 +64,11 @@ pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
     let Some(cpu)=arch::runtime::current_cpu_index() else {return;};
     let deadline=if running {
         let now=host.now_ns();
-        let d=scheduler.preemption_deadline(now)
+        let mut d=scheduler.preemption_deadline(now)
             .unwrap_or_else(||now.checked_add(u64::from(aluminos_scheduler::entity::DEFAULT_SLICE_NS)).expect("scheduler deadline"));
+        if arch::runtime::needs_power_promotion_tick(cpu) {
+            d = d.min(now.saturating_add(2_000_000));
+        }
         ARMED_DEADLINE[cpu].store(d, Ordering::Relaxed);
         Some(d)
     } else {
@@ -83,7 +86,11 @@ pub(crate) fn rearm_timer(host: &BootstrapHost) {
     }
     let now = host.now_ns();
     let armed = ARMED_DEADLINE[cpu].load(Ordering::Relaxed);
-    let desired = scheduler.preemption_deadline(now);
+    let mut desired = scheduler.preemption_deadline(now);
+    if arch::runtime::needs_power_promotion_tick(cpu) {
+        let cap = now.saturating_add(2_000_000);
+        desired = Some(desired.map_or(cap, |d| d.min(cap)));
+    }
     if armed == 0 || now >= armed || desired.is_some_and(|d| d < armed) {
         ARMED_DEADLINE[cpu].store(desired.unwrap_or(0), Ordering::Relaxed);
         host.scheduler_deadline(desired).expect("scheduler timer ownership");

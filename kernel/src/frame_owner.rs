@@ -123,8 +123,8 @@ mod owned {
 
     static ACQUIRED: AtomicBool = AtomicBool::new(false);
     const HUGE_2M_PAGES: u64 = 512;
-    const PREZERO_2M_TARGET: usize = 512; // Up to 1 GiB on high-RAM systems (>= 8 GiB free)
-    const PREZERO_2M_LOW_WATER: usize = 192;
+    const PREZERO_2M_TARGET: usize = 1024; // Up to 2 GiB on high-RAM systems (>= 8 GiB free)
+    const PREZERO_2M_LOW_WATER: usize = 384;
     const PREZERO_MIN_FREE_PAGES: u64 = 2_097_152; // Only active when >= 8 GiB RAM is free
     static PREZERO_2M_POOL: spin::Mutex<Vec<Pages<'static>>> = spin::Mutex::new(Vec::new());
     static PREZERO_SCRUBBER_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -230,10 +230,9 @@ mod owned {
         pub fn allocate(&self, pages: u64, alignment_pages: u64) -> Result<Pages<'_>, Error> {
             if pages == HUGE_2M_PAGES && alignment_pages == HUGE_2M_PAGES {
                 let popped = with_local_interrupts_masked(|| {
-                    PREZERO_2M_POOL.try_lock().and_then(|mut q| {
-                        let page = q.pop()?;
-                        Some((page, q.len()))
-                    })
+                    let mut q = PREZERO_2M_POOL.lock();
+                    let page = q.pop()?;
+                    Some((page, q.len()))
                 });
                 if let Some((page, rem)) = popped {
                     if rem <= PREZERO_2M_LOW_WATER {
@@ -293,6 +292,11 @@ mod owned {
                 if cur_len < PREZERO_2M_TARGET {
                     PREZERO_WAKE_PENDING.store(true, Ordering::Release);
                 }
+                return false;
+            }
+            let (_, free_bytes) = self.memory_budget();
+            if free_bytes < PREZERO_MIN_FREE_PAGES * PAGE_SIZE {
+                PREZERO_WAKE_PENDING.store(false, Ordering::Release);
                 return false;
             }
             let (_, free_pages, largest_free) = self.availability();

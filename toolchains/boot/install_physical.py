@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -270,8 +271,13 @@ def install(args, esp, root):
         source = kernel
         if args.compress_kernel:
             source = Path(tmp)/'kernel.gz'
-            with kernel.open('rb') as src, gzip.open(source, 'wb', compresslevel=6) as dst:
-                shutil.copyfileobj(src, dst)
+            compressor = shutil.which('pigz') or shutil.which('gzip')
+            if compressor:
+                with kernel.open('rb') as src, source.open('wb') as dst:
+                    subprocess.run([compressor, '-6', '-c'], stdin=src, stdout=dst, check=True)
+            else:
+                with kernel.open('rb') as src, gzip.open(source, 'wb', compresslevel=6) as dst:
+                    shutil.copyfileobj(src, dst)
         needed = (16 << 20) + len(old) + source.stat().st_size + sum(
             (fat/name).stat().st_size for name in MODULES if name != 'boot-time') + 8 + len(peer or b'')
         free = shutil.disk_usage(root).free

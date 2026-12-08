@@ -17,6 +17,20 @@ impl HostMappings {
     pub(crate) fn commit_huge(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.commit(owner, offset, pages)
     }
+    pub(crate) fn commit_owned_batch(
+        &self,
+        owner: &mut OwnedReservation,
+        specs: alloc::vec::Vec<(u64, Pages<'static>, bool)>,
+    ) -> Result<(), Error> {
+        for (offset, pages, huge) in specs {
+            if huge {
+                self.commit_huge(owner, offset, pages)?;
+            } else {
+                self.commit(owner, offset, pages)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn commit_shared(
         &self,
         _owner: &mut OwnedReservation,
@@ -29,11 +43,18 @@ impl HostMappings {
     ) -> Result<(), Error> {
         Err(Error::OwnedMemory("shared commit unsupported".into()))
     }
+    pub(crate) fn commit_shared_batch(
+        &self,
+        _owner: &mut OwnedReservation,
+        _specs: alloc::vec::Vec<(u64, Arc<SharedPhysExtent>, u64, u64, ReservationAccess, bool)>,
+    ) -> Result<(), Error> {
+        Err(Error::OwnedMemory("shared commit unsupported".into()))
+    }
     pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: u64) -> Result<(), Error> {
         let _ = (owner, offset, bytes, access);
         Err(Error::OwnedMemory("unsupported".into()))
     }
-    pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: &'static core::sync::atomic::AtomicU64) -> Result<(), Error> {
+    pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, _cpu_mask: &core::sync::atomic::AtomicU64) -> Result<(), Error> {
         let _ = (owner, offset, bytes, access);
         Err(Error::OwnedMemory("unsupported".into()))
     }
@@ -44,11 +65,17 @@ impl HostMappings {
     pub(crate) fn decommit_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, _cpu_mask: u64) -> Result<RetiredReservation, Error> {
         self.decommit(owner, offset, bytes)
     }
+    pub(crate) fn decommit_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, _cpu_mask: &core::sync::atomic::AtomicU64) -> Result<RetiredReservation, Error> {
+        self.decommit(owner, offset, bytes)
+    }
     #[allow(dead_code)]
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.retire(owner).map_err(Error::OwnedMemory)
     }
     pub(crate) fn retire_masked(&self, owner: OwnedReservation, _cpu_mask: u64) -> Result<RetiredReservation, Error> {
+        self.retire(owner)
+    }
+    pub(crate) fn retire_dynamic(&self, owner: OwnedReservation, _cpu_mask: &core::sync::atomic::AtomicU64) -> Result<RetiredReservation, Error> {
         self.retire(owner)
     }
     pub(crate) fn retire_batch_masked(
@@ -61,6 +88,23 @@ impl HostMappings {
             retired.push(self.retire_masked(owner, cpu_mask)?);
         }
         Ok(retired)
+    }
+    pub(crate) fn retire_batch_deferred(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        self.retire_batch_masked(owners, u64::MAX)
+    }
+    pub(crate) fn flush_deferred_retires(&self) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        Ok(alloc::vec::Vec::new())
+    }
+    #[allow(dead_code)]
+    pub(crate) fn retire_batch_dynamic(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+        _cpu_mask: &core::sync::atomic::AtomicU64,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        self.retire_batch_masked(owners, u64::MAX)
     }
     pub(crate) fn metrics(&self) -> [u64; 7] { self.0.metrics() }
     pub(crate) fn table_pages(&self) -> (usize, usize) { self.0.table_pages() }

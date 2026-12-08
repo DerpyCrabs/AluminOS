@@ -224,6 +224,30 @@ impl<K: Copy + Ord> SortedBlocks<K> {
                 if pos == 0 {
                     self.order[bi].0 = key_of(b.items[0].unwrap());
                 }
+                let blen = b.len;
+                if blen <= BLOCK_CAP / 4 && bi + 1 < self.order.len() {
+                    let right_idx = self.order[bi + 1].1 as usize;
+                    let rlen = self.pool[right_idx].len;
+                    if blen + rlen <= (BLOCK_CAP * 3) / 4 {
+                        let rmax = self.pool[right_idx].max_phys_end;
+                        let mut moved = [None; BLOCK_CAP];
+                        for i in 0..rlen {
+                            moved[i] = self.pool[right_idx].items[i].take();
+                        }
+                        self.pool[right_idx].len = 0;
+                        self.pool[right_idx].max_phys_end = 0;
+                        let left = &mut self.pool[idx];
+                        for i in 0..rlen {
+                            left.items[blen + i] = moved[i];
+                        }
+                        left.len = blen + rlen;
+                        if rmax > left.max_phys_end {
+                            left.max_phys_end = rmax;
+                        }
+                        let freed = self.order.remove(bi + 1).1;
+                        self.free.push(freed);
+                    }
+                }
             }
             true
         } else {
@@ -1020,5 +1044,58 @@ mod clone_tests {
             manifest.validate_owned_executable_update(None, Some(rw_bad), Some(hhdm_off)),
             Err(ManifestError::WritableExecutableAlias)
         );
+    }
+
+    #[test]
+    fn sorted_blocks_coalesce_prevents_fragmentation_and_preserves_aliases() {
+        let mut manifest = Manifest::<8>::new();
+        manifest.enable_memory_backed().unwrap();
+        let mut entries = std::vec::Vec::new();
+        for i in 0..1024u64 {
+            let m = mapping(
+                0x0000_0400_0000_0000 + i * 0x10000,
+                0x0000_0000_1000_0000 + i * 0x10000,
+                8,
+                Permissions::ReadWrite,
+                MemoryKind::Normal,
+            );
+            manifest.insert_owned_alias(m).unwrap();
+            entries.push(m);
+        }
+        // Keep 1 out of every 32 entries pinned while deleting the other 31 (worst-case sparse blocks).
+        let mut kept = std::vec::Vec::new();
+        for (idx, &m) in entries.iter().enumerate() {
+            if idx % 32 == 0 {
+                kept.push(m);
+            } else {
+                assert!(manifest.remove_exact(m));
+            }
+        }
+        assert_eq!(manifest.len(), kept.len());
+        if let Entries::Memory(ref indexed) = manifest.entries {
+            assert!(
+                indexed.by_virt.order.len() <= 4,
+                "expected sparse blocks to coalesce, got {} blocks",
+                indexed.by_virt.order.len()
+            );
+            assert!(
+                indexed.small_phys.order.len() <= 4,
+                "expected sparse phys blocks to coalesce, got {} blocks",
+                indexed.small_phys.order.len()
+            );
+        }
+        for &m in &kept {
+            assert!(manifest.contains_exact(m));
+            assert!(manifest.overlaps_virtual(m.virtual_range));
+            // Physical alias check must still find every surviving entry after coalesce.
+            let bad = mapping(
+                0x0000_0500_0000_0000 + m.virtual_range.start().get(),
+                m.physical_range.start().get(),
+                8,
+                Permissions::ReadOnly,
+                MemoryKind::Device,
+            );
+            assert_eq!(manifest.insert_owned_alias(bad), Err(ManifestError::CacheAlias));
+        }
     }
 }

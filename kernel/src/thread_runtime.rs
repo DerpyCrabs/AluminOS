@@ -88,6 +88,10 @@ unsafe impl Host for ClockIrq<'_> {
             crate::win64_runtime::on_thread_migrated_in();
         }
     }
+    fn flush_local_tlb(&self) {
+        self.check_home();
+        crate::arch::smp::flush_local_tlb();
+    }
     fn freq_scale_q10(&self) -> u16 {
         crate::arch::runtime::cpu_freq_scale_q10(self.cpu)
     }

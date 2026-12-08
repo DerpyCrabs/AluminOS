@@ -55,6 +55,7 @@ fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
         observation: None,
         dispatch_time: DispatchTime::default(),
         cpu_clock: None,
+        vm_cpu_mask: None,
         entity: entity::SchedEntity::new(
             entity::Affinity::Pinned(0),
             0,

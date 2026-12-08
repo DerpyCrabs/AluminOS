@@ -82,6 +82,17 @@ enum TmpfsStorage {
     Chunks(Vec<Option<TmpfsBlock>>),
 }
 
+#[inline]
+fn is_all_zero(slice: &[u8]) -> bool {
+    let (words, suffix) = slice.as_chunks::<8>();
+    for w in words {
+        if u64::from_ne_bytes(*w) != 0 {
+            return false;
+        }
+    }
+    suffix.iter().all(|&b| b == 0)
+}
+
 pub(crate) struct TmpfsData {
     len: usize,
     storage: TmpfsStorage,
@@ -203,13 +214,18 @@ impl TmpfsData {
             let in_chunk = pos % TMPFS_CHUNK_BYTES;
             let take = (src.len() - done).min(TMPFS_CHUNK_BYTES - in_chunk);
             let slot = &mut chunks[idx];
+            let chunk_src = &src[done..done + take];
             if slot.is_none() {
+                if chunk_src.len() == TMPFS_CHUNK_BYTES && is_all_zero(chunk_src) {
+                    done += take;
+                    continue;
+                }
                 let full_overwrite = in_chunk == 0 && take == TMPFS_CHUNK_BYTES;
                 *slot = Some(TmpfsBlock::alloc_64k(!full_overwrite));
             }
             let block = slot.as_mut().unwrap();
             block.as_mut_slice()[in_chunk..in_chunk + take]
-                .copy_from_slice(&src[done..done + take]);
+                .copy_from_slice(chunk_src);
             done += take;
         }
         if end > self.len {
@@ -260,7 +276,240 @@ impl TmpfsData {
     }
 }
 
-const DIR_SHARDS: usize = 16;
+const DIR_SHARDS: usize = 64;
+const TMPFS_SEQ_SHARDS: usize = 64;
+const TMPFS_STAT_CPUS: usize = 64;
+const TMPFS_STAT_SETS: usize = 32;
+const TMPFS_STAT_WAYS: usize = 2;
+const TMPFS_STAT_SLOTS: usize = TMPFS_STAT_SETS * TMPFS_STAT_WAYS;
+const TMPFS_STAT_MAX_LEN: usize = 224;
+
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+impl AlignedAtomicU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+
+static TMPFS_DIR_EPOCH: AlignedAtomicU64 = AlignedAtomicU64::new(1);
+static TMPFS_SHARD_SEQ: [AlignedAtomicU64; TMPFS_SEQ_SHARDS] =
+    [const { AlignedAtomicU64::new(1) }; TMPFS_SEQ_SHARDS];
+static TMPFS_FILE_SEQ: [AlignedAtomicU64; TMPFS_SEQ_SHARDS] =
+    [const { AlignedAtomicU64::new(1) }; TMPFS_SEQ_SHARDS];
+
+#[inline]
+fn tmpfs_hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[inline]
+fn tmpfs_leaf_seq_idx(parent_ino: u64, leaf: &str) -> usize {
+    let h = tmpfs_hash_bytes(leaf.as_bytes()) ^ parent_ino.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h ^ (h >> 32)) as usize) & (TMPFS_SEQ_SHARDS - 1)
+}
+
+#[inline]
+fn bump_tmpfs_dir_epoch() {
+    TMPFS_DIR_EPOCH.0.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn bump_tmpfs_leaf_seq(parent_ino: u64, leaf: &str) {
+    TMPFS_SHARD_SEQ[tmpfs_leaf_seq_idx(parent_ino, leaf)]
+        .0
+        .fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn bump_tmpfs_file_seq(ino: u64) {
+    TMPFS_FILE_SEQ[(ino as usize) & (TMPFS_SEQ_SHARDS - 1)]
+        .0
+        .fetch_add(1, Ordering::Release);
+}
+
+#[derive(Clone, Copy)]
+struct TmpfsStatSlot {
+    valid: bool,
+    is_positive: bool,
+    follow_leaf: bool,
+    leaf_seq_idx: u8,
+    file_seq_idx: u8,
+    len: u16,
+    dir_ep: u64,
+    leaf_seq: u64,
+    file_seq: u64,
+    hash: u64,
+    path: [u8; TMPFS_STAT_MAX_LEN],
+    stat: LinuxStat,
+}
+
+impl TmpfsStatSlot {
+    const fn empty() -> Self {
+        Self {
+            valid: false,
+            is_positive: false,
+            follow_leaf: false,
+            leaf_seq_idx: 0,
+            file_seq_idx: 0,
+            len: 0,
+            dir_ep: 0,
+            leaf_seq: 0,
+            file_seq: 0,
+            hash: 0,
+            path: [0u8; TMPFS_STAT_MAX_LEN],
+            stat: LinuxStat {
+                st_dev: 0,
+                st_ino: 0,
+                st_nlink: 0,
+                st_mode: 0,
+                st_uid: 0,
+                st_gid: 0,
+                __pad0: 0,
+                st_rdev: 0,
+                st_size: 0,
+                st_blksize: 0,
+                st_blocks: 0,
+                st_atime: 0,
+                st_atime_nsec: 0,
+                st_mtime: 0,
+                st_mtime_nsec: 0,
+                st_ctime: 0,
+                st_ctime_nsec: 0,
+                __unused: [0; 3],
+            },
+        }
+    }
+}
+
+struct PerCpuTmpfsStatTable {
+    slots: [TmpfsStatSlot; TMPFS_STAT_SLOTS],
+}
+
+impl PerCpuTmpfsStatTable {
+    const fn new() -> Self {
+        Self {
+            slots: [const { TmpfsStatSlot::empty() }; TMPFS_STAT_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn set_base(hash: u64) -> usize {
+        (((hash ^ (hash >> 16)) as usize) & (TMPFS_STAT_SETS - 1)) * TMPFS_STAT_WAYS
+    }
+
+    #[inline]
+    fn lookup(&mut self, dir_ep: u64, follow_leaf: bool, hash: u64, path: &[u8]) -> Option<Result<LinuxStat, i64>> {
+        let len = path.len() as u16;
+        let base = Self::set_base(hash);
+        for w in 0..TMPFS_STAT_WAYS {
+            let i = base + w;
+            let s = &self.slots[i];
+            if !s.valid
+                || s.dir_ep != dir_ep
+                || s.follow_leaf != follow_leaf
+                || s.hash != hash
+                || s.len != len
+                || &s.path[..path.len()] != path
+            {
+                continue;
+            }
+            if TMPFS_SHARD_SEQ[s.leaf_seq_idx as usize].0.load(Ordering::Acquire) != s.leaf_seq {
+                self.slots[i].valid = false;
+                return None;
+            }
+            if s.is_positive {
+                if TMPFS_FILE_SEQ[s.file_seq_idx as usize].0.load(Ordering::Acquire) != s.file_seq {
+                    self.slots[i].valid = false;
+                    return None;
+                }
+                let st = s.stat;
+                if w != 0 {
+                    self.slots.swap(base, i);
+                }
+                return Some(Ok(st));
+            }
+            if w != 0 {
+                self.slots.swap(base, i);
+            }
+            return Some(Err(ENOENT));
+        }
+        None
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        is_positive: bool,
+        follow_leaf: bool,
+        dir_ep: u64,
+        leaf_seq_idx: usize,
+        leaf_seq: u64,
+        file_seq_idx: usize,
+        file_seq: u64,
+        hash: u64,
+        path: &[u8],
+        stat: LinuxStat,
+    ) {
+        if path.len() > TMPFS_STAT_MAX_LEN {
+            return;
+        }
+        let len = path.len() as u16;
+        let base = Self::set_base(hash);
+        let mut target = base + TMPFS_STAT_WAYS - 1;
+        for w in 0..TMPFS_STAT_WAYS {
+            let i = base + w;
+            let s = &self.slots[i];
+            if !s.valid {
+                target = i;
+                break;
+            }
+            if s.hash == hash
+                && s.len == len
+                && s.follow_leaf == follow_leaf
+                && &s.path[..path.len()] == path
+            {
+                target = i;
+                break;
+            }
+        }
+        let s = &mut self.slots[target];
+        s.valid = true;
+        s.is_positive = is_positive;
+        s.follow_leaf = follow_leaf;
+        s.leaf_seq_idx = leaf_seq_idx as u8;
+        s.file_seq_idx = file_seq_idx as u8;
+        s.len = len;
+        s.dir_ep = dir_ep;
+        s.leaf_seq = leaf_seq;
+        s.file_seq = file_seq;
+        s.hash = hash;
+        s.path[..path.len()].copy_from_slice(path);
+        s.stat = stat;
+        if target != base {
+            self.slots.swap(base, target);
+        }
+    }
+}
+
+#[repr(align(64))]
+struct AlignedTmpfsStatCache(spin::Mutex<PerCpuTmpfsStatTable>);
+
+impl AlignedTmpfsStatCache {
+    const fn new() -> Self {
+        Self(spin::Mutex::new(PerCpuTmpfsStatTable::new()))
+    }
+}
+
+static TMPFS_STAT_CACHE: [AlignedTmpfsStatCache; TMPFS_STAT_CPUS] =
+    [const { AlignedTmpfsStatCache::new() }; TMPFS_STAT_CPUS];
 
 #[repr(align(64))]
 struct DirShard(spin::RwLock<BTreeMap<String, Arc<TmpfsNode>>>);
@@ -322,6 +571,7 @@ pub(crate) struct TmpfsFile {
     pub mtime_ns: AtomicU64,
     pub size: AtomicU64,
     pub content_gen: AtomicU64,
+    pub mmap_count: AtomicU32,
     pub data: spin::RwLock<TmpfsData>,
 }
 
@@ -329,6 +579,11 @@ impl TmpfsFile {
     #[inline]
     pub(crate) fn len(&self) -> u64 {
         self.size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_storage(&self) -> bool {
+        matches!(self.data.read().storage, TmpfsStorage::Empty)
     }
 }
 
@@ -605,7 +860,148 @@ impl Tmpfs {
         Ok(node)
     }
 
+    fn walk_dir_tracking(&self, rel: &str, depth: usize, saw_symlink: &mut bool) -> Result<Arc<TmpfsDir>, i64> {
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(ELOOP);
+        }
+        let trimmed = rel.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(self.root.clone());
+        }
+        let mut cur = self.root.clone();
+        let mut walked_override: Option<String> = None;
+        let bytes = trimmed.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            while pos < bytes.len() && bytes[pos] == b'/' {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let seg_start = pos;
+            while pos < bytes.len() && bytes[pos] != b'/' {
+                pos += 1;
+            }
+            let seg = &trimmed[seg_start..pos];
+            let child = {
+                let g = cur.shard_read(seg);
+                g.get(seg).cloned()
+            };
+            let Some(node) = child else {
+                return Err(ENOENT);
+            };
+            match node.as_ref() {
+                TmpfsNode::Dir(d) => {
+                    if let Some(ref mut w) = walked_override {
+                        if !w.is_empty() {
+                            w.push('/');
+                        }
+                        w.push_str(seg);
+                    }
+                    cur = d.clone();
+                }
+                TmpfsNode::Symlink(s) => {
+                    *saw_symlink = true;
+                    let parent_prefix = match walked_override {
+                        Some(ref w) => w.as_str(),
+                        None => trimmed[..seg_start].trim_end_matches('/'),
+                    };
+                    let next_rel = resolve_symlink_target(parent_prefix, &s.target)?;
+                    cur = self.walk_dir_tracking(&next_rel, depth + 1, saw_symlink)?;
+                    walked_override = Some(next_rel);
+                }
+                TmpfsNode::File(_) => return Err(ENOTDIR),
+            }
+        }
+        Ok(cur)
+    }
+
     pub(crate) fn stat(&self, rel: &str, follow_leaf: bool) -> Result<LinuxStat, i64> {
+        let trimmed = rel.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(TmpfsNode::Dir(self.root.clone()).stat());
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() <= TMPFS_STAT_MAX_LEN {
+            let cpu = crate::arch::runtime::current_cpu_index().unwrap_or(0) & (TMPFS_STAT_CPUS - 1);
+            let dir_ep = TMPFS_DIR_EPOCH.0.load(Ordering::Acquire);
+            let hash = tmpfs_hash_bytes(bytes);
+            {
+                let _mask = crate::arch::runtime::LocalMask::new();
+                if let Some(hit) = TMPFS_STAT_CACHE[cpu].0.lock().lookup(dir_ep, follow_leaf, hash, bytes) {
+                    return hit;
+                }
+            }
+            if let Some((parent_rel, leaf)) = split_parent_and_leaf(trimmed) {
+                let mut saw_symlink = false;
+                if let Ok(parent) = self.walk_dir_tracking(parent_rel, 0, &mut saw_symlink) {
+                    let leaf_seq_idx = tmpfs_leaf_seq_idx(parent.ino, leaf);
+                    let leaf_seq = TMPFS_SHARD_SEQ[leaf_seq_idx].0.load(Ordering::Acquire);
+                    let node_opt = {
+                        let g = parent.shard_read(leaf);
+                        g.get(leaf).cloned()
+                    };
+                    match node_opt {
+                        None => {
+                            if !saw_symlink
+                                && TMPFS_DIR_EPOCH.0.load(Ordering::Acquire) == dir_ep
+                                && TMPFS_SHARD_SEQ[leaf_seq_idx].0.load(Ordering::Acquire) == leaf_seq
+                            {
+                                let _mask = crate::arch::runtime::LocalMask::new();
+                                TMPFS_STAT_CACHE[cpu].0.lock().insert(
+                                    false,
+                                    follow_leaf,
+                                    dir_ep,
+                                    leaf_seq_idx,
+                                    leaf_seq,
+                                    0,
+                                    0,
+                                    hash,
+                                    bytes,
+                                    TmpfsStatSlot::empty().stat,
+                                );
+                            }
+                            return Err(ENOENT);
+                        }
+                        Some(node) => {
+                            if let TmpfsNode::File(ref f) = *node {
+                                let file_seq_idx = (f.ino as usize) & (TMPFS_SEQ_SHARDS - 1);
+                                let file_seq = TMPFS_FILE_SEQ[file_seq_idx].0.load(Ordering::Acquire);
+                                let st = node.stat();
+                                if !saw_symlink
+                                    && TMPFS_DIR_EPOCH.0.load(Ordering::Acquire) == dir_ep
+                                    && TMPFS_SHARD_SEQ[leaf_seq_idx].0.load(Ordering::Acquire) == leaf_seq
+                                    && TMPFS_FILE_SEQ[file_seq_idx].0.load(Ordering::Acquire) == file_seq
+                                {
+                                    let _mask = crate::arch::runtime::LocalMask::new();
+                                    TMPFS_STAT_CACHE[cpu].0.lock().insert(
+                                        true,
+                                        follow_leaf,
+                                        dir_ep,
+                                        leaf_seq_idx,
+                                        leaf_seq,
+                                        file_seq_idx,
+                                        file_seq,
+                                        hash,
+                                        bytes,
+                                        st,
+                                    );
+                                }
+                                return Ok(st);
+                            }
+                            if follow_leaf {
+                                if let TmpfsNode::Symlink(ref s) = *node {
+                                    let next_rel = resolve_symlink_target(parent_rel, &s.target)?;
+                                    return Ok(self.lookup_depth(&next_rel, true, 1)?.stat());
+                                }
+                            }
+                            return Ok(node.stat());
+                        }
+                    }
+                }
+            }
+        }
         Ok(self.lookup(rel, follow_leaf)?.stat())
     }
 
@@ -683,11 +1079,13 @@ impl Tmpfs {
             mtime_ns: AtomicU64::new(now_ns),
             size: AtomicU64::new(0),
             content_gen: AtomicU64::new(1),
+            mmap_count: AtomicU32::new(0),
             data: spin::RwLock::new(TmpfsData::new()),
         });
         let node = Arc::new(TmpfsNode::File(file));
         entries.insert(leaf.to_string(), node.clone());
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_leaf_seq(parent.ino, leaf);
         Ok(node)
     }
 
@@ -732,6 +1130,7 @@ impl Tmpfs {
         entries.insert(leaf.to_string(), Arc::new(TmpfsNode::Dir(dir)));
         parent.dir_subdirs.fetch_add(1, Ordering::Relaxed);
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_leaf_seq(parent.ino, leaf);
         Ok(())
     }
 
@@ -755,6 +1154,8 @@ impl Tmpfs {
         entries.remove(leaf);
         parent.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_dir_epoch();
+        bump_tmpfs_leaf_seq(parent.ino, leaf);
         Ok(())
     }
 
@@ -772,9 +1173,14 @@ impl Tmpfs {
         }
         let removed = entries.remove(leaf);
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_leaf_seq(parent.ino, leaf);
+        if removed.as_ref().is_some_and(|n| !matches!(n.as_ref(), TmpfsNode::File(_))) {
+            bump_tmpfs_dir_epoch();
+        }
         drop(entries);
         if let Some(n) = removed {
             if let TmpfsNode::File(f) = n.as_ref() {
+                bump_tmpfs_file_seq(f.ino);
                 if f.nlink.fetch_sub(1, Ordering::AcqRel) == 1 {
                     let len = f.len();
                     self.total_bytes.fetch_sub(len.min(self.total_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -798,8 +1204,11 @@ impl Tmpfs {
             return Err(EEXIST);
         }
         f.nlink.fetch_add(1, Ordering::AcqRel);
+        let fino = f.ino;
         entries.insert(dst_leaf.to_string(), node);
         dst_parent.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_leaf_seq(dst_parent.ino, dst_leaf);
+        bump_tmpfs_file_seq(fino);
         Ok(())
     }
 
@@ -819,6 +1228,8 @@ impl Tmpfs {
         });
         entries.insert(leaf.to_string(), Arc::new(TmpfsNode::Symlink(sym)));
         parent.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_dir_epoch();
+        bump_tmpfs_leaf_seq(parent.ino, leaf);
         Ok(())
     }
 
@@ -835,7 +1246,7 @@ impl Tmpfs {
         let dst_sh = dir_shard_idx(new_leaf);
 
         let same_dir = Arc::ptr_eq(&src_dir, &dst_dir);
-        let victim = if same_dir && old_leaf == new_leaf {
+        let (victim, non_regular_moved) = if same_dir && old_leaf == new_leaf {
             return if src_dir.shards[src_sh].0.read().contains_key(old_leaf) {
                 Ok(())
             } else {
@@ -849,13 +1260,17 @@ impl Tmpfs {
             if let Some(dst_node) = entries.get(new_leaf) {
                 validate_rename_replace(&src_node, dst_node)?;
             }
+            let src_non_reg = !matches!(src_node.as_ref(), TmpfsNode::File(_));
             entries.remove(old_leaf);
             let replaced = entries.insert(new_leaf.to_string(), src_node);
+            let dst_non_reg = replaced.as_ref().is_some_and(|n| !matches!(n.as_ref(), TmpfsNode::File(_)));
             if replaced.as_ref().is_some_and(|n| n.is_dir()) {
                 src_dir.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
             }
             src_dir.mtime_ns.store(now_ns, Ordering::Relaxed);
-            replaced
+            bump_tmpfs_leaf_seq(src_dir.ino, old_leaf);
+            bump_tmpfs_leaf_seq(dst_dir.ino, new_leaf);
+            (replaced, src_non_reg || dst_non_reg)
         } else {
             // Deterministic lock ordering by (dir.ino, shard_idx) prevents deadlocks.
             let src_key = (src_dir.ino, src_sh);
@@ -877,8 +1292,10 @@ impl Tmpfs {
                 validate_rename_replace(&src_node, dst_node)?;
             }
             let moving_dir = src_node.is_dir();
+            let src_non_reg = !matches!(src_node.as_ref(), TmpfsNode::File(_));
             src_entries.remove(old_leaf);
             let replaced = dst_entries.insert(new_leaf.to_string(), src_node);
+            let dst_non_reg = replaced.as_ref().is_some_and(|n| !matches!(n.as_ref(), TmpfsNode::File(_)));
             if !same_dir && moving_dir {
                 src_dir.dir_subdirs.fetch_sub(1, Ordering::Relaxed);
                 if replaced.as_ref().is_none_or(|n| !n.is_dir()) {
@@ -889,11 +1306,16 @@ impl Tmpfs {
             }
             src_dir.mtime_ns.store(now_ns, Ordering::Relaxed);
             dst_dir.mtime_ns.store(now_ns, Ordering::Relaxed);
-            replaced
+            bump_tmpfs_leaf_seq(src_dir.ino, old_leaf);
+            bump_tmpfs_leaf_seq(dst_dir.ino, new_leaf);
+            (replaced, src_non_reg || dst_non_reg)
         };
-
+        if non_regular_moved {
+            bump_tmpfs_dir_epoch();
+        }
         if let Some(v) = victim {
             if let TmpfsNode::File(f) = v.as_ref() {
+                bump_tmpfs_file_seq(f.ino);
                 if f.nlink.fetch_sub(1, Ordering::AcqRel) == 1 {
                     let len = f.len();
                     self.total_bytes.fetch_sub(len.min(self.total_bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -911,8 +1333,14 @@ impl Tmpfs {
 
     pub(crate) fn chmod_node(node: &TmpfsNode, mode: u32) {
         match node {
-            TmpfsNode::Dir(d) => d.mode.store(mode & 0o7777, Ordering::Relaxed),
-            TmpfsNode::File(f) => f.mode.store(mode & 0o7777, Ordering::Relaxed),
+            TmpfsNode::Dir(d) => {
+                d.mode.store(mode & 0o7777, Ordering::Relaxed);
+                bump_tmpfs_dir_epoch();
+            }
+            TmpfsNode::File(f) => {
+                f.mode.store(mode & 0o7777, Ordering::Relaxed);
+                bump_tmpfs_file_seq(f.ino);
+            }
             TmpfsNode::Symlink(_) => {}
         }
     }
@@ -941,6 +1369,7 @@ impl Tmpfs {
         file.size.store(new_len as u64, Ordering::Release);
         file.content_gen.fetch_add(1, Ordering::AcqRel);
         file.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_file_seq(file.ino);
         (src.len(), end as u64)
     }
 
@@ -959,6 +1388,7 @@ impl Tmpfs {
         file.size.store(data.len as u64, Ordering::Release);
         file.content_gen.fetch_add(1, Ordering::AcqRel);
         file.mtime_ns.store(now_ns, Ordering::Relaxed);
+        bump_tmpfs_file_seq(file.ino);
     }
 
     pub(crate) fn readdir(dir: &TmpfsDir) -> Vec<(u64, u8, String)> {

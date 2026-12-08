@@ -132,6 +132,7 @@ pub(crate) struct MSlot {
     pub(crate) observation: Option<&'static TaskObservation>,
     pub(crate) dispatch_time: DispatchTime,
     pub(crate) cpu_clock: Option<Arc<TaskCpuClock>>,
+    pub(crate) vm_cpu_mask: Option<Arc<AtomicU64>>,
     pub(crate) entity: SchedEntity,
     pub(crate) last_account_ns: u64,
     pub(crate) yielded: bool,

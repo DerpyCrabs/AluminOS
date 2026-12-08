@@ -18,6 +18,41 @@ pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Perm
 // Per-boot inode generation source, not a persistent global identity.
 static NEXT_GENERATION:core::sync::atomic::AtomicU32=core::sync::atomic::AtomicU32::new(1);
 
+#[repr(align(64))]
+struct OpenCpuStats {
+    lazy: core::sync::atomic::AtomicU64,
+    direct_inode: core::sync::atomic::AtomicU64,
+    slow_ipc: core::sync::atomic::AtomicU64,
+}
+impl OpenCpuStats {
+    const fn new() -> Self {
+        Self {
+            lazy: core::sync::atomic::AtomicU64::new(0),
+            direct_inode: core::sync::atomic::AtomicU64::new(0),
+            slow_ipc: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+static OPEN_CPU_STATS: [OpenCpuStats; 64] = [const { OpenCpuStats::new() }; 64];
+
+#[inline]
+fn open_cpu_stats() -> &'static OpenCpuStats {
+    let idx = crate::arch::runtime::current_cpu_index().unwrap_or(0) & 63;
+    &OPEN_CPU_STATS[idx]
+}
+
+pub fn open_stats_snapshot() -> (u64, u64, u64) {
+    let mut lazy = 0u64;
+    let mut di = 0u64;
+    let mut slow = 0u64;
+    for c in &OPEN_CPU_STATS {
+        lazy = lazy.saturating_add(c.lazy.load(core::sync::atomic::Ordering::Relaxed));
+        di = di.saturating_add(c.direct_inode.load(core::sync::atomic::Ordering::Relaxed));
+        slow = slow.saturating_add(c.slow_ipc.load(core::sync::atomic::Ordering::Relaxed));
+    }
+    (lazy, di, slow)
+}
+
 /// Trusted mount binding. The runtime supplies volume identity, caller identity
 /// and maximum grants; path resolution stays serialized in the volume owner.
 /// This does not install a mount or authorize arbitrary callers to choose IDs.
@@ -370,8 +405,19 @@ impl<'c,'h> Mount<'c,'h>{
     pub fn readlink(&self,path:&str,output:&mut[u8])->native::Result<usize>{
         // Fast path: 99.9% of Linux readlink() calls come from fs::canonicalize()
         // probing regular files/directories (EINVAL) or missing paths (ENOENT).
-        // Answer non-symlinks and negative dentries directly from vfs_cache without
-        // materialize_all_if_pending() or synchronous cross-CPU ext4-owner RPCs.
+        // First check the per-CPU verified directory-prefix cache (zero shared locks),
+        // then fall back to path_metadata() in vfs_cache.
+        if self.channel.is_open_for(self.thread)
+            && crate::vfs_cache::is_cached_dir_prefix(
+                self.channel.mount_id(),
+                crate::vfs_cache::EXT4_ROOT_INODE,
+                path,
+                self.uid,
+                self.gid,
+            )
+        {
+            return Err(Error::Invalid);
+        }
         match self.path_metadata(path, false) {
             Ok(meta) if meta.kind != FileKind::Symlink => return Err(Error::Invalid),
             Err(Error::Missing) => return Err(Error::Missing),
@@ -541,9 +587,15 @@ impl<'c,'h> Mount<'c,'h>{
             }
         }
         if let (Some(pino), Some(prep)) = (parent_inode, prep) {
+            if directory {
+                crate::vfs_cache::bump_dir_tree_epoch();
+            }
             crate::vfs_cache::on_remove_commit_inode(mount_id, pino, name.as_bytes(), removed_ino, prep);
         } else {
             crate::vfs_cache::bump_namespace_gen();
+            if directory {
+                crate::vfs_cache::bump_dir_tree_epoch();
+            }
             if removed_ino != 0 {
                 crate::vfs_cache::invalidate_inode(mount_id, removed_ino);
             } else {
@@ -574,6 +626,9 @@ impl<'c,'h> Mount<'c,'h>{
             if stat.mode&0xf000==0x8000&&stat.links<=1 {
                 crate::file_cache::mark_unlinked_if_gen(crate::file_cache::InodeKey::new(mount_id,stat.inode), stat.generation);
             }
+        }
+        if directory {
+            crate::vfs_cache::bump_dir_tree_epoch();
         }
         crate::vfs_cache::on_remove_commit_inode(mount_id, parent_inode, name.as_bytes(), removed_ino, prep);
         Ok(())
@@ -631,7 +686,18 @@ impl<'c,'h> Mount<'c,'h>{
                 crate::file_cache::mark_unlinked_if_gen(crate::file_cache::InodeKey::new(mount_id,victim.inode), victim.generation);
             }
         }
-        crate::vfs_cache::on_rename_commit_inodes(mount_id, src_inode, old_name.as_bytes(), dst_inode, new_name.as_bytes(), inodes, prep);
+        let pure_regular = src_stat.is_some_and(|s| (s.mode & 0xf000) == 0x8000)
+            && victim_stat.is_none_or(|v| (v.mode & 0xf000) == 0x8000);
+        crate::vfs_cache::on_rename_commit_inodes(
+            mount_id,
+            src_inode,
+            old_name.as_bytes(),
+            dst_inode,
+            new_name.as_bytes(),
+            inodes,
+            prep,
+            pure_regular,
+        );
         Ok(())
     }
     pub fn link(&self, old: &str, new: &str, now: Timestamp) -> native::Result<()> {
@@ -813,22 +879,38 @@ impl<'c,'h> Mount<'c,'h>{
                     self.gid,
                 ) {
                     crate::vfs_cache::ResolveOutcome::Hit(h) => {
-                        Some(crate::vfs_cache::from_cached_metadata(h.meta))
+                        Some(Some(crate::vfs_cache::from_cached_metadata(h.meta)))
                     }
+                    crate::vfs_cache::ResolveOutcome::NotFound => Some(None),
                     _ => None,
                 }
             };
-            if let Some(stat) = hit {
+            if let Some(opt_stat) = hit {
+                let stat = opt_stat?;
                 cur_parent = stat.inode;
                 cur_stat = stat;
                 continue;
             }
             let ns_gen = crate::vfs_cache::namespace_gen();
             let ic_epoch = crate::vfs_cache::icache_epoch();
-            let raw_stat = self
+            let raw_stat = match self
                 .channel
                 .path_metadata_checked(self.thread, None, sub, false, access0)
-                .ok()?;
+            {
+                Ok(s) => s,
+                Err(aluminos_ext4::Error::NotFound) => {
+                    let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                    crate::vfs_cache::put_dentry_if_gen(
+                        mount_id,
+                        cur_parent,
+                        name.as_bytes(),
+                        crate::vfs_cache::DcacheValue::Negative,
+                        ns_gen,
+                    );
+                    return None;
+                }
+                Err(_) => return None,
+            };
             let is_symlink = (raw_stat.mode & 0xf000) == 0xa000;
             let stat = if is_symlink {
                 self.channel
@@ -890,39 +972,95 @@ impl<'c,'h> Mount<'c,'h>{
         if self.channel.is_open_for(self.thread) {
             let fast = {
                 let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-                let wb_seq = crate::vfs_cache::writeback_seq();
-                match crate::vfs_cache::resolve_path_metadata(
+                if let Some(hit) = crate::vfs_cache::fast_stat_lookup(
                     mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
                 ) {
-                    crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
-                        let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
-                        let is_reg = (stat.mode & 0xf000) == 0x8000;
-                        let valid = if is_reg {
-                            let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-                            let ov = crate::file_cache::stat_overlay(fc_key);
-                            if crate::file_cache::is_virtual_inode(stat.inode) {
-                                stat.size = ov.logical_size.unwrap_or(0);
-                                true
-                            } else if ov.pending {
-                                if let Some(sz) = ov.logical_size {
-                                    stat.size = sz;
-                                    true
+                    Some(match hit {
+                        crate::vfs_cache::FastStatHit::Positive(stat) => Ok(stat),
+                        crate::vfs_cache::FastStatHit::NotFound => Err(Error::Missing),
+                    })
+                } else {
+                    let wb_seq = crate::vfs_cache::writeback_seq();
+                    let (outcome, proof) = crate::vfs_cache::resolve_path_metadata_with_proof(
+                        mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
+                    );
+                    match outcome {
+                        crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
+                            let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
+                            let is_reg = (stat.mode & 0xf000) == 0x8000;
+                            let valid = if is_reg {
+                                let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                                let fc_shard = fc_key.shard_index();
+                                let fc_seq = crate::file_cache::shard_seq(fc_shard);
+                                let ov = crate::file_cache::stat_overlay(fc_key);
+                                let ok = if crate::file_cache::is_virtual_inode(stat.inode) {
+                                    stat.size = ov.logical_size.unwrap_or(0);
+                                    crate::vfs_cache::writeback_seq() == wb_seq
+                                } else if ov.pending {
+                                    if let Some(sz) = ov.logical_size {
+                                        stat.size = sz;
+                                        crate::vfs_cache::writeback_seq() == wb_seq
+                                    } else {
+                                        false
+                                    }
                                 } else {
-                                    false
+                                    ov.generation == hit.file_cache_gen
+                                        && crate::vfs_cache::writeback_seq() == wb_seq
+                                };
+                                if ok {
+                                    if let Some(p) = proof {
+                                        crate::vfs_cache::fast_stat_insert_positive(
+                                            mount_id,
+                                            start_inode,
+                                            path,
+                                            absolute,
+                                            follow,
+                                            self.uid,
+                                            self.gid,
+                                            p,
+                                            fc_shard,
+                                            fc_seq,
+                                            wb_seq,
+                                            stat,
+                                        );
+                                    }
                                 }
+                                ok
                             } else {
-                                ov.generation == hit.file_cache_gen
-                                    && crate::vfs_cache::writeback_seq() == wb_seq
+                                if let Some(p) = proof {
+                                    if (stat.mode & 0xf000) == 0x4000 {
+                                        crate::vfs_cache::fast_stat_insert_positive(
+                                            mount_id,
+                                            start_inode,
+                                            path,
+                                            absolute,
+                                            follow,
+                                            self.uid,
+                                            self.gid,
+                                            p,
+                                            usize::MAX,
+                                            0,
+                                            wb_seq,
+                                            stat,
+                                        );
+                                    }
+                                }
+                                true
+                            };
+                            valid.then_some(Ok(stat))
+                        }
+                        crate::vfs_cache::ResolveOutcome::NotFound => {
+                            if let Some(p) = proof {
+                                crate::vfs_cache::fast_stat_insert_negative(
+                                    mount_id, start_inode, path, absolute, follow, self.uid, self.gid, p,
+                                );
                             }
-                        } else {
-                            true
-                        };
-                        valid.then_some(Ok(stat))
+                            Some(Err(Error::Missing))
+                        }
+                        crate::vfs_cache::ResolveOutcome::NotDirectory => Some(Err(Error::NotDirectory)),
+                        crate::vfs_cache::ResolveOutcome::Denied => Some(Err(Error::Denied)),
+                        crate::vfs_cache::ResolveOutcome::Hit(_) | crate::vfs_cache::ResolveOutcome::Miss => None,
                     }
-                    crate::vfs_cache::ResolveOutcome::NotFound => Some(Err(Error::Missing)),
-                    crate::vfs_cache::ResolveOutcome::NotDirectory => Some(Err(Error::NotDirectory)),
-                    crate::vfs_cache::ResolveOutcome::Denied => Some(Err(Error::Denied)),
-                    crate::vfs_cache::ResolveOutcome::Hit(_) | crate::vfs_cache::ResolveOutcome::Miss => None,
                 }
             };
             if let Some(outcome) = fast {
@@ -1028,7 +1166,7 @@ impl<'c,'h> Mount<'c,'h>{
                     return metadata(stat, self.storage, self.grants(stat));
                 }
                 Err((aluminos_ext4::Error::NotFound, traversed_symlink)) => {
-                    {
+                    let cached_parent = {
                         let _mask = crate::ext4_channel::Mask::new(self.channel.host());
                         if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
                             mount_id, start_inode, path, absolute, true, self.uid, self.gid,
@@ -1043,6 +1181,28 @@ impl<'c,'h> Mount<'c,'h>{
                                 crate::vfs_cache::DcacheValue::Negative
                             };
                             crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !cached_parent && absolute {
+                        if self.ensure_path_cached_meta(path, false).is_some() {
+                            let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                            if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
+                                mount_id, start_inode, path, absolute, true, self.uid, self.gid,
+                            ) {
+                                let val = if traversed_symlink {
+                                    crate::vfs_cache::DcacheValue::FollowedNegative {
+                                        ns_gen,
+                                        uid: self.uid,
+                                        gid: self.gid,
+                                    }
+                                } else {
+                                    crate::vfs_cache::DcacheValue::Negative
+                                };
+                                crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+                            }
                         }
                     }
                     return Err(Error::Missing);
@@ -1525,14 +1685,17 @@ impl<'c,'h> Mount<'c,'h>{
             let pre_ns_gen = crate::vfs_cache::namespace_gen();
             let pre_ic_epoch = crate::vfs_cache::icache_epoch();
             enum CachedReadOpen {
-                Lazy(aluminos_ext4::Metadata),
+                Lazy(aluminos_ext4::Metadata, Option<u32>, u64, u64),
                 DirectInode(aluminos_ext4::Metadata),
+                NotFound,
+                NotDirectory,
+                Denied,
                 Miss,
             }
             let cached_open = {
                 let _mask = crate::ext4_channel::Mask::new(self.channel.host());
                 let wb_seq = crate::vfs_cache::writeback_seq();
-                match crate::vfs_cache::resolve_path_metadata(
+                if let Some(fast_hit) = crate::vfs_cache::fast_stat_lookup(
                     mount_id,
                     crate::vfs_cache::EXT4_ROOT_INODE,
                     path,
@@ -1541,57 +1704,199 @@ impl<'c,'h> Mount<'c,'h>{
                     self.uid,
                     self.gid,
                 ) {
-                    crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
-                        let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
-                        let mode_kind = stat.mode & 0xf000;
-                        if mode_kind == 0x8000 && !options.directory {
-                            let grants = self.grants(stat);
-                            let dac_ok = !options.access.readable() || grants.read;
-                            if dac_ok {
-                                let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-                                let (ov, prefix_cached) =
-                                    crate::file_cache::stat_overlay_and_prefix_cached(fc_key, stat.size);
-                                let eff_opt = if ov.pending {
-                                    ov.logical_size
-                                } else if ov.generation == hit.file_cache_gen
-                                    && crate::vfs_cache::writeback_seq() == wb_seq
-                                {
-                                    Some(stat.size)
-                                } else {
-                                    None
-                                };
-                                if let Some(eff_size) = eff_opt {
-                                    if prefix_cached {
-                                        stat.size = eff_size;
-                                        CachedReadOpen::Lazy(stat)
+                    match fast_hit {
+                        crate::vfs_cache::FastStatHit::NotFound => CachedReadOpen::NotFound,
+                        crate::vfs_cache::FastStatHit::Positive(mut stat) => {
+                            let mode_kind = stat.mode & 0xf000;
+                            if mode_kind == 0x8000 && !options.directory {
+                                let grants = self.grants(stat);
+                                let dac_ok = !options.access.readable() || grants.read;
+                                if dac_ok {
+                                    let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                                    let fc_seq = crate::file_cache::shard_seq(fc_key.shard_index());
+                                    let ext4_gen = (!crate::file_cache::is_virtual_inode(stat.inode))
+                                        .then_some(stat.generation);
+                                    let (ov, prefix_cached, pre_errseq) =
+                                        crate::file_cache::stat_overlay_prefix_and_try_open(
+                                            fc_key,
+                                            stat.size,
+                                            ext4_gen,
+                                            None,
+                                        );
+                                    let eff_opt = if ov.pending {
+                                        ov.logical_size
+                                    } else if crate::vfs_cache::writeback_seq() == wb_seq {
+                                        Some(stat.size)
                                     } else {
-                                        CachedReadOpen::DirectInode(stat)
+                                        None
+                                    };
+                                    if let Some(eff_size) = eff_opt {
+                                        if prefix_cached
+                                            || (!ov.pending
+                                                && crate::linux_runtime::has_shared_file_backing(stat.inode))
+                                        {
+                                            stat.size = eff_size;
+                                            CachedReadOpen::Lazy(stat, pre_errseq, wb_seq, fc_seq)
+                                        } else {
+                                            if pre_errseq.is_some() {
+                                                let _ = crate::file_cache::on_close(fc_key);
+                                            }
+                                            CachedReadOpen::DirectInode(stat)
+                                        }
+                                    } else {
+                                        if pre_errseq.is_some() {
+                                            let _ = crate::file_cache::on_close(fc_key);
+                                        }
+                                        CachedReadOpen::Miss
                                     }
+                                } else {
+                                    CachedReadOpen::Miss
+                                }
+                            } else if mode_kind == 0x4000
+                                && !crate::file_cache::is_virtual_inode(stat.inode)
+                            {
+                                let grants = self.grants(stat);
+                                let dac_ok = !options.access.readable() || grants.read;
+                                if dac_ok {
+                                    CachedReadOpen::Lazy(stat, None, wb_seq, 0)
                                 } else {
                                     CachedReadOpen::Miss
                                 }
                             } else {
                                 CachedReadOpen::Miss
                             }
-                        } else if mode_kind == 0x4000
-                            && !crate::file_cache::is_virtual_inode(stat.inode)
-                        {
-                            let grants = self.grants(stat);
-                            let dac_ok = !options.access.readable() || grants.read;
-                            if dac_ok {
-                                CachedReadOpen::Lazy(stat)
+                        }
+                    }
+                } else {
+                    let (outcome, proof) = crate::vfs_cache::resolve_path_metadata_with_proof(
+                        mount_id,
+                        crate::vfs_cache::EXT4_ROOT_INODE,
+                        path,
+                        true,
+                        options.follow_links,
+                        self.uid,
+                        self.gid,
+                    );
+                    match outcome {
+                        crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
+                            let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
+                            let mode_kind = stat.mode & 0xf000;
+                            if mode_kind == 0x8000 && !options.directory {
+                                let grants = self.grants(stat);
+                                let dac_ok = !options.access.readable() || grants.read;
+                                if dac_ok {
+                                    let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                                    let fc_shard = fc_key.shard_index();
+                                    let fc_seq = crate::file_cache::shard_seq(fc_shard);
+                                    let ext4_gen = (!crate::file_cache::is_virtual_inode(stat.inode))
+                                        .then_some(stat.generation);
+                                    let (ov, prefix_cached, pre_errseq) =
+                                        crate::file_cache::stat_overlay_prefix_and_try_open(
+                                            fc_key,
+                                            stat.size,
+                                            ext4_gen,
+                                            Some(hit.file_cache_gen),
+                                        );
+                                    let eff_opt = if ov.pending {
+                                        ov.logical_size
+                                    } else if ov.generation == hit.file_cache_gen
+                                        && crate::vfs_cache::writeback_seq() == wb_seq
+                                    {
+                                        Some(stat.size)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(eff_size) = eff_opt {
+                                        stat.size = eff_size;
+                                        if let Some(p) = proof {
+                                            crate::vfs_cache::fast_stat_insert_positive(
+                                                mount_id,
+                                                crate::vfs_cache::EXT4_ROOT_INODE,
+                                                path,
+                                                true,
+                                                options.follow_links,
+                                                self.uid,
+                                                self.gid,
+                                                p,
+                                                fc_shard,
+                                                fc_seq,
+                                                wb_seq,
+                                                stat,
+                                            );
+                                        }
+                                        if prefix_cached
+                                            || (!ov.pending
+                                                && crate::linux_runtime::has_shared_file_backing(stat.inode))
+                                        {
+                                            CachedReadOpen::Lazy(stat, pre_errseq, wb_seq, fc_seq)
+                                        } else {
+                                            if pre_errseq.is_some() {
+                                                let _ = crate::file_cache::on_close(fc_key);
+                                            }
+                                            CachedReadOpen::DirectInode(stat)
+                                        }
+                                    } else {
+                                        if pre_errseq.is_some() {
+                                            let _ = crate::file_cache::on_close(fc_key);
+                                        }
+                                        CachedReadOpen::Miss
+                                    }
+                                } else {
+                                    CachedReadOpen::Miss
+                                }
+                            } else if mode_kind == 0x4000
+                                && !crate::file_cache::is_virtual_inode(stat.inode)
+                            {
+                                let grants = self.grants(stat);
+                                let dac_ok = !options.access.readable() || grants.read;
+                                if dac_ok {
+                                    if let Some(p) = proof {
+                                        crate::vfs_cache::fast_stat_insert_positive(
+                                            mount_id,
+                                            crate::vfs_cache::EXT4_ROOT_INODE,
+                                            path,
+                                            true,
+                                            options.follow_links,
+                                            self.uid,
+                                            self.gid,
+                                            p,
+                                            usize::MAX,
+                                            0,
+                                            wb_seq,
+                                            stat,
+                                        );
+                                    }
+                                    CachedReadOpen::Lazy(stat, None, wb_seq, 0)
+                                } else {
+                                    CachedReadOpen::Miss
+                                }
                             } else {
                                 CachedReadOpen::Miss
                             }
-                        } else {
-                            CachedReadOpen::Miss
                         }
+                        crate::vfs_cache::ResolveOutcome::NotFound => {
+                            if let Some(p) = proof {
+                                crate::vfs_cache::fast_stat_insert_negative(
+                                    mount_id,
+                                    crate::vfs_cache::EXT4_ROOT_INODE,
+                                    path,
+                                    true,
+                                    options.follow_links,
+                                    self.uid,
+                                    self.gid,
+                                    p,
+                                );
+                            }
+                            CachedReadOpen::NotFound
+                        }
+                        crate::vfs_cache::ResolveOutcome::NotDirectory => CachedReadOpen::NotDirectory,
+                        crate::vfs_cache::ResolveOutcome::Denied => CachedReadOpen::Denied,
+                        _ => CachedReadOpen::Miss,
                     }
-                    _ => CachedReadOpen::Miss,
                 }
             };
             match cached_open {
-                CachedReadOpen::Lazy(stat) => {
+                CachedReadOpen::Lazy(stat, pre_errseq, wb_seq, fc_seq) => {
                     if let Ok(inner) = self.channel.open_lazy_readonly(
                         self.thread,
                         path,
@@ -1601,8 +1906,22 @@ impl<'c,'h> Mount<'c,'h>{
                         pre_ns_gen,
                         pre_ic_epoch,
                     ) {
+                        open_cpu_stats().lazy.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         let grants = opened_grants(self.grants(stat), options.access);
-                        return File::open_with_metadata(inner, self.storage, options, grants, now, stat);
+                        return File::open_with_metadata_preopened(
+                            inner,
+                            self.storage,
+                            options,
+                            grants,
+                            now,
+                            stat,
+                            pre_errseq,
+                            Some((pre_ns_gen, pre_ic_epoch, wb_seq, fc_seq)),
+                        );
+                    }
+                    if pre_errseq.is_some() && (stat.mode & 0xf000) == 0x8000 {
+                        let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                        let _ = crate::file_cache::on_close(crate::file_cache::InodeKey::new(mount_id, stat.inode));
                     }
                 }
                 CachedReadOpen::DirectInode(stat) => {
@@ -1618,19 +1937,79 @@ impl<'c,'h> Mount<'c,'h>{
                                 && got.links > 0
                                 && crate::vfs_cache::namespace_gen() == pre_ns_gen
                             {
+                                open_cpu_stats().direct_inode.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                                 let grants = opened_grants(self.grants(got), options.access);
                                 return File::open_with_metadata(inner, self.storage, options, grants, now, got);
                             }
                         }
                     }
                 }
+                CachedReadOpen::NotFound => return Err(Error::Missing),
+                CachedReadOpen::NotDirectory => return Err(Error::NotDirectory),
+                CachedReadOpen::Denied => return Err(Error::Denied),
                 CachedReadOpen::Miss => {}
             }
         }
+        open_cpu_stats().slow_ipc.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let ns_gen = crate::vfs_cache::namespace_gen();
         let ic_epoch = crate::vfs_cache::icache_epoch();
         let written_before = crate::ext4_channel::io_bytes().written;
-        let file = self.finish(self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)?;
+        let open_res = self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access);
+        if matches!(open_res, Err(aluminos_ext4::Error::NotFound)) {
+            let cached_parent = {
+                let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
+                    mount_id,
+                    crate::vfs_cache::EXT4_ROOT_INODE,
+                    path,
+                    true,
+                    true,
+                    self.uid,
+                    self.gid,
+                ) {
+                    let val = if options.follow_links {
+                        crate::vfs_cache::DcacheValue::FollowedNegative {
+                            ns_gen,
+                            uid: self.uid,
+                            gid: self.gid,
+                        }
+                    } else {
+                        crate::vfs_cache::DcacheValue::Negative
+                    };
+                    crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !cached_parent && path.starts_with('/') {
+                if self.ensure_path_cached_meta(path, false).is_some() {
+                    let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                    if let Some((parent_ino, last_name)) = crate::vfs_cache::resolve_parent(
+                        mount_id,
+                        crate::vfs_cache::EXT4_ROOT_INODE,
+                        path,
+                        true,
+                        true,
+                        self.uid,
+                        self.gid,
+                    ) {
+                        let val = if options.follow_links {
+                            crate::vfs_cache::DcacheValue::FollowedNegative {
+                                ns_gen,
+                                uid: self.uid,
+                                gid: self.gid,
+                            }
+                        } else {
+                            crate::vfs_cache::DcacheValue::Negative
+                        };
+                        crate::vfs_cache::put_dentry_if_gen(mount_id, parent_ino, last_name.as_bytes(), val, ns_gen);
+                    }
+                }
+            }
+            return Err(Error::Missing);
+        }
+        let file = self.finish(open_res,options,now)?;
         self.cache_opened_path(crate::vfs_cache::EXT4_ROOT_INODE, path, true, options, file.inner.opened_metadata(), file.inner.traversed_symlink(), ns_gen, ic_epoch, written_before);
         Ok(file)
     }
@@ -1697,6 +2076,8 @@ pub struct File<'c, 'h> {
     access: native::Access,
     permissions: Permissions,
     errseq_seen: core::cell::Cell<u32>,
+    opened_stat: aluminos_ext4::Metadata,
+    opened_epochs: Option<(u64, u64, u64, u64)>,
     ra_expected_folio: core::sync::atomic::AtomicU64,
     ra_window: core::sync::atomic::AtomicUsize,
     known_size: core::sync::atomic::AtomicU64,
@@ -1746,23 +2127,53 @@ impl<'c, 'h> File<'c, 'h> {
         Self::adopt_metadata(inner,storage,access,permissions,stat)
     }
     fn adopt_metadata(inner:crate::ext4_channel::File<'c,'h>,storage:u64,access:native::Access,permissions:Permissions,stat:aluminos_ext4::Metadata)->native::Result<Self>{
-        if access.readable()&&!permissions.read || access.writable()&&!permissions.write{return Err(Error::Denied)}
-        let kind=metadata(stat,storage,permissions)?.kind;
+        Self::adopt_metadata_inner(inner, storage, access, permissions, stat, None, None)
+    }
+    fn adopt_metadata_inner(
+        inner: crate::ext4_channel::File<'c, 'h>,
+        storage: u64,
+        access: native::Access,
+        permissions: Permissions,
+        stat: aluminos_ext4::Metadata,
+        pre_errseq: Option<u32>,
+        opened_epochs: Option<(u64, u64, u64, u64)>,
+    ) -> native::Result<Self> {
         let mount_id = inner.mount_id();
-        let errseq_seen = if kind == FileKind::Regular {
-            let _mask = crate::ext4_channel::Mask::new(inner.host());
-            let key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-            let ext4_gen = (!crate::file_cache::is_virtual_inode(stat.inode))
-                .then_some(stat.generation);
-            let errseq = crate::file_cache::on_open_with_gen_errseq(key, ext4_gen);
-            if stat.size == 0
-                && !crate::file_cache::is_virtual_inode(stat.inode)
-                && !crate::file_cache::is_dirty(key)
-                && !crate::file_cache::is_writeback_in_flight(key)
-            {
-                crate::file_cache::discard(key);
+        let rollback = || {
+            if pre_errseq.is_some() && (stat.mode & 0xf000) == 0x8000 {
+                let _mask = crate::ext4_channel::Mask::new(inner.host());
+                let _ = crate::file_cache::on_close(crate::file_cache::InodeKey::new(mount_id, stat.inode));
             }
-            errseq
+        };
+        if access.readable()&&!permissions.read || access.writable()&&!permissions.write {
+            rollback();
+            return Err(Error::Denied);
+        }
+        let kind = match metadata(stat, storage, permissions) {
+            Ok(m) => m.kind,
+            Err(e) => {
+                rollback();
+                return Err(e);
+            }
+        };
+        let errseq_seen = if kind == FileKind::Regular {
+            if let Some(errseq) = pre_errseq {
+                errseq
+            } else {
+                let _mask = crate::ext4_channel::Mask::new(inner.host());
+                let key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                let ext4_gen = (!crate::file_cache::is_virtual_inode(stat.inode))
+                    .then_some(stat.generation);
+                let errseq = crate::file_cache::on_open_with_gen_errseq(key, ext4_gen);
+                if stat.size == 0
+                    && !crate::file_cache::is_virtual_inode(stat.inode)
+                    && !crate::file_cache::is_dirty(key)
+                    && !crate::file_cache::is_writeback_in_flight(key)
+                {
+                    crate::file_cache::seed_known_size(key, 0);
+                }
+                errseq
+            }
         } else {
             0
         };
@@ -1776,6 +2187,8 @@ impl<'c, 'h> File<'c, 'h> {
             access,
             permissions,
             errseq_seen: core::cell::Cell::new(errseq_seen),
+            opened_stat: stat,
+            opened_epochs,
             ra_expected_folio: core::sync::atomic::AtomicU64::new(u64::MAX),
             ra_window: core::sync::atomic::AtomicUsize::new(1),
             known_size: core::sync::atomic::AtomicU64::new(stat.size),
@@ -1790,10 +2203,35 @@ impl<'c, 'h> File<'c, 'h> {
     /// a lookup/create retry here. Creation permissions do not change an
     /// existing inode's grants. No mutation precedes access/type validation.
     fn open_with_metadata(inner:crate::ext4_channel::File<'c,'h>,storage:u64,options:native::OpenOptions,permissions:Permissions,now:Timestamp,stat:aluminos_ext4::Metadata)->native::Result<Self>{
-        if options.truncate && !options.access.writable() { return Err(Error::Denied) }
-        if options.create && options.exclusive { return Err(Error::AlreadyExists) }
-        let file=Self::adopt_metadata(inner,storage,options.access,permissions,stat)?;
-        let kind=file.kind;
+        Self::open_with_metadata_preopened(inner, storage, options, permissions, now, stat, None, None)
+    }
+    fn open_with_metadata_preopened(
+        inner: crate::ext4_channel::File<'c, 'h>,
+        storage: u64,
+        options: native::OpenOptions,
+        permissions: Permissions,
+        now: Timestamp,
+        stat: aluminos_ext4::Metadata,
+        pre_errseq: Option<u32>,
+        opened_epochs: Option<(u64, u64, u64, u64)>,
+    ) -> native::Result<Self> {
+        let mount_id = inner.mount_id();
+        let rollback = || {
+            if pre_errseq.is_some() && (stat.mode & 0xf000) == 0x8000 {
+                let _mask = crate::ext4_channel::Mask::new(inner.host());
+                let _ = crate::file_cache::on_close(crate::file_cache::InodeKey::new(mount_id, stat.inode));
+            }
+        };
+        if options.truncate && !options.access.writable() {
+            rollback();
+            return Err(Error::Denied);
+        }
+        if options.create && options.exclusive {
+            rollback();
+            return Err(Error::AlreadyExists);
+        }
+        let file = Self::adopt_metadata_inner(inner, storage, options.access, permissions, stat, pre_errseq, opened_epochs)?;
+        let kind = file.kind;
         if options.directory && kind!=FileKind::Directory { return Err(Error::NotDirectory) }
         if kind==FileKind::Directory && (options.access.writable() || options.truncate) { return Err(Error::IsDirectory) }
         if options.truncate {
@@ -1899,6 +2337,9 @@ impl<'c, 'h> File<'c, 'h> {
                 crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.mount_id,stat.inode));
             }
         }
+        if directory {
+            crate::vfs_cache::bump_dir_tree_epoch();
+        }
         crate::vfs_cache::on_remove_commit_inode(self.mount_id, self_ino, name.as_bytes(), removed_ino, prep);
         Ok(())
     }
@@ -1912,7 +2353,7 @@ impl<'c, 'h> File<'c, 'h> {
         };
         let inodes = self.inner.rename_noreplace(old,&destination.inner,new,seconds,nanos).map_err(|e| error(e))?;
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-        crate::vfs_cache::on_rename_commit_inodes(self.mount_id, src_ino, old.as_bytes(), dst_ino, new.as_bytes(), inodes, prep);
+        crate::vfs_cache::on_rename_commit_inodes(self.mount_id, src_ino, old.as_bytes(), dst_ino, new.as_bytes(), inodes, prep, false);
         Ok(())
     }
     pub fn link(&self, old: &str, destination: &Self, new: &str, now: Timestamp) -> native::Result<()> {
@@ -1933,6 +2374,21 @@ impl<'c, 'h> File<'c, 'h> {
         if n>output.len(){return Err(Error::NameTooLong)}Ok(n)
     }
     pub fn metadata(&self) -> native::Result<Metadata> {
+        if !self.access.writable() && !crate::file_cache::is_virtual_inode(self.initial_inode) {
+            if let Some((ns_gen, ic_epoch, wb_seq, fc_seq)) = self.opened_epochs {
+                let fc_ok = self.kind != FileKind::Regular
+                    || crate::file_cache::shard_seq(
+                        crate::file_cache::InodeKey::new(self.mount_id, self.initial_inode).shard_index(),
+                    ) == fc_seq;
+                if fc_ok
+                    && crate::vfs_cache::namespace_gen() == ns_gen
+                    && crate::vfs_cache::icache_epoch() == ic_epoch
+                    && crate::vfs_cache::writeback_seq() == wb_seq
+                {
+                    return metadata(self.opened_stat, self.storage, self.permissions);
+                }
+            }
+        }
         let cached = {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
             let wb_seq = crate::vfs_cache::writeback_seq();
@@ -2513,14 +2969,16 @@ impl<'c, 'h> File<'c, 'h> {
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
         let (final_len, can_cache_clean) =
             crate::file_cache::finish_read_miss(key, offset, req_out, got, cached.generation);
+        let end = offset.saturating_add(final_len as u64);
+        let first_aligned = offset.div_ceil(folio_bytes).saturating_mul(folio_bytes);
         if can_cache_clean
             && !cached.has_dirty
-            && final_len >= crate::file_cache::FOLIO_BYTES
+            && first_aligned < end
+            && (first_aligned.saturating_add(folio_bytes) <= end || got < req_len)
             && out_len < 256 * 1024 * 1024
             && crate::folio_pool::is_initialized()
         {
-            let end = offset.saturating_add(final_len as u64);
-            let mut pos = offset.div_ceil(folio_bytes).saturating_mul(folio_bytes);
+            let mut pos = first_aligned;
             while pos.saturating_add(folio_bytes) <= end {
                 let idx = pos / folio_bytes;
                 let slice_off = (pos - offset) as usize;
@@ -2540,6 +2998,29 @@ impl<'c, 'h> File<'c, 'h> {
                     }
                 }
                 pos = pos.saturating_add(folio_bytes);
+            }
+            // Also cache the final partial EOF tail folio when a multi-folio read
+            // reached true EOF (`got < req_len`), so > 64 KiB files read via
+            // `std::fs::read` (rg, rustc, esbuild, git) become 100% resident in
+            // `file_cache` and qualify for zero-IPC `CachedReadOpen::Lazy`!
+            if pos < end && got < req_len {
+                let tail_len = (end - pos) as usize;
+                let idx = pos / folio_bytes;
+                let slice_off = (pos - offset) as usize;
+                if let Some(class) = crate::folio_pool::FolioClass::for_len(tail_len) {
+                    if let Some(mut fb) = crate::folio_pool::alloc_for_dma(class) {
+                        if fb.set_len(tail_len) {
+                            fb.as_mut_slice()
+                                .copy_from_slice(&req_out[slice_off..slice_off + tail_len]);
+                            crate::file_cache::put_clean_folio_bytes_if_gen(
+                                key,
+                                idx,
+                                fb.into_folio_bytes(),
+                                cached.generation,
+                            );
+                        }
+                    }
+                }
             }
         }
         self.seq_next_off.set(offset.saturating_add(final_len as u64));

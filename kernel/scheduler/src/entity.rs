@@ -10,7 +10,7 @@ pub const NICE0_WEIGHT: u32 = 1024;
 pub const DEFAULT_SLICE_NS: u32 = 3_000_000; // 3.0 ms
 pub const BOOST_SLICE_NS: u32 = 750_000; // 0.75 ms (interactive / input-boosted)
 pub const BATCH_SLICE_NS: u32 = 6_000_000; // 6.0 ms (batch / compute)
-pub const SOLO_SLICE_NS: u64 = 100_000_000; // 100.0 ms (solo task timer interval)
+pub const SOLO_SLICE_NS: u64 = 250_000_000; // 250.0 ms (solo task timer interval)
 
 /// Cache-hot threshold: avoid migrating a non-misfit task that ran recently.
 pub const MIGRATION_COST_NS: u64 = 500_000; // 0.5 ms

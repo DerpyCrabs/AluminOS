@@ -17,11 +17,31 @@ pub(crate) struct HostMappings {
 unsafe impl Sync for HostMappings {}
 impl HostMappings {
     pub(crate) fn reserve(&self, bytes: u64, alignment: u64) -> Result<OwnedReservation, Error> {
+        let first = self.transaction(|active| active.reserve_owned_inner(bytes, alignment)
+            .map_err(|error| Error::OwnedMemory(error.into())))?;
+        if let Ok(res) = first {
+            return Ok(res);
+        }
+        if let Ok(flushed) = self.flush_deferred_retires() {
+            for r in flushed {
+                r.release();
+            }
+        }
         self.transaction(|active| active.reserve_owned_inner(bytes, alignment)
             .map_err(|error| Error::OwnedMemory(error.into())))?
             .map_err(|error| Error::OwnedMemory(error.into()))
     }
     pub(crate) fn reserve_at(&self, address: u64, bytes: u64) -> Result<OwnedReservation, Error> {
+        let first = self.transaction(|active| active.reserve_owned_at_inner(address, bytes)
+            .map_err(|error| Error::OwnedMemory(error.into())))?;
+        if let Ok(res) = first {
+            return Ok(res);
+        }
+        if let Ok(flushed) = self.flush_deferred_retires() {
+            for r in flushed {
+                r.release();
+            }
+        }
         self.transaction(|active| active.reserve_owned_at_inner(address, bytes)
             .map_err(|error| Error::OwnedMemory(error.into())))?
             .map_err(|error| Error::OwnedMemory(error.into()))
@@ -70,12 +90,88 @@ impl HostMappings {
             huge,
         )
     }
+    pub(crate) fn commit_shared_batch(
+        &self,
+        owner: &mut OwnedReservation,
+        specs: alloc::vec::Vec<(u64, Arc<SharedPhysExtent>, u64, u64, ReservationAccess, bool)>,
+    ) -> Result<(), Error> {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let mut ranges: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::with_capacity(specs.len());
+        let mut items: alloc::vec::Vec<Option<(u64, CommitmentBacking, ReservationAccess, bool)>> =
+            alloc::vec::Vec::with_capacity(specs.len());
+        let mut needed = 0usize;
+        for (offset, extent, phys_offset, bytes, access, huge) in specs {
+            if bytes == 0
+                || (phys_offset | bytes) % 4096 != 0
+                || phys_offset.checked_add(bytes).is_none_or(|e| e > extent.bytes())
+            {
+                return Err(Error::OwnedMemory("shared extent geometry".into()));
+            }
+            ranges.push((offset, bytes));
+            needed = needed.saturating_add(crate::boot_store::worst_case_tables_for_mapping(bytes / 4096, huge));
+            items.push(Some((
+                offset,
+                CommitmentBacking::Shared { extent, phys_offset, bytes },
+                access,
+                huge,
+            )));
+        }
+        owner
+            .prepare_commit_batch(&ranges)
+            .map_err(|error| Error::OwnedMemory(error.into()))?;
+        self.commit_prepared_batch(owner, &mut items, needed)
+    }
+    pub(crate) fn commit_owned_batch(
+        &self,
+        owner: &mut OwnedReservation,
+        specs: alloc::vec::Vec<(u64, Pages<'static>, bool)>,
+    ) -> Result<(), Error> {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let mut ranges: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::with_capacity(specs.len());
+        let mut items: alloc::vec::Vec<Option<(u64, CommitmentBacking, ReservationAccess, bool)>> =
+            alloc::vec::Vec::with_capacity(specs.len());
+        let mut needed = 0usize;
+        for (offset, pages, huge) in specs {
+            let bytes = pages.range().page_count() * 4096;
+            if bytes == 0 || bytes % 4096 != 0 {
+                for item in items.into_iter().flatten() {
+                    item.1.release();
+                }
+                return Err(Error::OwnedMemory("owned extent geometry".into()));
+            }
+            ranges.push((offset, bytes));
+            needed = needed.saturating_add(crate::boot_store::worst_case_tables_for_mapping(bytes / 4096, huge));
+            items.push(Some((
+                offset,
+                CommitmentBacking::Owned(ManuallyDrop::new(pages)),
+                ReservationAccess::ReadWrite,
+                huge,
+            )));
+        }
+        if let Err(error) = owner.prepare_commit_batch(&ranges) {
+            for item in items.into_iter().flatten() {
+                item.1.release();
+            }
+            return Err(Error::OwnedMemory(error.into()));
+        }
+        let res = self.commit_prepared_batch(owner, &mut items, needed);
+        if res.is_err() {
+            for item in items.into_iter().flatten() {
+                item.1.release();
+            }
+        }
+        res
+    }
     fn commit_backing_with_mode(
         &self,
         owner: &mut OwnedReservation,
         offset: u64,
         bytes: u64,
-        mut backing: CommitmentBacking,
+        backing: CommitmentBacking,
         access: ReservationAccess,
         huge: bool,
     ) -> Result<(), Error> {
@@ -83,17 +179,24 @@ impl HostMappings {
         owner.prepare_commit(offset, bytes)
             .map_err(|error| Error::OwnedMemory(error.into()))?;
         let needed = crate::boot_store::worst_case_tables_for_mapping(bytes / 4096, huge);
+        let mut items = [Some((offset, backing, access, huge))];
+        self.commit_prepared_batch(owner, &mut items, needed)
+    }
+    fn commit_prepared_batch(
+        &self,
+        owner: &mut OwnedReservation,
+        items: &mut [Option<(u64, CommitmentBacking, ReservationAccess, bool)>],
+        needed: usize,
+    ) -> Result<(), Error> {
         for _ in 0..8 {
             self.ensure_table_capacity(needed)?;
-            let mut slot = Some(backing);
             let result = self.transaction_checked(|err: &(Error, bool)| err.1, |active| {
                 if active.table_headroom() < needed {
                     return Err((Error::OwnedMemory("table capacity retry".into()), false));
                 }
-                let backing = slot.take().ok_or((Error::OwnedMemory("missing backing".into()), true))?;
                 // SAFETY: authenticated local boundary and exclusive table owner;
                 // the reservation retains initialized backing before publication.
-                let res = unsafe { active.commit_owned_inner(owner, offset, backing, access, huge) }
+                let res = unsafe { active.commit_owned_batch_inner(owner, items) }
                     .map_err(|error| (Error::OwnedMemory(error.into()), true));
                 self.active.set_table_pages(active.report().table_pages);
                 res
@@ -101,13 +204,7 @@ impl HostMappings {
             match result {
                 Ok(()) => return Ok(()),
                 Err(owner::Error::Poisoned) => return Err(Error::Poisoned),
-                Err(owner::Error::Operation((_, false))) => {
-                    if let Some(returned) = slot.take() {
-                        backing = returned;
-                        continue;
-                    }
-                    return Err(Error::OwnedMemory("table capacity exhausted".into()));
-                }
+                Err(owner::Error::Operation((_, false))) => continue,
                 Err(owner::Error::Operation((error, true))) => return Err(error),
             }
         }
@@ -142,10 +239,10 @@ impl HostMappings {
     pub(crate) fn protect_reservation_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: u64) -> Result<(), Error> {
         self.protect_reservation_with_mask(owner, offset, bytes, access, super::owned::ShootdownMask::Static(cpu_mask))
     }
-    pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: &'static core::sync::atomic::AtomicU64) -> Result<(), Error> {
+    pub(crate) fn protect_reservation_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: &core::sync::atomic::AtomicU64) -> Result<(), Error> {
         self.protect_reservation_with_mask(owner, offset, bytes, access, super::owned::ShootdownMask::Dynamic(cpu_mask))
     }
-    fn protect_reservation_with_mask(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: super::owned::ShootdownMask) -> Result<(), Error> {
+    fn protect_reservation_with_mask(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, access: ReservationAccess, cpu_mask: super::owned::ShootdownMask<'_>) -> Result<(), Error> {
         self.demote_huge_boundaries(owner, offset, bytes)?;
         owner.prepare_protect(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
         let needed = if access == ReservationAccess::NoAccess {
@@ -181,6 +278,12 @@ impl HostMappings {
         self.decommit_masked(owner, offset, bytes, u64::MAX)
     }
     pub(crate) fn decommit_masked(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, cpu_mask: u64) -> Result<RetiredReservation, Error> {
+        self.decommit_with_mask(owner, offset, bytes, super::owned::ShootdownMask::Static(cpu_mask))
+    }
+    pub(crate) fn decommit_dynamic(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, cpu_mask: &core::sync::atomic::AtomicU64) -> Result<RetiredReservation, Error> {
+        self.decommit_with_mask(owner, offset, bytes, super::owned::ShootdownMask::Dynamic(cpu_mask))
+    }
+    fn decommit_with_mask(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64, cpu_mask: super::owned::ShootdownMask<'_>) -> Result<RetiredReservation, Error> {
         self.demote_huge_boundaries(owner, offset, bytes)?;
         let retired = owner.prepare_decommit(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
         self.transaction(|active| {
@@ -196,21 +299,60 @@ impl HostMappings {
     pub(crate) fn retire_masked(&self, owner: OwnedReservation, cpu_mask: u64) -> Result<RetiredReservation, Error> {
         let mut batch = alloc::vec![owner];
         let mut retired = self.retire_batch_masked(&mut batch, cpu_mask)?;
-        retired.pop().ok_or_else(|| Error::OwnedMemory("retire batch returned empty".into()))
+        let last = retired.pop().ok_or_else(|| Error::OwnedMemory("retire batch returned empty".into()))?;
+        for extra in retired {
+            extra.release();
+        }
+        Ok(last)
+    }
+    pub(crate) fn retire_dynamic(&self, owner: OwnedReservation, cpu_mask: &core::sync::atomic::AtomicU64) -> Result<RetiredReservation, Error> {
+        let mut batch = alloc::vec![owner];
+        let mut retired = self.retire_batch_dynamic(&mut batch, cpu_mask)?;
+        let last = retired.pop().ok_or_else(|| Error::OwnedMemory("retire batch returned empty".into()))?;
+        for extra in retired {
+            extra.release();
+        }
+        Ok(last)
     }
     pub(crate) fn retire_batch_masked(
         &self,
         owners: &mut alloc::vec::Vec<OwnedReservation>,
         cpu_mask: u64,
     ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
-        if owners.is_empty() {
+        self.retire_batch_with_mask(owners, super::owned::ShootdownMask::Static(cpu_mask), false)
+    }
+    pub(crate) fn retire_batch_deferred(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        self.retire_batch_with_mask(owners, super::owned::ShootdownMask::Static(u64::MAX), true)
+    }
+    pub(crate) fn flush_deferred_retires(&self) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        let mut empty = alloc::vec::Vec::new();
+        self.retire_batch_with_mask(&mut empty, super::owned::ShootdownMask::Static(u64::MAX), false)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn retire_batch_dynamic(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+        cpu_mask: &core::sync::atomic::AtomicU64,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        self.retire_batch_with_mask(owners, super::owned::ShootdownMask::Dynamic(cpu_mask), false)
+    }
+    fn retire_batch_with_mask(
+        &self,
+        owners: &mut alloc::vec::Vec<OwnedReservation>,
+        cpu_mask: super::owned::ShootdownMask<'_>,
+        defer_tlb: bool,
+    ) -> Result<alloc::vec::Vec<RetiredReservation>, Error> {
+        if owners.is_empty() && defer_tlb {
             return Ok(alloc::vec::Vec::new());
         }
-        let mut retired = alloc::vec::Vec::with_capacity(owners.len());
+        let mut retired = alloc::vec::Vec::with_capacity(owners.len().saturating_add(320));
         self.transaction(|active| {
             // SAFETY: consumed affine reservations; caller ended foreign accesses.
-            // Backing stays retained until one batched invalidation completes.
-            unsafe { active.retire_reserved_batch_inner(owners, &mut retired, cpu_mask) }
+            // Backing and VA spans stay quarantined until a batched all-CPU invalidation completes.
+            unsafe { active.retire_reserved_batch_inner(owners, &mut retired, cpu_mask, defer_tlb) }
                 .map_err(|error| Error::OwnedMemory(error.into()))
         })?;
         Ok(retired)

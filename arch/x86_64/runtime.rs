@@ -803,3 +803,9 @@ pub(crate) fn sync_cpu_power_profile(cpu: usize) {
     super::hwp::sample_if_requested(cpu);
     super::hwp::sync_local_if_needed(cpu);
 }
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn needs_power_promotion_tick(cpu: usize) -> bool {
+    super::hwp::needs_fast_promotion(cpu)
+}

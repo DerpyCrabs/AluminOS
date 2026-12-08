@@ -126,9 +126,32 @@ pub(crate) fn materialize_step_metadata(
 #[derive(Clone, Copy)]
 enum Lease { Vacant, Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
 struct Retirement { slots: alloc::vec::Vec<Lease>, error: Option<Error> }
+const LAZY_INLINE_PATH_MAX: usize = 160;
+
+enum LazyPath {
+    Inline { buf: [u8; LAZY_INLINE_PATH_MAX], len: u8 },
+    Heap(alloc::string::String),
+}
+
+impl LazyPath {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                core::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
+            }
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    fn needs_heap_drop(&self) -> bool {
+        matches!(self, Self::Heap(_))
+    }
+}
+
 enum LazyOpen {
     ReadOnlyPath {
-        path: alloc::string::String,
+        path: LazyPath,
         follow: bool,
         access: aluminos_ext4::OpenAccess,
         ns_gen: u64,
@@ -185,7 +208,7 @@ impl<'c, 'h> File<'c, 'h> {
                     };
                     self.channel.open_authorized(
                         self.thread,
-                        path,
+                        path.as_str(),
                         open_kind,
                         *follow,
                         Some(*access),
@@ -437,8 +460,10 @@ impl<'c, 'h> File<'c, 'h> {
 impl Drop for File<'_, '_> {
     fn drop(&mut self) {
         if let Some(lazy) = self.lazy.take() {
-            let _mask = Mask::new(self.channel.host);
-            drop(lazy);
+            if matches!(&lazy, LazyOpen::ReadOnlyPath { path, .. } if path.needs_heap_drop()) {
+                let _mask = Mask::new(self.channel.host);
+                drop(lazy);
+            }
         }
         let Some(id) = self.id.get() else {
             return;
@@ -871,13 +896,17 @@ impl<'a> Channel<'a> {
         if !self.admits(thread) || self.sealed.load(Ordering::Acquire) {
             return Err(Error::State);
         }
-        let owned_path = {
+        let owned_path = if path.len() <= LAZY_INLINE_PATH_MAX {
+            let mut buf = [0u8; LAZY_INLINE_PATH_MAX];
+            buf[..path.len()].copy_from_slice(path.as_bytes());
+            LazyPath::Inline { buf, len: path.len() as u8 }
+        } else {
             let _mask = Mask::new(self.host);
             let mut s = alloc::string::String::new();
             s.try_reserve_exact(path.len())
                 .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             s.push_str(path);
-            s
+            LazyPath::Heap(s)
         };
         Ok(File {
             channel: self,

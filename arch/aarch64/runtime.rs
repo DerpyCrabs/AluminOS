@@ -709,3 +709,9 @@ pub(crate) fn set_gpu_priority(_enabled: bool) {}
 /// No-op on aarch64; x86_64 lazily applies pending HWP profile transitions per CPU.
 #[cfg(not(test))]
 pub(crate) fn sync_cpu_power_profile(_cpu: usize) {}
+
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn needs_power_promotion_tick(_cpu: usize) -> bool {
+    false
+}

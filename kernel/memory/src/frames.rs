@@ -25,12 +25,27 @@ pub enum FrameError {
 
 type Index = u32;
 const NONE: Index = u32::MAX;
+const HUGE_2M: u64 = 512 * PAGE_SIZE;
+
+#[inline]
+fn aligned_2m_span(start: u64, end: u64) -> u64 {
+    let rem = start & (HUGE_2M - 1);
+    let a = if rem == 0 {
+        start
+    } else if let Some(v) = start.checked_add(HUGE_2M - rem) {
+        v
+    } else {
+        return 0;
+    };
+    end.saturating_sub(a)
+}
 
 #[derive(Clone, Copy)]
 struct Extent {
     start: u64,
     end: u64,
     max_free: u64,
+    max_free_2m: u64,
     prev: Index,
     next: Index,
     left: Index,
@@ -43,6 +58,7 @@ impl Extent {
         start: 0,
         end: 0,
         max_free: 0,
+        max_free_2m: 0,
         prev: NONE,
         next: NONE,
         left: NONE,
@@ -94,12 +110,18 @@ impl<const N: usize> State<N> {
     fn maximum(&self, i: Index) -> u64 {
         if i == NONE { 0 } else { self.node(i).max_free }
     }
+    fn maximum_2m(&self, i: Index) -> u64 {
+        if i == NONE { 0 } else { self.node(i).max_free_2m }
+    }
     fn refresh(&mut self, i: Index) {
         let n = self.node(i);
         self.entries[i as usize].height = 1 + self.height(n.left).max(self.height(n.right));
         self.entries[i as usize].max_free = (n.end - n.start)
             .max(self.maximum(n.left))
             .max(self.maximum(n.right));
+        self.entries[i as usize].max_free_2m = aligned_2m_span(n.start, n.end)
+            .max(self.maximum_2m(n.left))
+            .max(self.maximum_2m(n.right));
     }
     fn rotate_left(&mut self, i: Index) -> Index {
         let r = self.node(i).right;
@@ -241,7 +263,10 @@ impl<const N: usize> State<N> {
         alignment: u64,
         failure: &mut FrameError,
     ) -> Option<(Index, u64, u64)> {
-        if i == NONE || self.maximum(i) < bytes {
+        if i == NONE
+            || self.maximum(i) < bytes
+            || (alignment >= HUGE_2M && self.maximum_2m(i) < bytes)
+        {
             return None;
         }
         let n = self.node(i);
@@ -409,18 +434,8 @@ impl<const N: usize> NumericFramePool<N> {
     /// Numeric diagnostics only; no allocation or memory-access authority.
     pub fn availability(&self) -> (usize, u64, u64) {
         let state = self.state.lock();
-        let mut free = 0;
-        let mut largest = 0;
-        let mut i = state.head;
-        while i != NONE {
-            let entry = state.node(i);
-            if entry.free {
-                let pages = (entry.end - entry.start) / PAGE_SIZE;
-                free += pages;
-                largest = largest.max(pages);
-            }
-            i = entry.next;
-        }
+        let free = self.free_bytes.load(Ordering::Relaxed) / PAGE_SIZE;
+        let largest = state.maximum(state.root) / PAGE_SIZE;
         (state.len, free, largest)
     }
 
@@ -681,5 +696,26 @@ mod indexed_tests {
 
         let _retained = a.retain();
         assert_eq!(pool.memory_budget(), (total, 12 * PAGE_SIZE));
+    }
+
+    #[test]
+    fn huge_2m_alignment_prunes_unaligned_fragmented_extents() {
+        // 64 unaligned 2.5 MiB holes (none contains a 2 MiB-aligned 2 MiB run)
+        // followed by one 2 MiB-aligned 4 MiB extent at the end.
+        let mut usable = alloc::vec::Vec::new();
+        for i in 0..64u64 {
+            let base = (i * 2 + 1) * HUGE_2M + PAGE_SIZE;
+            usable.push(PhysRange::new(PhysAddr::new(base), 2 * HUGE_2M - 2 * PAGE_SIZE).unwrap());
+        }
+        let aligned_base = 200 * HUGE_2M;
+        usable.push(PhysRange::new(PhysAddr::new(aligned_base), 2 * HUGE_2M).unwrap());
+        let pool = NumericFramePool::<0>::memory_backed(&usable, &[]).unwrap();
+        let lease = pool.allocate(512, 512).unwrap();
+        assert_eq!(lease.range().start().get(), aligned_base);
+        assert_eq!(lease.range().end().get(), aligned_base + HUGE_2M);
+        drop(lease);
+        let lease2 = pool.allocate(1024, 512).unwrap();
+        assert_eq!(lease2.range().start().get(), aligned_base);
+        assert_eq!(lease2.range().end().get(), aligned_base + 2 * HUGE_2M);
     }
 }

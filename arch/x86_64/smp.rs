@@ -92,6 +92,7 @@ impl Cpu {
 static CPUS: [Cpu; CAPACITY] = [const { Cpu::new() }; CAPACITY];
 #[unsafe(no_mangle)]
 static X86_SMP_STACKS: [AtomicUsize; CAPACITY] = [const { AtomicUsize::new(0) }; CAPACITY];
+static X86_NMI_RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static NMI_PROBE: AtomicBool = AtomicBool::new(false);
@@ -402,8 +403,31 @@ x86_smp_nmi:
     je 6f
     lock inc qword ptr gs:[168]
 6:
-    // PGE/PCIDE are forbidden: reload invalidates the entire admitted context.
-    mov cr3,rcx
+    // PGE/PCIDE are forbidden. When this CPU is exactly 1 epoch behind and the
+    // serialized shootdown specifies a small 1..=16 page range, invalidate only
+    // those pages via INVLPG instead of discarding the entire TLB with mov cr3.
+    mov rcx, [rdx]
+    inc rcx
+    cmp rcx, rax
+    jne .Lnmi_full_cr3_\@
+    mov rcx, qword ptr [rip + {nmi_range} + 8]
+    test rcx, rcx
+    jz .Lnmi_full_cr3_\@
+    cmp rcx, 16
+    ja .Lnmi_full_cr3_\@
+    push rsi
+    mov rsi, qword ptr [rip + {nmi_range}]
+.Lnmi_invlpg_loop_\@:
+    invlpg [rsi]
+    add rsi, 4096
+    dec rcx
+    jnz .Lnmi_invlpg_loop_\@
+    pop rsi
+    jmp .Lnmi_flushed_\@
+.Lnmi_full_cr3_\@:
+    mov rcx, qword ptr gs:[88]
+    mov cr3, rcx
+.Lnmi_flushed_\@:
     // Release ACK only after architectural completion. Explicit fence keeps
     // this backend's contract independent of relying on a relaxed TSO access.
     mfence
@@ -454,7 +478,7 @@ x86_smp_nmi:
     swapgs
 10: xchg [rsp],rax
     BODY_nmi 1
-"#,capacity=const CAPACITY);
+"#, capacity = const CAPACITY, nmi_range = sym X86_NMI_RANGE);
 fn ticks() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: x86 CPL0, architectural TSC feature was admitted by Runtime.
@@ -1100,6 +1124,13 @@ fn flush_cpu(cpu: usize, boot: &Boot, range_start: u64, range_pages: u64, target
             park_after_failure()
         }
     }
+    let nmi_pages = if range_pages > 0 && range_pages <= 16 {
+        range_pages
+    } else {
+        0
+    };
+    X86_NMI_RANGE[0].store(range_start, Ordering::Release);
+    X86_NMI_RANGE[1].store(nmi_pages, Ordering::Release);
     boot.tlb.flush_masked(
         cpu,
         target_mask,

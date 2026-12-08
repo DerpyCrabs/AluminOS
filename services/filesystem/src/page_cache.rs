@@ -812,15 +812,39 @@ impl InodeEntry {
         if size == 0 {
             return true;
         }
-        if size > FOLIO_BYTES as u64 {
+        const MAX_MULTI_FOLIO_PREFIX: u64 = 16 * 1024 * 1024;
+        if size > MAX_MULTI_FOLIO_PREFIX {
             return false;
         }
-        if self
-            .clean_folios
-            .get(0)
-            .is_some_and(|f| f.bytes.len() as u64 >= size)
-        {
-            return true;
+        if let Some(ref w) = self.whole_clean {
+            if w.bytes.len() as u64 >= size {
+                return true;
+            }
+        }
+        let needed_folios = size.div_ceil(FOLIO_BYTES as u64) as usize;
+        if self.clean_folios.len() >= needed_folios {
+            let mut all_clean = true;
+            for fidx in 0..needed_folios as u64 {
+                let want_len = if fidx + 1 == needed_folios as u64 {
+                    (size - fidx * FOLIO_BYTES as u64) as usize
+                } else {
+                    FOLIO_BYTES
+                };
+                if !self
+                    .clean_folios
+                    .get(fidx)
+                    .is_some_and(|f| f.bytes.len() >= want_len)
+                {
+                    all_clean = false;
+                    break;
+                }
+            }
+            if all_clean {
+                return true;
+            }
+        }
+        if size > FOLIO_BYTES as u64 {
+            return false;
         }
         let mut cursor = 0u64;
         while cursor < size {
@@ -1654,7 +1678,7 @@ impl FileCacheShard {
                         break; // Short EOF folio covers the rest cleanly.
                     }
                 }
-                if all_present {
+                if all_present || total_copied > 0 {
                     let mut copied = 0usize;
                     for fidx in first_folio..=last_folio {
                         let Some(folio) = e.clean_folios.get(fidx) else {
@@ -2689,6 +2713,14 @@ mod tests {
         let clean_gen = shard.inode_generation(key);
         shard.put_clean_folio_if_gen(key, 0, Arc::new(b"0123456789abcdef".to_vec()), clean_gen);
         assert!(shard.has_prefix_cached(key, 16));
+        // Multi-folio clean files (> 64 KiB) also report prefix cached when every folio is resident.
+        let key2 = InodeKey::new(1, 902);
+        let g2 = shard.inode_generation(key2);
+        shard.put_clean_folio_if_gen(key2, 0, Arc::new(alloc::vec![0x11; FOLIO_BYTES]), g2);
+        assert!(!shard.has_prefix_cached(key2, FOLIO_BYTES as u64 + 128));
+        shard.put_clean_folio_if_gen(key2, 1, Arc::new(alloc::vec![0x22; 128]), g2);
+        assert!(shard.has_prefix_cached(key2, FOLIO_BYTES as u64 + 128));
+        assert!(!shard.has_prefix_cached(key2, FOLIO_BYTES as u64 + 129));
     }
 
     #[test]

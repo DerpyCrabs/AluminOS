@@ -1250,6 +1250,51 @@ pub(crate) mod native {
                 }
             })
         }
+        pub fn commit_shared_owned_batch(
+            &self,
+            owner: &mut crate::arch::memory::owned::OwnedReservation,
+            specs: alloc::vec::Vec<(
+                u64,
+                alloc::sync::Arc<crate::arch::memory::owned::SharedPhysExtent>,
+                u64,
+                u64,
+                crate::arch::memory::owned::ReservationAccess,
+                bool,
+            )>,
+        ) -> Result<()> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.commit_shared_batch(owner, specs).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("commit-shared-batch error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("commit-shared-batch error={error:?} tables={used}/{cap}"));
+                if is_recoverable_mapping_oom(&error) {
+                    HostError::NoMemory
+                } else {
+                    self.admission.poison();
+                    HostError::Denied
+                }
+            })
+        }
+        pub fn commit_owned_batch(
+            &self,
+            owner: &mut crate::arch::memory::owned::OwnedReservation,
+            specs: alloc::vec::Vec<(u64, crate::frame_owner::Pages<'static>, bool)>,
+        ) -> Result<()> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.commit_owned_batch(owner, specs).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("commit-owned-batch error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("commit-owned-batch error={error:?} tables={used}/{cap}"));
+                if is_recoverable_mapping_oom(&error) {
+                    HostError::NoMemory
+                } else {
+                    self.admission.poison();
+                    HostError::Denied
+                }
+            })
+        }
         pub fn protect_reserved(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess) -> Result<()> {
             self.protect_reserved_masked(owner, offset, bytes, access, u64::MAX)
@@ -1266,7 +1311,7 @@ pub(crate) mod native {
             })
         }
         pub fn protect_reserved_dynamic(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
-            offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess, cpu_mask: &'static core::sync::atomic::AtomicU64) -> Result<()> {
+            offset: u64, bytes: u64, access: crate::arch::memory::owned::ReservationAccess, cpu_mask: &core::sync::atomic::AtomicU64) -> Result<()> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.protect_reservation_dynamic(owner, offset, bytes, access, cpu_mask).map_err(|_| HostError::Denied)
@@ -1280,6 +1325,13 @@ pub(crate) mod native {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.decommit_masked(owner, offset, bytes, cpu_mask).map_err(|_| HostError::Denied)
+        }
+        #[allow(dead_code)]
+        pub fn decommit_owned_dynamic(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64, bytes: u64, cpu_mask: &core::sync::atomic::AtomicU64) -> Result<crate::arch::memory::owned::RetiredReservation> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.decommit_dynamic(owner, offset, bytes, cpu_mask).map_err(|_| HostError::Denied)
         }
         pub fn retire_reserved(&self, owner: crate::arch::memory::owned::OwnedReservation)
             -> Result<crate::arch::memory::owned::RetiredReservation> {
@@ -1297,6 +1349,53 @@ pub(crate) mod native {
                 HostError::Denied
             })
         }
+        #[allow(dead_code)]
+        pub fn retire_reserved_dynamic(&self, owner: crate::arch::memory::owned::OwnedReservation, cpu_mask: &core::sync::atomic::AtomicU64)
+            -> Result<crate::arch::memory::owned::RetiredReservation> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.retire_dynamic(owner, cpu_mask).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("retire-reserved error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("retire-reserved error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
+        }
+        #[allow(dead_code)]
+        pub fn retire_reserved_batch(
+            &self,
+            owners: &mut alloc::vec::Vec<crate::arch::memory::owned::OwnedReservation>,
+        ) -> Result<alloc::vec::Vec<crate::arch::memory::owned::RetiredReservation>> {
+            self.retire_reserved_batch_masked(owners, u64::MAX)
+        }
+        pub fn retire_reserved_batch_deferred(
+            &self,
+            owners: &mut alloc::vec::Vec<crate::arch::memory::owned::OwnedReservation>,
+        ) -> Result<alloc::vec::Vec<crate::arch::memory::owned::RetiredReservation>> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.retire_batch_deferred(owners).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("retire-reserved-deferred error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("retire-reserved-deferred error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
+        }
+        pub fn flush_deferred_retires(
+            &self,
+        ) -> Result<alloc::vec::Vec<crate::arch::memory::owned::RetiredReservation>> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.flush_deferred_retires().map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("flush-deferred-retires error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("flush-deferred-retires error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
+        }
         pub fn retire_reserved_batch_masked(
             &self,
             owners: &mut alloc::vec::Vec<crate::arch::memory::owned::OwnedReservation>,
@@ -1305,6 +1404,22 @@ pub(crate) mod native {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.retire_batch_masked(owners, cpu_mask).map_err(|error| {
+                let (used, cap) = self.active.table_pages();
+                crate::boot_journal::record_reason(format_args!("retire-reserved-batch error={error:?} tables={used}/{cap}"));
+                crate::browser_guest::native_failure(format_args!("retire-reserved-batch error={error:?} tables={used}/{cap}"));
+                self.admission.poison();
+                HostError::Denied
+            })
+        }
+        #[allow(dead_code)]
+        pub fn retire_reserved_batch_dynamic(
+            &self,
+            owners: &mut alloc::vec::Vec<crate::arch::memory::owned::OwnedReservation>,
+            cpu_mask: &core::sync::atomic::AtomicU64,
+        ) -> Result<alloc::vec::Vec<crate::arch::memory::owned::RetiredReservation>> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.retire_batch_dynamic(owners, cpu_mask).map_err(|error| {
                 let (used, cap) = self.active.table_pages();
                 crate::boot_journal::record_reason(format_args!("retire-reserved-batch error={error:?} tables={used}/{cap}"));
                 crate::browser_guest::native_failure(format_args!("retire-reserved-batch error={error:?} tables={used}/{cap}"));
@@ -2910,7 +3025,13 @@ pub(crate) mod native {
                 // No mutable State reference or timer programming authority.
                 // Independent admitted CPUs do not borrow CPU0 device State.
                 let cpu = crate::arch::runtime::current_cpu_index().expect("Host clock CPU admission");
-                assert!(self.admission.shared_read_allowed(cpu), "unavailable bootstrap Host clock");
+                assert!(
+                    self.admission.shared_read_allowed(cpu),
+                    "unavailable bootstrap Host clock cpu={} poisoned={} busy={}",
+                    cpu,
+                    self.admission.poisoned.load(Ordering::Acquire),
+                    self.admission.busy.load(Ordering::Acquire),
+                );
                 counter.now_ns().expect("real ACPI clock failed")
             } else {
                 self.with(|s| s.runtime.now_ns().expect("real ACPI clock failed"))

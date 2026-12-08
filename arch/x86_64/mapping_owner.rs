@@ -98,19 +98,32 @@ impl OwnedMapping {
     }
 }
 #[derive(Clone, Copy)]
-pub(crate) enum ShootdownMask {
+pub(crate) enum ShootdownMask<'a> {
     Static(u64),
     /// Load atomically AFTER publishing PTEs and a SeqCst fence (Dekker
-    /// ordering against a migrating thread that sets its bit then flushes CR3).
-    Dynamic(&'static core::sync::atomic::AtomicU64),
+    /// ordering against a migrating thread that sets its bit before switching in).
+    Dynamic(&'a core::sync::atomic::AtomicU64),
 }
 
-pub(super) enum ChangeMode {
+impl ShootdownMask<'_> {
+    #[inline]
+    pub(crate) fn resolve(self) -> u64 {
+        match self {
+            Self::Static(m) => m,
+            Self::Dynamic(atom) => {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                atom.load(core::sync::atomic::Ordering::Acquire)
+            }
+        }
+    }
+}
+
+pub(super) enum ChangeMode<'a> {
     Update {
         access: Option<Permissions>,
         hhdm: Option<u64>,
         flush_tlb: bool,
-        target_mask: ShootdownMask,
+        target_mask: ShootdownMask<'a>,
     },
     DemoteBlock,
 }
@@ -264,7 +277,7 @@ impl Active {
         };
         Ok(ManuallyDrop::into_inner(owner.pages))
     }
-    unsafe fn change_owned_inner(&mut self, original: Mapping, mode: ChangeMode, check_controls: bool) -> Result<(), Error> {
+    pub(super) unsafe fn change_owned_inner(&mut self, original: Mapping, mode: ChangeMode<'_>, check_controls: bool) -> Result<(), Error> {
         let pages = original.virtual_range().page_count();
         let is_huge_leaf = !matches!(mode, ChangeMode::DemoteBlock)
             && pages == 512
@@ -285,7 +298,7 @@ impl Active {
         }
     }
     #[inline(never)]
-    unsafe fn change_owned_bounded<const W: usize>(&mut self, original: Mapping, mode: ChangeMode, check_controls: bool) -> Result<(), Error> {
+    unsafe fn change_owned_bounded<const W: usize>(&mut self, original: Mapping, mode: ChangeMode<'_>, check_controls: bool) -> Result<(), Error> {
         // This entry is private to authentic OwnedMapping/OwnedReservation methods:
         // no safe numeric caller can request removal/protection of kernel mappings.
         let before = if check_controls {

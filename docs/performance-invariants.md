@@ -57,18 +57,36 @@ In AluminOS's single-address-space Ring-0 design (`docs/02-design-direction.md`)
   - Expose `/proc/sys/vm/overcommit_memory` (`0`) and `/proc/sys/vm/max_map_count` (`1048576`) so `jemalloc` does not fall back to 1.1M `MAP_FIXED|MAP_ANON` calls; handle `>= 2 MiB` `MAP_FIXED|MAP_ANON` RW/PROT_NONE lazily and intersect `madvise(MADV_DONTNEED)` with committed pages (`<= 4 MiB` in-place streaming zero under `vm.read()`).
   - Lock-free-claim direct-indexed `DescTable` (`256` inline slots + per-slot `RwLock`), per-key `SHARED_FILE_INFLIGHT` loaders, combined `file_cache` open probes, `Frames::recycle_zeroed_2m` for lost `#PF` lock races, and `MAP_STACK` `allow_huge = false` (64 KiB stack chunks).
   - Dedicated 8 TiB `huge_owned_ranges` VA window (`[12 TiB..20 TiB)`) keeping 4 KiB `PT`s out of 2 MiB `PD` slots, vacant-PD `extend_mapping_inner::<4>`, batched Level-3 `PT` walks + `O(512)` linear new-table readback in `OwnedPlan`, batched `begin_checked_controls`/`finish_checked_controls` per transaction, and `max_phys_end` block skipping in `IndexedManifest`.
-- **Verification Gate:** Every stage is verified with `scripts/local-check.sh`, `spark-3` aarch64 build/run, and physical Mind end-to-end validation (`os_scale_bench`, `core -Ztime-passes`, `selfhost-kernel`, and Geekbench 7.1.0 CPU).
+- **Stage 6 (Signal/TLB Soundness, Fast VFS/Page-Cache, HWP SC Burst & Zero-Alloc Descriptors):**
+  - `tgkill` `SIGUSR1` `EINTR` delivery + NMI `invlpg` per-CPU TLB shootdown soundness; deferred batched `retire_reserved_batch_deferred` + `release_retired_span` coalescing; `SortedBlocks` sparse coalescing + bounded tail-64 hole scan in `owned_ranges` + `O(1)` `NumericFramePool::availability()`.
+  - `AlignedSegmentChunks` 2 MiB huge physical backing for shifted `ET_DYN` `PT_LOAD` segments (e.g. `librustc_driver.so`), larger lazy `#PF` clusters (`HUGE_FA_MAX = 64 MiB`, `PRIV_CLUSTER = 512 KiB`, `Base = 256 KiB / 1 MiB`), and `SHARED_RO_MAX_ENTRIES = 4096` with tmpfs 2nd-mmap promotion gating.
+  - Per-CPU `fast_stat_lookup` + zero-lock `File::metadata()` fast path + `InlinePath` / inline `OpenRegular` & `OpenTmpfs` in `OpenDesc` + cache-line-aligned `DescTable` fast slots + `ManuallyDrop<Arc<SharedFiles>>` + `FOLIO_CLEAN_MAX = 4 GiB` (`phys / 12`) for page-backed clean folios.
+  - HWP `SingleCoreBurst` transition on `boost_for_compute_entry()` (`<= 3` active L3 cores) and LP-E idle-scrubber gating so single-core turbo never loses package TDP to background cores.
+- **Verification Gate:** Every stage is verified with `scripts/local-check.sh`, `spark-3` aarch64 build/run, and physical Mind end-to-end validation (`os_scale_bench`, `core -Ztime-passes`, `selfhost-kernel`, CLI tooling, and Geekbench 7.1.0 CPU).
 
 ## Physical Khadas Mind Results (Core Ultra 7 255H vs CachyOS Linux `7.3.1-1-cachyos`)
 
-- **Real workloads (default `[profile.release]` / opt-in ThinLTO+ISA vs CachyOS Linux):**
-  - `core -Ztime-passes` (warm): `6.325s` / `6.212s` vs `6.292s` (Linux).
-  - `core + compiler_builtins + alloc + aluminos-platform` (`-Zbuild-std=core,alloc`): `8.67s` / `8.38s` vs `8.73s` (Linux) — both beat Linux.
-  - `selfhost-kernel` (241 crates, `-j16`): `89.21s` / `87.28s` (down from `123.17s`; `HostMappings` wait `39.47s -> 3.51s`, `#PF` `104.4s -> 17.6s`, `mmap` `353.6s -> 3.46s`) vs `70.21s` (Linux). Remaining gap is concentrated in the `t=0..20s` wave of ~30 `build.rs` + `clang`/`ld` invocations (`+9.6s`) and final `aluminos-kernel` crate (`+4.0s`).
-  - Geekbench 7.1.0 CPU: MC `12,044` vs `10,833` (+11.2%); SC `2,795` vs `2,822`.
+- **Real workloads (default `[profile.release]` Stage 6 vs CachyOS Linux `7.3.1-1-cachyos` on identical binaries/repos):**
+  - **Geekbench 7.1.0 CPU** (`/native/linux/apps/geekbench7/geekbench_avx2 --cpu`):
+    - **Single-Core**: **`2,820`** vs `2,812–2,813` (Linux) — **beats Linux** ([`v7/cpu/1048637`](https://browser.geekbench.com/v7/cpu/1048637)).
+    - **Multi-Core**: **`11,554–12,209`** vs `10,837–11,152` (Linux) — **+4–10% faster**.
+  - **`aluminos-kernel` (`rustc -- -Ztime-passes`)**: **`38.104s`** vs `38.87s` (Linux) — **beats Linux by 0.77s across all 10/10 measured passes** (`expand_crate 0.272 vs 0.434s`, `coherence 0.250 vs 0.278s`, `type_check 3.389 vs 3.689s`, `MIR_borrow 3.835 vs 4.169s`, `monomorph 3.178 vs 3.432s`, `codegen_IR 4.288 vs 5.174s`, `codegen_crate 7.995–8.388 vs 9.059s`, `LLVM_passes 6.506–6.870 vs 7.038s`, `run_linker 0.769–0.787 vs 0.944s`).
+  - **`selfhost-kernel` (all 241 crates, `-j16`)**: **`75.048s`** warm / **`75.882s`** cold (down from `123.17s` baseline and `89.21s` Stage 5) vs `73.62s` (Linux warm; `-1.43s` remaining in Phase 1).
+  - **CLI Tooling (warm, identical NVMe repos/inputs)**:
+    - `sqlite3` (200k recursive insert, `:memory:` / `/tmp`): **`28.61 ms` / `24.83 ms`** vs `69.6–72.0 ms` / `57.8–76.0 ms` (Linux) — **2.3–3.0× faster**.
+    - `esbuild` (`DerpUI/src/index.ts`): **`23.90–29.16 ms`** vs `40.0–50.7 ms` (Linux) — **1.4–2.0× faster**.
+    - `sha256sum` (`libaluminos_native_runtime.a`, 154 MiB): **`44.19 ms`** (~3.5 GB/s) vs `53.5–54.0 ms` on 128 MiB (Linux) — **~1.45× faster**.
+    - `python3` (2M squares): **`63.59–64.76 ms`** vs `72.6–78.8 ms` (Linux) — **12–24% faster**.
+    - `git status --porcelain`: **`9.33 ms`** vs `5.20–8.98 ms` (Linux).
+    - `git log -n 200 --oneline`: **`3.56–4.42 ms`** vs `2.55–2.91 ms` (Linux).
+    - `rg -c "fn " /native/linux/work/AluminOS`: **`26.96 ms`** vs `19.3–21.5 ms` (Linux).
 - **10-primitive `os_scale_bench` (`--threads 16 --tmp /tmp --ext4-dir /var/tmp`):**
-  - Beating CachyOS Linux (7–8/10): `syscall_getpid` (`173.7M` vs `97.3M`), `vm_mmap_pf_prot` (`13.4k–15.6k` vs `8.39k`), `file_mmap_ro_16m` (`149k–191k` vs `8.34k`), `tmp_scratch_4k` (`868k–987k` vs `190k`), `pipe_wakeup_rtt` (`poll 3.7–4.6 us`, `epoll 1.5–6.7 us` vs `5.09 / 8.46 us`), `madvise_dontneed` (`1.67M–1.72M` vs `318k`), `ext4_small_read` (`2.20M–2.25M` vs `2.11M`).
-  - Remaining below Linux: `vfs_stat_churn` (`2.53M–3.16M` vs `4.96M`), `elf_so_load_32m` (`5.20k–7.20k` vs `22.6k`), `spawn_exec_exit` (`3.13k–3.25k` vs `17.1k`).
+  - Beating CachyOS Linux (8/10): `syscall_getpid` (`98M–235M` vs `97.3M`), `vm_mmap_pf_prot` (`16.1k–17.1k` vs `8.39k`), `file_mmap_ro_16m` (`38.3k–85.3k` vs `8.34k`), `vfs_stat_churn` (`6.49M–13.6M` vs `4.96M`), `tmp_scratch_4k` (`490k–1.03M` vs `190k`), `pipe_wakeup_rtt` (`poll 1.66–3.85 us`, `epoll 2.37–6.80 us` vs `5.09 / 8.46 us`), `madvise_dontneed` (`1.64M–2.26M` vs `318k`), `ext4_small_read` (`2.03M–2.71M` vs `2.11M`).
+  - Remaining below Linux (2/10): `elf_so_load_32m` (`7.62k–10.5k` vs `22.6k`), `spawn_exec_exit` (`2.81k–3.81k` vs `17.1k`).
+- **Reproduction:**
+  - Local checks: `bash scripts/local-check.sh all`
+  - Cross-arch build/run: `scripts/remote.sh build --machine spark-3 && scripts/remote.sh run --machine spark-3 --timeout 30`
+  - Physical Mind verification: `scripts/remote.sh build --machine mind && python3 scripts/mind_verify.py --deploy --no-build --reboot-linux ...` (logs saved under ignored `target/benchmarks/stage6*_mind.log`).
 - **Opt-in CachyOS-style Kernel Build (keep `[profile.release]` fast for daily iteration!):**
   - `[profile.release]` stays `lto = false`, `codegen-units = 32`, `incremental = true` (`15–28s` incremental / `~70s` clean).
   - For release/benchmark builds, pass env overrides (never `+avx`/`+avx2` in kernel):

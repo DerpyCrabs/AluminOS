@@ -258,6 +258,7 @@ pub(crate) fn diag_cpu_timers() -> [u64; 16] { [0; 16] }
 pub(crate) fn diag_stall_arch(_now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
     (false, 0, 0, 0, 0, 0)
 }
+pub(crate) fn boost_for_compute_entry() {}
 pub(crate) fn fast_now_ns() -> Option<u64> { None }
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     output.push_str("package_energy=unavailable\n");

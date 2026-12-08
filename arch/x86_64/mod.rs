@@ -192,6 +192,9 @@ pub(crate) fn diag_stall_arch(now_ms: u64) -> (bool, u64, u64, u64, u64, u64) {
     let tco_rem_ms = deadline_ms.saturating_sub(now_ms);
     (tlb_busy, tlb_epoch, tlb_unacked, lazy_mask, timers, tco_rem_ms)
 }
+pub(crate) fn boost_for_compute_entry() {
+    hwp::boost_for_compute_entry();
+}
 pub(crate) fn fast_now_ns() -> Option<u64> {
     time::fast_now_ns()
 }

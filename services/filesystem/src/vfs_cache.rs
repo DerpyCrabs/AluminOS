@@ -24,16 +24,16 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::Ordering as CmpOrdering;
 use core::hash::{Hash, Hasher};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Number of independent cache shards across dcache, icache, and dircache.
 pub const NUM_SHARDS: usize = 64;
-/// Default maximum dentries per dcache shard (64 * 256 = 16,384 dentries).
-pub const DEFAULT_DCACHE_SHARD_CAP: usize = 256;
-/// Default maximum inodes per icache shard (64 * 256 = 16,384 inodes).
-pub const DEFAULT_ICACHE_SHARD_CAP: usize = 256;
-/// Default maximum total bytes cached across all directory listings (8 MiB).
-pub const DEFAULT_DIRCACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum dentries per dcache shard (64 * 2048 = 131,072 dentries).
+pub const DEFAULT_DCACHE_SHARD_CAP: usize = 2048;
+/// Default maximum inodes per icache shard (64 * 1024 = 65,536 inodes).
+pub const DEFAULT_ICACHE_SHARD_CAP: usize = 1024;
+/// Default maximum total bytes cached across all directory listings (32 MiB).
+pub const DEFAULT_DIRCACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum single path component length in ext4/VFS.
 pub const MAX_NAME_BYTES: usize = 255;
 /// Maximum total path length in ext4/VFS.
@@ -406,22 +406,40 @@ impl DcacheShard {
         gid: u32,
         current_ns_gen: u64,
     ) -> DcacheLookup {
+        self.get_lazy_gen(mount, parent_inode, name, follow, uid, gid, || current_ns_gen).0
+    }
+
+    /// Like `get`, lazily reading `namespace_gen` only when the matched slot is
+    /// a `Followed*` symlink entry (avoiding shared `NAMESPACE_GEN` cache-line
+    /// reads on normal positive/negative hits) and returning `true` in `.1` if a
+    /// `Followed*` symlink entry was used.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_lazy_gen(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+        follow: bool,
+        uid: u32,
+        gid: u32,
+        get_ns_gen: impl FnOnce() -> u64,
+    ) -> (DcacheLookup, bool) {
         let key = LookupDcacheKey {
             mount,
             parent_inode,
             name,
         };
         let Some(slot) = self.entries.get(&key as &dyn DcacheKeyRef) else {
-            return DcacheLookup::Miss;
+            return (DcacheLookup::Miss, false);
         };
         match slot.value {
             DcacheValue::Positive { inode, kind } => {
                 self.touch(slot);
-                DcacheLookup::HitPositive { inode, kind }
+                (DcacheLookup::HitPositive { inode, kind }, false)
             }
             DcacheValue::Negative => {
                 self.touch(slot);
-                DcacheLookup::HitNegative
+                (DcacheLookup::HitNegative, false)
             }
             DcacheValue::FollowedPositive {
                 inode,
@@ -430,11 +448,11 @@ impl DcacheShard {
                 uid: e_uid,
                 gid: e_gid,
             } => {
-                if follow && ns_gen == current_ns_gen && e_uid == uid && e_gid == gid {
+                if follow && e_uid == uid && e_gid == gid && ns_gen == get_ns_gen() {
                     self.touch(slot);
-                    DcacheLookup::HitPositive { inode, kind }
+                    (DcacheLookup::HitPositive { inode, kind }, true)
                 } else {
-                    DcacheLookup::Miss
+                    (DcacheLookup::Miss, false)
                 }
             }
             DcacheValue::FollowedNegative {
@@ -442,11 +460,11 @@ impl DcacheShard {
                 uid: e_uid,
                 gid: e_gid,
             } => {
-                if follow && ns_gen == current_ns_gen && e_uid == uid && e_gid == gid {
+                if follow && e_uid == uid && e_gid == gid && ns_gen == get_ns_gen() {
                     self.touch(slot);
-                    DcacheLookup::HitNegative
+                    (DcacheLookup::HitNegative, true)
                 } else {
-                    DcacheLookup::Miss
+                    (DcacheLookup::Miss, false)
                 }
             }
         }
@@ -462,6 +480,16 @@ impl DcacheShard {
         parent_inode: u32,
         name: &[u8],
     ) -> Option<Option<u32>> {
+        self.peek_authoritative_kind(mount, parent_inode, name)
+            .map(|opt| opt.map(|(ino, _)| ino))
+    }
+
+    pub fn peek_authoritative_kind(
+        &self,
+        mount: u64,
+        parent_inode: u32,
+        name: &[u8],
+    ) -> Option<Option<(u32, EntryKind)>> {
         let key = LookupDcacheKey {
             mount,
             parent_inode,
@@ -469,7 +497,7 @@ impl DcacheShard {
         };
         let slot = self.entries.get(&key as &dyn DcacheKeyRef)?;
         match slot.value {
-            DcacheValue::Positive { inode, .. } => Some(Some(inode)),
+            DcacheValue::Positive { inode, kind } => Some(Some((inode, kind))),
             DcacheValue::Negative => Some(None),
             DcacheValue::FollowedPositive { .. } | DcacheValue::FollowedNegative { .. } => None,
         }
@@ -643,10 +671,10 @@ pub struct IcacheHit {
 
 struct IcacheSlot {
     meta: CachedMetadata,
-    meta_gen: u64,
+    meta_gen: AtomicU64,
     epoch: u64,
     file_cache_gen: u64,
-    stat_valid: bool,
+    stat_valid: AtomicBool,
     lru_tick: AtomicU64,
 }
 
@@ -708,9 +736,9 @@ impl IcacheShard {
         self.touch(slot);
         Some(IcacheHit {
             meta: slot.meta,
-            meta_gen: slot.meta_gen,
+            meta_gen: slot.meta_gen.load(Ordering::Acquire),
             file_cache_gen: slot.file_cache_gen,
-            stat_valid: slot.stat_valid,
+            stat_valid: slot.stat_valid.load(Ordering::Acquire),
         })
     }
 
@@ -736,10 +764,10 @@ impl IcacheShard {
         let tick = self.next_write_tick();
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.meta = meta;
-            existing.meta_gen = existing.meta_gen.wrapping_add(1);
+            existing.meta_gen.fetch_add(1, Ordering::Relaxed);
             existing.epoch = current_epoch;
             existing.file_cache_gen = file_cache_gen;
-            existing.stat_valid = true;
+            existing.stat_valid.store(true, Ordering::Release);
             existing.lru_tick.store(tick, Ordering::Relaxed);
             return true;
         }
@@ -750,10 +778,10 @@ impl IcacheShard {
             key,
             IcacheSlot {
                 meta,
-                meta_gen: 1,
+                meta_gen: AtomicU64::new(1),
                 epoch: current_epoch,
                 file_cache_gen,
-                stat_valid: true,
+                stat_valid: AtomicBool::new(true),
                 lru_tick: AtomicU64::new(tick),
             },
         );
@@ -779,13 +807,34 @@ impl IcacheShard {
         self.entries.remove(&key).is_some()
     }
 
+    /// Shared-read-lock fast path for marking a cached parent directory's stat
+    /// fields stale without taking an exclusive write lock on the shard.
+    /// Returns `Some(changed_or_present)` if handled under `&self`, or `None` if
+    /// the entry exists as a non-directory and must be removed under `&mut self`.
+    pub fn invalidate_dir_stat_shared(&self, key: VfsInodeKey) -> Option<bool> {
+        let Some(slot) = self.entries.get(&key) else {
+            return Some(false);
+        };
+        if slot.meta.kind() == Some(EntryKind::Directory) {
+            if slot.stat_valid.load(Ordering::Relaxed) {
+                slot.stat_valid.store(false, Ordering::Release);
+                slot.meta_gen.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     /// Mark a parent directory's stat fields stale (child created/removed) while
     /// preserving its `uid/gid/mode` for intermediate path traversal.
     pub fn invalidate_dir_stat(&mut self, key: VfsInodeKey) -> bool {
         if let Some(slot) = self.entries.get_mut(&key) {
             if slot.meta.kind() == Some(EntryKind::Directory) {
-                slot.stat_valid = false;
-                slot.meta_gen = slot.meta_gen.wrapping_add(1);
+                if slot.stat_valid.load(Ordering::Relaxed) {
+                    slot.stat_valid.store(false, Ordering::Release);
+                    slot.meta_gen.fetch_add(1, Ordering::Relaxed);
+                }
                 return true;
             }
             self.entries.remove(&key);
@@ -798,7 +847,7 @@ impl IcacheShard {
     pub fn update_size(&mut self, key: VfsInodeKey, new_size: u64) -> bool {
         if let Some(slot) = self.entries.get_mut(&key) {
             slot.meta.size = new_size;
-            slot.meta_gen = slot.meta_gen.wrapping_add(1);
+            slot.meta_gen.fetch_add(1, Ordering::Relaxed);
             let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             slot.lru_tick.store(tick, Ordering::Relaxed);
             true
@@ -823,7 +872,7 @@ impl IcacheShard {
             }
             slot.meta.size = new_size;
             slot.file_cache_gen = new_file_cache_gen;
-            slot.meta_gen = slot.meta_gen.wrapping_add(1);
+            slot.meta_gen.fetch_add(1, Ordering::Relaxed);
             let tick = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             slot.lru_tick.store(tick, Ordering::Relaxed);
             true
@@ -1165,8 +1214,95 @@ where
         gid,
         current_ns_gen,
         true,
+        false,
         dcache_lookup,
         icache_lookup,
+        |_, _, _| {},
+    )
+}
+
+/// Like `resolve_path_with`, invoking `on_parent(dir_inode)` once the verified
+/// real parent directory of the terminal component is resolved.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_path_with_parent_hook<FD, FI, FP>(
+    mount: u64,
+    start_inode: u32,
+    path: &str,
+    absolute: bool,
+    follow_links: bool,
+    uid: u32,
+    gid: u32,
+    current_ns_gen: u64,
+    require_terminal_stat_valid: bool,
+    dcache_lookup: FD,
+    icache_lookup: FI,
+    mut on_parent: FP,
+) -> ResolveOutcome
+where
+    FD: FnMut(u64, u32, &[u8], bool, u32, u32, u64) -> DcacheLookup,
+    FI: FnMut(VfsInodeKey) -> Option<IcacheHit>,
+    FP: FnMut(u32),
+{
+    resolve_path_inner(
+        mount,
+        start_inode,
+        path,
+        absolute,
+        follow_links,
+        uid,
+        gid,
+        current_ns_gen,
+        require_terminal_stat_valid,
+        false,
+        dcache_lookup,
+        icache_lookup,
+        |_, dir_inode, is_last| {
+            if is_last {
+                on_parent(dir_inode);
+            }
+        },
+    )
+}
+
+/// Like `resolve_path_with_parent_hook`, invoking `on_dir(prefix_len, dir_inode, is_last)`
+/// for every verified directory prefix along `path`. When `start_verified_dir` is true,
+/// the caller proves `start_inode` was already verified as a `Directory` with `x` permission
+/// for `(uid, gid)` under the current directory-tree epoch, skipping the initial `icache` read.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_path_with_dir_hook<FD, FI, FDir>(
+    mount: u64,
+    start_inode: u32,
+    path: &str,
+    absolute: bool,
+    follow_links: bool,
+    uid: u32,
+    gid: u32,
+    current_ns_gen: u64,
+    require_terminal_stat_valid: bool,
+    start_verified_dir: bool,
+    dcache_lookup: FD,
+    icache_lookup: FI,
+    on_dir: FDir,
+) -> ResolveOutcome
+where
+    FD: FnMut(u64, u32, &[u8], bool, u32, u32, u64) -> DcacheLookup,
+    FI: FnMut(VfsInodeKey) -> Option<IcacheHit>,
+    FDir: FnMut(usize, u32, bool),
+{
+    resolve_path_inner(
+        mount,
+        start_inode,
+        path,
+        absolute,
+        follow_links,
+        uid,
+        gid,
+        current_ns_gen,
+        require_terminal_stat_valid,
+        start_verified_dir,
+        dcache_lookup,
+        icache_lookup,
+        on_dir,
     )
 }
 
@@ -1200,13 +1336,15 @@ where
         gid,
         current_ns_gen,
         false,
+        false,
         dcache_lookup,
         icache_lookup,
+        |_, _, _| {},
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_path_inner<FD, FI>(
+fn resolve_path_inner<FD, FI, FDir>(
     mount: u64,
     start_inode: u32,
     path: &str,
@@ -1216,12 +1354,15 @@ fn resolve_path_inner<FD, FI>(
     gid: u32,
     current_ns_gen: u64,
     require_terminal_stat_valid: bool,
+    start_verified_dir: bool,
     mut dcache_lookup: FD,
     mut icache_lookup: FI,
+    mut on_dir: FDir,
 ) -> ResolveOutcome
 where
     FD: FnMut(u64, u32, &[u8], bool, u32, u32, u64) -> DcacheLookup,
     FI: FnMut(VfsInodeKey) -> Option<IcacheHit>,
+    FDir: FnMut(usize, u32, bool),
 {
     let Some(rest) = validate_walk_path(path, absolute) else {
         return ResolveOutcome::Miss;
@@ -1237,29 +1378,37 @@ where
 
     let mut cur_inode = start_inode;
     let mut iter = rest.split('/').peekable();
+    let mut first_step = true;
+    let mut prefix_len = 0usize;
 
     while let Some(comp) = iter.next() {
         let is_last = iter.peek().is_none();
 
-        // Check current directory inode for type + execute (x) permission BEFORE
-        // consulting dcache for its children (never leak existence in a non-x dir).
-        let Some(dir_hit) = icache_lookup(VfsInodeKey::new(mount, cur_inode)) else {
-            return ResolveOutcome::Miss;
-        };
-        match dir_hit.meta.kind() {
-            Some(EntryKind::Directory) => {
-                if !dir_hit.meta.permits(uid, gid, 1) {
-                    return ResolveOutcome::Denied;
+        if !(first_step && start_verified_dir) {
+            // Check current directory inode for type + execute (x) permission BEFORE
+            // consulting dcache for its children (never leak existence in a non-x dir).
+            let Some(dir_hit) = icache_lookup(VfsInodeKey::new(mount, cur_inode)) else {
+                return ResolveOutcome::Miss;
+            };
+            match dir_hit.meta.kind() {
+                Some(EntryKind::Directory) => {
+                    if !dir_hit.meta.permits(uid, gid, 1) {
+                        return ResolveOutcome::Denied;
+                    }
                 }
+                Some(EntryKind::Symlink) => return ResolveOutcome::Miss,
+                Some(EntryKind::Regular) => return ResolveOutcome::NotDirectory,
+                None => return ResolveOutcome::Miss,
             }
-            Some(EntryKind::Symlink) => return ResolveOutcome::Miss,
-            Some(EntryKind::Regular) => return ResolveOutcome::NotDirectory,
-            None => return ResolveOutcome::Miss,
         }
+        first_step = false;
 
         if comp == "." {
             // Relative "." stays on `cur_inode` after checking its `x` bit.
             continue;
+        }
+        if prefix_len > 0 || is_last {
+            on_dir(prefix_len, cur_inode, is_last);
         }
 
         // Intermediate components always follow symlinks; terminal obeys `follow_links`.
@@ -1282,6 +1431,13 @@ where
                 }
                 cur_inode = inode;
             }
+        }
+        if !is_last {
+            prefix_len = if prefix_len == 0 {
+                if absolute { 1 + comp.len() } else { comp.len() }
+            } else {
+                prefix_len + 1 + comp.len()
+            };
         }
     }
 
@@ -2968,5 +3124,46 @@ mod tests {
         assert!(matches!(shard.get(1, 2, b"a", true, 0, 0, 1), DcacheLookup::HitPositive { inode: 10, .. }));
         assert_eq!(shard.get(1, 2, b"b", true, 0, 0, 1), DcacheLookup::Miss);
         assert!(matches!(shard.get(1, 2, b"c", true, 0, 0, 1), DcacheLookup::HitPositive { inode: 12, .. }));
+    }
+
+    #[test]
+    fn resolve_path_with_dir_hook_records_ancestors_and_resumes_from_verified_dir() {
+        let mut dc = DcacheShard::with_capacity(16);
+        let mut ic = IcacheShard::with_capacity(16);
+        ic.put_if_gen(VfsInodeKey::new(1, 2), dir_meta(2, 0o755), 0, 1, 1, 1, 1);
+        ic.put_if_gen(VfsInodeKey::new(1, 10), dir_meta(10, 0o755), 0, 1, 1, 1, 1);
+        ic.put_if_gen(VfsInodeKey::new(1, 20), dir_meta(20, 0o755), 0, 1, 1, 1, 1);
+        ic.put_if_gen(VfsInodeKey::new(1, 30), file_meta(30, 0o644, 64, 1), 0, 1, 1, 1, 1);
+        dc.put_if_gen(1, 2, b"native", DcacheValue::Positive { inode: 10, kind: EntryKind::Directory }, 1, 1);
+        dc.put_if_gen(1, 10, b"work", DcacheValue::Positive { inode: 20, kind: EntryKind::Directory }, 1, 1);
+        dc.put_if_gen(1, 20, b"main.rs", DcacheValue::Positive { inode: 30, kind: EntryKind::Regular }, 1, 1);
+
+        let full = "/native/work/main.rs";
+        let mut seen = alloc::vec::Vec::new();
+        let out = resolve_path_with_dir_hook(
+            1, 2, full, true, true, 1000, 1000, 1, true, false,
+            |m, p, n, f, u, g, ns_gen| dc.get(m, p, n, f, u, g, ns_gen),
+            |k| ic.get(k, 1),
+            |plen, ino, is_last| seen.push((&full[..plen], ino, is_last)),
+        );
+        assert!(matches!(out, ResolveOutcome::Hit(h) if h.meta.inode == 30));
+        assert_eq!(seen, alloc::vec![("/native", 10, false), ("/native/work", 20, true)]);
+
+        // Resuming from verified ancestor "/native" (inode 10) must skip icache[10].
+        let mut ic_calls = alloc::vec::Vec::new();
+        let mut seen2 = alloc::vec::Vec::new();
+        let sub = &full["/native".len() + 1..];
+        let out2 = resolve_path_with_dir_hook(
+            1, 10, sub, false, true, 1000, 1000, 1, true, true,
+            |m, p, n, f, u, g, ns_gen| dc.get(m, p, n, f, u, g, ns_gen),
+            |k| {
+                ic_calls.push(k.inode);
+                ic.get(k, 1)
+            },
+            |plen, ino, is_last| seen2.push((&sub[..plen], ino, is_last)),
+        );
+        assert!(matches!(out2, ResolveOutcome::Hit(h) if h.meta.inode == 30));
+        assert_eq!(ic_calls, alloc::vec![20, 30]);
+        assert_eq!(seen2, alloc::vec![("work", 20, true)]);
     }
 }

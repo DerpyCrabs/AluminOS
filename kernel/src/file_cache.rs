@@ -42,7 +42,13 @@ fn maybe_seed_1m_buf(shard: &mut FileCacheShard) {
 pub const ROOT_MOUNT: u64 = 1;
 
 #[repr(align(64))]
-struct AlignedRwLock<T>(RwLock<T>);
+struct AlignedAtomicU64(AtomicU64);
+
+#[repr(align(64))]
+struct AlignedRwLock<T> {
+    lock: RwLock<T>,
+    seq: AlignedAtomicU64,
+}
 
 struct MaskedReadGuard<'a, T> {
     guard: spin::RwLockReadGuard<'a, T>,
@@ -60,8 +66,16 @@ impl<T> core::ops::Deref for MaskedReadGuard<'_, T> {
 
 struct MaskedWriteGuard<'a, T> {
     guard: spin::RwLockWriteGuard<'a, T>,
+    seq: &'a AtomicU64,
     #[cfg(not(test))]
     _mask: crate::arch::runtime::LocalMask,
+}
+
+impl<T> Drop for MaskedWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.seq.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl<T> core::ops::Deref for MaskedWriteGuard<'_, T> {
@@ -81,14 +95,22 @@ impl<T> core::ops::DerefMut for MaskedWriteGuard<'_, T> {
 
 impl<T> AlignedRwLock<T> {
     const fn new(value: T) -> Self {
-        Self(RwLock::new(value))
+        Self {
+            lock: RwLock::new(value),
+            seq: AlignedAtomicU64(AtomicU64::new(1)),
+        }
+    }
+
+    #[inline]
+    fn seq(&self) -> u64 {
+        self.seq.0.load(Ordering::Acquire)
     }
 
     #[inline]
     fn read(&self) -> MaskedReadGuard<'_, T> {
         #[cfg(not(test))]
         let _mask = crate::arch::runtime::LocalMask::new();
-        let guard = self.0.read();
+        let guard = self.lock.read();
         MaskedReadGuard {
             guard,
             #[cfg(not(test))]
@@ -100,12 +122,14 @@ impl<T> AlignedRwLock<T> {
     fn write(&self) -> MaskedWriteGuard<'_, T> {
         // Mask local interrupts BEFORE acquiring the spinlock so a preempted
         // caller (e.g. Win64) can never block a masked ext4_native/ext4_service
-        // caller on the same CPU. Rust drops `guard` before `_mask`.
+        // caller on the same CPU. Rust runs `Drop::drop` (bumping `seq` with
+        // Release) before dropping `guard`, then `_mask`.
         #[cfg(not(test))]
         let _mask = crate::arch::runtime::LocalMask::new();
-        let guard = self.0.write();
+        let guard = self.lock.write();
         MaskedWriteGuard {
             guard,
+            seq: &self.seq.0,
             #[cfg(not(test))]
             _mask,
         }
@@ -300,10 +324,10 @@ pub fn policy() -> Policy {
     let hard_limit = (heap / 2)
         .clamp(16 * 1024 * 1024, DEFAULT_HARD_LIMIT * 2)
         .max(bg_threshold);
-    const FOLIO_CLEAN_MAX: usize = 1024 * 1024 * 1024;
+    const FOLIO_CLEAN_MAX: usize = 4 * 1024 * 1024 * 1024;
     let clean_limit = match crate::folio_pool::physical_memory_bytes() {
         Some(phys) if phys >= 1024 * 1024 * 1024 => {
-            ((phys / 16) as usize).clamp(DEFAULT_CLEAN_LIMIT, FOLIO_CLEAN_MAX)
+            ((phys / 12) as usize).clamp(DEFAULT_CLEAN_LIMIT, FOLIO_CLEAN_MAX)
         }
         _ => (heap / 4).clamp(16 * 1024 * 1024, DEFAULT_CLEAN_LIMIT),
     };
@@ -486,10 +510,11 @@ pub fn on_open_with_gen_errseq(key: InodeKey, ext4_gen: Option<u32>) -> u32 {
     }
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
+    let gen_before = shard.inode_generation(key);
     let (dd, cd) = shard.on_open_with_gen(key, effective_gen);
     let now_dirty = shard.is_dirty(key);
     let errseq = shard.errseq_snapshot(key);
-    if dd != 0 || cd != 0 {
+    if dd != 0 || cd != 0 || shard.inode_generation(key) != gen_before {
         bump_clean_inval_epoch_for(key);
     }
     drop(shard);
@@ -532,21 +557,52 @@ pub fn inode_generation(key: InodeKey) -> u64 {
     shard.inode_generation(key)
 }
 
+#[inline]
+pub fn shard_seq(shard: usize) -> u64 {
+    SHARDS[shard & (NUM_SHARDS - 1)].seq()
+}
+
 pub fn stat_overlay(key: InodeKey) -> InodeStatOverlay {
+    if !is_virtual_inode(key.inode)
+        && !has_any_pending()
+        && SHARD_INVAL_EPOCHS[key.shard_index()].load(Ordering::Acquire) == 1
+    {
+        return InodeStatOverlay::default();
+    }
     let (key, shard) = read_shard_resolved(key);
     shard.stat_overlay(key)
 }
 
-pub fn stat_overlay_and_prefix_cached(key: InodeKey, disk_size: u64) -> (InodeStatOverlay, bool) {
-    let (key, shard) = read_shard_resolved(key);
-    let ov = shard.stat_overlay(key);
+/// Fused single-lock read-only open probe: fetches `stat_overlay`, checks
+/// `has_prefix_cached`, and (when `prefix_cached` holds and `expected_fc_gen`
+/// matches or is omitted) increments `open_handles` via `try_on_open_shared`
+/// in the same shared shard read lock, returning `Some(errseq)` when opened.
+pub fn stat_overlay_prefix_and_try_open(
+    key: InodeKey,
+    disk_size: u64,
+    ext4_gen: Option<u32>,
+    expected_fc_gen: Option<u64>,
+) -> (InodeStatOverlay, bool, Option<u32>) {
+    let effective_gen = if is_virtual_inode(key.inode) {
+        None
+    } else {
+        ext4_gen
+    };
+    let (rkey, shard) = read_shard_resolved(key);
+    let ov = shard.stat_overlay(rkey);
     let eff = if ov.pending {
         ov.logical_size.unwrap_or(disk_size)
     } else {
         disk_size
     };
-    let cached = eff == 0 || shard.has_prefix_cached(key, eff);
-    (ov, cached)
+    let cached = eff == 0 || shard.has_prefix_cached(rkey, eff);
+    let gen_ok = ov.pending || expected_fc_gen.is_none_or(|g| ov.generation == g);
+    let opened_errseq = if cached && gen_ok && shard.try_on_open_shared(rkey, effective_gen) {
+        Some(shard.errseq_snapshot(rkey))
+    } else {
+        None
+    };
+    (ov, cached, opened_errseq)
 }
 
 pub fn known_logical_size(key: InodeKey) -> Option<u64> {

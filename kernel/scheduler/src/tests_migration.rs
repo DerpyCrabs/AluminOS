@@ -63,6 +63,7 @@ fn make_mslot(
         observation: None,
         dispatch_time: DispatchTime::default(),
         cpu_clock: None,
+        vm_cpu_mask: None,
         entity,
         last_account_ns: 0,
         yielded: false,

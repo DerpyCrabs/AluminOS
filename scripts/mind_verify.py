@@ -20,7 +20,9 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = "/dev/nvme0n1p4"
-SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]
+SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+       "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+       "-o", "ControlPath=~/.ssh/aluminos-verify-%C"]
 TAIL = (1 << 64) - 1
 ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 

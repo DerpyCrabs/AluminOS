@@ -465,7 +465,7 @@ fn idle_inner(
             None => pre_pred_ns,
         }
     };
-    super::super::hwp::sync_local_on_idle(cpu, pre_effective_wait >= 1_000_000);
+    super::super::hwp::sync_local_on_idle(cpu, pre_effective_wait >= 5_000_000);
     let mask = HostMask(host, Some(host.disable_interrupts()));
     if domain.epoch(cpu) != observed || !irq_observed.is_current() {
         return Ok(());

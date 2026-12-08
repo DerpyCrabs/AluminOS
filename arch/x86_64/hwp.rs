@@ -138,14 +138,22 @@ fn autonomous_request(
             highest
         }
     };
+    let min_perf = if mode == ProfileMode::SingleCoreBurst && tier == 3 && guaranteed > 0 {
+        guaranteed.clamp(lowest, max_perf)
+    } else {
+        lowest
+    };
     // Per-thread limits, autonomous desired performance (zero):
     // - Balanced (idle): uniform EPP 0x80 so all logical CPUs permit deep
     //   Package C-states (PC2/PC10) without keeping the package awake. On
     //   transition to Balanced, any sleeping CPU holding a non-0x80 EPP
     //   receives a one-shot wakeup to restore 0x80 immediately.
-    // - SingleCoreBurst (sustained 1..=3 active L3 cores): EPP 0x10 on P-cores
-    //   for immediate peak turbo ramp, 0x80 on E-cores, 0xa0 on no-L3 SoC cores.
-    // - MultiCoreBurst (>=5 active L3 cores): tier-weighted EPP (P=0x20,
+    // - SingleCoreBurst (sustained 1..=3 active L3 cores): EPP 0x00 and
+    //   min_perf=guaranteed on P-cores for immediate peak turbo residency
+    //   without dipping to 400 MHz across brief futex/syscall gaps (relaxed
+    //   back to Balanced min_perf=lowest on deep idle entry), 0x80 on E-cores,
+    //   0xa0 on no-L3 SoC cores.
+    // - MultiCoreBurst (>=5 active L3 cores): tier-weighted EPP (P=0x10,
     //   E=0x80, LP-E=0xa0) so P-cores boost without keeping E-cores below 0x80
     //   across Package C-state idle transitions.
     // - GpuPriority (fullscreen 3D): raised EPP + capped max_perf.
@@ -156,7 +164,7 @@ fn autonomous_request(
         (previous & !(0xff_ffff | epp_mask | (1 << 42)))
             | epp_value
             | (u64::from(max_perf) << 8)
-            | u64::from(lowest),
+            | u64::from(min_perf),
     )
 }
 
@@ -195,8 +203,9 @@ fn adaptive_next_mode(
     } else if active_l3 <= 3 {
         if entering_idle {
             // Never promote to SingleCoreBurst from an idle-entry path (e.g., an
-            // LP-E core going idle while a P-core handles a brief timer tick).
-            *low_streak = 0;
+            // LP-E core going idle while a P-core handles a brief timer tick),
+            // but preserve any low-concurrency streak already observed by active
+            // compute cores so frequent LP-E idle ticks cannot prevent promotion.
             return current;
         }
         *low_streak = low_streak.saturating_add(1);
@@ -224,11 +233,18 @@ fn program_local_msr(
     // SAFETY: CPL0 on the owning CPU. configure verified native Intel and CPUID.06H:EAX.HWP.
     unsafe {
         if has_epb {
-            // IA32_ENERGY_PERF_BIAS = 6 (balanced, matching Linux default on Mind)
-            // avoids PROCHOT thermal spikes while letting HWP EPP drive turbo ramp.
+            // IA32_ENERGY_PERF_BIAS = 0 (max performance) on P-cores during
+            // SingleCoreBurst for peak ring-bus and ITMT 5.1 GHz bin residency;
+            // 6 (balanced, matching Linux default on Mind) otherwise to avoid
+            // multi-core PROCHOT thermal spikes.
+            let target_epb = if mode == ProfileMode::SingleCoreBurst && tier == 3 {
+                0u64
+            } else {
+                6u64
+            };
             let epb = read_msr(0x1b0);
-            if (epb & 0xf) != 6 {
-                write_msr(0x1b0, (epb & !0xf) | 6);
+            if (epb & 0xf) != target_epb {
+                write_msr(0x1b0, (epb & !0xf) | target_epb);
             }
         }
         if init_enable {
@@ -338,8 +354,9 @@ fn maybe_update_adaptive_profile(entering_idle_cpu: Option<usize>) {
     }
     let now = super::smp::counter_ticks();
     let last = ADAPTIVE_LAST_TSC.load(Ordering::Relaxed);
-    // Sample every ~10 ms (~30M ticks at ~3 GHz) without locking or cross-CPU IPIs.
-    if now.wrapping_sub(last) < 30_000_000 {
+    // Sample every ~1.1 ms (~4M ticks at ~3.7 GHz) without locking or cross-CPU IPIs
+    // so SingleCoreBurst engages within ~2.5 ms for short CLI tools and sub-test transitions.
+    if now.wrapping_sub(last) < 4_000_000 {
         return;
     }
     if ADAPTIVE_LAST_TSC
@@ -377,6 +394,53 @@ fn sync_local_inner(cpu: usize) -> Option<(u8, u64)> {
         slot.store(state, Ordering::Release);
         applied.map(|request| (performance_tier(cpu), request))
     })
+}
+
+/// Returns true on an active P-core while adaptive HWP is still in `Balanced`,
+/// signaling the scheduler to cap the initial solo timer slice briefly (~2 ms)
+/// so `SingleCoreBurst` engages within ~2.5 ms instead of waiting for a full
+/// 250 ms solo quantum.
+#[cfg(not(test))]
+#[inline]
+pub(crate) fn needs_fast_promotion(cpu: usize) -> bool {
+    performance_tier(cpu) == 3
+        && profile_mode(PROFILE_STATE.load(Ordering::Relaxed)) == ProfileMode::Balanced
+}
+
+/// Immediately promote `Balanced` -> `SingleCoreBurst` on compute process entry
+/// so short-lived CLI/compiler tasks reach peak turbo at t=0 instead of spending
+/// their first 2-3 ms in idle Balanced mode. Never overrides `MultiCoreBurst` or
+/// `GpuPriority`; deep-idle entry still relaxes back to `Balanced`.
+#[cfg(not(test))]
+pub(crate) fn boost_for_compute_entry() {
+    let state = PROFILE_STATE.load(Ordering::Acquire);
+    let mode = profile_mode(state);
+    if mode == ProfileMode::Balanced
+        || (mode == ProfileMode::MultiCoreBurst
+            && super::smp::active_l3_cpu_count_excluding(None) <= 3)
+    {
+        let _ = transition_profile(ProfileMode::SingleCoreBurst);
+    }
+    super::runtime::with_local_interrupts_masked(|| {
+        let Some(cpu) = super::smp::current_cpu_index() else {
+            return;
+        };
+        let state = PROFILE_STATE.load(Ordering::Acquire);
+        let Some(slot) = APPLIED_STATE.get(cpu) else {
+            return;
+        };
+        if slot.load(Ordering::Relaxed) == state {
+            return;
+        }
+        if !HWP_ENABLED[cpu].load(Ordering::Acquire) {
+            slot.store(state, Ordering::Release);
+            return;
+        }
+        let has_epb = HWP_HAS_EPB[cpu].load(Ordering::Acquire);
+        let has_epp = HWP_HAS_EPP[cpu].load(Ordering::Acquire);
+        let _ = program_local_msr(cpu, has_epb, false, has_epp, profile_mode(state));
+        slot.store(state, Ordering::Release);
+    });
 }
 
 /// Lazily apply any pending HWP profile switch on the current logical CPU.
@@ -713,7 +777,8 @@ mod tests {
         assert_eq!((p >> 32) & 0x3ff, 0x123);
         assert_eq!((p >> 48) & 0xff, 0x5a);
 
-        // SingleCoreBurst lowers P-core EPP to 0x00, keeps E at 0x80, raises LP-E to 0xa0.
+        // SingleCoreBurst lowers P-core EPP to 0x00 and raises P-core min_perf to guaranteed (32),
+        // keeps E at 0x80/lowest, raises LP-E to 0xa0/lowest.
         let p_sc = autonomous_request(caps, prev, true, 3, ProfileMode::SingleCoreBurst).unwrap();
         let e_sc = autonomous_request(caps, prev, true, 2, ProfileMode::SingleCoreBurst).unwrap();
         let lpe_sc = autonomous_request(caps, prev, true, 1, ProfileMode::SingleCoreBurst).unwrap();
@@ -721,8 +786,11 @@ mod tests {
         assert_eq!((e_sc >> 24) & 0xff, 0x80);
         assert_eq!((lpe_sc >> 24) & 0xff, 0xa0);
         assert_eq!((p_sc >> 8) & 0xff, 82);
+        assert_eq!(p_sc & 0xff, 32);
+        assert_eq!(e_sc & 0xff, 1);
+        assert_eq!(lpe_sc & 0xff, 1);
 
-        // MultiCoreBurst uses tier-weighted EPP (P=0x10, E=0x80, LP-E=0xa0).
+        // MultiCoreBurst uses tier-weighted EPP (P=0x10, E=0x80, LP-E=0xa0) and lowest min_perf.
         let p_mc = autonomous_request(caps, prev, true, 3, ProfileMode::MultiCoreBurst).unwrap();
         let e_mc = autonomous_request(caps, prev, true, 2, ProfileMode::MultiCoreBurst).unwrap();
         let lpe_mc = autonomous_request(caps, prev, true, 1, ProfileMode::MultiCoreBurst).unwrap();
@@ -730,6 +798,7 @@ mod tests {
         assert_eq!((e_mc >> 24) & 0xff, 0x80);
         assert_eq!((lpe_mc >> 24) & 0xff, 0xa0);
         assert_eq!((p_mc >> 8) & 0xff, 82);
+        assert_eq!(p_mc & 0xff, 1);
 
         let no_epp = autonomous_request(caps, 0x55 << 24, false, 3, ProfileMode::Balanced).unwrap();
         assert_eq!((no_epp >> 24) & 0xff, 0x55);
@@ -831,10 +900,8 @@ mod tests {
         let mut streak = 0u8;
         assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 3, &mut streak, false), ProfileMode::Balanced);
         assert_eq!(streak, 1);
-        // Idle-entry sample resets streak and never promotes to SingleCoreBurst.
+        // Idle-entry sample preserves streak while L3 cores remain active, without promoting.
         assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 1, &mut streak, true), ProfileMode::Balanced);
-        assert_eq!(streak, 0);
-        assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 1, &mut streak, false), ProfileMode::Balanced);
         assert_eq!(streak, 1);
         assert_eq!(adaptive_next_mode(ProfileMode::Balanced, 1, &mut streak, false), ProfileMode::SingleCoreBurst);
         assert_eq!(adaptive_next_mode(ProfileMode::SingleCoreBurst, 4, &mut streak, false), ProfileMode::SingleCoreBurst);

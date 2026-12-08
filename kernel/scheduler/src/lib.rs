@@ -142,6 +142,10 @@ pub unsafe trait Host {
     /// borrows, immediately before dispatching a migratable task whose
     /// `last_cpu != current_cpu`. Used to join per-CPU TLB masks (e.g. Win64).
     fn migrated_in(&self, _tag: u32) {}
+    /// Flush the executing CPU's local TLB when a task with a tracked VM CPU mask
+    /// enters a CPU for the first time, purging any speculatively cached PTEs
+    /// before executing after scoped present->present permission updates.
+    fn flush_local_tlb(&self) {}
     /// Live frequency scaling factor in Q10 (`[256, 1024]`, 1024 = full ceiling).
     fn freq_scale_q10(&self) -> u16 { 1024 }
 }
@@ -391,6 +395,7 @@ struct Slot<'a> {
     observation: Option<&'a TaskObservation>,
     dispatch_time: DispatchTime,
     cpu_clock: Option<Arc<TaskCpuClock>>,
+    vm_cpu_mask: Option<Arc<AtomicU64>>,
     entity: entity::SchedEntity,
     last_account_ns: u64,
     yielded: bool,
@@ -758,6 +763,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 observation: None,
                 dispatch_time: DispatchTime::default(),
                 cpu_clock: None,
+                vm_cpu_mask: None,
                 entity,
                 last_account_ns: now,
                 yielded: false,
@@ -886,6 +892,34 @@ impl<'a, H: Host> Scheduler<'a, H> {
             if let Some(ent) = c.current_entity_mut() {
                 ent.util = util;
             }
+        });
+    }
+    /// Attach (or clear) a VM CPU residency bitmask on the currently running task.
+    ///
+    /// Whenever the scheduler dispatches or migrates this task onto any CPU `c`,
+    /// it sets `1u64 << c` with `Ordering::SeqCst` before entering the task's
+    /// context, providing an exact Dekker-ordered CPU mask for scoped TLB shootdowns.
+    pub fn set_current_vm_cpu_mask(&self, mask: Option<Arc<AtomicU64>>) {
+        let (this, _irq) = self.active_masked();
+        let cpu = this.home_cpu();
+        if let Some(ref m) = mask {
+            if cpu < 64 {
+                let bit = 1u64 << cpu;
+                if (m.load(Ordering::Relaxed) & bit) == 0 {
+                    m.fetch_or(bit, Ordering::SeqCst);
+                }
+            }
+        }
+        this.locked(|c| match c.current.as_mut() {
+            Some(Current::Pinned(i)) => {
+                if let Some(s) = c.slots[*i].as_mut().and_then(SlotEntry::as_local_mut) {
+                    s.vm_cpu_mask = mask;
+                }
+            }
+            Some(Current::Mig(m)) => {
+                m.vm_cpu_mask = mask;
+            }
+            None => {}
         });
     }
     /// Update the scheduling class and nice value of the currently running task.
@@ -1405,8 +1439,18 @@ impl<'a, H: Host> Scheduler<'a, H> {
                         s.last_account_ns = now;
                         s.yielded = false;
                         if let Some(clock) = &s.cpu_clock { clock.start(&s.dispatch_time); }
+                        let mut need_tlb_flush = false;
+                        if let Some(mask) = &s.vm_cpu_mask {
+                            if cpu < 64 {
+                                let bit = 1u64 << cpu;
+                                if (mask.load(Ordering::Relaxed) & bit) == 0 {
+                                    mask.fetch_or(bit, Ordering::SeqCst);
+                                    need_tlb_flush = true;
+                                }
+                            }
+                        }
                         s.set_state(State::Running);
-                        Some((&mut c.dispatcher as *mut _, &s.context as *const _, None))
+                        Some((&mut c.dispatcher as *mut _, &s.context as *const _, None, need_tlb_flush))
                     }
                     Some((queues::RqItem::Mig(mut m), mut entity)) => {
                         self.need_resched.store(false, Ordering::Release);
@@ -1427,6 +1471,16 @@ impl<'a, H: Host> Scheduler<'a, H> {
                         m.last_account_ns = now;
                         m.yielded = false;
                         if let Some(clock) = &m.cpu_clock { clock.start(&m.dispatch_time); }
+                        let mut need_tlb_flush = false;
+                        if let Some(mask) = &m.vm_cpu_mask {
+                            if cpu < 64 {
+                                let bit = 1u64 << cpu;
+                                if (mask.load(Ordering::Relaxed) & bit) == 0 {
+                                    mask.fetch_or(bit, Ordering::SeqCst);
+                                    need_tlb_flush = true;
+                                }
+                            }
+                        }
                         m.set_state(State::Running);
                         let ctx_ptr = &m.context as *const _;
                         let disp_ptr = &mut c.dispatcher as *mut _;
@@ -1441,12 +1495,12 @@ impl<'a, H: Host> Scheduler<'a, H> {
                                 });
                             }
                         }
-                        Some((disp_ptr, ctx_ptr, migrated_tag))
+                        Some((disp_ptr, ctx_ptr, migrated_tag, need_tlb_flush))
                     }
                     None => None,
                 }
             });
-            let Some((out, input, migrated_tag)) = choice else {
+            let Some((out, input, migrated_tag, need_tlb_flush)) = choice else {
                 self.host.restore(mask);
                 return Ok(RunResult::Idle {
                     next_deadline: self.locked(|c| {
@@ -1477,6 +1531,9 @@ impl<'a, H: Host> Scheduler<'a, H> {
             };
             if let Some(tag) = migrated_tag {
                 self.host.migrated_in(tag);
+            }
+            if need_tlb_flush {
+                self.host.flush_local_tlb();
             }
             self.dispatched.set(true);
             self.task_active.set(true);
@@ -2029,6 +2086,7 @@ impl<H: Host> Scheduler<'static, H> {
                     observation: None,
                     dispatch_time: DispatchTime::default(),
                     cpu_clock: None,
+                    vm_cpu_mask: None,
                     entity,
                     last_account_ns: now,
                     yielded: false,

@@ -485,7 +485,8 @@ mod production {
     /// An owned reference to the private store, not a descriptor or a public path.
     pub struct OwnedFile {
         host: &'static BootstrapHost,
-        store: ManuallyDrop<Arc<SharedFiles>>,
+        store_id: usize,
+        store: Option<ManuallyDrop<Arc<SharedFiles>>>,
         resource: Resource,
         access: Access,
     }
@@ -512,7 +513,12 @@ mod production {
         }
     }
     impl Drop for OwnedFile {
-        fn drop(&mut self) { let _mask = IrqMask::new(self.host); unsafe { ManuallyDrop::drop(&mut self.store); } }
+        fn drop(&mut self) {
+            if let Some(store) = self.store.as_mut() {
+                let _mask = IrqMask::new(self.host);
+                unsafe { ManuallyDrop::drop(store); }
+            }
+        }
     }
     pub struct OwnedDirectory { host:&'static BootstrapHost, data:ManuallyDrop<Snapshot> }
     impl DirectorySnapshot for OwnedDirectory {
@@ -590,8 +596,7 @@ mod production {
             Ok(match &file.resource{Resource::Ext4(file)=>Some(&file.file),_=>None})
         }
         fn own_disk(&self,file:crate::ext4_native::File<'static,'static>,access:Access)->OwnedFile{
-            let _mask=IrqMask::new(self.host);
-            OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),access,
+            OwnedFile{host:self.host,store_id:Arc::as_ptr(&self.files) as usize,store:None,access,
                 resource:Resource::Ext4(DiskFile{file,scheduler:self.scheduler,context:self.hooks.is_current_context,fatal:self.hooks.fatal})}
         }
         fn scheduler(&self)->&'static NativeScheduler {
@@ -658,7 +663,7 @@ mod production {
             f(&mut store)
         }
         fn validate(&self, file: &OwnedFile) -> Result<()> {
-            if Arc::ptr_eq(&self.files, &file.store) { Ok(()) } else { Err(Error::BadHandle) }
+            if Arc::as_ptr(&self.files) as usize == file.store_id { Ok(()) } else { Err(Error::BadHandle) }
         }
         /// Register an authentic reserved/published task in this component's
         /// scheduler set before runnable publication; foreign requires the
@@ -703,7 +708,7 @@ mod production {
             // IDs outside the bounded filesystem object range, within this store.
             let m = metadata(if diagnostic { u64::MAX } else { u64::MAX - 1 }, FileKind::Diagnostic,
                 Permissions { read: !diagnostic, write: diagnostic, execute: false }, now);
-            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Arc::clone(&self.files)),
+            Ok(OwnedFile { host: self.host, store_id: Arc::as_ptr(&self.files) as usize, store: Some(ManuallyDrop::new(Arc::clone(&self.files))),
                 resource: if diagnostic { Resource::Diagnostic(m) } else { Resource::EmptyInput(m) },
                 access: if diagnostic { Access::Write } else { Access::Read } })
         }
@@ -715,7 +720,7 @@ mod production {
             self.check();let _mask=IrqMask::new(self.host);
             if options.directory{return Err(Error::NotDirectory)}
             if options.create && options.exclusive{return Err(Error::AlreadyExists)}
-            Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),
+            Ok(OwnedFile{host:self.host,store_id:Arc::as_ptr(&self.files) as usize,store:Some(ManuallyDrop::new(Arc::clone(&self.files))),
                 resource:Resource::Null(self.null_metadata()?),access:options.access})
         }
         pub fn diagnostic_sink(&self) -> Result<OwnedFile> { self.stream(true) }
@@ -896,7 +901,7 @@ mod production {
             self.check();let _mask=IrqMask::new(self.host);self.validate(directory)?;
             let now=self.time()?;
             let i=match directory.resource{Resource::File(i)=>self.with_files(|s|s.relative_open(i,bytes,options,now))?,_=>return Err(Error::NotDirectory)};
-            Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),resource:Resource::File(i),access:options.access})
+            Ok(OwnedFile{host:self.host,store_id:Arc::as_ptr(&self.files) as usize,store:Some(ManuallyDrop::new(Arc::clone(&self.files))),resource:Resource::File(i),access:options.access})
         }
         fn snapshot_directory(&self,directory:&OwnedFile)->Result<OwnedDirectory>{
             if let Some(file)=self.disk_file(directory)?{let data=file.snapshot_directory()?;return Ok(OwnedDirectory{host:self.host,data:ManuallyDrop::new(Snapshot::Ext4(data))})}
@@ -975,11 +980,14 @@ mod production {
         fn open(&self, bytes: &[u8], options: OpenOptions) -> Result<OwnedFile> {
             // Native device endpoint is independent of the mounted disk namespace.
             if bytes==b"/dev/null"{return self.null_file(options)}
-            if let Some(mount)=self.disk()?{return mount.open(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,self.time()?).map(|f|self.own_disk(f,options.access))}
+            if let Some(mount)=self.disk()?{
+                let now = if options.create || options.truncate { self.time()? } else { Timestamp { seconds: 0, nanos: 0 } };
+                return mount.open(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,now).map(|f|self.own_disk(f,options.access));
+            }
             self.check(); let _mask = IrqMask::new(self.host);
             let now = self.time()?;
             let i = self.with_files(|s| {let p=s.resolve("/",bytes)?;s.open(&p, options, now)})?;
-            Ok(OwnedFile { host: self.host, store: ManuallyDrop::new(Arc::clone(&self.files)), resource: Resource::File(i), access: options.access })
+            Ok(OwnedFile { host: self.host, store_id: Arc::as_ptr(&self.files) as usize, store: Some(ManuallyDrop::new(Arc::clone(&self.files))), resource: Resource::File(i), access: options.access })
         }
         fn read_at(&self, file: &OwnedFile, offset: u64, out: &mut [u8]) -> Result<usize> {
             if let Some(file)=self.disk_file(file)?{return file.read_at(offset,out)}
