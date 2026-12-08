@@ -13,8 +13,13 @@ pub(crate) fn inventory(functions: &[aluminos_pci::Function]) {
         let mut out = alloc::string::String::new();
         for f in functions {
             let a = f.address;
-            writeln!(out, "pci {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x}",
-                a.segment, a.bus, a.device(), a.function(), f.vendor_id, f.device_id, f.class, f.subclass, f.programming_interface).ok();
+            if let Some((sv, sd)) = f.subsystem {
+                writeln!(out, "pci {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} subsys={:04x}:{:04x} rev={:02x} class={:02x}{:02x}{:02x}",
+                    a.segment, a.bus, a.device(), a.function(), f.vendor_id, f.device_id, sv, sd, f.revision, f.class, f.subclass, f.programming_interface).ok();
+            } else {
+                writeln!(out, "pci {:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} rev={:02x} class={:02x}{:02x}{:02x}",
+                    a.segment, a.bus, a.device(), a.function(), f.vendor_id, f.device_id, f.revision, f.class, f.subclass, f.programming_interface).ok();
+            }
         }
         out
     });

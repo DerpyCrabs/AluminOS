@@ -99,6 +99,7 @@ pub enum NativeInput {
     Virtio(native::VirtioInput),
     Usb(alloc::boxed::Box<crate::usb_device::NativeUsb>),
     UsbService(crate::usb_service::Proxy),
+    Ps2(crate::ps2_device::NativePs2),
 }
 #[cfg(not(test))]
 impl NativeInput {
@@ -114,18 +115,23 @@ impl NativeInput {
     pub(crate) fn storage_reconnect(&mut self) {match self {Self::Usb(d)=>d.storage_reconnect(),Self::UsbService(d)=>d.command(crate::usb_service::Command::Reconnect).expect("USB command admission"),_=>{}}}
     pub(crate) fn storage_write_watch(&mut self) {match self {Self::Usb(d)=>d.storage_write_watch(),Self::UsbService(d)=>d.command(crate::usb_service::Command::WriteWatch).expect("USB command admission"),_=>{}}}
     pub(crate) fn storage_watch(&mut self) {match self {Self::Usb(d)=>d.storage_watch(),Self::UsbService(d)=>d.command(crate::usb_service::Command::Watch).expect("USB command admission"),_=>{}}}
-    pub(crate) fn prepare_irq(&mut self, first: Option<(crate::arch::smp::ServiceDestination, &'static crate::frame_owner::Frames)>)->Result<(usize,u32),native::IrqPrepareError> {
-        match self {Self::Virtio(d)=>d.prepare_irq(first),Self::Usb(d)=>d.prepare_irq(first).map_err(native::IrqPrepareError::Usb),Self::UsbService(d)=>Ok((d.irq().home(),d.irq().id()))}
+    pub(crate) fn prepare_irq(&mut self, first: Option<(crate::arch::smp::ServiceDestination, &'static crate::frame_owner::Frames)>)->Result<Option<(usize,u32)>,native::IrqPrepareError> {
+        match self {
+            Self::Virtio(d)=>d.prepare_irq(first).map(Some),
+            Self::Usb(d)=>d.prepare_irq(first).map(Some).map_err(native::IrqPrepareError::Usb),
+            Self::UsbService(d)=>Ok(Some((d.irq().home(),d.irq().id()))),
+            Self::Ps2(_)=>Ok(None),
+        }
     }
-    pub(crate) fn irq(&self)->Option<crate::arch::smp::ServiceIrq> {match self {Self::Virtio(d)=>d.irq(),Self::Usb(d)=>d.irq(),Self::UsbService(d)=>Some(d.irq())}}
+    pub(crate) fn irq(&self)->Option<crate::arch::smp::ServiceIrq> {match self {Self::Virtio(d)=>d.irq(),Self::Usb(d)=>d.irq(),Self::UsbService(d)=>Some(d.irq()),Self::Ps2(_)=>None}}
     pub(crate) fn prepare_wait(&mut self,arm:bool)->Result<bool,aluminos_virtio::Error> {
-        match self {Self::Virtio(d)=>d.prepare_wait(arm),Self::Usb(d)=>d.prepare_wait().map_err(|_|aluminos_virtio::Error::Backend),Self::UsbService(d)=>d.ready()}
+        match self {Self::Virtio(d)=>d.prepare_wait(arm),Self::Usb(d)=>d.prepare_wait().map_err(|_|aluminos_virtio::Error::Backend),Self::UsbService(d)=>d.ready(),Self::Ps2(d)=>Ok(d.prepare_wait())}
     }
-    pub(crate) fn shutdown(&mut self)->Result<(),aluminos_usb::Error> {match self {Self::Virtio(_)=>Ok(()),Self::Usb(d)=>d.shutdown(),Self::UsbService(d)=>d.stopped()}}
+    pub(crate) fn shutdown(&mut self)->Result<(),aluminos_usb::Error> {match self {Self::Virtio(_)|Self::Ps2(_)=>Ok(()),Self::Usb(d)=>d.shutdown(),Self::UsbService(d)=>d.stopped()}}
 }
 #[cfg(not(test))]
 impl aluminos_input::InputSource for NativeInput {
-    fn capabilities(&self)->aluminos_input::Capabilities {match self {Self::Virtio(d)=>d.capabilities(),Self::Usb(d)=>d.capabilities(),Self::UsbService(d)=>d.capabilities()}}
-    fn poll(&mut self,budget:usize,sink:&mut dyn aluminos_input::InputSink)->Result<usize,aluminos_input::Error> {match self {Self::Virtio(d)=>d.poll(budget,sink),Self::Usb(d)=>d.poll(budget,sink),Self::UsbService(d)=>d.poll(budget,sink)}}
-    fn set_led(&mut self,led:aluminos_input::Led,enabled:bool)->Result<(),aluminos_input::Error> {match self {Self::Virtio(d)=>d.set_led(led,enabled),Self::Usb(d)=>d.set_led(led,enabled),Self::UsbService(d)=>d.set_led(led,enabled)}}
+    fn capabilities(&self)->aluminos_input::Capabilities {match self {Self::Virtio(d)=>d.capabilities(),Self::Usb(d)=>d.capabilities(),Self::UsbService(d)=>d.capabilities(),Self::Ps2(d)=>d.capabilities()}}
+    fn poll(&mut self,budget:usize,sink:&mut dyn aluminos_input::InputSink)->Result<usize,aluminos_input::Error> {match self {Self::Virtio(d)=>d.poll(budget,sink),Self::Usb(d)=>d.poll(budget,sink),Self::UsbService(d)=>d.poll(budget,sink),Self::Ps2(d)=>d.poll(budget,sink)}}
+    fn set_led(&mut self,led:aluminos_input::Led,enabled:bool)->Result<(),aluminos_input::Error> {match self {Self::Virtio(d)=>d.set_led(led,enabled),Self::Usb(d)=>d.set_led(led,enabled),Self::UsbService(d)=>d.set_led(led,enabled),Self::Ps2(d)=>d.set_led(led,enabled)}}
 }

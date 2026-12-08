@@ -137,12 +137,13 @@ unsafe fn install_host(
     entries:&'static [&'static limine::memmap::Entry],
     display:Option<aluminos_display::ValidatedBootDisplay>,
 )->Result<&'static BootstrapHost,Error> {
-    let mut mmio=Vec::new(); let mut ports=Vec::new();
+    let mut mmio=Vec::new(); let mut ports: Vec<Span> = Vec::new();
     for request in fixed_resources(acpi.fadt()).map_err(|_|Error::Resources)?.into_iter().flatten()
-        .chain(crate::board::network::rtc_resource(acpi.fadt())) {
+        .chain(crate::board::network::rtc_resource(acpi.fadt()))
+        .chain(crate::board::network::ps2_resources().into_iter().flatten()) {
         let value=span(request.start,request.bytes)?;
         match request.space {
-            Space::Port=>ports.push(value),
+            Space::Port=>if !ports.iter().any(|existing| existing.overlaps(value)) { ports.push(value); },
             Space::Memory=>mmio.push(value.pages().map_err(Error::Native)?),
         }
     }
@@ -407,6 +408,7 @@ pub unsafe fn start(
         {
             let proof=handoff.ok_or(Error::Native(HostError::Denied))?;
             let mut devices=Vec::new(); let mut count=0;
+            let mut has_virtio_input = false;
             for (index,function) in inventory.functions().iter().enumerate() {
                 if function.vendor_id!=0x1af4 || function.device_id!=0x1052 {continue;}
                 let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
@@ -414,6 +416,7 @@ pub unsafe fn start(
                 let device=crate::input_handoff::claim(host,root,&inventory,index,proof,&mut stage)
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
                 devices.push(crate::input_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
+                has_virtio_input = true;
                 count+=1;
             }
             use aluminos_input::InputSource;
@@ -456,6 +459,13 @@ pub unsafe fn start(
                 writeln!(console,"AluminOS: USB ready controller=xhci keyboard={} relative={} absolute={}",caps.keyboard,caps.relative_pointer,caps.absolute_pointer).ok();
                 devices.push(crate::input_device::NativeInput::Usb(Box::new(usb)));
                 count+=1;
+            }
+            if !has_virtio_input {
+                if let Some(ps2) = crate::ps2_device::NativePs2::probe(host) {
+                    writeln!(console, "AluminOS: PS/2 ready controller=i8042 keyboard=true").ok();
+                    devices.push(crate::input_device::NativeInput::Ps2(ps2));
+                    count += 1;
+                }
             }
             evidence.inputs=Some(devices);
             evidence.devices=count;

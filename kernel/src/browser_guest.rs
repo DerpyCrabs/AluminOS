@@ -672,11 +672,13 @@ fn setup(boot: Boot) -> Started {
         crate::application_runtime::log_line(format_args!("AluminOS: NET-IRQ ROUTE-READY home={home} intid={intid} source=enabled"));
         }
         for (index,input) in inputs.iter_mut().enumerate() {
-            let (home,intid)=require(input.prepare_irq(destination.take().map(|dest|(dest,frames))));
-            crate::application_runtime::log_line(format_args!("AluminOS: INPUT-IRQ ROUTE-READY device={index} home={home} intid={intid} source=enabled"));
+            if let Some((home,intid))=require(input.prepare_irq(destination.take().map(|dest|(dest,frames)))) {
+                crate::application_runtime::log_line(format_args!("AluminOS: INPUT-IRQ ROUTE-READY device={index} home={home} intid={intid} source=enabled"));
+            }
         }
     }
-    let input_irqs=inputs.iter().map(|input|input.irq()).collect::<Option<alloc::vec::Vec<_>>>();
+    let input_irqs: alloc::vec::Vec<_> = inputs.iter().filter_map(|input| input.irq()).collect();
+    let input_irqs = (!input_irqs.is_empty()).then_some(input_irqs);
     let permissions = Permissions {read:true,write:true,execute:true};
     let mut backend = require(unsafe {Backend::new(host,frames,scheduler_access(),
         require(AssignedComponentId::new(1)), PermissionPolicy {root:permissions,

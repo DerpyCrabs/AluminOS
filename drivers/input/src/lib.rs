@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 //! Native input boundary. No device protocol numbers, evdev ABI or text composition.
 
+pub mod ps2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     /// Physical key's unshifted US label. This is not composed text.

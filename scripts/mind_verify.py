@@ -217,9 +217,18 @@ def mind(command, timeout):
     return subprocess.run([*SSH, "mind", shlex.join(["bash", "-c", command])], capture_output=True, timeout=timeout)
 
 
+def run_ssh(host, command, timeout):
+    if host == "mind":
+        return mind(command, timeout)
+    return subprocess.run([*SSH, host, shlex.join(["bash", "-c", command])], capture_output=True, timeout=timeout)
+
+
 def linux_checks(guest, options, report):
     started = time.monotonic()
     deadline = started + options.linux_timeout
+    ssh_host = getattr(options, "ssh_host", None) or getattr(options, "machine", "mind")
+    ext4_device = getattr(options, "ext4", DEVICE)
+    quoted_device = shlex.quote(ext4_device)
     try:
         if guest.query("reboot", min(deadline, started + 5)) != b"reboot\n":
             raise RuntimeError("guest rejected reboot")
@@ -227,21 +236,21 @@ def linux_checks(guest, options, report):
         report["errors"].append(f"reboot: {error}")
 
     def ssh_ready(end):
-        mind("true", remaining(end)).check_returncode()
+        run_ssh(ssh_host, "true", remaining(end)).check_returncode()
 
     wait_ready(ssh_ready, deadline)
     report["linux_seconds"] = round(time.monotonic() - started, 2)
     try:
-        check = mind(f"sudo -n e2fsck -fn {DEVICE}", 300)
+        check = run_ssh(ssh_host, f"sudo -n e2fsck -fn {quoted_device}", 300)
         report["fsck"] = {0: "clean", 4: "dirty"}.get(check.returncode, "error")
         if check.returncode:
             report["errors"].append(f"fsck exit {check.returncode}: " +
                                     (check.stdout + check.stderr).decode(errors="replace").strip())
     finally:
         if report["errors"] or any(row["result"] == "FAIL" for row in report["steps"]):
-            dump = mind("dir=$(mktemp -d) || exit 1; file=\"$dir/faults\"; "
-                        "trap 'sudo -n rm -f \"$file\"; rmdir \"$dir\"' EXIT; "
-                        f'sudo -n debugfs -R "dump /kernel-faults $file" {DEVICE} 2>/dev/null && sudo -n cat "$file"', 20)
+            dump = run_ssh(ssh_host, "dir=$(mktemp -d) || exit 1; file=\"$dir/faults\"; "
+                           "trap 'sudo -n rm -f \"$file\"; rmdir \"$dir\"' EXIT; "
+                           f'sudo -n debugfs -R "dump /kernel-faults $file" {quoted_device} 2>/dev/null && sudo -n cat "$file"', 20)
             if dump.returncode == 0 and dump.stdout:
                 report["faults"] = decode_faults(dump.stdout)
             else:
@@ -250,9 +259,17 @@ def linux_checks(guest, options, report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--machine", default="mind",
+                        help="Runner/machine name for `remote.sh build` and `deploy-physical`")
+    parser.add_argument("--ssh-host", default=None,
+                        help="SSH host for post-reboot Linux fsck/fault checks (defaults to --machine)")
+    parser.add_argument("--ext4", default=DEVICE,
+                        help="Persistent ext4 partition path on the target physical machine")
+    parser.add_argument("--bootnext", default="0006",
+                        help="UEFI BootNext entry ID for one-shot AluminOS trial boot")
     parser.add_argument("--deploy", action="store_true")
     parser.add_argument("--no-build", action="store_true",
-                        help="Skip `remote.sh build --machine mind` before `--deploy`")
+                        help="Skip `remote.sh build --machine <machine>` before `--deploy`")
     parser.add_argument("--supervisor", default="spark-3", help="SSH host, or none for direct TCP")
     parser.add_argument("--target", default="192.168.8.130:48162")
     parser.add_argument("--key", default="~/.local/share/aluminos/journal.key",
@@ -273,13 +290,13 @@ def main(argv=None):
         guest = Guest(options)
         if options.deploy:
             if not options.no_build:
-                build_cmd = [str(ROOT / "scripts/remote.sh"), "build", "--machine", "mind"]
+                build_cmd = [str(ROOT / "scripts/remote.sh"), "build", "--machine", options.machine]
                 built = subprocess.run(build_cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 if built.returncode != 0:
                     print(built.stdout.decode(errors="replace"), file=sys.stderr)
                     raise RuntimeError(f"build failed before deploy (exit {built.returncode})")
-            cmd = [str(ROOT / "scripts/remote.sh"), "deploy-physical", "--machine", "mind",
-                   "--ext4", DEVICE, "--bootnext", "0006", "--reboot"]
+            cmd = [str(ROOT / "scripts/remote.sh"), "deploy-physical", "--machine", options.machine,
+                   "--ext4", options.ext4, "--bootnext", options.bootnext, "--reboot"]
             deployed = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             if not deploy_verified(deployed.returncode, deployed.stdout):
                 print(deployed.stdout.decode(errors="replace"), file=sys.stderr)

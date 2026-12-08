@@ -49,6 +49,9 @@ pub(crate) fn rtc_resource(fadt: &[u8]) -> Option<crate::acpi_resources::Resourc
     // The QEMU virt board fixes the RTC page alongside its PL011.
     Some(crate::acpi_resources::Resource { start: PL031_BASE, bytes: 4096, space: crate::acpi_resources::Space::Memory })
 }
+pub(crate) fn ps2_resources() -> [Option<crate::acpi_resources::Resource>; 2] {
+    [None, None]
+}
 
 pub(crate) fn capture_rtc(host: &crate::acpi_host::BootstrapHost, fadt: &[u8]) {
     use aluminos_acpi::host::Host;

@@ -161,6 +161,7 @@ mod smp_reservation_probe;
 mod worker_panic;
 mod device_smoke;
 mod input_device;
+mod ps2_device;
 mod usb_device;
 mod nvme_block;
 mod nvme_device;

@@ -66,7 +66,7 @@ class MindVerifyTests(unittest.TestCase):
 
     def test_keepalive_before_each_launch(self):
         guest = Mock()
-        guest.query.side_effect = [b"ready", b"", TimeoutError(), b"queued\n", b"ok", b"queued\n"]
+        guest.query.side_effect = [b"ready", b"", TimeoutError(), b"queued\n", b"ok", b"queued\n", b"final"]
         guest.journal.side_effect = [(0, b"", None), (0, b"", None), (0, b"PASS", None),
                                      (4, b"", None), (4, b"PASS", None)]
         with patch.object(verify, "Guest", return_value=guest), patch("builtins.print"):
@@ -74,7 +74,7 @@ class MindVerifyTests(unittest.TestCase):
                                   "--step", "name=second|app=win64|expect=PASS"])
         self.assertEqual(result, 0)
         self.assertEqual([call.args[0] for call in guest.query.call_args_list],
-                         ["status", "log", "keepalive", "launch", "keepalive", "launch"])
+                         ["status", "log", "keepalive", "launch", "keepalive", "launch", "status"])
 
     def test_failed_step_dumps_fault_ring_to_new_file(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -143,7 +143,7 @@ sudo() {
 
         # Default --deploy runs build before deploy-physical.
         guest = Mock()
-        guest.query.side_effect = [b"ready", b""]
+        guest.query.side_effect = [b"ready", b"", b"final"]
         guest.journal.return_value = (0, b"", None)
         with patch.object(verify, "Guest", return_value=guest), \
                 patch.object(verify.subprocess, "run", side_effect=[ok_build, ok_deploy]) as run, \
@@ -159,12 +159,45 @@ sudo() {
         self.assertEqual([c.args[0][1] for c in run.call_args_list], ["build"])
 
         # --no-build skips build explicitly.
-        guest.query.side_effect = [b"ready", b""]
+        guest.query.side_effect = [b"ready", b"", b"final"]
         with patch.object(verify, "Guest", return_value=guest), \
                 patch.object(verify.subprocess, "run", return_value=ok_deploy) as run, \
                 patch("builtins.print"):
             self.assertEqual(verify.main(["--deploy", "--no-build"]), 0)
         self.assertEqual([c.args[0][1] for c in run.call_args_list], ["deploy-physical"])
+
+    def test_custom_physical_machine_arguments(self):
+        ok_build = subprocess.CompletedProcess([], 0, b"ok\n", b"")
+        ok_deploy = subprocess.CompletedProcess([], 0, b'{"verified": true}\n', b"")
+        guest = Mock()
+        guest.query.side_effect = [b"ready", b"", b"final", b"reboot\n"]
+        guest.journal.return_value = (0, b"", None)
+        ssh_calls = []
+
+        def fake_ssh(host, command, timeout):
+            ssh_calls.append((host, command))
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with patch.object(verify, "Guest", return_value=guest), \
+                patch.object(verify.subprocess, "run", side_effect=[ok_build, ok_deploy]) as run, \
+                patch.object(verify, "run_ssh", side_effect=fake_ssh), \
+                patch("builtins.print"):
+            rc = verify.main([
+                "--machine", "thinkpad",
+                "--ssh-host", "tp14",
+                "--ext4", "/dev/nvme0n1p5",
+                "--bootnext", "0003",
+                "--deploy",
+                "--reboot-linux",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(run.call_args_list[0].args[0][1:], ["build", "--machine", "thinkpad"])
+        self.assertEqual(
+            run.call_args_list[1].args[0][1:],
+            ["deploy-physical", "--machine", "thinkpad", "--ext4", "/dev/nvme0n1p5", "--bootnext", "0003", "--reboot"],
+        )
+        self.assertEqual(ssh_calls[0], ("tp14", "true"))
+        self.assertEqual(ssh_calls[1], ("tp14", "sudo -n e2fsck -fn /dev/nvme0n1p5"))
 
 
 if __name__ == "__main__":
