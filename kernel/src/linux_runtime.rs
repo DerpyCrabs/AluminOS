@@ -4851,35 +4851,94 @@ impl ConsoleBuffer {
 const DESC_FAST_CAP: usize = 256;
 const DESC_BITMAP_WORDS: usize = DESC_FAST_CAP / 64;
 
+const DESC_LO_CAP: usize = 32;
+const DESC_HI_CAP: usize = DESC_FAST_CAP - DESC_LO_CAP;
+
 #[repr(align(64))]
 struct AlignedDescSlot(spin::RwLock<Option<DescSlot>>);
 
 /// Lock-free-claim, direct-indexed per-process descriptor table.
-/// Fast slots `0..256` use a 4-word atomic occupancy bitmap + independent
-/// cache-line-aligned per-slot `RwLock<Option<DescSlot>>` so concurrent
-/// `open`/`read`/`write`/`close` across 16 threads never serialize or
-/// false-share cache lines on adjacent file descriptors.
+/// Fast slots `0..32` (`2 KiB`) are allocated upfront and `32..256` (`14 KiB`)
+/// are materialized lazily via `spin::Once` only when a process opens `fd >= 32`,
+/// avoiding 16 KiB zeroing on short `posix_spawn`/`vfork` children while keeping
+/// cache-line isolation across all 256 fast slots.
 struct DescTable {
     bitmap: [AtomicU64; DESC_BITMAP_WORDS],
-    slots: Box<[AlignedDescSlot]>,
+    slots_lo: Box<[AlignedDescSlot]>,
+    slots_hi: spin::Once<Box<[AlignedDescSlot]>>,
     overflow: spin::RwLock<BTreeMap<i32, DescSlot>>,
 }
 
 impl DescTable {
-    fn from_map(map: BTreeMap<i32, DescSlot>) -> Self {
-        let mut slots_vec = Vec::with_capacity(DESC_FAST_CAP);
-        for _ in 0..DESC_FAST_CAP {
-            slots_vec.push(AlignedDescSlot(spin::RwLock::new(None)));
+    fn new_empty() -> Self {
+        let mut lo = Vec::with_capacity(DESC_LO_CAP);
+        for _ in 0..DESC_LO_CAP {
+            lo.push(AlignedDescSlot(spin::RwLock::new(None)));
         }
-        let table = Self {
+        Self {
             bitmap: [const { AtomicU64::new(0) }; DESC_BITMAP_WORDS],
-            slots: slots_vec.into_boxed_slice(),
+            slots_lo: lo.into_boxed_slice(),
+            slots_hi: spin::Once::new(),
             overflow: spin::RwLock::new(BTreeMap::new()),
-        };
+        }
+    }
+
+    #[inline]
+    fn slot_mut_or_init(&self, idx: usize) -> &AlignedDescSlot {
+        if idx < DESC_LO_CAP {
+            &self.slots_lo[idx]
+        } else {
+            let hi = self.slots_hi.call_once(|| {
+                let mut v = Vec::with_capacity(DESC_HI_CAP);
+                for _ in 0..DESC_HI_CAP {
+                    v.push(AlignedDescSlot(spin::RwLock::new(None)));
+                }
+                v.into_boxed_slice()
+            });
+            &hi[idx - DESC_LO_CAP]
+        }
+    }
+
+    #[inline]
+    fn slot_if_present(&self, idx: usize) -> Option<&AlignedDescSlot> {
+        if idx < DESC_LO_CAP {
+            Some(&self.slots_lo[idx])
+        } else {
+            self.slots_hi.get().map(|hi| &hi[idx - DESC_LO_CAP])
+        }
+    }
+
+    fn from_map(map: BTreeMap<i32, DescSlot>) -> Self {
+        let table = Self::new_empty();
         for (num, slot) in map {
             table.insert_exact(num, slot);
         }
         table
+    }
+
+    fn clone_for_fork(&self) -> Self {
+        let child = Self::new_empty();
+        for w in 0..DESC_BITMAP_WORDS {
+            let mut bits = self.bitmap[w].load(Ordering::Acquire);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = w * 64 + b;
+                if let Some(slot_ref) = self.slot_if_present(idx) {
+                    if let Some(ref s) = *slot_ref.0.read() {
+                        child.insert_exact(idx as i32, s.clone());
+                    }
+                }
+            }
+        }
+        let ov = self.overflow.read();
+        if !ov.is_empty() {
+            let mut cov = child.overflow.write();
+            for (&k, v) in ov.iter() {
+                cov.insert(k, v.clone());
+            }
+        }
+        child
     }
 
     fn alloc(&self, min_num: i32, open: Arc<OpenDesc>, cloexec: bool) -> i32 {
@@ -4906,7 +4965,8 @@ impl DescTable {
                         .is_ok()
                     {
                         let num = (w * 64 + bit) as i32;
-                        *self.slots[num as usize].0.write() = Some(DescSlot { open, cloexec });
+                        *self.slot_mut_or_init(num as usize).0.write() =
+                            Some(DescSlot { open, cloexec });
                         return num;
                     }
                 }
@@ -4924,7 +4984,10 @@ impl DescTable {
     #[inline]
     fn get(&self, num: i32) -> Result<DescSlot, i64> {
         if num >= 0 && (num as usize) < DESC_FAST_CAP {
-            return self.slots[num as usize].0.read().clone().ok_or(EBADF);
+            return self
+                .slot_if_present(num as usize)
+                .and_then(|s| s.0.read().clone())
+                .ok_or(EBADF);
         }
         self.overflow.read().get(&num).cloned().ok_or(EBADF)
     }
@@ -4932,7 +4995,7 @@ impl DescTable {
     fn insert_exact(&self, num: i32, slot: DescSlot) -> Option<DescSlot> {
         if num >= 0 && (num as usize) < DESC_FAST_CAP {
             let idx = num as usize;
-            let mut guard = self.slots[idx].0.write();
+            let mut guard = self.slot_mut_or_init(idx).0.write();
             self.bitmap[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::AcqRel);
             return guard.replace(slot);
         }
@@ -4942,7 +5005,8 @@ impl DescTable {
     fn remove(&self, num: i32) -> Option<DescSlot> {
         if num >= 0 && (num as usize) < DESC_FAST_CAP {
             let idx = num as usize;
-            let mut guard = self.slots[idx].0.write();
+            let slot_ref = self.slot_if_present(idx)?;
+            let mut guard = slot_ref.0.write();
             let prev = guard.take();
             if prev.is_some() {
                 self.bitmap[idx / 64].fetch_and(!(1u64 << (idx % 64)), Ordering::Release);
@@ -4954,7 +5018,10 @@ impl DescTable {
 
     fn set_cloexec(&self, num: i32, cloexec: bool) -> Result<(), i64> {
         if num >= 0 && (num as usize) < DESC_FAST_CAP {
-            let mut guard = self.slots[num as usize].0.write();
+            let Some(slot_ref) = self.slot_if_present(num as usize) else {
+                return Err(EBADF);
+            };
+            let mut guard = slot_ref.0.write();
             if let Some(ref mut s) = *guard {
                 s.cloexec = cloexec;
                 return Ok(());
@@ -4977,8 +5044,10 @@ impl DescTable {
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if let Some(ref s) = *self.slots[w * 64 + b].0.read() {
-                    out.push(s.open.clone());
+                if let Some(slot_ref) = self.slot_if_present(w * 64 + b) {
+                    if let Some(ref s) = *slot_ref.0.read() {
+                        out.push(s.open.clone());
+                    }
                 }
             }
         }
@@ -4996,10 +5065,12 @@ impl DescTable {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let idx = w * 64 + b;
-                let mut guard = self.slots[idx].0.write();
-                if let Some(s) = guard.take() {
-                    self.bitmap[w].fetch_and(!(1u64 << b), Ordering::Release);
-                    out.push(s);
+                if let Some(slot_ref) = self.slot_if_present(idx) {
+                    let mut guard = slot_ref.0.write();
+                    if let Some(s) = guard.take() {
+                        self.bitmap[w].fetch_and(!(1u64 << b), Ordering::Release);
+                        out.push(s);
+                    }
                 }
             }
         }
@@ -5017,9 +5088,11 @@ impl DescTable {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let idx = w * 64 + b;
-                if let Some(ref s) = *self.slots[idx].0.read() {
-                    if s.cloexec {
-                        out.push(idx as i32);
+                if let Some(slot_ref) = self.slot_if_present(idx) {
+                    if let Some(ref s) = *slot_ref.0.read() {
+                        if s.cloexec {
+                            out.push(idx as i32);
+                        }
                     }
                 }
             }
@@ -5051,25 +5124,6 @@ impl DescTable {
             }
         }
         out
-    }
-
-    fn clone_to_map(&self) -> BTreeMap<i32, DescSlot> {
-        let mut snap = BTreeMap::new();
-        for w in 0..DESC_BITMAP_WORDS {
-            let mut bits = self.bitmap[w].load(Ordering::Acquire);
-            while bits != 0 {
-                let b = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let idx = w * 64 + b;
-                if let Some(ref s) = *self.slots[idx].0.read() {
-                    snap.insert(idx as i32, s.clone());
-                }
-            }
-        }
-        for (&k, v) in self.overflow.read().iter() {
-            snap.insert(k, v.clone());
-        }
-        snap
     }
 }
 
@@ -5222,7 +5276,7 @@ impl LinuxProcess {
         cmdline: Vec<String>,
         cwd: String,
         vm: Arc<spin::RwLock<VmSpace>>,
-        descs: BTreeMap<i32, DescSlot>,
+        descs: DescTable,
         stdout_buf: Arc<spin::Mutex<ConsoleBuffer>>,
         stderr_buf: Arc<spin::Mutex<ConsoleBuffer>>,
     ) -> Self {
@@ -5233,7 +5287,7 @@ impl LinuxProcess {
             cmdline: spin::Mutex::new(cmdline),
             cwd: spin::RwLock::new(cwd),
             vm: spin::Mutex::new(vm),
-            descs: DescTable::from_map(descs),
+            descs,
             stdout_buf,
             stderr_buf,
             sig_actions: spin::Mutex::new(BTreeMap::new()),
@@ -9306,7 +9360,7 @@ fn sys_vfork_or_spawn(
     }
 
     let child_pid = NEXT_TID.fetch_add(1, Ordering::Relaxed);
-    let child_descs = parent.descs.clone_to_map();
+    let child_descs = parent.descs.clone_for_fork();
     let child = Arc::new(LinuxProcess::new(
         child_pid,
         parent.pid,
@@ -12718,7 +12772,7 @@ fn run_linux_process(job: LinuxLaunchJob) {
         cmdline,
         job.cwd.clone(),
         Arc::new(spin::RwLock::new(vm)),
-        LinuxProcess::default_descs(),
+        DescTable::from_map(LinuxProcess::default_descs()),
         stdout_buf.clone(),
         stderr_buf.clone(),
     ));

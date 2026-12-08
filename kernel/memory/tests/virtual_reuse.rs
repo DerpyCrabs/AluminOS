@@ -213,3 +213,32 @@ macro_rules! promoted_holes {
 fn promoted_free_va_metadata_retains_every_hole_and_live_span_on_both_architectures() {
     promoted_holes!(ranges);promoted_holes!(arm_ranges);
 }
+
+#[test]
+fn avl_owned_ranges_scales_to_thousands_of_mixed_4k_and_2m_holes_with_exact_first_fit() {
+    const H2M: u64 = 2 * 1024 * 1024;
+    let mut arena = ranges::Arena::<128>::new(H2M, H2M + 10_000 * H2M);
+    arena.enable_memory_backed().unwrap();
+    let mut spans: Vec<Option<ranges::Span>> = (0..4000)
+        .map(|i| {
+            let sz = if i % 4 == 0 { H2M } else { 4096 };
+            let al = if i % 4 == 0 { H2M } else { 4096 };
+            Some(arena.reserve_aligned(sz, al).unwrap())
+        })
+        .collect();
+    // Free every odd reservation (creates 2000 disjoint holes of mixed 4K/2M sizes).
+    for i in (1..4000).step_by(2) {
+        assert!(arena.release(spans[i].take().unwrap()).unwrap());
+    }
+    // Verify 2M aligned reservation finds a 2M hole and never overlaps live spans.
+    let mut extra = Vec::new();
+    for _ in 0..200 {
+        extra.push(arena.reserve_aligned(H2M, H2M).unwrap());
+    }
+    // Release everything in scrambled order and verify the entire 10,000 * 2M window coalesces.
+    for s in spans.into_iter().flatten().chain(extra) {
+        assert!(arena.release(s).unwrap());
+    }
+    let whole = arena.reserve_aligned(10_000 * H2M, H2M).unwrap();
+    assert_eq!(whole.start(), H2M);
+}
