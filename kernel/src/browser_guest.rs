@@ -1197,6 +1197,9 @@ pub unsafe fn run(
             }
             WIFI_QUIESCE_PENDING.store(false, Ordering::Release);
         }
+        if crate::remote_control::has_pending_launch() {
+            wake_foreground();
+        }
         if let Some(device) = wifi.as_mut() {
             match device.poll_association(host) {
                 Ok(Some(aid)) => native_failure(format_args!("Wi-Fi associated aid={aid}")),

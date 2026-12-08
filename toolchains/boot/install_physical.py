@@ -135,13 +135,25 @@ def ensure_ext4_journal_admitted(image):
         os.fsync(disk.fileno())
 
 
+def read_ext4_files(image, names):
+    ordered = list(names)
+    if not ordered:
+        return {}
+    with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+        script = '\n'.join(f'dump /{name} {tmp}/{i}' for i, name in enumerate(ordered)) + '\n'
+        volume.run(['debugfs', '-f', '-', str(image)], input=script.encode())
+        return {name: (Path(tmp)/str(i)).read_bytes() for i, name in enumerate(ordered)
+                if (Path(tmp)/str(i)).is_file()}
+
+
 def verify_ext4(image, files):
     verify_ext4_journal(image)
     existing, dirs = inventory(image)
     if existing.keys() != files.keys():
         raise ValueError(f'resource set mismatch: {sorted(existing.keys() ^ files.keys())}')
+    actual = read_ext4_files(image, files.keys())
     for name, data in files.items():
-        if existing[name] != (0o100444, 0, 0) or volume.debug(image, 'cat /'+name) != data:
+        if existing[name] != (0o100444, 0, 0) or actual.get(name) != data:
             raise ValueError(f'resource mismatch: {name}')
     if any(identity != (0o40555, 0, 0) for identity in dirs.values()):
         raise ValueError('resource directory metadata mismatch')
@@ -161,6 +173,8 @@ def sync_ext4_resources(ext4_path, bundle_path):
     existing, dirs = inventory(image)
     required = {str(p) for name in files for p in Path(name).parents if p != Path('.')}
     required.update(dirs.keys() & {'res', 'licenses'})
+    candidates = [name for name in files if existing.get(name) == (0o100444, 0, 0)]
+    current = read_ext4_files(image, candidates)
     commands = []
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         # Unlink before writing, including metadata-only replacements, so hard
@@ -176,7 +190,7 @@ def sync_ext4_resources(ext4_path, bundle_path):
                 commands.extend(f'set_inode_field /{name} {field} {value}'
                                 for field, value in [('uid', 0), ('gid', 0), ('mode', '040555')])
         for index, (name, data) in enumerate(files.items()):
-            if existing.get(name) == (0o100444, 0, 0) and volume.debug(image, 'cat /'+name) == data:
+            if existing.get(name) == (0o100444, 0, 0) and current.get(name) == data:
                 continue
             if name in existing:
                 commands.append('rm /'+name)
@@ -185,7 +199,8 @@ def sync_ext4_resources(ext4_path, bundle_path):
             commands.append(f'write {source} /{name}')
             commands.extend(f'set_inode_field /{name} {field} {value}'
                             for field, value in [('uid', 0), ('gid', 0), ('mode', '0100444')])
-        volume.run(['debugfs', '-w', '-f', '-', str(image)], input=('\n'.join(commands)+'\n').encode())
+        if commands:
+            volume.run(['debugfs', '-w', '-f', '-', str(image)], input=('\n'.join(commands)+'\n').encode())
     volume.prepare_desktop_config_directory(image)
     verify_ext4(image, files)
 
@@ -274,9 +289,9 @@ def install(args, esp, root):
             compressor = shutil.which('pigz') or shutil.which('gzip')
             if compressor:
                 with kernel.open('rb') as src, source.open('wb') as dst:
-                    subprocess.run([compressor, '-6', '-c'], stdin=src, stdout=dst, check=True)
+                    subprocess.run([compressor, '-1', '-c'], stdin=src, stdout=dst, check=True)
             else:
-                with kernel.open('rb') as src, gzip.open(source, 'wb', compresslevel=6) as dst:
+                with kernel.open('rb') as src, gzip.open(source, 'wb', compresslevel=1) as dst:
                     shutil.copyfileobj(src, dst)
         needed = (16 << 20) + len(old) + source.stat().st_size + sum(
             (fat/name).stat().st_size for name in MODULES if name != 'boot-time') + 8 + len(peer or b'')
@@ -320,9 +335,19 @@ def install(args, esp, root):
             os.fsync(fd)
         finally:
             os.close(fd)
-    with (gzip.open(gen/source.name, 'rb') if args.compress_kernel else (gen/source.name).open('rb')) as staged:
-        if hashlib.file_digest(staged, 'sha256').hexdigest() != kernel_hash:
+    if args.compress_kernel and (decompressor := shutil.which('pigz') or shutil.which('gzip')):
+        proc = subprocess.Popen([decompressor, '-dc', str(gen/source.name)], stdout=subprocess.PIPE)
+        try:
+            staged_hash = hashlib.file_digest(proc.stdout, 'sha256').hexdigest()
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
+        if proc.wait() != 0 or staged_hash != kernel_hash:
             raise ValueError('staged kernel digest mismatch')
+    else:
+        with (gzip.open(gen/source.name, 'rb') if args.compress_kernel else (gen/source.name).open('rb')) as staged:
+            if hashlib.file_digest(staged, 'sha256').hexdigest() != kernel_hash:
+                raise ValueError('staged kernel digest mismatch')
     if args.ext4:
         sync_ext4_resources(args.ext4, gen/bundle.name)
         with args.ext4.open('rb') as image:
@@ -377,7 +402,12 @@ def main(argv=None):
             os.close(fd)
         print(json.dumps(report), flush=True)
         if args.reboot and not args.verify_only:
-            volume.run(['systemctl', 'reboot'])
+            # Delay reboot slightly so remote callers receive the verified JSON and clean SSH close.
+            try:
+                volume.run(['systemd-run', '--no-block', '--on-active=1',
+                            '--timer-property=AccuracySec=100ms', 'systemctl', 'reboot'])
+            except OSError:
+                volume.run(['systemctl', 'reboot', '--no-block'])
         return 0
     except (ValueError, OSError, EOFError, tarfile.TarError) as error:
         print(json.dumps(dict(verified=False, error=str(error))))

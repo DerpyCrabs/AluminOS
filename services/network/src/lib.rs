@@ -19,10 +19,11 @@ use smoltcp::{
 
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
 pub const MAX_CONNECTIONS: usize = 64;
-pub const BUFFER_BYTES: usize = 4096;
+pub const BUFFER_BYTES: usize = 256 * 1024;
 // Receive credit is independent of the application's outbound write quantum.
-// Allow multiple full TLS records in flight between application reads.
-const TCP_RECEIVE_BYTES: usize = 64 * 1024;
+// 512 KiB activates RFC 7323 window scaling (shift=3) in smoltcp 0.14.0 for
+// sustained multi-hundred-Mbps to multi-Gbps single- and multi-stream downloads.
+const TCP_RECEIVE_BYTES: usize = 512 * 1024;
 pub const MAX_DNS_QUERIES: usize = 32;
 pub const DNS_TIMEOUT_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +86,12 @@ pub enum Received {
     Pending,
     End,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveStatus {
+    Bytes(usize),
+    Pending,
+    End,
+}
 struct Entry {
     id: Connection,
     socket: SocketHandle,
@@ -107,6 +114,7 @@ pub struct Network {
     dhcp: Option<SocketHandle>,
     lease_dns: Option<[u8; 4]>,
     entries: Vec<Entry>,
+    free_tcp_sockets: Vec<tcp::Socket<'static>>,
     dns_entries: Vec<dns_answer::Query>,
     next_dns: u64,
     config: Config,
@@ -223,6 +231,7 @@ impl Network {
             time_client: None, service: None, service_at: None, interface, sockets, adapter, dhcp,
             lease_dns: None,
             entries: Vec::new(),
+            free_tcp_sockets: Vec::new(),
             dns_entries: Vec::new(),
             next_dns: 1,
             config,
@@ -375,15 +384,31 @@ impl Network {
         self.sockets.remove(self.dns_entries.swap_remove(index).socket);
     }
     pub fn set_tcp_buffer_allocator(&mut self, allocate: fn(usize) -> Option<Vec<u8>>) {
+        self.free_tcp_sockets.clear();
         self.tcp_buffer = allocate;
     }
 
-    fn new_tcp_socket(&self) -> Result<tcp::Socket<'static>, Error> {
+    fn recycle_tcp_socket(&mut self, handle: SocketHandle) {
+        if let smoltcp::socket::Socket::Tcp(mut socket) = self.sockets.remove(handle) {
+            socket.abort();
+            if self.free_tcp_sockets.len() < 8 {
+                self.free_tcp_sockets.push(socket);
+            }
+        }
+    }
+
+    fn new_tcp_socket(&mut self) -> Result<tcp::Socket<'static>, Error> {
+        if let Some(mut socket) = self.free_tcp_sockets.pop() {
+            socket.set_nagle_enabled(false);
+            return Ok(socket);
+        }
         let buffer = |capacity| {
             (self.tcp_buffer)(capacity).filter(|bytes| bytes.len() == capacity)
                 .map(tcp::SocketBuffer::new).ok_or(Error::Capacity)
         };
-        Ok(tcp::Socket::new(buffer(TCP_RECEIVE_BYTES)?, buffer(BUFFER_BYTES)?))
+        let mut socket = tcp::Socket::new(buffer(TCP_RECEIVE_BYTES)?, buffer(BUFFER_BYTES)?);
+        socket.set_nagle_enabled(false);
+        Ok(socket)
     }
 
     fn admit_connection(&mut self) -> Result<(), Error> {
@@ -395,7 +420,7 @@ impl Network {
             socket.state() == tcp::State::Closed && socket.recv_queue() == 0
         }).ok_or(Error::Capacity)?;
         let retired = self.entries.remove(idle);
-        self.sockets.remove(retired.socket);
+        self.recycle_tcp_socket(retired.socket);
         Ok(())
     }
 
@@ -558,6 +583,48 @@ impl Network {
             Received::End
         })
     }
+
+    /// Zero-allocation receive directly from smoltcp's ring buffer slice into a
+    /// caller-supplied consumer closure (eliminates per-chunk heap `Vec<u8>`
+    /// allocations on sustained bulk TCP downloads).
+    pub fn receive_with(
+        &mut self,
+        id: Connection,
+        limit: usize,
+        mut consume: impl FnMut(&[u8]) -> usize,
+    ) -> Result<ReceiveStatus, Error> {
+        let i = self.index(id)?;
+        let s = self.sockets.get_mut::<tcp::Socket>(self.entries[i].socket);
+        if s.can_recv() {
+            let mut total = 0usize;
+            while total < limit && s.can_recv() {
+                let rem = limit - total;
+                let taken = s
+                    .recv(|bytes| {
+                        let slice = &bytes[..bytes.len().min(rem)];
+                        let n = consume(slice).min(slice.len());
+                        (n, n)
+                    })
+                    .map_err(|_| Error::Closed)?;
+                if taken == 0 {
+                    break;
+                }
+                total += taken;
+            }
+            return Ok(ReceiveStatus::Bytes(total));
+        }
+        if self.entries[i].failed {
+            return Err(Error::Closed);
+        }
+        if matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+            return Ok(ReceiveStatus::Pending);
+        }
+        Ok(if s.may_recv() {
+            ReceiveStatus::Pending
+        } else {
+            ReceiveStatus::End
+        })
+    }
     /// Immediately abandon and remove a connection and its TCP buffers. No FIN
     /// or RST delivery guarantee; frames already queued in the adapter/device
     /// cannot be recalled. The ID remains spent; the Closed port can be reused.
@@ -566,8 +633,7 @@ impl Network {
     pub fn release(&mut self, id: Connection) -> Result<(), Error> {
         let index = self.index(id)?;
         let entry = self.entries.remove(index);
-        self.sockets.get_mut::<tcp::Socket>(entry.socket).abort();
-        self.sockets.remove(entry.socket);
+        self.recycle_tcp_socket(entry.socket);
         Ok(())
     }
     /// Initiate graceful FIN after queued bytes; continue polling until terminal state.
@@ -614,12 +680,16 @@ impl Network {
             self.interface
                 .poll(now, &mut self.adapter, &mut self.sockets);
         }
-        for _ in 0..adapter::FRAMES {
+        let mut sent_any = false;
+        let tx_budget = self.adapter.tx.len().min(adapter::FRAMES);
+        for idx in 0..tx_budget {
             let Some(frame) = self.adapter.tx.front() else {
                 break;
             };
-            match device.transmit(frame.as_ref()) {
+            let more = idx + 1 < tx_budget;
+            match device.transmit_more(frame.as_ref(), more) {
                 Ok(()) => {
+                    sent_any = true;
                     if self.config.address == [0; 4] && let Some(handle) = self.dhcp
                         && let Some((smoltcp::wire::DhcpMessageType::Discover, xid)) = dhcp_message(frame.as_ref().bytes()) {
                         // smoltcp has already scheduled this Discover's retry.
@@ -636,6 +706,9 @@ impl Network {
                 Err(aluminos_net::Error::Busy) => break,
                 Err(e) => return Err(Error::Device(e)),
             }
+        }
+        if sent_any {
+            device.flush_tx().map_err(Error::Device)?;
         }
         for e in &mut self.entries {
             let s = self.sockets.get_mut::<tcp::Socket>(e.socket);

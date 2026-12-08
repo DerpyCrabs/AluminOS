@@ -855,7 +855,7 @@ pub const fn negotiate_wsa_version(requested: u16) -> Result<u16, i32> {
 // Socket options state machine
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_SO_BUF_BYTES: i32 = 65_536;
+pub const DEFAULT_SO_BUF_BYTES: i32 = 512 * 1024;
 pub const MIN_SO_BUF_BYTES: i32 = 4_096;
 pub const MAX_SO_BUF_BYTES: i32 = 1_048_576;
 

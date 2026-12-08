@@ -95,6 +95,14 @@ impl aluminos_net::NetworkDevice for Net{
         if !self.check_home(){return Err(aluminos_net::Error::Device);}
         match self{Self::Virtio(n)=>n.transmit(frame),Self::Wifi{device,..}=>device.transmit(frame),Self::Usb{device,..}=>device.transmit(frame)}
     }
+    fn transmit_more(&mut self,frame:aluminos_net::FrameRef<'_>,more:bool)->Result<(),aluminos_net::Error>{
+        if !self.check_home(){return Err(aluminos_net::Error::Device);}
+        match self{Self::Virtio(n)=>n.transmit_more(frame,more),Self::Wifi{device,..}=>device.transmit_more(frame,more),Self::Usb{device,..}=>device.transmit_more(frame,more)}
+    }
+    fn flush_tx(&mut self)->Result<(),aluminos_net::Error>{
+        if !self.check_home(){return Err(aluminos_net::Error::Device);}
+        match self{Self::Virtio(n)=>n.flush_tx(),Self::Wifi{device,..}=>device.flush_tx(),Self::Usb{device,..}=>device.flush_tx()}
+    }
     fn poll(&mut self,budget:usize,sink:&mut dyn aluminos_net::FrameSink)->Result<usize,aluminos_net::Error>{
         if !self.check_home(){return Err(aluminos_net::Error::Device);}
         match self{Self::Virtio(n)=>n.poll(budget,sink),Self::Wifi{device,..}=>device.poll(budget,sink),Self::Usb{device,..}=>device.poll(budget,sink)}
@@ -179,6 +187,7 @@ impl Worker {
         });
         crate::usb_network::flush_notifications();
         crate::win64_winsock::flush_notifications();
+        crate::linux_runtime::flush_network_wakes();
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();
@@ -282,6 +291,7 @@ impl Worker {
         });
         crate::usb_network::flush_notifications();
         crate::win64_winsock::flush_notifications();
+        crate::linux_runtime::flush_network_wakes();
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();

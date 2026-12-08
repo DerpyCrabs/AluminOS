@@ -5,8 +5,8 @@ use smoltcp::{
     time::Instant,
 };
 
-pub(crate) const FRAMES: usize = 8;
-pub(crate) const WORK: usize = 16;
+pub(crate) const FRAMES: usize = 64;
+pub(crate) const WORK: usize = 128;
 pub(crate) struct Adapter {
     pub rx: VecDeque<Frame>,
     pub tx: VecDeque<Frame>,
@@ -47,11 +47,8 @@ impl TxToken for Tx<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut bytes = [0; MAX_FRAME_LEN];
-        let result = f(&mut bytes[..len]);
-        self.0.push_back(Frame::copy_from(
-            FrameRef::new(&bytes[..len]).expect("smoltcp Ethernet MTU"),
-        ));
+        let (frame, result) = Frame::from_writer(len, f).expect("smoltcp Ethernet MTU");
+        self.0.push_back(frame);
         result
     }
 }

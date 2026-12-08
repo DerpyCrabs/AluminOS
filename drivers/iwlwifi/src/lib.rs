@@ -1,7 +1,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
-
 //! Intel Wi-Fi firmware inputs.
+
+extern crate alloc;
 
 pub mod firmware;
 pub mod context;

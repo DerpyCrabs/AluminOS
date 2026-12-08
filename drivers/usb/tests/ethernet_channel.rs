@@ -54,3 +54,36 @@ const MAC:MacAddress=MacAddress([0x52,0x54,0,1,2,3]);
     assert_eq!(sink.frames[0].as_ref().bytes(),[9;1514]);finish.send(()).unwrap();worker.join().unwrap();assert_eq!(client.prepare_wait(),Err(Error::Device));
     let (_owner,fresh)=channel::pair(MAC,Arc::new(Signals::default()));assert_eq!(fresh.prepare_wait(),Ok(false));
 }
+#[test]fn pipelined_channel_batches_tx_rx_and_coalesces_wakes(){
+    let signals=Arc::new(Signals::default());
+    let (mut owner,mut client)=channel::pair_pipelined(MAC,signals.clone(),64,32);
+    for i in 0..32u8 {
+        let bytes=[i;64];
+        client.transmit_more(FrameRef::new(&bytes).unwrap(), i < 31).unwrap();
+    }
+    assert_eq!(client.transmit(FrameRef::new(&[99;64]).unwrap()), Err(Error::Busy));
+    assert_eq!(signals.requests.load(Ordering::SeqCst), 1);
+    for i in 0..32u8 {
+        let frame=owner.take_transmit().unwrap();
+        assert_eq!(frame.as_ref().bytes(), [i;64]);
+    }
+    assert!(owner.take_transmit().is_none());
+    owner.transmitted_n(32).unwrap();
+    assert_eq!(signals.completions.load(Ordering::SeqCst), 1);
+    // Pipelined TX credits are available immediately once transmitted_n retires inflight frames.
+    client.transmit(FrameRef::new(&[77;64]).unwrap()).unwrap();
+    assert_eq!(owner.take_transmit().unwrap().as_ref().bytes(), [77;64]);
+    owner.transmitted().unwrap();
+    for i in 0..64u8 {
+        assert!(owner.receive_coalesced(FrameRef::new(&[i;64]).unwrap()));
+    }
+    assert!(!owner.can_receive());
+    owner.flush_rx();
+    let mut sink=Sink::new(128);
+    let polled=client.poll(128,&mut sink).unwrap();
+    assert!(polled >= 64);
+    assert_eq!(sink.frames.len(), 64);
+    for (i, frame) in sink.frames.iter().enumerate() {
+        assert_eq!(frame.as_ref().bytes(), [i as u8; 64]);
+    }
+}

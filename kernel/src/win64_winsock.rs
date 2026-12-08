@@ -21,7 +21,7 @@ use alloc::{
 };
 use aluminos_acpi::host::Host;
 use aluminos_network::{
-    Connection, DNS_TIMEOUT_MS, DnsQuery, Endpoint, Error as NetError, Network, Received,
+    Connection, DNS_TIMEOUT_MS, DnsQuery, Endpoint, Error as NetError, Network, ReceiveStatus,
     State as NetTcpState,
 };
 use aluminos_win64::winsock::{
@@ -404,7 +404,7 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                                 // Flush outbound TCP bytes from VecDeque slices without extra copies.
                                 while !tx_queue.is_empty() {
                                     let (head, _) = tx_queue.as_slices();
-                                    let chunk_len = head.len().min(4096);
+                                    let chunk_len = head.len().min(65536);
                                     match net.write_some(c, &head[..chunk_len]) {
                                         Ok(0) => break,
                                         Ok(n) => {
@@ -434,16 +434,18 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                                 }
                                 let avail = rcv_cap.saturating_sub(rx_queue.len());
                                 if avail > 0 && !*peer_eof {
-                                    match net.receive_up_to(c, avail) {
-                                        Ok(Received::Bytes(bytes)) if !bytes.is_empty() => {
-                                            rx_queue.extend(bytes);
+                                    match net.receive_with(c, avail, |bytes| {
+                                        rx_queue.extend(bytes);
+                                        bytes.len()
+                                    }) {
+                                        Ok(ReceiveStatus::Bytes(n)) if n > 0 => {
                                             changed = true;
                                         }
-                                        Ok(Received::End) => {
+                                        Ok(ReceiveStatus::End) => {
                                             *peer_eof = true;
                                             changed = true;
                                         }
-                                        Ok(Received::Bytes(_) | Received::Pending) => {}
+                                        Ok(ReceiveStatus::Bytes(_) | ReceiveStatus::Pending) => {}
                                         Err(_) => {
                                             *peer_eof = true;
                                             changed = true;
@@ -455,12 +457,14 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                             Ok(NetTcpState::Closing) => {
                                 let avail = rcv_cap.saturating_sub(rx_queue.len());
                                 if avail > 0 && !*peer_eof {
-                                    match net.receive_up_to(c, avail) {
-                                        Ok(Received::Bytes(bytes)) if !bytes.is_empty() => {
-                                            rx_queue.extend(bytes);
+                                    match net.receive_with(c, avail, |bytes| {
+                                        rx_queue.extend(bytes);
+                                        bytes.len()
+                                    }) {
+                                        Ok(ReceiveStatus::Bytes(n)) if n > 0 => {
                                             changed = true;
                                         }
-                                        Ok(Received::End) => {
+                                        Ok(ReceiveStatus::End) => {
                                             *peer_eof = true;
                                             changed = true;
                                         }
@@ -472,10 +476,16 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                             Ok(NetTcpState::Closed) => {
                                 let avail = rcv_cap.saturating_sub(rx_queue.len());
                                 if avail > 0
-                                    && let Ok(Received::Bytes(bytes)) = net.receive_up_to(c, avail)
-                                    && !bytes.is_empty()
+                                    && let Ok(ReceiveStatus::Bytes(n)) = net.receive_with(
+                                        c,
+                                        avail,
+                                        |bytes| {
+                                            rx_queue.extend(bytes);
+                                            bytes.len()
+                                        },
+                                    )
+                                    && n > 0
                                 {
-                                    rx_queue.extend(bytes);
                                     changed = true;
                                 }
                                 if !*peer_eof || entry.state != SocketState::Closed {
@@ -548,6 +558,7 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
 
     if changed {
         NET_NOTIFY_PENDING.store(true, Ordering::Release);
+        return Some(now_ms);
     }
     if any_active {
         Some(now_ms.saturating_add(5))
@@ -1370,15 +1381,27 @@ fn recv_core(
                 } => {
                     if !rx_queue.is_empty() && need > 0 {
                         let take = rx_queue.len().min(need);
-                        let chunk: Vec<u8> = if peek {
-                            rx_queue.iter().take(take).copied().collect()
-                        } else {
-                            rx_queue.drain(..take).collect()
-                        };
-                        let done = !wait_all || non_blocking || take == need || *peer_eof;
-                        if let Err(code) = write_recv_sink_in_kernel(sink, total_written, &chunk) {
+                        let (s1, s2) = rx_queue.as_slices();
+                        let n1 = s1.len().min(take);
+                        let n2 = take - n1;
+                        if let Err(code) =
+                            write_recv_sink_in_kernel(sink, total_written, &s1[..n1])
+                        {
                             return RecvStep::Err(code);
                         }
+                        if n2 > 0
+                            && let Err(code) = write_recv_sink_in_kernel(
+                                sink,
+                                total_written + n1,
+                                &s2[..n2],
+                            )
+                        {
+                            return RecvStep::Err(code);
+                        }
+                        if !peek {
+                            rx_queue.drain(..take);
+                        }
+                        let done = !wait_all || non_blocking || take == need || *peer_eof;
                         if !peek {
                             drop(table);
                             wake_network_worker();

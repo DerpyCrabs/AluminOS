@@ -516,16 +516,15 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         }
         let now = host.now_ns();
         let due = worker.poll_at().and_then(|ms| ms.checked_mul(1_000_000));
-        // Drain ready stack/TLS work with a yield between bounded operations.
-        // Eight immediate polls cap a persistent Busy/immediate-deadline loop;
-        // external ingress still has the existing finite 10ms fallback.
-        if !result.blocked && !worker.quiescent() && due.is_some_and(|at| at <= now)
-            && ready_polls < 8 {
+        let background = worker.background_network_active();
+        // Drain ready stack/TLS/Linux/Win64 bulk download bursts without parking
+        // between batches (up to 32 x 64-frame batches = ~3 MiB before yielding to wait).
+        if !result.blocked && (!worker.quiescent() || background) && due.is_some_and(|at| at <= now)
+            && ready_polls < 32 {
             ready_polls += 1;
             thread.yield_now(); continue;
         }
         ready_polls = 0;
-        let background = worker.background_network_active();
         let deadline = if result.blocked || worker.quiescent() { due.filter(|_| background) }
             else {
                 let cap = now.checked_add(10_000_000).expect("HTTP deadline");

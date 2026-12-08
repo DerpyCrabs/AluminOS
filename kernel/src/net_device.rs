@@ -43,7 +43,7 @@ mod native {
     /// Bounded queue owner; no shutdown/reclamation or transport escape API.
     pub struct NativeNet {
         host: &'static BootstrapHost,
-        driver: Driver<Backend, 64>,
+        driver: Driver<Backend, 256>,
         runtime: Arc<RuntimeDevice>,
         irq_source: Option<crate::arch::irq_boot::ServiceSource>,
         irq_route: Option<crate::arch::irq_boot::ServiceRoute>,
@@ -145,6 +145,22 @@ mod native {
             }
             result
         }
+        fn transmit_more(&mut self, frame: FrameRef<'_>, more: bool) -> Result<(), aluminos_net::Error> {
+            self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
+            let result = self.net.transmit_more(frame, more);
+            if result.is_err() && result != Err(aluminos_net::Error::Busy) {
+                self.net.runtime.quarantine();
+            }
+            result
+        }
+        fn flush_tx(&mut self) -> Result<(), aluminos_net::Error> {
+            self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
+            let result = self.net.flush_tx();
+            if result.is_err() && result != Err(aluminos_net::Error::Busy) {
+                self.net.runtime.quarantine();
+            }
+            result
+        }
         fn poll(&mut self, budget: usize, sink: &mut dyn FrameSink)
             -> Result<usize, aluminos_net::Error> {
             self.net.runtime.check().map_err(|_| aluminos_net::Error::Device)?;
@@ -163,6 +179,14 @@ mod native {
             let _mask = Mask::new(self.host);
             self.driver.transmit(frame)
         }
+        fn transmit_more(&mut self, frame: FrameRef<'_>, more: bool) -> Result<(), aluminos_net::Error> {
+            let _mask = Mask::new(self.host);
+            self.driver.transmit_more(frame, more)
+        }
+        fn flush_tx(&mut self) -> Result<(), aluminos_net::Error> {
+            let _mask = Mask::new(self.host);
+            self.driver.flush_tx()
+        }
         fn poll(
             &mut self,
             budget: usize,
@@ -171,7 +195,7 @@ mod native {
             // The callback may retain a CPU frame by allocating; keep the existing
             // bootstrap allocator's IRQ exclusion for the complete callback scope.
             let _mask = Mask::new(self.host);
-            self.driver.poll(budget.min(256), sink)
+            self.driver.poll(budget.min(512), sink)
         }
     }
 }

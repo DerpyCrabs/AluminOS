@@ -27,6 +27,10 @@ struct Config {
 static CONFIG: spin::Once<Config> = spin::Once::new();
 static LAUNCH: crate::local_lock::LocalLock<Option<(u8,Vec<u8>)>> = crate::local_lock::LocalLock::new(None);
 
+pub(crate) fn has_pending_launch() -> bool {
+    LAUNCH.with(|slot| slot.is_some())
+}
+
 pub(crate) fn dispatch_launch() {
     let Some((app,arguments)) = LAUNCH.with(Option::take) else {return;};
     let accepted = match app {
@@ -287,6 +291,7 @@ impl Session {
                     crate::browser_guest::wait_tracing::describe(&mut status);
                     let (frames,max_ns)=crate::browser_services::presented_input();
                     writeln!(status,"input-redraws-presented={frames} max-input-to-present-us={}",max_ns/1000).ok();
+                    crate::wifi_network::describe_tx(&mut status);
                 }
                 status.into_bytes()
             }

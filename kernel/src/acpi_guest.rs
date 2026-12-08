@@ -42,14 +42,22 @@ pub struct WifiBoot {
     rescan: Option<(usize,u64,Vec<aluminos_iwlwifi::station::Bss>)>,
     pending_scan: Option<(usize,u64,u8)>,
     pub(crate) tx_sequence: u16,
+    pub(crate) data_tx_sequence: u16,
     pub(crate) management_pending: bool,
     pub(crate) management_status: Option<u8>,
     pub(crate) legacy_tlc_v4: bool,
     pub(crate) peer_queue_supported: bool,
+    pub(crate) rx_baid_supported: bool,
     pub(crate) explicit_mfp: bool,
     pub(crate) management_queue: Option<(u16, u16)>,
+    pub(crate) data_queue: Option<(u16, u16)>,
+    pub(crate) data_tail: u16,
+    pub(crate) data_inflight: usize,
+    pub(crate) data_retired_pending: usize,
     pub(crate) rx_released: usize,
     pub(crate) rx_free_write: usize,
+    pub(crate) rx1_released: usize,
+    pub(crate) rx1_free_write: usize,
     pub(crate) command_write: Option<u16>,
     pub profile: Option<aluminos_network::wifi::PersonalProfile>,
     pub association: Option<crate::iwlwifi_device::Association>,
@@ -282,10 +290,16 @@ pub unsafe fn start(
                 let context = aluminos_iwlwifi::context::prepare(&firmware, revision as u16, base,
                     memory.quiescent_bytes_mut()).map_err(Error::WifiFirmware)?;
                 memory.before_doorbell();
-                writeln!(console, "AluminOS: AX211 DMA context={:#x} loader={:#x} bytes={}",
-                    context.context_address, context.loader.address, context.loader.length).ok();
+                writeln!(console, "AluminOS: AX211 DMA context={:#x} loader={:#x} bytes={} ver phy={:?} link={:?} sta={:?} tlc={:?} scd={:?} baid={:?}",
+                    context.context_address, context.loader.address, context.loader.length,
+                    firmware.command_version(1, 8),
+                    firmware.command_version(3, 9),
+                    firmware.command_version(3, 10),
+                    firmware.command_version(5, 15),
+                    firmware.command_version(5, 0x17),
+                    firmware.command_version(5, 0x16)).ok();
                 let station_address = WifiBoot::read_station_address(&mut backend).map_err(Error::Input)?;
-                let mut wifi = WifiBoot { rescan: None, pending_scan: None, profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: firmware.has_capability(40), tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, rx_released: 0, rx_free_write: aluminos_iwlwifi::context::INITIAL_RX_WRITE as usize, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new() };
+                let mut wifi = WifiBoot { rescan: None, pending_scan: None, profile: None, legacy_tlc_v4: firmware.command_version(5, 15) == Some(4), peer_queue_supported: firmware.command_version(5, 0x17) == Some(3) && firmware.command_version(3, 10).is_some_and(|v| v >= 2), rx_baid_supported: firmware.command_version(5, 0x16).is_some(), explicit_mfp: firmware.has_capability(114), association: None, error_tables: firmware.error_tables().collect(), phy_band: None, dual_band_concurrent: false, tx_sequence: 0, data_tx_sequence: 0, management_pending: false, management_status: None, management_queue: None, data_queue: None, data_tail: 0, data_inflight: 0, data_retired_pending: 0, rx_released: 0, rx_free_write: aluminos_iwlwifi::context::RX0_BUFFERS, rx1_released: 0, rx1_free_write: aluminos_iwlwifi::context::RX1_BUFFERS, command_write: Some(0), station_address, backend, memory, context, radio: None, networks: Vec::new() };
                 let started = wifi.start_rom(host);
                 let received = started.and_then(|_| wifi.receive_boot(host));
                 let status = wifi.boot_status();
@@ -302,7 +316,9 @@ pub unsafe fn start(
                     if calibration.is_ok() {
                         let config = wifi.command(host, 2, 3, &2u32.to_le_bytes());
                         let nvm = config.and_then(|_| wifi.command(host, 12, 0, &[0;4]));
-                        if nvm.is_ok() {
+                        if let Ok(nvm_slot) = nvm {
+                            let init_done = wifi.wait_init_complete(host, aluminos_iwlwifi::context::next_rx_slot(nvm_slot));
+                            writeln!(console, "AluminOS: AX211 INIT_COMPLETE={init_done}").ok();
                             match wifi.read_radio(host) {
                                 Ok(radio) => {
                                     writeln!(console, "AluminOS: AX211 NVM version={:#x} channel profiles={} tx={:#x} rx={:#x}", radio.version, radio.count, radio.tx_chains, radio.rx_chains).ok();
@@ -310,21 +326,36 @@ pub unsafe fn start(
                                     let mut scan_config = [0; 12];
                                     scan_config[4..8].copy_from_slice(&radio.tx_chains.to_le_bytes());
                                     scan_config[8..].copy_from_slice(&radio.rx_chains.to_le_bytes());
-                                    let phy = if firmware.command_version(1, 8) == Some(4) &&
-                                        firmware.command_version(5, 8).is_some_and(|v| v >= 3) {
-                                        radio.initial_channel().and_then(|ch| radio.add_phy(ch, firmware.has_capability(40)))
-                                    } else { None };
+                                    // Match iwlmvm boot init sequence for BZ-100.
+                                    let _ = wifi.command(host, 2, 0, &[]); // SHARED_MEM_CFG_CMD
                                     let antenna = wifi.command(host, 1, 0x98, &radio.tx_chains.to_le_bytes());
-                                    let configured = antenna.and_then(|_| phy.ok_or(aluminos_virtio::Error::Backend))
-                                        .and_then(|cmd| {
-                                            let slot = wifi.command(host, 1, 8, &cmd)?;
-                                            wifi.phy_band = Some(cmd[12]);
-                                            Ok(slot)
-                                        });
-                                    writeln!(console, "AluminOS: AX211 PHY_CONFIG={configured:?}").ok();
-                                    let configured = configured.and_then(|_| wifi.command(host, 1, 0xc, &scan_config));
+                                    let _ = wifi.command(host, 1, 0x9b, &[1, 0, 0, 0, 0x15, 0, 0, 0]); // BT_CONFIG
+                                    let _ = wifi.command(host, 2, 1, &[0x0a, 0, 0, 0, 0xe0, 0x2e, 0, 0]); // SOC_CONFIGURATION_CMD
+                                    let rfh = aluminos_iwlwifi::context::rfh_queue_config_cmd(base);
+                                    let rfh_res = wifi.command(host, 5, 0x0d, &rfh); // RFH_QUEUE_CONFIG_CMD (Q1)
+                                    let rfh_st = rfh_res.as_ref().ok().and_then(|&i| wifi.boot_packet(i).ok());
+                                    let rfh_db = if rfh_res.is_ok() { wifi.ring_rx1_initial() } else { Ok(()) };
+                                    let rss = aluminos_iwlwifi::station::rss_config_queue1();
+                                    let rss_res = if rfh_res.is_ok() { wifi.command(host, 1, 0xb3, &rss) } else { Ok(0) };
+                                    let rss_st = rss_res.as_ref().ok().and_then(|&i| wifi.boot_packet(i).ok());
+                                    writeln!(console, "AluminOS: AX211 RFH_Q1={rfh_res:?}({rfh_st:x?}) db={rfh_db:?} RSS={rss_res:?}({rss_st:x?})").ok();
+                                    let _ = wifi.command(host, 4, 4, &[0u8; 20]); // TEMP_REPORTING_THRESHOLDS_CMD
+                                    let _ = wifi.command(host, 1, 0x77, &aluminos_iwlwifi::station::device_power_cmd());
+                                    let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"ZZ", 16));
+                                    let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"RU", 5));
+                                    let configured = antenna
+                                        .and_then(|_| if firmware.command_version(1, 8) == Some(4)
+                                            && firmware.command_version(5, 8).is_some_and(|v| v >= 3)
+                                        {
+                                            Ok(())
+                                        } else {
+                                            Err(aluminos_virtio::Error::Backend)
+                                        })
+                                        .and_then(|_| wifi.command(host, 1, 0xc, &scan_config));
                                     let mac = aluminos_iwlwifi::station::add_station_mac(wifi.station_address);
                                     let station = configured.and_then(|_| wifi.command(host, 3, 8, &mac));
+                                    let _ = wifi.command(host, 1, 0xa9, &aluminos_iwlwifi::station::mac_power_cmd());
+                                    let _ = wifi.command(host, 1, 0xd2, &aluminos_iwlwifi::station::beacon_filter_cmd(false));
                                     writeln!(console, "AluminOS: AX211 station={:02x?} MAC_CONFIG={station:?}", wifi.station_address).ok();
                                     let link = aluminos_iwlwifi::station::add_station_link(wifi.station_address);
                                     let linked = station.and_then(|_| wifi.command(host, 3, 9, &link));

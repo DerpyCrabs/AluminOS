@@ -88,6 +88,28 @@ impl<'a> Firmware<'a> {
             word(entry) == Ok(bit / 32) && word(&entry[4..]).is_ok_and(|bits| bits & (1 << (bit % 32)) != 0))
     }
 
+    /// Build `PHY_CONFIGURATION_CMD v3` (`LEGACY_GROUP = 1, opcode = 0x6a`, 28 bytes)
+    /// from the firmware's `PHY_SKU` (TLV 23) and `DEF_CALIB` (TLV 22, regular uCode)
+    /// records so the radio executes its full RF/IQ/DC/AGC calibration before scanning.
+    pub fn phy_config_cmd(&self) -> Option<[u8; 28]> {
+        let phy_cfg = self.records_of(23)
+            .find_map(|data| (data.len() >= 4).then(|| word(data).ok()).flatten())?;
+        let (flow, event) = self.records_of(22)
+            .find_map(|data| {
+                if data.len() >= 12 && word(data) == Ok(0) {
+                    Some((word(&data[4..]).ok()?, word(&data[8..]).ok()?))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((0, 0));
+        let mut cmd = [0u8; 28];
+        cmd[0..4].copy_from_slice(&phy_cfg.to_le_bytes());
+        cmd[4..8].copy_from_slice(&flow.to_le_bytes());
+        cmd[8..12].copy_from_slice(&event.to_le_bytes());
+        Some(cmd)
+    }
+
     /// Device SRAM locations supplied by the firmware debug-region TLVs.
     pub fn error_tables(&self) -> impl Iterator<Item = (u8, u32)> + '_ {
         let mut remaining = self.records;
@@ -178,6 +200,20 @@ mod tests {
         }
         image.extend([52,0,0,0, 1,0,0,0, 42,0,0,0]);
         assert_eq!(Firmware::parse(&image).err(), Some(Error::Loader));
+    }
+
+    #[test]
+    fn embedded_pnvm_extracts_tlv_74_or_returns_none() {
+        let mut image = vec![0; 88];
+        image[4..8].copy_from_slice(&0x0a4c5749u32.to_le_bytes());
+        image.extend([52,0,0,0, 1,0,0,0, 1,0,0,0]);
+        image.extend([19,0,0,0, 8,0,0,0, 0,0,0,0, 1,2,3,4]);
+        assert_eq!(Firmware::parse(&image).unwrap().embedded_pnvm(), None);
+        image.extend([74,0,0,0, 6,0,0,0, 0xaa,0xbb,0xcc,0xdd,0xee,0xff,0,0]);
+        assert_eq!(
+            Firmware::parse(&image).unwrap().embedded_pnvm(),
+            Some(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff][..])
+        );
     }
 }
 
@@ -297,7 +333,20 @@ pub fn pnvm<'a>(mut records: &'a [u8], sku: [u32; 3], mac: u16, radio: u16)
     if selected && compatible && count == 2 { Ok(chunks) } else { Err(Error::Section) }
 }
 
-impl Firmware<'_> {
+impl<'a> Firmware<'a> {
+    /// Extract embedded PNVM TLV 74 (`IWL_UCODE_TLV_PNVM_DATA`), preferred on BZ+ devices.
+    pub fn embedded_pnvm(&self) -> Option<&'a [u8]> {
+        let mut remaining = self.records;
+        while !remaining.is_empty() {
+            let (kind, data, rest) = record(remaining).expect("validated immutable firmware");
+            remaining = rest;
+            if kind == 74 && !data.is_empty() {
+                return Some(data);
+            }
+        }
+        None
+    }
+
     pub fn fragmented_pnvm(&self) -> bool {
         let mut remaining = self.records;
         while !remaining.is_empty() {

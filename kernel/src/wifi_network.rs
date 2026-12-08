@@ -12,10 +12,46 @@ struct TxStats {
     airtime_us: u64,
     last_rate: Option<u32>,
     last_failure: Option<u8>,
+    rx_frames: u64,
+    rx_ba_frames: u64,
+    rx_amsdu: u64,
+    rx_retries: u64,
+    last_rx_rate: u32,
+    max_rx_rate: u32,
+    last_rx_energy: (u8, u8),
 }
 static TX: LocalLock<TxStats> = LocalLock::new(TxStats {
     packets: 0, failures: 0, retries: 0, airtime_us: 0, last_rate: None, last_failure: None,
+    rx_frames: 0, rx_ba_frames: 0, rx_amsdu: 0, rx_retries: 0,
+    last_rx_rate: 0, max_rx_rate: 0, last_rx_energy: (0, 0),
 });
+static LINK_SUMMARY: LocalLock<alloc::string::String> = LocalLock::new(alloc::string::String::new());
+pub(crate) fn set_link_summary(summary: alloc::string::String) {
+    LINK_SUMMARY.with(|slot| *slot = summary);
+}
+pub(crate) fn observe_rx(
+    frames: u64,
+    ba_frames: u64,
+    amsdu: u64,
+    rx_retries: u64,
+    rx_rate: u32,
+    max_rx_rate: u32,
+    rx_energy: (u8, u8),
+) {
+    TX.with(|stats| {
+        stats.rx_frames += frames;
+        stats.rx_ba_frames += ba_frames;
+        stats.rx_amsdu += amsdu;
+        stats.rx_retries += rx_retries;
+        if rx_rate != 0 {
+            stats.last_rx_rate = rx_rate;
+            stats.last_rx_energy = rx_energy;
+            if (max_rx_rate & 0x07ff) > (stats.max_rx_rate & 0x07ff) {
+                stats.max_rx_rate = max_rx_rate;
+            }
+        }
+    });
+}
 pub(crate) fn observe_tx(report: aluminos_iwlwifi::context::TxReport) {
     TX.with(|stats| {
         stats.packets += 1;
@@ -31,10 +67,20 @@ pub(crate) fn observe_tx(report: aluminos_iwlwifi::context::TxReport) {
 }
 pub(crate) fn describe_tx(out: &mut alloc::string::String) {
     use core::fmt::Write;
+    LINK_SUMMARY.with(|summary| {
+        if !summary.is_empty() {
+            let _ = writeln!(out, "{summary}");
+        }
+    });
     let stats = TX.with(|stats| *stats);
-    if stats.packets != 0 {
-        let _ = writeln!(out, "wifi tx-completed={} failed={} retries={} airtime-us={} last-rate-flags={:x?} last-failure={:x?}",
-            stats.packets, stats.failures, stats.retries, stats.airtime_us, stats.last_rate, stats.last_failure);
+    if stats.packets != 0 || stats.rx_frames != 0 {
+        let _ = writeln!(
+            out,
+            "wifi tx-completed={} failed={} retries={} airtime-us={} last-rate-flags={:x?} last-failure={:x?} rx-frames={} rx-ba={} rx-amsdu={} rx-ret={} rx-rate={:#x}(max={:#x}) rssi=({},{})",
+            stats.packets, stats.failures, stats.retries, stats.airtime_us, stats.last_rate, stats.last_failure,
+            stats.rx_frames, stats.rx_ba_frames, stats.rx_amsdu, stats.rx_retries,
+            stats.last_rx_rate, stats.max_rx_rate, stats.last_rx_energy.0, stats.last_rx_energy.1
+        );
     }
 }
 
@@ -64,7 +110,7 @@ impl Notify for Wake {
     fn completion(&self) { PENDING.completion(); flush(); }
 }
 pub(crate) fn publish(mac: [u8; 6]) -> Owner {
-    let (owner, client) = channel::pair(MacAddress(mac), Arc::new(Wake));
+    let (owner, client) = channel::pair_pipelined(MacAddress(mac), Arc::new(Wake), 256, 256);
     let old = CLIENT.with(|slot| slot.replace((client, None)));
     drop(old);
     Wake.completion();

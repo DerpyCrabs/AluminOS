@@ -114,8 +114,8 @@ fn setup_config(bounded: bool, timeout_ms: u32) -> (
     });
     let mut sockets = SocketSet::new(vec![]);
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; 8192]),
-        tcp::SocketBuffer::new(vec![0; 8192]),
+        tcp::SocketBuffer::new(vec![0; BUFFER_BYTES.max(8192) + 4096]),
+        tcp::SocketBuffer::new(vec![0; BUFFER_BYTES.max(8192) + 4096]),
     );
     socket.listen(443).unwrap();
     let handle = sockets.add(socket);

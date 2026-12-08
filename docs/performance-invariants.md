@@ -96,3 +96,21 @@ In AluminOS's single-address-space Ring-0 design (`docs/02-design-direction.md`)
     python3 scripts/machine.py build --machine mind
     ```
   - Cost: `146s` full build (~2× full, ~5–8× incremental). Gain: +17–55% on kernel-bound microbenchmarks, `-0.3s` on `core+alloc+platform` (`8.38s`), `-1.5..2.0s` on `selfhost-kernel` (`87.28s`).
+
+## Network Stack High-Throughput Results (QEMU `virtio-net` & Physical Mind Wi-Fi 6)
+
+- **Shared Network Pipeline (`drivers/virtio/src/net.rs`, `services/network/`, `kernel/src/linux_runtime.rs`, `kernel/src/win64_winsock.rs`, `services/tls/`):**
+  - 256-slot RX/TX descriptor rings with batched VirtIO refills and single-doorbell TX bursts, `smoltcp` TCP window scaling (`tcp-window-scaling`, 256 KiB socket buffers), coalesced RX/TX queue handoff (`pair_pipelined`, 256/256), large `read`/`write`/`send`/`recv` I/O chunks (128–256 KiB), and 64 KiB TLS records.
+  - **QEMU KVM `virtio-net` (`tests/runtime-performance/net_bench.c`, 512 MiB, `errs=0`):**
+    - **RX**: `1T = 3,949 Mbps`, `4T = 5,703 Mbps`, `8T = 5,054 Mbps`, `16T = 3,768 Mbps` (exceeds 1 Gbps Ethernet target by **3.8–5.7×**).
+    - **TX**: `1T = 1,369 Mbps`, `4T = 2,022 Mbps`, `8T = 2,205 Mbps` (exceeds 1 Gbps Ethernet target by **1.4–2.2×**).
+- **Physical Khadas Mind AX211/BZ Wi-Fi 6 (`8086:7740`, `iwlwifi-bz-b0-gf-a0-100.ucode`, `GL-MT3000-7a6-5G` ch 36 160 MHz):**
+  - 12 MiB DMA arena (`RX0=64`, `RX1=384` RSS queue 1, `DATA_TFD_ENTRIES=1024`, `DATA_TX_SLOTS=256`), 160 MHz HE-MCS 0..11 2×2 MIMO negotiation, 256-frame RX BlockAck reorder (`FRAME_RELEASE` / `BAR_FRAME_RELEASE`), A-MSDU decapsulation, embedded TLV 74 PNVM with 4 KiB page-aligned fragmented chunks, `INIT_COMPLETE` wait, and full 5 GHz Spectrum Management / Operating Classes `AssocReq` IEs.
+  - **TX**: **`226.1 Mbps`** (`1T`, `32 MiB`, `errs=0`, 160 MHz HE-MCS 5–6 NSS 2; up from ~15 Mbps; Mind Linux baseline `845 Mbps`).
+  - **RX (in progress)**: currently capped at Legacy OFDM 6 Mbps (`0xc100`, `~3.8 Mbps`, `~315–358` PHY CRC errors vs `0` / `541 Mbps` on Mind Linux); requires physical Mind recovery to continue cold-boot PHY/RF comparison.
+- **Physical Deploy Iteration Speed (`toolchains/boot/install_physical.py`):**
+  - Fast `gzip -1` + C `gzip -dc` verification, single-session batched `debugfs -f -` ext4 inspection/sync, and non-blocking `systemd-run --on-active=1` reboot reduced `deploy-physical` remote time from **`30.7s` to `7.28s`** (**4.2× faster**).
+- **Reproduction:**
+  - Networking unit tests: `cargo +nightly-2026-10-26 test -p aluminos-iwlwifi -p aluminos-usb -p aluminos-network -p aluminos-tls -p aluminos-virtio`
+  - Installer unit tests: `python3 -m unittest toolchains/boot/test_install_physical.py`
+  - TCP throughput benchmark (`tests/runtime-performance/net_bench.c`): run `net_bench_host server 19876` on host and `/bin/net_bench client <host-ip> 19876 <rx|tx> <streams> <mib>` in guest.

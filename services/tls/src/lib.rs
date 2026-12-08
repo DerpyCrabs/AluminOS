@@ -105,6 +105,7 @@ pub struct Client {
     config: Arc<rustls::ClientConfig>,
     name: ServerName<'static>,
     incoming: Vec<u8>,
+    scratch: Vec<u8>,
     state: State,
 }
 struct CachedConfig {
@@ -185,6 +186,7 @@ impl Client {
             config,
             name,
             incoming: Vec::new(),
+            scratch: Vec::new(),
             state: State::Handshaking,
         }
     }
@@ -296,9 +298,13 @@ impl Client {
         let mut output = Vec::new();
         let mut received = Vec::new();
         let result = (|| -> Result<(), Error> {
-        let mut scratch = Vec::new();
-        scratch.try_reserve_exact(MAX_INPUT).map_err(|_| Error::Capacity)?;
-        scratch.resize(MAX_INPUT, 0);
+        if self.scratch.len() < MAX_INPUT {
+            self.scratch
+                .try_reserve_exact(MAX_INPUT - self.scratch.len())
+                .map_err(|_| Error::Capacity)?;
+            self.scratch.resize(MAX_INPUT, 0);
+        }
+        let scratch = &mut self.scratch[..MAX_INPUT];
         for _ in 0..MAX_STEPS {
             // Rustls can retain offsets into incoming for a handshake message
             // fragmented across complete TLS records, even at WriteTraffic.
@@ -311,7 +317,7 @@ impl Client {
             let mut stop = false;
             match status.state.map_err(Error::Tls)? {
                 ConnectionState::EncodeTlsData(mut encode) => {
-                    let n = encode.encode(&mut scratch).map_err(|_| Error::Capacity)?;
+                    let n = encode.encode(scratch).map_err(|_| Error::Capacity)?;
                     append_record(&mut output, &scratch[..n], MAX_OUTPUT)?;
                 }
                 ConnectionState::TransmitTlsData(transmit) => {
@@ -327,7 +333,7 @@ impl Client {
                 ConnectionState::WriteTraffic(mut traffic) => {
                     if close {
                         let n = traffic
-                            .queue_close_notify(&mut scratch)
+                            .queue_close_notify(scratch)
                             .map_err(|_| Error::Internal)?;
                         append_record(&mut output, &scratch[..n], MAX_OUTPUT)?;
                         self.state = if self.state == State::PeerClosed {
@@ -339,7 +345,7 @@ impl Client {
                         self.state = State::Connected;
                         if let Some(bytes) = plaintext {
                             let n = traffic
-                                .encrypt(bytes, &mut scratch)
+                                .encrypt(bytes, scratch)
                                 .map_err(|_| Error::Internal)?;
                             append_record(&mut output, &scratch[..n], MAX_OUTPUT)?;
                         }

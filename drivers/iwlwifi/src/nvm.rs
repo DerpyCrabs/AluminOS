@@ -99,11 +99,28 @@ impl Radio {
 
     /// PHY_CONTEXT_CMD v4, primary 20 MHz, firmware-managed receive chains.
     pub fn add_phy(&self, channel: u8, dual_band_concurrent: bool) -> Option<[u8; 32]> {
+        self.add_phy_wide(channel, 0, 0, dual_band_concurrent)
+    }
+
+    /// PHY_CONTEXT_CMD v4 with explicit channel width (0=20, 1=40, 2=80, 3=160 MHz)
+    /// and primary control channel position (`IWL_PHY_CTRL_POS_*`).
+    pub fn add_phy_wide(
+        &self,
+        channel: u8,
+        width: u8,
+        ctrl_pos: u8,
+        dual_band_concurrent: bool,
+    ) -> Option<[u8; 32]> {
+        if width > 3 {
+            return None;
+        }
         let (band, _) = self.channels().find(|&(_, number)| number == channel)?;
         let mut cmd = [0; 32];
         cmd[4..8].copy_from_slice(&1u32.to_le_bytes());
         cmd[8..12].copy_from_slice(&u32::from(channel).to_le_bytes());
         cmd[12] = band as u8;
+        cmd[13] = width;
+        cmd[14] = ctrl_pos;
         cmd[16] = u8::from(dual_band_concurrent && band == 0);
         Some(cmd)
     }

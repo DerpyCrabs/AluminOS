@@ -24,6 +24,7 @@ pub struct Driver<T: Transport, const N: usize = 64> {
     generation: u8,
     failed: bool,
     interrupts: bool,
+    tx_pending_doorbell: bool,
     diagnostic: [u64; 3],
 }
 impl<T: crate::InterruptSetup, const N: usize> Driver<T, N> {
@@ -71,6 +72,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                 generation,
                 failed: false,
                 interrupts: false,
+                tx_pending_doorbell: false,
                 diagnostic: [0; 3],
             }),
             Err(e) => {
@@ -100,23 +102,51 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             _ => aluminos_net::Error::Device,
         }
     }
-    fn send(&mut self, frame: FrameRef<'_>) -> Result<(), Error> {
-        self.healthy()?;
-        let id = self.tx.free_id().ok_or(Error::Busy)?;
-        for offset in (0..HEADER_LEN).step_by(2) {
-            self.tx.write_buffer(id, offset, Width::U16, 0)?;
+    fn send_inner(&mut self, frame: FrameRef<'_>, notify: bool) -> Result<(), Error> {
+        if !self.tx_pending_doorbell {
+            self.healthy()?;
+        } else if self.failed {
+            return Err(Error::Status);
         }
-        // Only aligned u16 operations: final odd byte has a zero padding partner
-        // inside the CPU-owned stride, but descriptor length excludes padding.
-        for (i, pair) in frame.bytes().chunks(2).enumerate() {
-            let value = u16::from_le_bytes([pair[0], *pair.get(1).unwrap_or(&0)]);
-            self.tx
-                .write_buffer(id, HEADER_LEN + i * 2, Width::U16, u64::from(value))?;
+        let id = self.tx.free_id().ok_or(Error::Busy)?;
+        self.tx.write_payload(id, 0, &[0u8; HEADER_LEN])?;
+        let payload = frame.bytes();
+        let aligned = payload.len() & !3;
+        if aligned != 0 {
+            self.tx.write_payload(id, HEADER_LEN, &payload[..aligned])?;
+        }
+        let rem = payload.len() - aligned;
+        if rem != 0 {
+            let mut tail = [0u8; 4];
+            tail[..rem].copy_from_slice(&payload[aligned..]);
+            self.tx.write_buffer(
+                id,
+                HEADER_LEN + aligned,
+                Width::U32,
+                u64::from(u32::from_le_bytes(tail)),
+            )?;
         }
         self.tx
-            .submit(id, (HEADER_LEN + frame.bytes().len()) as u32, false)?;
-        self.tx.before_doorbell();
-        self.transport.notify(1, self.tx_notify)
+            .submit(id, (HEADER_LEN + payload.len()) as u32, false)?;
+        if notify {
+            self.tx_pending_doorbell = false;
+            self.tx.before_doorbell();
+            self.transport.notify(1, self.tx_notify)
+        } else {
+            self.tx_pending_doorbell = true;
+            Ok(())
+        }
+    }
+    fn flush_tx_inner(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Status);
+        }
+        if self.tx_pending_doorbell {
+            self.tx_pending_doorbell = false;
+            self.tx.before_doorbell();
+            self.transport.notify(1, self.tx_notify)?;
+        }
+        Ok(())
     }
     fn service(&mut self, budget: usize, sink: &mut dyn FrameSink) -> Result<usize, Error> {
         if self.failed {
@@ -162,10 +192,16 @@ impl<T: Transport, const N: usize> Driver<T, N> {
                 return Err(Error::Queue);
             }
             let len = c.len as usize - HEADER_LEN;
-            for (i, pair) in bytes[..len].chunks_mut(2).enumerate() {
-                let value = (self.rx.read_buffer(c.id, HEADER_LEN + i * 2, Width::U16)? as u16)
+            let aligned = len & !3;
+            if aligned != 0 {
+                self.rx
+                    .read_payload(c.id, HEADER_LEN, &mut bytes[..aligned])?;
+            }
+            let rem = len - aligned;
+            if rem != 0 {
+                let tail = (self.rx.read_buffer(c.id, HEADER_LEN + aligned, Width::U32)? as u32)
                     .to_le_bytes();
-                pair.copy_from_slice(&value[..pair.len()]);
+                bytes[aligned..len].copy_from_slice(&tail[..rem]);
             }
             // Copy completed bytes before re-publication. No live DMA borrow escapes.
             self.rx.submit(c.id, BUFFER_LEN as u32, true)?;
@@ -226,7 +262,19 @@ impl<T: Transport, const N: usize> NetworkDevice for Driver<T, N> {
         self.mac
     }
     fn transmit(&mut self, frame: FrameRef<'_>) -> Result<(), aluminos_net::Error> {
-        match self.send(frame) {
+        match self.send_inner(frame, true) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+    fn transmit_more(&mut self, frame: FrameRef<'_>, more: bool) -> Result<(), aluminos_net::Error> {
+        match self.send_inner(frame, !more) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+    fn flush_tx(&mut self) -> Result<(), aluminos_net::Error> {
+        match self.flush_tx_inner() {
             Ok(()) => Ok(()),
             Err(e) => Err(self.fail(e)),
         }

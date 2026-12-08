@@ -20,7 +20,8 @@ use alloc::{
 use aluminos_acpi::host::Host;
 use aluminos_network::{
     Connection as NetConnection, DnsQuery as NetDnsQuery, Endpoint as NetEndpoint,
-    Error as NetError, Network as AluminosNetwork, Received as NetReceived, State as NetTcpState,
+    Error as NetError, Network as AluminosNetwork, ReceiveStatus as NetReceiveStatus,
+    State as NetTcpState,
 };
 use aluminos_linux::{
     abi::*,
@@ -4380,6 +4381,8 @@ enum NetTcpPhase {
     Failed(i64),
 }
 
+const LINUX_NET_BUF_CAP: usize = 1024 * 1024;
+
 struct LinuxNetTcpState {
     phase: NetTcpPhase,
     conn: Option<NetConnection>,
@@ -4394,6 +4397,7 @@ struct LinuxNetTcpState {
     rx_queue: VecDeque<u8>,
     peer_eof: bool,
     so_error: i32,
+    waiters: Vec<Arc<WaitSignal>>,
 }
 
 struct LinuxNetTcp {
@@ -4434,6 +4438,18 @@ static LINUX_NET_TCP: spin::Mutex<BTreeMap<u64, Arc<LinuxNetTcp>>> = spin::Mutex
 static LINUX_NET_DNS: spin::Mutex<BTreeMap<u64, (LinuxDnsReq, Arc<LinuxNetUdpDns>)>> =
     spin::Mutex::new(BTreeMap::new());
 static LINUX_NET_RETIRED: spin::Mutex<Vec<LinuxNetRetire>> = spin::Mutex::new(Vec::new());
+static LINUX_NET_DEFERRED_WAKES: spin::Mutex<Vec<Arc<WaitSignal>>> = spin::Mutex::new(Vec::new());
+
+pub(crate) fn flush_network_wakes() {
+    let wakes = {
+        let mut q = LINUX_NET_DEFERRED_WAKES.lock();
+        if q.is_empty() {
+            return;
+        }
+        core::mem::take(&mut *q)
+    };
+    wake_wait_signals(wakes);
+}
 
 fn wake_linux_net_worker() {
     if let Some(ch) = crate::browser_http::global() {
@@ -4546,110 +4562,152 @@ pub(crate) fn drive_network(net: &mut AluminosNetwork, now_ms: u64) -> Option<u6
     }
 
     // Drive native Linux TCP sockets.
+    let mut moved_data = false;
     let sockets: Vec<Arc<LinuxNetTcp>> = LINUX_NET_TCP.lock().values().cloned().collect();
     for sock in sockets {
-        let mut st = sock.state.lock();
-        if st.conn.is_none() {
-            if let Some(ep) = st.pending_connect {
-                match net.connect(ep, now_ms) {
-                    Ok(c) => {
-                        st.conn = Some(c);
-                        st.pending_connect = None;
-                        any_active = true;
-                    }
-                    Err(NetError::WouldBlock) => {
-                        any_active = true;
-                    }
-                    Err(_) => {
-                        st.pending_connect = None;
-                        st.phase = NetTcpPhase::Failed(ECONNREFUSED);
-                        st.so_error = (-ECONNREFUSED) as i32;
-                        st.tx_writable = false;
+        let woken = {
+            let mut st = sock.state.lock();
+            let mut notify = false;
+            if st.conn.is_none() {
+                if let Some(ep) = st.pending_connect {
+                    match net.connect(ep, now_ms) {
+                        Ok(c) => {
+                            st.conn = Some(c);
+                            st.pending_connect = None;
+                            any_active = true;
+                            moved_data = true;
+                        }
+                        Err(NetError::WouldBlock) => {
+                            any_active = true;
+                        }
+                        Err(_) => {
+                            st.pending_connect = None;
+                            st.phase = NetTcpPhase::Failed(ECONNREFUSED);
+                            st.so_error = (-ECONNREFUSED) as i32;
+                            st.tx_writable = false;
+                            notify = true;
+                        }
                     }
                 }
             }
-        }
-        if let Some(c) = st.conn {
-            match net.state(c) {
-                Ok(NetTcpState::Connecting) => {
-                    any_active = true;
-                }
-                Ok(NetTcpState::Connected) => {
-                    if st.phase == NetTcpPhase::Connecting {
-                        st.phase = NetTcpPhase::Connected;
-                        st.so_error = 0;
-                        if st.local_ip == [0; 4] && local_ip != [0; 4] {
-                            st.local_ip = local_ip;
+            if let Some(c) = st.conn {
+                match net.state(c) {
+                    Ok(NetTcpState::Connecting) => {
+                        any_active = true;
+                    }
+                    Ok(NetTcpState::Connected) => {
+                        if st.phase == NetTcpPhase::Connecting {
+                            st.phase = NetTcpPhase::Connected;
+                            st.so_error = 0;
+                            if st.local_ip == [0; 4] && local_ip != [0; 4] {
+                                st.local_ip = local_ip;
+                            }
+                            notify = true;
                         }
-                    }
-                    while !st.tx_queue.is_empty() {
-                        let (head, _) = st.tx_queue.as_slices();
-                        let take = head.len().min(4096);
-                        match net.write_some(c, &head[..take]) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                st.tx_queue.drain(..n);
-                            }
-                            Err(NetError::WouldBlock) => break,
-                            Err(_) => {
-                                st.phase = NetTcpPhase::Failed(ECONNRESET);
-                                st.so_error = (-ECONNRESET) as i32;
-                                st.tx_writable = false;
-                                break;
-                            }
-                        }
-                    }
-                    if st.pending_close && st.tx_queue.is_empty() {
-                        let _ = net.close(c);
-                        st.pending_close = false;
-                    }
-                    st.tx_writable = net.write_ready(c, 1).unwrap_or(false);
-                    let avail = (256 * 1024usize).saturating_sub(st.rx_queue.len());
-                    if avail > 0 && !st.peer_eof {
-                        match net.receive_up_to(c, avail) {
-                            Ok(NetReceived::Bytes(bytes)) if !bytes.is_empty() => {
-                                st.rx_queue.extend(bytes);
-                            }
-                            Ok(NetReceived::End) => {
-                                st.peer_eof = true;
-                            }
-                            Ok(NetReceived::Bytes(_) | NetReceived::Pending) => {}
-                            Err(_) => {
-                                st.peer_eof = true;
+                        while !st.tx_queue.is_empty() {
+                            let (head, _) = st.tx_queue.as_slices();
+                            let take = head.len().min(65536);
+                            match net.write_some(c, &head[..take]) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    st.tx_queue.drain(..n);
+                                    moved_data = true;
+                                    notify = true;
+                                }
+                                Err(NetError::WouldBlock) => break,
+                                Err(_) => {
+                                    st.phase = NetTcpPhase::Failed(ECONNRESET);
+                                    st.so_error = (-ECONNRESET) as i32;
+                                    st.tx_writable = false;
+                                    notify = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    any_active = true;
-                }
-                Ok(NetTcpState::Closing) => {
-                    let avail = (256 * 1024usize).saturating_sub(st.rx_queue.len());
-                    if avail > 0 && !st.peer_eof {
-                        match net.receive_up_to(c, avail) {
-                            Ok(NetReceived::Bytes(bytes)) if !bytes.is_empty() => {
-                                st.rx_queue.extend(bytes);
-                            }
-                            Ok(NetReceived::End) | Err(_) => {
-                                st.peer_eof = true;
-                            }
-                            _ => {}
+                        if st.pending_close && st.tx_queue.is_empty() {
+                            let _ = net.close(c);
+                            st.pending_close = false;
                         }
+                        let writable_now = net.write_ready(c, 1).unwrap_or(false);
+                        if writable_now && !st.tx_writable {
+                            notify = true;
+                        }
+                        st.tx_writable = writable_now;
+                        let avail = LINUX_NET_BUF_CAP.saturating_sub(st.rx_queue.len());
+                        if avail > 0 && !st.peer_eof {
+                            let rxq = &mut st.rx_queue;
+                            match net.receive_with(c, avail, |bytes| {
+                                rxq.extend(bytes);
+                                bytes.len()
+                            }) {
+                                Ok(NetReceiveStatus::Bytes(n)) if n > 0 => {
+                                    moved_data = true;
+                                    notify = true;
+                                }
+                                Ok(NetReceiveStatus::End) => {
+                                    st.peer_eof = true;
+                                    notify = true;
+                                }
+                                Ok(NetReceiveStatus::Bytes(_) | NetReceiveStatus::Pending) => {}
+                                Err(_) => {
+                                    st.peer_eof = true;
+                                    notify = true;
+                                }
+                            }
+                        }
+                        any_active = true;
                     }
-                    any_active = true;
-                }
-                Ok(NetTcpState::Closed | NetTcpState::Failed) | Err(_) => {
-                    if st.phase == NetTcpPhase::Connecting {
-                        st.phase = NetTcpPhase::Failed(ECONNREFUSED);
-                        st.so_error = (-ECONNREFUSED) as i32;
-                    } else {
-                        st.peer_eof = true;
-                        st.tx_writable = false;
+                    Ok(NetTcpState::Closing) => {
+                        let avail = LINUX_NET_BUF_CAP.saturating_sub(st.rx_queue.len());
+                        if avail > 0 && !st.peer_eof {
+                            let rxq = &mut st.rx_queue;
+                            match net.receive_with(c, avail, |bytes| {
+                                rxq.extend(bytes);
+                                bytes.len()
+                            }) {
+                                Ok(NetReceiveStatus::Bytes(n)) if n > 0 => {
+                                    moved_data = true;
+                                    notify = true;
+                                }
+                                Ok(NetReceiveStatus::End) | Err(_) => {
+                                    st.peer_eof = true;
+                                    notify = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        any_active = true;
+                    }
+                    Ok(NetTcpState::Closed | NetTcpState::Failed) | Err(_) => {
+                        if st.phase == NetTcpPhase::Connecting {
+                            st.phase = NetTcpPhase::Failed(ECONNREFUSED);
+                            st.so_error = (-ECONNREFUSED) as i32;
+                            notify = true;
+                        } else if !st.peer_eof || st.tx_writable {
+                            st.peer_eof = true;
+                            st.tx_writable = false;
+                            notify = true;
+                        }
                     }
                 }
             }
+            if notify && !st.waiters.is_empty() {
+                core::mem::take(&mut st.waiters)
+            } else {
+                Vec::new()
+            }
+        };
+        if !woken.is_empty() {
+            for sig in &woken {
+                sig.signaled.store(true, Ordering::SeqCst);
+            }
+            LINUX_NET_DEFERRED_WAKES.lock().extend(woken);
         }
     }
 
-    if any_active {
+    if moved_data {
+        Some(now_ms)
+    } else if any_active {
         Some(now_ms.saturating_add(5))
     } else {
         None
@@ -9544,7 +9602,9 @@ fn net_tcp_send(proc_ref: &LinuxProcess, sock: &Arc<LinuxNetTcp>, nonblock: bool
     if slice.is_empty() {
         return 0;
     }
+    let mut cached_sig: Option<Arc<WaitSignal>> = None;
     loop {
+        let mut reg_sig: Option<Arc<WaitSignal>> = None;
         {
             let mut st = sock.state.lock();
             match st.phase {
@@ -9557,8 +9617,7 @@ fn net_tcp_send(proc_ref: &LinuxProcess, sock: &Arc<LinuxNetTcp>, nonblock: bool
                     }
                 }
                 NetTcpPhase::Connected => {
-                    let cap = 256 * 1024usize;
-                    let avail = cap.saturating_sub(st.tx_queue.len());
+                    let avail = LINUX_NET_BUF_CAP.saturating_sub(st.tx_queue.len());
                     if avail > 0 {
                         let n = avail.min(slice.len());
                         st.tx_queue.extend(&slice[..n]);
@@ -9571,13 +9630,28 @@ fn net_tcp_send(proc_ref: &LinuxProcess, sock: &Arc<LinuxNetTcp>, nonblock: bool
                     }
                 }
             }
+            if cached_sig.is_none() {
+                if let Ok(tok) = WaitToken::new() {
+                    cached_sig = Some(Arc::new(WaitSignal {
+                        token: tok,
+                        signaled: AtomicBool::new(false),
+                    }));
+                }
+            }
+            if let Some(ref sig) = cached_sig {
+                sig.signaled.store(false, Ordering::SeqCst);
+                st.waiters.push(sig.clone());
+                reg_sig = Some(sig.clone());
+            }
         }
         if proc_ref.exiting.load(Ordering::Acquire) {
             return EINTR;
         }
         wake_linux_net_worker();
-        if let Ok(home) = crate::browser_smp::homes().current() {
-            home.yield_now();
+        if let (Some(sig), Ok(home)) = (reg_sig, crate::browser_smp::homes().current()) {
+            let _ = home.wait(&sig.token, None, &mut || {
+                !sig.signaled.load(Ordering::SeqCst) && !proc_ref.exiting.load(Ordering::Acquire)
+            });
         } else {
             core::hint::spin_loop();
         }
@@ -9597,22 +9671,28 @@ fn net_tcp_recv(
     }
     let peek = (msg_flags & MSG_PEEK) != 0;
     let nb = nonblock || (msg_flags & MSG_DONTWAIT) != 0;
+    let Ok(dst_slice) = user_slice_mut(dst_addr, count) else {
+        return EFAULT;
+    };
+    let mut cached_sig: Option<Arc<WaitSignal>> = None;
     loop {
+        let mut reg_sig: Option<Arc<WaitSignal>> = None;
         {
             let mut st = sock.state.lock();
             if !st.rx_queue.is_empty() {
+                let was_high = st.rx_queue.len() >= LINUX_NET_BUF_CAP / 2;
                 let n = st.rx_queue.len().min(count);
-                let mut tmp = Vec::with_capacity(n);
-                if peek {
-                    tmp.extend(st.rx_queue.iter().take(n).copied());
-                } else {
-                    tmp.extend(st.rx_queue.drain(..n));
-                }
-                drop(st);
-                if write_user_bytes(dst_addr, &tmp).is_err() {
-                    return EFAULT;
+                let (s1, s2) = st.rx_queue.as_slices();
+                let n1 = n.min(s1.len());
+                dst_slice[..n1].copy_from_slice(&s1[..n1]);
+                if n > n1 {
+                    dst_slice[n1..n].copy_from_slice(&s2[..n - n1]);
                 }
                 if !peek {
+                    st.rx_queue.drain(..n);
+                }
+                drop(st);
+                if !peek && was_high {
                     wake_linux_net_worker();
                 }
                 return n as i64;
@@ -9629,13 +9709,28 @@ fn net_tcp_recv(
             if nb {
                 return EAGAIN;
             }
+            if cached_sig.is_none() {
+                if let Ok(tok) = WaitToken::new() {
+                    cached_sig = Some(Arc::new(WaitSignal {
+                        token: tok,
+                        signaled: AtomicBool::new(false),
+                    }));
+                }
+            }
+            if let Some(ref sig) = cached_sig {
+                sig.signaled.store(false, Ordering::SeqCst);
+                st.waiters.push(sig.clone());
+                reg_sig = Some(sig.clone());
+            }
         }
         if proc_ref.exiting.load(Ordering::Acquire) {
             return EINTR;
         }
         wake_linux_net_worker();
-        if let Ok(home) = crate::browser_smp::homes().current() {
-            home.yield_now();
+        if let (Some(sig), Ok(home)) = (reg_sig, crate::browser_smp::homes().current()) {
+            let _ = home.wait(&sig.token, None, &mut || {
+                !sig.signaled.load(Ordering::SeqCst) && !proc_ref.exiting.load(Ordering::Acquire)
+            });
         } else {
             core::hint::spin_loop();
         }
@@ -10382,7 +10477,29 @@ fn register_desc_waiter(
                 }
             }
         }
-        DescKind::NetTcp(_) | DescKind::NetUdpDns(_) => {
+        DescKind::NetTcp(sock) => {
+            let mut st = sock.state.lock();
+            match st.phase {
+                NetTcpPhase::Failed(_) => rev |= POLLERR | POLLHUP | (want & (POLLIN | POLLOUT)),
+                NetTcpPhase::Closed => rev |= POLLHUP | (want & POLLIN),
+                NetTcpPhase::Connected => {
+                    if (!st.rx_queue.is_empty() || st.peer_eof) && (want & POLLIN) != 0 {
+                        rev |= POLLIN;
+                    }
+                    if st.peer_eof && (want & (EPOLLRDHUP as i16)) != 0 {
+                        rev |= EPOLLRDHUP as i16;
+                    }
+                    if (st.tx_writable || st.tx_queue.len() < LINUX_NET_BUF_CAP) && (want & POLLOUT) != 0 {
+                        rev |= POLLOUT;
+                    }
+                }
+                NetTcpPhase::Connecting | NetTcpPhase::Unbound => {}
+            }
+            if rev == 0 {
+                st.waiters.push(tok.clone());
+            }
+        }
+        DescKind::NetUdpDns(_) => {
             rev = check_desc_ready(proc_ref, target, want);
             if rev == 0 {
                 needs_net = true;
@@ -11203,6 +11320,7 @@ fn dispatch_syscall_inner(
                             rx_queue: VecDeque::new(),
                             peer_eof: false,
                             so_error: 0,
+                            waiters: Vec::new(),
                         }),
                     });
                     LINUX_NET_TCP.lock().insert(id, sock.clone());
