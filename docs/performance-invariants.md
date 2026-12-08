@@ -99,16 +99,16 @@ In AluminOS's single-address-space Ring-0 design (`docs/02-design-direction.md`)
 
 ## Network Stack High-Throughput Results (QEMU `virtio-net` & Physical Mind Wi-Fi 6)
 
-- **Shared Network Pipeline (`drivers/virtio/src/net.rs`, `services/network/`, `kernel/src/linux_runtime.rs`, `kernel/src/win64_winsock.rs`, `services/tls/`):**
-  - 256-slot RX/TX descriptor rings with batched VirtIO refills and single-doorbell TX bursts, `smoltcp` TCP window scaling (`tcp-window-scaling`, 256 KiB socket buffers), coalesced RX/TX queue handoff (`pair_pipelined`, 256/256), large `read`/`write`/`send`/`recv` I/O chunks (128–256 KiB), and 64 KiB TLS records.
+- **Shared Network Pipeline (`drivers/virtio/src/net.rs`, `services/network/`, `kernel/src/native_http.rs`, `kernel/src/linux_runtime.rs`, `kernel/src/win64_winsock.rs`, `services/tls/`):**
+  - 256-slot RX/TX descriptor rings with batched VirtIO refills and single-doorbell TX bursts, `smoltcp` TCP window scaling (`1 MiB` TX/RX socket buffers, RFC 7323 `shift=4`, `256`-frame / `512`-token adapter bursts, immediate post-`drive_network` TX flush in `native_http.rs`), coalesced RX/TX queue handoff, large `read`/`write`/`send`/`recv` I/O chunks (128–256 KiB), and 64 KiB TLS records.
   - **QEMU KVM `virtio-net` (`tests/runtime-performance/net_bench.c`, 512 MiB, `errs=0`):**
     - **RX**: `1T = 3,949 Mbps`, `4T = 5,703 Mbps`, `8T = 5,054 Mbps`, `16T = 3,768 Mbps` (exceeds 1 Gbps Ethernet target by **3.8–5.7×**).
     - **TX**: `1T = 1,369 Mbps`, `4T = 2,022 Mbps`, `8T = 2,205 Mbps` (exceeds 1 Gbps Ethernet target by **1.4–2.2×**).
 - **Physical Khadas Mind AX211/BZ Wi-Fi 6 (`8086:7740`, `iwlwifi-bz-b0-gf-a0-100.ucode`, `GL-MT3000-7a6-5G` ch 36 160 MHz):**
   - 12 MiB DMA arena with Linux-matching `IWL_AMSDU_4K` (`control_flags = 0x000f_0000`, `1536 × 4 KiB` Q0 RX buffers), `DATA_TFD_ENTRIES = 1024`, `DATA_TX_SLOTS = 512 × 6 KiB`, `wifi_network` `2048/1024` pipelined channel, PCIe FLR `DevCtl`/`DevCtl2` preservation + MSI-X vector setup, 160 MHz HE-MCS 0..11 2×2 MIMO negotiation, hardware-split A-MSDU decapsulation + NSSN-driven 256-frame RX BlockAck reorder (`FRAME_RELEASE` / `BAR_FRAME_RELEASE`), up to 3-subframe TX A-MSDU driven by `TLC_MNG_UPDATE_NOTIF`, embedded TLV 74 PNVM with 4 KiB page-aligned fragmented chunks, `INIT_COMPLETE` wait, and full 5 GHz Spectrum Management / Operating Classes `AssocReq` IEs.
-  - **RX (`16T`, `64–128 MiB`, `errs=0`, 160 MHz HE-MCS 8–10 NSS 2):** **`527–735 Mbps`** (`631–735 Mbps` dedicated, `527 Mbps` concurrent with browser HTTPS page load; beats Mind Linux baseline `515–541 Mbps` by up to **+36%**).
-  - **TX (`16T`, `64 MiB`, `errs=0`, 160 MHz HE 2×2 MIMO + TX A-MSDU):** **`509–551 Mbps`** (`360 Mbps` `1T`, `525 Mbps` concurrent with browser HTTPS page load; Mind Linux baseline `845 Mbps`).
-  - **Evidence logs (ignored):** `target/net-bench/mind-w53.log`, `target/net-bench/mind-w54.log`, `target/net-bench/mind-w55.log`, `target/net-bench/mind-final.log`.
+  - **RX (`16T`, `64–128 MiB`, `errs=0`, 160 MHz HE-MCS 8–10 NSS 2):** **`594–743 Mbps`** (`593.6 Mbps` 64 MiB, `743.3 Mbps` 128 MiB; beats Mind Linux `522.6 / 681.5 Mbps` measured back-to-back on the same AP/channel).
+  - **TX (`errs=0`, 160 MHz HE 2×2 MIMO + TX A-MSDU):** **`507.4 Mbps`** (`1T` 16 MiB), **`598.1 Mbps`** (`16T` 64 MiB), **`626.3 Mbps`** (`16T` 128 MiB concurrent with browser HTTPS page load; Mind Linux back-to-back: `631.6 / 717.6 / 746.3 Mbps`).
+  - **Evidence logs (ignored):** `target/net-bench/mind-w53.log`, `target/net-bench/mind-w54.log`, `target/net-bench/mind-w55.log`, `target/net-bench/mind-w56.log`, `target/net-bench/mind-final.log`.
 - **Physical Deploy Iteration Speed (`toolchains/boot/install_physical.py`):**
   - Fast `gzip -1` + C `gzip -dc` verification, single-session batched `debugfs -f -` ext4 inspection/sync, and non-blocking `systemd-run --on-active=1` reboot reduced `deploy-physical` remote time from **`30.7s` to `7.28s`** (**4.2× faster**).
 - **Reproduction:**

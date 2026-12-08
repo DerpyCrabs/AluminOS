@@ -280,6 +280,11 @@ impl Worker {
             }.map_err(|_| Failed)?;
             let winsock_due = crate::win64_winsock::drive_network(owned.engine.network_mut(), now);
             let linux_net_due = crate::linux_runtime::drive_network(owned.engine.network_mut(), now);
+            if matches!(operation, Operation::Control | Operation::Poll)
+                && (winsock_due == Some(now) || linux_net_due == Some(now))
+            {
+                owned.engine.network_mut().poll(&mut owned.net, now).map_err(|_| Failed)?;
+            }
             owned.poll_at = owned.engine.poll_at(now).map_err(|_| Failed)?;
             owned.poll_at = owned.poll_at.into_iter().chain(winsock_due).chain(linux_net_due).min();
             if owned.engine.network_mut().needs_background_poll() {

@@ -19,11 +19,11 @@ use smoltcp::{
 
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
 pub const MAX_CONNECTIONS: usize = 64;
-pub const BUFFER_BYTES: usize = 256 * 1024;
+pub const BUFFER_BYTES: usize = 1024 * 1024;
 // Receive credit is independent of the application's outbound write quantum.
-// 512 KiB activates RFC 7323 window scaling (shift=3) in smoltcp 0.14.0 for
-// sustained multi-hundred-Mbps to multi-Gbps single- and multi-stream downloads.
-const TCP_RECEIVE_BYTES: usize = 512 * 1024;
+// 1 MiB activates RFC 7323 window scaling (shift=4) in smoltcp 0.14.0 for
+// sustained single- and multi-stream Wi-Fi 6 / multi-Gbps Ethernet transfers.
+const TCP_RECEIVE_BYTES: usize = 1024 * 1024;
 pub const MAX_DNS_QUERIES: usize = 32;
 pub const DNS_TIMEOUT_MS: u64 = 10_000;
 #[derive(Clone, Copy, Debug)]

@@ -5,8 +5,8 @@ use smoltcp::{
     time::Instant,
 };
 
-pub(crate) const FRAMES: usize = 64;
-pub(crate) const WORK: usize = 128;
+pub(crate) const FRAMES: usize = 256;
+pub(crate) const WORK: usize = 512;
 pub(crate) struct Adapter {
     pub rx: VecDeque<Frame>,
     pub tx: VecDeque<Frame>,
@@ -86,7 +86,7 @@ mod tests {
     fn bounded_frames_and_tokens() {
         let mut a = Adapter::new().unwrap();
         let bytes = [0u8; MAX_FRAME_LEN];
-        for _ in 0..100 {
+        for _ in 0..(FRAMES + 32) {
             FrameSink::receive(&mut a, FrameRef::new(&bytes).unwrap());
         }
         assert_eq!(a.rx.len(), FRAMES);
