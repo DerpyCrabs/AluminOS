@@ -134,7 +134,9 @@ def parse_power_payload(text: str, host_ts: float | None = None) -> dict[str, An
                 "rc6_ticks": _int(kv.get("rc6_ticks")),
                 "rc6_tick_ns": _int(kv.get("rc6_tick_ns"), 1280),
             }
-        elif first == "display_backlight":
+        elif first == "display_backlight" or "display_backlight" in tokens:
+            if "power_profile" in kv:
+                sample["power_profile"] = kv.get("power_profile")
             sample["display_backlight"] = {
                 "available": _int(kv.get("available"), 0) != 0,
                 "nits": _int(kv.get("nits")),

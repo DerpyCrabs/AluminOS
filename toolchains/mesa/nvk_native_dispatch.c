@@ -132,7 +132,7 @@ static inline void cpu_pause(void)
    atomic_signal_fence(memory_order_seq_cst);
 #endif
 }
-struct aluminos_nvk_dispatch {struct service *service;void *context;};
+struct aluminos_nvk_dispatch {struct service *service;void *context;thrd_t creator;};
 /* Fixed scheduler capacity, not a presumed hardware topology. Services retain
  * no device context while idle and outlive transient Vulkan/scene leases. */
 static struct service *services[64];
@@ -217,7 +217,7 @@ struct aluminos_nvk_dispatch *aluminos_nvk_dispatch_create(void *context)
    if(!d)return NULL;
    call_once(&once,initialize);check(mtx_lock(&registry));
    if(!services[home])services[home]=create_service(home);
-   d->service=services[home];d->context=context;
+   d->service=services[home];d->context=context;d->creator=thrd_current();
    if(d->service)d->service->leases++;
    check(mtx_unlock(&registry));
    if(!d->service){free(d);return NULL;}
@@ -230,8 +230,13 @@ int32_t aluminos_nvk_dispatch_call_named(struct aluminos_nvk_dispatch *d, const 
    if(!d || !invoke || aluminos_thread_v1_current_home(&home))return -4;
    struct profile_record *profile = profile_enter(name);
    struct service *s=d->service;
-   if (profile) profile->same_home = home == s->home;
-   if (home == s->home) {
+   thrd_t self = thrd_current();
+   /* Only the pinned creator or service worker can safely invoke inline; a
+    * migratable caller transiently observed on s->home could migrate off-CPU
+    * mid-call and violate owning-CPU device/MMIO invariants. */
+   bool inline_ok = home == s->home && (thrd_equal(self, s->worker) || thrd_equal(self, d->creator));
+   if (profile) profile->same_home = inline_ok;
+   if (inline_ok) {
       if (atomic_load_explicit(&s->stopping, memory_order_acquire))
          return profile_return(profile, -4);
       check(mtx_lock(&s->execution));

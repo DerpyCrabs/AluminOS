@@ -237,7 +237,30 @@ pub extern "C" fn aluminos_shell_wifi_network_v1(generation: u64, index: u32) ->
 }
 
 #[repr(C)]
-pub struct ShellPower { flags: i32, percent: i32, ac: i32 }
+pub struct ShellPower {
+    flags: i32,
+    percent: i32,
+    ac: i32,
+    minutes: i32,
+    profile: u8,
+    rate_mw: i32,
+}
+
+fn battery_minutes(power: aluminos_native_services::PowerReading) -> i32 {
+    let Some(flags) = power.battery_flags else { return 0; };
+    let Some(rate) = power.battery_rate_mw.filter(|&r| r > 0) else { return 0; };
+    let Some(rem) = power.battery_remaining_mwh else { return 0; };
+    let mwh = if flags & 1 != 0 {
+        rem
+    } else if flags & 2 != 0 {
+        power.battery_full_mwh.unwrap_or(0).saturating_sub(rem)
+    } else {
+        return 0;
+    };
+    let mins = (u64::from(mwh) * 60 + u64::from(rate) / 2) / u64::from(rate);
+    i32::try_from(mins).unwrap_or(i32::MAX)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_power_v1() -> ShellPower {
     let power = crate::acpi_guest::cached_power();
@@ -245,7 +268,15 @@ pub extern "C" fn aluminos_shell_power_v1() -> ShellPower {
         flags: power.and_then(|p|p.battery_flags).map_or(-1, |n|(n & 7) as i32),
         percent: power.and_then(|p|p.battery_percent).map_or(-1, i32::from),
         ac: power.and_then(|p|p.ac_online).map_or(-1, i32::from),
+        minutes: power.map_or(0, battery_minutes),
+        profile: crate::system_power::power_profile(),
+        rate_mw: power.and_then(|p|p.battery_rate_mw).and_then(|n| i32::try_from(n).ok()).unwrap_or(-1),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_set_power_profile_v1(profile: u8) -> bool {
+    crate::system_power::set_power_profile(profile)
 }
 
 #[repr(C)]

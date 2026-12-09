@@ -27,6 +27,10 @@ impl BrowserUrl {
         if bytes.is_empty() || bytes.len()>2048 {return None;}
         let text=core::str::from_utf8(bytes).ok()?;
         if text.chars().any(|c|c.is_control() || c.is_whitespace()) || text.contains('\\') {return None;}
+        if matches!(text, "about:blank" | "about:newtab" | "about:desktop") {
+            let mut owned=[0;2048];owned[..bytes.len()].copy_from_slice(bytes);
+            return Some(Self{bytes:owned,len:bytes.len()});
+        }
         let rest=text.strip_prefix("https://").or_else(||text.strip_prefix("http://"))?;
         let authority=rest.split(['/', '?', '#']).next()?;
         if authority.is_empty() || authority.contains('@') {return None;}
@@ -68,7 +72,7 @@ mod browser_url_tests {
     }
     #[test]
     fn runtime_url_is_bounded_owned_http_input() {
-        for good in ["https://www.google.com/","https://aluminos.test/browser","http://127.0.0.1:8080/path?q=1#x"] {
+        for good in ["https://www.google.com/","https://aluminos.test/browser","http://127.0.0.1:8080/path?q=1#x","about:blank","about:newtab","about:desktop"] {
             let bytes=good.as_bytes().to_vec();let value=BrowserUrl::parse(&bytes).unwrap();drop(bytes);assert_eq!(value.as_str(),good);
         }
         for bad in [b"".as_slice(),b"https://",b"https:///path",b"https://a/\n",b"https://a/\0",b"https://a/\r",b"https://a/ b",b"https://a/\xff",b"file:///a",b"https://a:bad/",b"https://a:65536/",b"https://a/\nhttps://b/"] {

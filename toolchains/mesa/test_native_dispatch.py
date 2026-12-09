@@ -16,7 +16,7 @@ class NativeGpuDispatch(unittest.TestCase):
             subprocess.run([str(out/'test')],check=True,timeout=15)
             prof=subprocess.run([str(out/'test'),'profile'],check=True,timeout=15,capture_output=True,text=True)
             rows=re.findall(r'^dispatch-profile-call (\d+) generic (samehome|crosshome) (\d+) (\d+) (\d+) (\d+) (-?\d+) posted=(\d+) dequeued=(\d+) reply_ready=(\d+) reply_observed=(\d+)$',prof.stderr,re.M)
-            self.assertEqual(len(rows),1204)
+            self.assertEqual(len(rows),1604)
             self.assertEqual({r[1] for r in rows},{'samehome','crosshome'})
             for i,row in enumerate(rows):
                 self.assertEqual(int(row[0]),i)
@@ -28,6 +28,6 @@ class NativeGpuDispatch(unittest.TestCase):
                     self.assertEqual(timeline, sorted(timeline))
                 else:
                     self.assertEqual((posted, dequeued, reply, observed), (0, 0, 0, 0))
-            self.assertIn('reserved=1204 complete=1204 overflow=0 incomplete=0',prof.stderr)
+            self.assertIn('reserved=1604 complete=1604 overflow=0 incomplete=0',prof.stderr)
 
 if __name__=='__main__':unittest.main()

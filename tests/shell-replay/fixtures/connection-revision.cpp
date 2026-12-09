@@ -24,8 +24,8 @@ u64 aluminos_shell_wifi_link_v1() { return 0; }
 u64 aluminos_shell_wifi_generation_v1() { return 0; }
 struct Notice { u64 revision; };
 Notice aluminos_shell_notice_state_v1(bool) { return {1}; }
-struct Power { int flags, percent, ac; };
-Power aluminos_shell_power_v1() { return {-1, 0, 0}; }
+struct Power { int flags, percent, ac, minutes; unsigned char profile; int rate_mw; };
+Power aluminos_shell_power_v1() { return {-1, 0, 0, 0, 1, -1}; }
 int aluminos_shell_wifi_count_v1() { return -1; }
 unsigned aluminos_shell_input_method_v1() { return 0; }
 struct Mixer { unsigned available, level, muted; };

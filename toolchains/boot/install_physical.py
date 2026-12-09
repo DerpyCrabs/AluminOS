@@ -29,7 +29,7 @@ MODULES = {'launch-contract': 'launch-v3', 'boot-time': 'time-v1',
            'browser-resources.tar': 'browser-resources-v1'}
 SHARED = {'root-volume': 'root-volume-v1', 'journal-key': 'journal-key-v1',
           'trial-watchdog': 'trial-watchdog-v1', 'wifi.conf': 'wifi-profile-v1',
-          'intel.vbt': 'intel-vbt-v1'}
+          'intel.vbt': 'intel-vbt-v1', 'browser-url': 'browser-url-v1'}
 MOUNTS = Path('/proc/mounts')
 
 

@@ -439,6 +439,38 @@ pub(crate) fn wake_pm_d0(c: &mut impl Configuration, mut now: impl FnMut() -> Re
     Ok(())
 }
 
+/// Put an unclaimed PCI function into D3hot via its Power Management capability
+/// after disabling Bus Master / Memory / IO decode. Returns `Ok(true)` if
+/// transitioned to D3hot, `Ok(false)` if no PM capability is present.
+pub(crate) fn suspend_pm_d3hot(c: &mut impl Configuration) -> Result<bool> {
+    if c.read(6, true)? & 0x10 == 0 {
+        return Ok(false);
+    }
+    let mut next = usize::from(c.read8(0x34)?);
+    let mut seen = [false; 256];
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+            return Err(HostError::Invalid);
+        }
+        seen[next] = true;
+        let header = c.read(next, false)?;
+        if header & 0xff == 0x01 {
+            let cmd = c.read(4, true)?;
+            if cmd & 7 != 0 {
+                c.write(4, true, (cmd & !7) | 0x400)?;
+            }
+            let pmcsr = c.read(next + 4, true)?;
+            if pmcsr & 3 != 3 {
+                c.write(next + 4, true, (pmcsr & !3) | 3)?;
+                let _ = c.read(next + 4, true)?;
+            }
+            return Ok(true);
+        }
+        next = ((header >> 8) & 0xff) as usize;
+    }
+    Ok(false)
+}
+
 /// Intel LPSS DesignWare I2C controller reset & DMA/interrupt quiesce in BAR0.
 pub(crate) fn reset_lpss_i2c(
     mmio: &mut impl Configuration,
@@ -628,6 +660,11 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
     let identity = c.read(0, false)?;
     let pcie_ver = c.read(cap + 2, true)? & 0xf;
     let control = c.read(cap + 8, true)?;
+    let link_control = if ((c.read(cap, false)? >> 20) & 0xf) <= 1 && cap + 0x10 <= 0xfc {
+        Some(c.read(cap + 0x10, true)?)
+    } else {
+        None
+    };
     let control2 = if pcie_ver >= 2 && cap + 0x28 <= 0xfc { Some(c.read(cap + 0x28, true)?) } else { None };
     if identity & 0xffff == 0xffff || control & 0x8000 != 0 { return Err(HostError::Denied); }
     // Containment first: clearing BME alone is deliberately NOT completion.
@@ -662,8 +699,12 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
         || c.read(cap + 8, true)? & 0x8000 != 0 || c.read(cap + 10, true)? & 0x20 != 0 {
         return Err(HostError::Denied);
     }
-    // Restore PCIe DevCtl and DevCtl2 (LTR, CTO, ExtTag, Relaxed Ordering) preserved across FLR.
+    // Restore PCIe DevCtl, LnkCtl (ASPM L0s/L1, Clock PM), and DevCtl2 (LTR, CTO, ExtTag) preserved across FLR.
     c.write(cap + 8, true, control & !0x8000)?;
+    if let Some(lnk) = link_control {
+        // Mask out write-only Retrain Link bit (bit 5).
+        c.write(cap + 0x10, true, lnk & !(1 << 5))?;
+    }
     if let Some(ctl2) = control2 {
         c.write(cap + 0x28, true, ctl2)?;
     }
@@ -768,12 +809,12 @@ pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme,claim_hda,claim_lpss
 #[cfg(not(test))]
 pub(crate) use native::claim_intel_gpu;
 #[cfg(not(test))]
-pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
+pub(crate) use native::{claim_nvidia, claim_nvidia_audio, suspend_unclaimed_d3hot};
 #[cfg(not(test))]
 mod native {
     use super::*;
     use crate::{acpi_host::{BootstrapHost, FunctionToken}, pci_guest::Inventory};
-    use aluminos_acpi::{host::MemoryWidth, pci::PciRoot};
+    use aluminos_acpi::{host::{Host, MemoryWidth, Width}, pci::PciRoot};
     use core::marker::PhantomData;
     /// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -788,6 +829,38 @@ mod native {
         address: aluminos_pci::Address,
         pub(crate) parent_address: Option<aluminos_pci::Address>,
         _cpu: PhantomData<*mut ()>,
+    }
+
+    struct HostConfig<'h> {
+        host: &'h BootstrapHost,
+        device: aluminos_acpi::host::PciDevice,
+    }
+    impl Configuration for HostConfig<'_> {
+        fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+            self.host.pci_read(&self.device, offset, if short { Width::U16 } else { Width::U32 })
+        }
+        fn read8(&mut self, offset: usize) -> Result<u8> {
+            self.host.pci_read(&self.device, offset, Width::U8).map(|v| v as u8)
+        }
+        fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+            self.host.pci_write(&self.device, offset, if short { Width::U16 } else { Width::U32 }, value)
+        }
+    }
+
+    /// Put an unclaimed PCI function into D3hot via its PM capability without
+    /// claiming BARs or DMA.
+    pub(crate) fn suspend_unclaimed_d3hot(host: &BootstrapHost, address: aluminos_pci::Address) -> Result<bool> {
+        let addr = aluminos_acpi::host::PciAddress::new(
+            address.segment,
+            address.bus,
+            address.device(),
+            address.function(),
+        )?;
+        let device = host.pci_open(addr)?;
+        let mut cfg = HostConfig { host, device };
+        let result = suspend_pm_d3hot(&mut cfg);
+        host.pci_close(cfg.device);
+        result
     }
 
     pub fn claim_nvidia<'h>(host: &'h BootstrapHost, root: &PciRoot, inventory: &Inventory<'h>,
@@ -1179,5 +1252,57 @@ mod lpss_bar_tests {
         assert_eq!(assign_unassigned_bar0(&mut cfg, 0x80_b200_4000, 4096), Err(HostError::Denied));
         cfg.command = 0;
         assert_eq!(assign_unassigned_bar0(&mut cfg, 0x80_b200_4000, 4096), Err(HostError::Denied));
+    }
+
+    #[test]
+    fn suspend_pm_d3hot_disables_decode_and_sets_d3hot_in_pmcsr() {
+        struct PmConfig {
+            regs: [u8; 256],
+        }
+        impl Configuration for PmConfig {
+            fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+                if short {
+                    Ok(u32::from(u16::from_le_bytes([self.regs[offset], self.regs[offset + 1]])))
+                } else {
+                    Ok(u32::from_le_bytes([
+                        self.regs[offset],
+                        self.regs[offset + 1],
+                        self.regs[offset + 2],
+                        self.regs[offset + 3],
+                    ]))
+                }
+            }
+            fn read8(&mut self, offset: usize) -> Result<u8> {
+                Ok(self.regs[offset])
+            }
+            fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+                if short {
+                    let bytes = (value as u16).to_le_bytes();
+                    self.regs[offset] = bytes[0];
+                    self.regs[offset + 1] = bytes[1];
+                } else {
+                    let bytes = value.to_le_bytes();
+                    self.regs[offset..offset + 4].copy_from_slice(&bytes);
+                }
+                Ok(())
+            }
+        }
+        let mut cfg = PmConfig { regs: [0u8; 256] };
+        cfg.write(4, true, 0x0007).unwrap(); // IO + MEM + BME active
+        cfg.write(6, true, 0x0010).unwrap(); // Capabilities list present
+        cfg.regs[0x34] = 0x50;
+        // First cap at 0x50: vendor-specific (0x09) -> next 0x80
+        cfg.write(0x50, false, 0x0000_8009).unwrap();
+        // Second cap at 0x80: Power Management (0x01) -> next 0x00, PMCSR=0x0008 (NoSoftReset, D0)
+        cfg.write(0x80, false, 0x0003_0001).unwrap();
+        cfg.write(0x84, true, 0x0008).unwrap();
+
+        assert_eq!(suspend_pm_d3hot(&mut cfg), Ok(true));
+        assert_eq!(cfg.read(4, true).unwrap(), 0x0400); // BME/MEM/IO cleared, INTx disabled
+        assert_eq!(cfg.read(0x84, true).unwrap(), 0x000b); // NoSoftReset preserved, state = D3hot (3)
+
+        // Device without capabilities list returns Ok(false) untouched.
+        let mut no_cap = PmConfig { regs: [0u8; 256] };
+        assert_eq!(suspend_pm_d3hot(&mut no_cap), Ok(false));
     }
 }

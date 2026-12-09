@@ -8327,6 +8327,7 @@ fn win32_virtual_alloc(
             && (protect & 0xFF) == PAGE_READWRITE
         {
             if let Some(aligned) = (size as u64).checked_next_multiple_of(PAGE_BYTES)
+                && aligned >= crate::win64_va_slab::MIN_VA_SLAB_BYTES
                 && aligned <= crate::win64_va_slab::MAX_VA_SLAB_BYTES
             {
                 if let Some(cpu) = read_teb_home_cpu(current_teb_raw()) {
@@ -8360,6 +8361,7 @@ fn win32_virtual_alloc(
                     && base_access == ReservationAccess::ReadWrite;
                 if rw_commit
                     && standard_alloc_flags
+                    && aligned >= crate::win64_va_slab::MIN_VA_SLAB_BYTES
                     && aligned <= crate::win64_va_slab::MAX_VA_SLAB_BYTES
                 {
                     if let Some(cpu) = crate::arch::runtime::current_cpu_index() {

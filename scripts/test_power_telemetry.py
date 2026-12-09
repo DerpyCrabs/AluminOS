@@ -27,7 +27,7 @@ cpu=1 generation=9 tsc=10000000000 aperf=1000000000 mperf=1000000000
 cpu_idle cpu=0 timer_irqs=1000 ipi_irqs=200 idle_entries=1100 idle_ipis=150
 cpu_idle cpu=1 timer_irqs=500 ipi_irqs=100 idle_entries=600 idle_ipis=80
 gt_sample_ns=10000000000 gt_actual_mhz=300 gt_requested_mhz=300 gt_limits=0x0 rc6_ticks=1000000 rc6_tick_ns=1280
-display_backlight available=1 nits=5
+power_profile=balanced display_backlight available=1 nits=5
 acpi_power observed_ns=9900000000 ac_online=0 bat_flags=1 bat_unit=0 bat_rate=6500 bat_rem=45500 bat_full=57000 bat_design=57000 bat_mv=15400 bat_design_mv=15440 bat_pct=80 bat_cycles=5 bat_rate_mw=6500 bat_rem_mwh=45500 bat_full_mwh=57000 bat_design_mwh=57000 tz_dk=3152 ec_attached=1 ec_reads=40 ec_errors=0
 subsystems nvme_read_bytes=1048576 nvme_written_bytes=4096 ext4_read_bytes=2097152 ext4_written_bytes=8192 wifi_irq=200
 """
@@ -72,6 +72,7 @@ class PowerTelemetryTests(unittest.TestCase):
         s0 = pt.parse_power_payload(SAMPLE_THINKPAD_0, host_ts=100.0)
         s1 = pt.parse_power_payload(SAMPLE_THINKPAD_1, host_ts=102.0)
 
+        self.assertEqual(s0["power_profile"], "balanced")
         self.assertEqual(s0["display_backlight"], {"available": True, "nits": 5})
         self.assertEqual(s0["acpi_power"]["bat_state"], "discharging")
         self.assertAlmostEqual(s0["acpi_power"]["tz_c"], 42.0)

@@ -38,6 +38,27 @@ static APPLIED_STATE: [AtomicU64; super::CPU_CAPACITY] =
 static ADAPTIVE_LAST_TSC: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
 static LOW_CONCURRENCY_STREAK: AtomicU8 = AtomicU8::new(0);
+// User-selected system power profile: 0 = power-saver, 1 = balanced (default), 2 = performance.
+#[cfg(not(test))]
+static USER_POWER_PROFILE: AtomicU8 = AtomicU8::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum UserPowerProfile {
+    PowerSaver = 0,
+    Balanced = 1,
+    Performance = 2,
+}
+
+impl UserPowerProfile {
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::PowerSaver,
+            2 => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -113,12 +134,31 @@ fn mode_epp(mode: ProfileMode, tier: u8) -> u64 {
     }
 }
 
+#[cfg(test)]
 fn autonomous_request(
     capabilities: u64,
     previous: u64,
     has_epp: bool,
     tier: u8,
     mode: ProfileMode,
+) -> Option<u64> {
+    autonomous_request_for_profile(
+        capabilities,
+        previous,
+        has_epp,
+        tier,
+        mode,
+        UserPowerProfile::Balanced,
+    )
+}
+
+fn autonomous_request_for_profile(
+    capabilities: u64,
+    previous: u64,
+    has_epp: bool,
+    tier: u8,
+    mode: ProfileMode,
+    user_profile: UserPowerProfile,
 ) -> Option<u64> {
     // Intel SDM IA32_HWP_CAPABILITIES (MSR 0x771):
     //   bits  7:0  = Highest_Performance
@@ -132,32 +172,36 @@ fn autonomous_request(
     if highest == 0 || highest < lowest {
         return None;
     }
-    let max_perf = match mode {
-        ProfileMode::GpuPriority => gpu_priority_max(highest, guaranteed, efficient, lowest, tier),
-        ProfileMode::Balanced | ProfileMode::SingleCoreBurst | ProfileMode::MultiCoreBurst => {
-            highest
-        }
+    let effective_mode = if user_profile == UserPowerProfile::PowerSaver && mode != ProfileMode::GpuPriority {
+        ProfileMode::Balanced
+    } else {
+        mode
     };
-    let min_perf = if mode == ProfileMode::SingleCoreBurst && tier == 3 && guaranteed > 0 {
+    let max_perf = if effective_mode == ProfileMode::GpuPriority || user_profile == UserPowerProfile::PowerSaver {
+        gpu_priority_max(highest, guaranteed, efficient, lowest, tier)
+    } else {
+        highest
+    };
+    let min_perf = if effective_mode == ProfileMode::SingleCoreBurst && tier == 3 && guaranteed > 0 {
         guaranteed.clamp(lowest, max_perf)
     } else {
         lowest
     };
-    // Per-thread limits, autonomous desired performance (zero):
-    // - Balanced (idle): uniform EPP 0x80 so all logical CPUs permit deep
-    //   Package C-states (PC2/PC10) without keeping the package awake. On
-    //   transition to Balanced, any sleeping CPU holding a non-0x80 EPP
-    //   receives a one-shot wakeup to restore 0x80 immediately.
-    // - SingleCoreBurst (sustained 1..=3 active L3 cores): EPP 0x00 and
-    //   min_perf=guaranteed on P-cores for immediate peak turbo residency
-    //   without dipping to 400 MHz across brief futex/syscall gaps (relaxed
-    //   back to Balanced min_perf=lowest on deep idle entry), 0x80 on E-cores,
-    //   0xa0 on no-L3 SoC cores.
-    // - MultiCoreBurst (>=5 active L3 cores): tier-weighted EPP (P=0x10,
-    //   E=0x80, LP-E=0xa0) so P-cores boost without keeping E-cores below 0x80
-    //   across Package C-state idle transitions.
-    // - GpuPriority (fullscreen 3D): raised EPP + capped max_perf.
-    let epp = mode_epp(mode, tier);
+    let epp = if user_profile == UserPowerProfile::PowerSaver && effective_mode != ProfileMode::GpuPriority {
+        match tier {
+            3 => 0xc0u64,
+            1 => 0xe0u64,
+            _ => 0xd0u64,
+        }
+    } else if user_profile == UserPowerProfile::Performance && effective_mode == ProfileMode::Balanced {
+        match tier {
+            3 => 0x20u64,
+            1 => 0x80u64,
+            _ => 0x40u64,
+        }
+    } else {
+        mode_epp(effective_mode, tier)
+    };
     let epp_mask = if has_epp { 0xffu64 << 24 } else { 0 };
     let epp_value = if has_epp { epp << 24 } else { 0 };
     Some(
@@ -221,6 +265,39 @@ fn adaptive_next_mode(
 }
 
 #[cfg(not(test))]
+fn user_profile() -> UserPowerProfile {
+    UserPowerProfile::from_u8(USER_POWER_PROFILE.load(Ordering::Acquire))
+}
+
+#[cfg(not(test))]
+pub(crate) fn set_power_profile(profile: u8) -> bool {
+    if profile > 2 {
+        return false;
+    }
+    USER_POWER_PROFILE.store(profile, Ordering::Release);
+    LOW_CONCURRENCY_STREAK.store(0, Ordering::Relaxed);
+    // Bump generation so every CPU lazily applies the new HWP limits/EPP.
+    let mut current = PROFILE_STATE.load(Ordering::Acquire);
+    loop {
+        let cur_mode = profile_mode(current);
+        let next_mode = if profile == UserPowerProfile::PowerSaver as u8 && cur_mode != ProfileMode::GpuPriority {
+            ProfileMode::Balanced
+        } else {
+            cur_mode
+        };
+        let candidate = ((current & !0x3).wrapping_add(4)) | (next_mode as u64);
+        match PROFILE_STATE.compare_exchange_weak(current, candidate, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(obs) => current = obs,
+        }
+    }
+    if let Some(cpu) = super::smp::current_cpu_index() {
+        let _ = sync_local_inner(cpu);
+    }
+    true
+}
+
+#[cfg(not(test))]
 fn program_local_msr(
     cpu: usize,
     has_epb: bool,
@@ -230,17 +307,20 @@ fn program_local_msr(
 ) -> Option<u64> {
     use super::interrupt::{read_msr, write_msr};
     let tier = performance_tier(cpu);
+    let user = user_profile();
     // SAFETY: CPL0 on the owning CPU. configure verified native Intel and CPUID.06H:EAX.HWP.
     unsafe {
         if has_epb {
-            // IA32_ENERGY_PERF_BIAS = 0 (max performance) on P-cores during
-            // SingleCoreBurst for peak ring-bus and ITMT 5.1 GHz bin residency;
-            // 6 (balanced, matching Linux default on Mind) otherwise to avoid
-            // multi-core PROCHOT thermal spikes.
-            let target_epb = if mode == ProfileMode::SingleCoreBurst && tier == 3 {
-                0u64
-            } else {
-                6u64
+            let target_epb = match user {
+                UserPowerProfile::PowerSaver => 12u64,
+                UserPowerProfile::Performance => if tier == 3 { 0u64 } else { 4u64 },
+                UserPowerProfile::Balanced => {
+                    if mode == ProfileMode::SingleCoreBurst && tier == 3 {
+                        0u64
+                    } else {
+                        6u64
+                    }
+                }
             };
             let epb = read_msr(0x1b0);
             if (epb & 0xf) != target_epb {
@@ -258,7 +338,7 @@ fn program_local_msr(
         if let Some(slot) = HIGHEST_PERF.get(cpu) {
             slot.store(caps as u8, Ordering::Release);
         }
-        let request = autonomous_request(caps, previous, has_epp, tier, mode)?;
+        let request = autonomous_request_for_profile(caps, previous, has_epp, tier, mode, user)?;
         if previous != request {
             write_msr(0x774, request);
         }
@@ -352,6 +432,22 @@ fn maybe_update_adaptive_profile(entering_idle_cpu: Option<usize>) {
     if current == ProfileMode::GpuPriority {
         return;
     }
+    if user_profile() == UserPowerProfile::PowerSaver {
+        if current != ProfileMode::Balanced {
+            LOW_CONCURRENCY_STREAK.store(0, Ordering::Relaxed);
+            let _ = transition_profile(ProfileMode::Balanced);
+        }
+        return;
+    }
+    // Never rate-limit decay back to Balanced when all L3 compute cores go idle:
+    // brief wakeups (< 1.1 ms) would otherwise stay stranded in SingleCoreBurst.
+    if entering_idle_cpu.is_some() && current != ProfileMode::Balanced {
+        if super::smp::active_l3_cpu_count_excluding(entering_idle_cpu) == 0 {
+            LOW_CONCURRENCY_STREAK.store(0, Ordering::Relaxed);
+            let _ = transition_profile(ProfileMode::Balanced);
+            return;
+        }
+    }
     let now = super::smp::counter_ticks();
     let last = ADAPTIVE_LAST_TSC.load(Ordering::Relaxed);
     // Sample every ~1.1 ms (~4M ticks at ~3.7 GHz) without locking or cross-CPU IPIs
@@ -413,6 +509,9 @@ pub(crate) fn needs_fast_promotion(cpu: usize) -> bool {
 /// `GpuPriority`; deep-idle entry still relaxes back to `Balanced`.
 #[cfg(not(test))]
 pub(crate) fn boost_for_compute_entry() {
+    if user_profile() == UserPowerProfile::PowerSaver {
+        return;
+    }
     let state = PROFILE_STATE.load(Ordering::Acquire);
     let mode = profile_mode(state);
     if mode == ProfileMode::Balanced
@@ -470,7 +569,11 @@ pub(crate) fn sync_local_on_idle(cpu: usize, entering_deep_idle: bool) {
     let Some(slot) = APPLIED_STATE.get(cpu) else {
         return;
     };
-    if entering_deep_idle && profile_mode(state) != ProfileMode::GpuPriority {
+    let user = user_profile();
+    let relax_for_idle = (entering_deep_idle || profile_mode(state) == ProfileMode::Balanced || user == UserPowerProfile::PowerSaver)
+        && profile_mode(state) != ProfileMode::GpuPriority
+        && user != UserPowerProfile::Performance;
+    if relax_for_idle {
         let req = REQUESTS[cpu].load(Ordering::Relaxed);
         let cur_epp = (req >> 24) & 0xff;
         if req != 0 && cur_epp < 0x80 && HWP_ENABLED[cpu].load(Ordering::Acquire) {
@@ -751,8 +854,9 @@ pub(crate) fn diag_tier_summary() -> (u32, u32, u32, u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_next_mode, advance_profile_state, autonomous_request, gpu_priority_max,
-        profile_generation, profile_mode, ProfileMode,
+        adaptive_next_mode, advance_profile_state, autonomous_request,
+        autonomous_request_for_profile, gpu_priority_max, profile_generation, profile_mode,
+        ProfileMode, UserPowerProfile,
     };
 
     #[test]
@@ -913,5 +1017,26 @@ mod tests {
         assert_eq!(streak, 0);
         assert_eq!(adaptive_next_mode(ProfileMode::GpuPriority, 1, &mut streak, false), ProfileMode::GpuPriority);
         assert_eq!(adaptive_next_mode(ProfileMode::GpuPriority, 8, &mut streak, false), ProfileMode::GpuPriority);
+    }
+
+    #[test]
+    fn user_power_profiles_enforce_power_saver_balanced_and_performance_limits() {
+        // Panther Lake-like capabilities: highest=54, guaranteed=22, efficient=15, lowest=1.
+        let caps = 54u64 | (22u64 << 8) | (15u64 << 16) | (1u64 << 24);
+        // PowerSaver caps P-core at guaranteed (22), lowers min to lowest (1), and sets EPP=0xc0
+        // even when adaptive mode requests SingleCoreBurst.
+        let ps_p = autonomous_request_for_profile(caps, 0, true, 3, ProfileMode::SingleCoreBurst, UserPowerProfile::PowerSaver).unwrap();
+        assert_eq!(ps_p & 0xff, 1);
+        assert_eq!((ps_p >> 8) & 0xff, 22);
+        assert_eq!((ps_p >> 24) & 0xff, 0xc0);
+        let ps_lpe = autonomous_request_for_profile(caps, 0, true, 1, ProfileMode::MultiCoreBurst, UserPowerProfile::PowerSaver).unwrap();
+        assert_eq!((ps_lpe >> 8) & 0xff, 15);
+        assert_eq!((ps_lpe >> 24) & 0xff, 0xe0);
+
+        // Performance keeps uncapped turbo (54) and aggressive idle EPP (0x20 on P-core).
+        let perf_p = autonomous_request_for_profile(caps, 0, true, 3, ProfileMode::Balanced, UserPowerProfile::Performance).unwrap();
+        assert_eq!(perf_p & 0xff, 1);
+        assert_eq!((perf_p >> 8) & 0xff, 54);
+        assert_eq!((perf_p >> 24) & 0xff, 0x20);
     }
 }

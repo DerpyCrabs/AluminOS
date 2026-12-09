@@ -1011,9 +1011,13 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             let shell_end = dispatch_time();
             if launch_browser && crate::shell_native::desktop_ready() {
                 launch_browser = false;
-                let status = unsafe { aluminos_primary_browser_v1_open(url.as_ptr(),url.len()) };
+                if url != b"about:desktop" {
+                    let status = unsafe { aluminos_primary_browser_v1_open(url.as_ptr(),url.len()) };
+                    native_failure(format_args!("primary-browser open status={status}"));
+                } else {
+                    native_failure(format_args!("primary-browser skipped url=about:desktop"));
+                }
                 browser_opened_ns = Some(services().unwrap_or_else(||fatal()).host.now_ns());
-                native_failure(format_args!("primary-browser open status={status}"));
             }
             if browser_opened_ns.is_some_and(|opened| {
                 services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(opened)
@@ -1241,6 +1245,9 @@ pub unsafe fn run(
             wake_foreground();
         }
         if let Some(device) = wifi.as_mut() {
+            if crate::system_power::take_wifi_power_dirty() {
+                device.sync_power_profile(host);
+            }
             match device.poll_association(host) {
                 Ok(Some(aid)) => native_failure(format_args!("Wi-Fi associated aid={aid}")),
                 Err(error) => native_failure(format_args!("Wi-Fi association failed={error:?} tx={:?}", device.management_status)),

@@ -44,8 +44,9 @@ struct ShellResources {
 struct ShellCpuTime { u64 observed_ns, idle_ns; };
 ShellResources aluminos_shell_resources_v1();
 ShellCpuTime aluminos_shell_cpu_time_v1(u32);
-struct ShellPower { i32 flags, percent, ac; };
+struct ShellPower { i32 flags, percent, ac, minutes; u8 profile; i32 rate_mw; };
 ShellPower aluminos_shell_power_v1();
+bool aluminos_shell_set_power_profile_v1(u8);
 struct ShellMixer { u8 available, level, muted; };
 ShellMixer aluminos_shell_mixer_v1();
 void aluminos_shell_request_shutdown_v1();
@@ -452,7 +453,7 @@ void refresh_metadata(ShellSnapshot const& data) {
     signature.appendff("network:{}:{}:{};", aluminos_shell_network_lease_v1(), aluminos_shell_wifi_link_v1(), aluminos_shell_wifi_count_v1());
     signature.appendff("ime:{};", aluminos_shell_input_method_v1());
     auto power = aluminos_shell_power_v1();
-    signature.appendff("power:{}:{}:{};", power.flags, power.percent, power.ac);
+    signature.appendff("power:{}:{}:{}:{}:{};", power.flags, power.percent, power.ac, power.minutes, power.profile);
     signature.appendff("mixer:{}:{}:{};", mixer.available, mixer.level, mixer.muted);
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
     StringBuilder documents;
@@ -704,7 +705,7 @@ JsonObject sample_resources(ResourceView& view)
 
 bool open_applet(u64 parent, String menu, i32 x, i32 y, bool keyboard, u64 group = 0, bool context = false)
 {
-    if (parent != desktop_view || !menu.is_one_of("task"sv, "launcher"sv, "sound"sv, "resources"sv, "clock"sv, "calendar"sv, "power"sv, "network"sv, "clipboard"sv, "keyboard"sv, "notifications"sv, "toast"sv, "audio-osd"sv, "blackout"sv)) return false;
+    if (parent != desktop_view || !menu.is_one_of("task"sv, "launcher"sv, "sound"sv, "resources"sv, "clock"sv, "calendar"sv, "battery"sv, "power"sv, "network"sv, "clipboard"sv, "keyboard"sv, "notifications"sv, "toast"sv, "audio-osd"sv, "blackout"sv)) return false;
     auto output = aluminos_shell_pointer_output_v1();
     if (menu == "task"sv) {
         auto snapshot = aluminos_shell_snapshot_v1();
@@ -756,7 +757,7 @@ bool open_applet(u64 parent, String menu, i32 x, i32 y, bool keyboard, u64 group
         if (blackout) blackout_views.set(view);
         if (toast) toast_view = view;
         if (osd) audio_osd_view = view;
-        if (menu == "power"sv) power_views.set(view);
+        if (menu == "power"sv || menu == "battery"sv) power_views.set(view);
         if (menu == "notifications"sv) notice_views.set(view);
         if (menu == "clipboard"sv) clipboard_views.set(view);
         if (menu == "launcher"sv) launcher_views.set(view);
@@ -885,13 +886,24 @@ String desktop_state(u64 view)
     } else if (!state.has("connection"sv)) state.set("connection"sv, "Offline"sv);
     auto power = aluminos_shell_power_v1();
     state.set("canReboot"sv, aluminos_shell_can_reboot_v1());
+    {
+        JsonObject profiles;
+        auto active = power.profile == 0 ? "power-saver"sv : power.profile == 2 ? "performance"sv : "balanced"sv;
+        profiles.set("active"sv, active);
+        JsonArray available;
+        available.must_append("power-saver"sv);
+        available.must_append("balanced"sv);
+        available.must_append("performance"sv);
+        profiles.set("available"sv, move(available));
+        state.set("powerProfiles"sv, move(profiles));
+    }
     if (power.flags >= 0) {
         JsonObject battery;
         battery.set("online"sv, true);
         battery.set("onBattery"sv, power.ac < 0 ? JsonValue {} : JsonValue(power.ac == 0));
         battery.set("percent"sv, power.percent < 0 ? JsonValue {} : JsonValue(power.percent));
         battery.set("state"sv, (power.flags & 2) ? 1 : (power.flags & 1) ? 2 : power.percent == 100 ? 4 : 0);
-        battery.set("minutes"sv, 0);
+        battery.set("minutes"sv, power.minutes > 0 ? power.minutes : 0);
         state.set("power"sv, move(battery));
     }
     auto audio = aluminos_shell_mixer_v1();
@@ -1387,6 +1399,13 @@ JS::ThrowCompletionOr<Value> desktop_request(u64 view, JS::VM& vm)
                     if (!aluminos_shell_popup_ready_v1(view)) return false;
                     aluminos_shell_v1_configure_ready(view);
                     return true;
+                });
+            }
+            if (auto profile = args->get_string("powerProfile"sv); profile.has_value() && profile->is_one_of("power-saver"sv, "balanced"sv, "performance"sv)) {
+                accepted = desktop_command([&] {
+                    if (!power_views.contains(view) || !aluminos_shell_popup_alive_v1(view)) return false;
+                    u8 mode = *profile == "power-saver"sv ? 0 : *profile == "performance"sv ? 2 : 1;
+                    return aluminos_shell_set_power_profile_v1(mode);
                 });
             }
             if (auto action = args->get_string("powerAction"sv); action.has_value() && action->is_one_of("power_off"sv, "reboot"sv)) {

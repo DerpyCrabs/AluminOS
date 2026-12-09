@@ -728,7 +728,12 @@ impl WifiBoot {
         remove_prot[4] = 3; // FW_CTXT_ACTION_REMOVE for association airtime protection
         let _ = self.command(host, 3, 5, &remove_prot);
         let _ = self.command(host, 1, 0xd2, &aluminos_iwlwifi::station::beacon_filter_cmd(true));
-        let _ = self.command(host, 1, 0xa9, &aluminos_iwlwifi::station::mac_power_cmd());
+        let mac_pwr = if crate::system_power::power_profile() == crate::system_power::PROFILE_PERFORMANCE {
+            aluminos_iwlwifi::station::mac_power_cmd()
+        } else {
+            aluminos_iwlwifi::station::mac_power_assoc_cmd()
+        };
+        let _ = self.command(host, 1, 0xa9, &mac_pwr);
         if he_supported {
             link[24..28].copy_from_slice(&(1u32 << 5).to_le_bytes()); // reassoc[101]: 0x20
             link[44..48].copy_from_slice(&1u32.to_le_bytes()); // cck_short_preamble = 1 (matching reassoc[101])
@@ -784,6 +789,22 @@ impl WifiBoot {
         let _ = self.write(0x2810, 1);
     }
 
+    pub fn sync_power_profile(&mut self, host: &crate::acpi_host::BootstrapHost) {
+        let profile = crate::system_power::power_profile();
+        let dev_cmd = if profile == crate::system_power::PROFILE_PERFORMANCE {
+            [0u8; 4]
+        } else {
+            aluminos_iwlwifi::station::device_power_cmd()
+        };
+        let _ = self.command(host, 1, 0x77, &dev_cmd);
+        let mac_cmd = if self.association.is_some() && profile != crate::system_power::PROFILE_PERFORMANCE {
+            aluminos_iwlwifi::station::mac_power_assoc_cmd()
+        } else {
+            aluminos_iwlwifi::station::mac_power_cmd()
+        };
+        let _ = self.command(host, 1, 0xa9, &mac_cmd);
+    }
+
     pub fn poll_interval_ns(&self, now_ns: u64, win64_or_exclusive: bool) -> Option<u64> {
         if self.scanning() {
             return Some(4_000_000);
@@ -801,9 +822,19 @@ impl WifiBoot {
             || state.data_pending
             || state.pending_tx.is_some()
             || state.network.as_ref().is_some_and(|n| n.has_request())
-            || now_ns.saturating_sub(state.last_activity_ns) < 250_000_000
         {
             return Some(if self.irq_route.is_some() { 2_000_000 } else { 25_000 });
+        }
+        if now_ns.saturating_sub(state.last_activity_ns) < 250_000_000 {
+            return Some(if self.irq_route.is_some() { 25_000_000 } else { 25_000 });
+        }
+        if self.irq_route.is_some() {
+            let profile = crate::system_power::power_profile();
+            return Some(if profile == crate::system_power::PROFILE_PERFORMANCE {
+                50_000_000
+            } else {
+                250_000_000
+            });
         }
         Some(if win64_or_exclusive {
             50_000_000

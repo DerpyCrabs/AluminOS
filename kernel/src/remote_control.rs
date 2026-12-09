@@ -270,7 +270,7 @@ impl Session {
         }
         if self.request.len() + bytes.len() > 4+4096+32 { return None; }
         self.request.extend(bytes);
-        let body = match *self.request.first()? { 14 => 6, 5 | 12 | 22 => 25, 11 => 17, 9 => 2, 10 => {
+        let body = match *self.request.first()? { 14 => 6, 5 | 12 | 22 => 25, 11 => 17, 9 | 23 => 2, 10 => {
             if self.request.len()<4 {return Some(());}
             let size=u16::from_be_bytes([self.request[2],self.request[3]]) as usize;
             if size>4096 {return None;}
@@ -369,7 +369,8 @@ impl Session {
                 }
                 let _ = writeln!(
                     output,
-                    "display_backlight available={} nits={}",
+                    "power_profile={} display_backlight available={} nits={}",
+                    crate::system_power::power_profile_name(crate::system_power::power_profile()),
                     u8::from(crate::intel::intel_backlight::is_available()),
                     crate::intel::intel_backlight::current_nits()
                 );
@@ -440,6 +441,14 @@ impl Session {
                 payload[16..24].copy_from_slice(&oldest.to_le_bytes());
                 payload[24..32].copy_from_slice(&next.to_le_bytes());
                 payload
+            }
+            23 => {
+                let profile = self.request[1];
+                if crate::system_power::set_power_profile(profile) {
+                    format!("power_profile={}\n", crate::system_power::power_profile_name(profile)).into_bytes()
+                } else {
+                    b"invalid\n".to_vec()
+                }
             }
             21 => { crate::browser_guest::wait_tracing::arm(now); b"armed wait tracing for 120 seconds\n".to_vec() }
             3 if crate::system_power::can_reboot() => b"reboot\n".to_vec(),

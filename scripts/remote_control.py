@@ -7,7 +7,8 @@ import sys
 import time
 from pathlib import Path
 
-COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22}
+COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22, "power-profile": 23}
+POWER_PROFILES = {"power-saver": 0, "balanced": 1, "performance": 2}
 
 
 APPLICATIONS = {"derpbird": 1, "ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4, "win64": 5, "linux-vm": 6, "ext4-stress": 7, "linux": 8}
@@ -17,7 +18,7 @@ class ChallengeUnavailable(ConnectionError):
     """The peer closed before it received a command."""
 
 
-def control(connection, key, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None):
+def control(connection, key, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None, power_profile=None):
     with connection.makefile("rb") as stream:
         def read(size):
             data = stream.read(size)
@@ -34,6 +35,8 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         if command == "pointer":
             x, y, action = pointer
             body += x.to_bytes(2, "big") + y.to_bytes(2, "big") + bytes([action])
+        if command == "power-profile":
+            body += bytes([POWER_PROFILES[power_profile]])
         if command == "renew-boot":
             body += boot_id
         if command == "launch":
@@ -62,7 +65,7 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         return payload
 
 
-def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, application=None, arguments=(), pointer=None):
+def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, application=None, arguments=(), pointer=None, power_profile=None):
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -73,7 +76,7 @@ def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, appli
             except OSError as exc:
                 raise ChallengeUnavailable(f"cannot connect to {peer[0]}:{peer[1]}") from exc
             with sock as connection:
-                return control(connection, key, command, cursor, boot_id, application, arguments, pointer)
+                return control(connection, key, command, cursor, boot_id, application, arguments, pointer, power_profile=power_profile)
         except ChallengeUnavailable:
             # No command was sent. A closing TCP forwarding connection can
             # precede the replacement listener during a rapid series of queries.
@@ -89,11 +92,11 @@ class MonitorPeers:
         self.key = key
         self.timeout = timeout
 
-    def query(self, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None):
+    def query(self, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None, power_profile=None):
         for peer in tuple(self.peers):
             try:
                 result = query_peer(peer, self.key, command, cursor, boot_id, timeout=self.timeout,
-                                    application=application, arguments=arguments, pointer=pointer)
+                                    application=application, arguments=arguments, pointer=pointer, power_profile=power_profile)
             except (OSError, EOFError) as error:
                 # A lost reply can follow successful execution of a one-shot action.
                 if command in ("pointer", "launch", "reboot", "shutdown", "force-reset") and not isinstance(error, ChallengeUnavailable):
@@ -188,6 +191,7 @@ if __name__ == "__main__":
     parser.add_argument("--alternate", action="append", default=[], metavar="HOST:PORT",
                         help="additional control path to the same guest")
     parser.add_argument("--timeout", type=float, default=5.0, help="control timeout per path in seconds")
+    parser.add_argument("--profile", choices=tuple(POWER_PROFILES), help="power profile for power-profile command")
     parser.add_argument("application", nargs="?", choices=APPLICATIONS)
     tokens = sys.argv[1:]
     split = tokens.index("--") if "--" in tokens else len(tokens)
@@ -214,6 +218,12 @@ if __name__ == "__main__":
         response = paths.query("pointer", pointer=(*args.position, action))
         sys.stdout.buffer.write(response)
         sys.exit(0 if response == b"queued\n" else 1)
+    if args.command == "power-profile":
+        if not args.profile:
+            parser.error("power-profile requires --profile power-saver|balanced|performance")
+        response = paths.query("power-profile", power_profile=args.profile)
+        sys.stdout.buffer.write(response)
+        sys.exit(0 if response.startswith(b"power_profile=") else 1)
     if args.command == "launch":
         response = paths.query("launch", application=args.application, arguments=arguments)
         sys.stdout.buffer.write(response)

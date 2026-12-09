@@ -50,18 +50,21 @@ int main(int argc,char **argv) {
  creation_home=3;fail_create=1;assert(!aluminos_nvk_dispatch_create((void*)42));assert(creation_home==3);fail_create=0;
  for(int round=0;round<4;round++) {
   struct aluminos_nvk_dispatch *d=aluminos_nvk_dispatch_create((void*)42);assert(d);assert(creation_home==3);
-  thrd_t clients[3];
+  thrd_t clients[4];
   for(int i=0;i<3;i++){creation_home=(size_t)i+1;assert(mock_create(&clients[i],client,d)==thrd_success);}
+  /* Non-creator caller transiently on home 0 must still dispatch through worker. */
+  creation_home=0;assert(mock_create(&clients[3],client,d)==thrd_success);
+  creation_home=3;
   struct argument a={.input=19,.caller=thrd_current(),.expect_inline=1};
   assert(aluminos_nvk_dispatch_call(d,operation,&a)==20 && a.output==133);
-  for(int i=0;i<3;i++){int result;assert(thrd_join(clients[i],&result)==thrd_success && !result);}
+  for(int i=0;i<4;i++){int result;assert(thrd_join(clients[i],&result)==thrd_success && !result);}
   assert(!aluminos_nvk_dispatch_finish());
   aluminos_nvk_dispatch_destroy(d);
  }
  if(argc>1){aluminos_nvk_dispatch_profile_end();assert(atomic_load(&clock_reads)>0);}
  else assert(!atomic_load(&clock_reads));
- assert(atomic_load(&calls)==1204);
- assert(created_threads==13); /* one service plus twelve clients */
+ assert(atomic_load(&calls)==1604);
+ assert(created_threads==17); /* one service plus sixteen clients */
  assert(aluminos_nvk_dispatch_finish());assert(!atomic_load(&live_threads));
  assert(aluminos_nvk_dispatch_finish());
 }

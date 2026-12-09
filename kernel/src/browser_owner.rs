@@ -1385,10 +1385,19 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
                     let _mask = owner.irq_mask();
                     owner.inputs.lock().devices.is_empty()
                 });
+            let profile = crate::system_power::power_profile();
             let poll_ns = if win64_bg_idle && !has_pending_input && !gpu_active && !crate::desktop_window::has_pending_updates() {
                 250_000_000
             } else if !visible || (input_idle && (all_irq || quiescent)) {
-                50_000_000
+                if profile == crate::system_power::PROFILE_PERFORMANCE { 50_000_000 } else { 100_000_000 }
+            } else if quiescent && !has_pending_input && !gpu_active && !crate::desktop_window::has_pending_updates() {
+                // Polled input (PS/2 / I2C-HID) backs off when untouched for >= 2s
+                // and snaps immediately back to 4 ms on the first event.
+                match profile {
+                    crate::system_power::PROFILE_POWER_SAVER => 50_000_000,
+                    crate::system_power::PROFILE_PERFORMANCE => 16_000_000,
+                    _ => 32_000_000,
+                }
             } else {
                 4_000_000
             };

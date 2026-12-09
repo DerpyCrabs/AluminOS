@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 const NUM_CPUS: usize = 64;
 const NUM_CLASSES: usize = 4; // 64 KiB, 128 KiB, 256 KiB, 512 KiB
 const MIN_SLOT_BYTES: usize = 64 * 1024;
+pub(crate) const MIN_VA_SLAB_BYTES: u64 = MIN_SLOT_BYTES as u64;
 pub(crate) const MAX_VA_SLAB_BYTES: u64 = 512 * 1024;
 const CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const CHUNK_PAGES: u64 = 512;

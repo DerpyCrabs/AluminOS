@@ -351,7 +351,7 @@ version = 1
 
 "kernel/src/native_virtio_audio.rs" = 14 # ADR0129/0141: virtio PCM worker and diagnostic ABI.
 
-"kernel/src/shell_native.rs" = 91 # Native shell exports and borrowed frame, command and applet buffers.
+"kernel/src/shell_native.rs" = 92 # Native shell exports and borrowed frame, command and applet buffers.
 
 
 

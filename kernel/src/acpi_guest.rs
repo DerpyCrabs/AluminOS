@@ -53,7 +53,7 @@ pub(crate) fn cached_power() -> Option<aluminos_native_services::PowerReading> {
 pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_services::PowerReading> {
     let cached = POWER.with(|value| *value)?;
     let requested = POWER_REFRESH_REQUESTED.load(core::sync::atomic::Ordering::Acquire);
-    let min_interval_ns = if requested { 500_000_000 } else { 1_000_000_000 };
+    let min_interval_ns = if requested { 500_000_000 } else { 5_000_000_000 };
     if crate::arch::runtime::current_cpu_index() != Some(0)
         || crate::arch::runtime::host_mask_depth() != 0
         || !crate::arch::interrupt::is_foreground_context()
@@ -383,7 +383,12 @@ pub unsafe fn start(
                                     }
                                     // Match Linux num_rxqs == 1: all 1536 4 KiB RX buffers live on Q0 (no RFH Q1 / RSS split).
                                     let _ = wifi.command(host, 4, 4, &[0u8; 20]); // TEMP_REPORTING_THRESHOLDS_CMD
-                                    let _ = wifi.command(host, 1, 0x77, &[0u8; 4]); // POWER_TABLE_CMD = CAM (no PS)
+                                    let pwr_cmd = if crate::system_power::power_profile() == crate::system_power::PROFILE_PERFORMANCE {
+                                        [0u8; 4]
+                                    } else {
+                                        aluminos_iwlwifi::station::device_power_cmd()
+                                    };
+                                    let _ = wifi.command(host, 1, 0x77, &pwr_cmd); // POWER_TABLE_CMD
                                     let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"ZZ", 16));
                                     let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"RU", 5));
                                     let configured = antenna
@@ -561,7 +566,8 @@ pub unsafe fn start(
                         count += 1;
                     }
                     Err(error) => {
-                        writeln!(console, "AluminOS: LPSS I2C no touchpad pci={:04x}:{:04x} err={error:?}",
+                        let d3 = crate::pci_device::suspend_unclaimed_d3hot(host, function.address).unwrap_or(false);
+                        writeln!(console, "AluminOS: LPSS I2C no touchpad pci={:04x}:{:04x} err={error:?} d3={d3}",
                             function.vendor_id, function.device_id).ok();
                     }
                 }
@@ -964,6 +970,8 @@ fn power_down_unclaimed_accelerators(
                 || (function.class == 0x0c
                     && function.subclass == 0x03
                     && function.programming_interface == 0x40)
+                || (function.vendor_id == 0x8086 && function.class == 0x04 && function.subclass == 0x80)
+                || (function.class == 0x0d && function.subclass == 0x11)
                 || (function.class == 0x04
                     && (function.subclass == 0x01 || function.subclass == 0x03)
                     && evidence.hda.is_none())
