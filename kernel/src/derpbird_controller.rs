@@ -408,6 +408,25 @@ pub unsafe extern "C" fn aluminos_derpbird_download_action(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn aluminos_derpbird_open_download_exe(path: *const u8, len: usize) -> bool {
+    if path.is_null() || len == 0 || len > 4096 {
+        return false;
+    }
+    // SAFETY: the frontend lends the UTF-8 download path until this synchronous dispatch returns.
+    let bytes = unsafe { slice::from_raw_parts(path, len) };
+    let Ok(s) = core::str::from_utf8(bytes) else {
+        return false;
+    };
+    if !s.starts_with("/home/browser/Downloads/")
+        || s.split('/').any(|seg| seg == "..")
+        || !s.len().checked_sub(4).is_some_and(|i| s[i..].eq_ignore_ascii_case(".exe"))
+    {
+        return false;
+    }
+    crate::win64_runtime::launch(bytes)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn aluminos_derpbird_save_secret(context: *mut c_void, apply: extern "C" fn(*mut c_void, u8) -> bool) -> bool {
     use derpbird_core::secrets::{save, SecretStore};
     struct Store(*mut c_void, extern "C" fn(*mut c_void, u8) -> bool);

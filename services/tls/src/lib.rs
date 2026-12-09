@@ -6,6 +6,7 @@ extern crate alloc;
 mod crypto;
 mod resumption;
 mod public_roots;
+pub mod symmetric;
 pub use public_roots::public_roots;
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::time::Duration;

@@ -913,10 +913,23 @@ fn append_distinguishes_full_disk_fragmentation_and_bad_bitmap_without_writes() 
     for mode in 0..3 {
         let (disk,state)=setup();let disk=clean_disk(disk);
         alter_allocation_bitmap(&state,mode);
-        let mut append=open_file(disk).append(&[0;8192],200,0).unwrap();let before=state.borrow().writes;let mut error=None;
-        for _ in 0..10000 {match append.poll(){Ok(None)=>{},Err(e)=>{error=Some(e);break;},Ok(Some(_))=>panic!("invalid allocation committed")}}
-        assert_eq!(error,Some(match mode{0=>Error::NoSpace,1=>Error::Unsupported,_=>Error::Corrupt}));
-        assert_eq!(state.borrow().writes,before);
+        let original=read_contents(fresh_stable(state.borrow().stable.clone()));
+        let mut append=open_file(disk).append(&[0x5Au8;8192],200,0).unwrap();let before=state.borrow().writes;let mut error=None;let mut committed=None;
+        for _ in 0..10000 {match append.poll(){Ok(None)=>{},Err(e)=>{error=Some(e);break;},Ok(Some(done))=>{committed=Some(done);break;}}}
+        if mode==1 {
+            // Checkerboard 1-block fragmentation now succeeds via single-block extent fallback.
+            // Note: alter_allocation_bitmap(_, 1) sets odd bits without attaching them to an inode,
+            // so e2fsck on a genuinely fragmented disk is verified in
+            // `fragmented_one_block_and_cross_group_metadata_allocation_pass_e2fsck`.
+            assert_eq!(error,None);
+            let disk=checkpoint(committed.expect("1-block fragmented append should commit"));
+            let mut expected=original;expected.extend([0x5Au8;8192]);
+            assert_eq!(read_contents(disk),expected);
+        } else {
+            assert!(committed.is_none(),"invalid allocation committed");
+            assert_eq!(error,Some(match mode{0=>Error::NoSpace,_=>Error::Corrupt}));
+            assert_eq!(state.borrow().writes,before);
+        }
     }
 }
 
@@ -1154,12 +1167,12 @@ fn session_sync_failure_never_returns_success_or_releases_device() {
 #[test]
 fn session_keeps_handles_after_unpublished_allocation_failure() {
     use aluminos_ext4::{ReadSession,SessionEvent};
-    for mode in [0,1,3] {
+    for mode in [0,3] {
         let (disk,state)=setup();let disk=clean_disk(disk);alter_allocation_bitmap(&state,mode);
         let (session,id)=ReadSession::from_handle(open_named(disk,if mode==3{"/root-full"}else{"/extent-probe"})).unwrap();let mut session=session.into_writable().ok().unwrap();
         let original_size=session.len(id).unwrap();let original=state.borrow().stable.clone();let writes=state.borrow().writes;
         session.append(id,&vec![b'A';if mode==3{4096}else{8192}],300,0).unwrap();let mut failed=false;
-        for _ in 0..10000 {match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("allocation unexpectedly committed"),Err(e)=>{assert_eq!(e,if mode==0{Error::NoSpace}else{Error::Unsupported});failed=true;break;}}}
+        for _ in 0..10000 {match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("allocation unexpectedly committed"),Err(e)=>{assert_eq!(e,Error::NoSpace);failed=true;break;}}}
         assert!(failed);assert_eq!(session.len(id),Ok(original_size));assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,original);
         session.read_at(id,0,4).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("read after full disk")};assert_eq!(bytes,if mode==3{b"AAAA"}else{b"RRRR"});
         // Existing allocated bytes remain writable even when new allocation fails.
@@ -2035,14 +2048,14 @@ fn live_append_io_failure_never_acknowledges(){
 #[test]
 fn live_append_allocation_failure_preserves_journal_owner(){
     use aluminos_ext4::{ReadSession,SessionEvent};
-    for mode in [0,1]{
+    for mode in [0,3]{
         let (disk,state)=setup();let disk=clean_disk(disk);alter_allocation_bitmap(&state,mode);
         let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
         session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
         session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
         let stable=state.borrow().stable.clone();let writes=state.borrow().writes;let size=session.len(file).unwrap();
         session.append(file,&[b'A';8192],123456790,0).unwrap();let mut failed=false;
-        for _ in 0..10000{match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("allocation unexpectedly committed"),Err(e)=>{assert_eq!(e,if mode==0{Error::NoSpace}else{Error::Unsupported});failed=true;break}}}
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("allocation unexpectedly committed"),Err(e)=>{assert_eq!(e,Error::NoSpace);failed=true;break}}}
         assert!(failed);assert_eq!(state.borrow().stable,stable);assert_eq!(state.borrow().writes,writes);assert_eq!(session.len(file),Ok(size));
         session.overwrite_at(file,0,b"safe",123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
         session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"safe"));
@@ -7149,5 +7162,596 @@ fn uninit_block_and_inode_groups_initialize_and_pass_e2fsck() {
         String::from_utf8_lossy(&fsck.stdout),
         String::from_utf8_lossy(&fsck.stderr)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn make_fresh_ext4_image(name: &str, mib: u64) -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../target/ext4-port/test-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image_path = dir.join("disk.raw");
+    let file = File::create(&image_path).unwrap();
+    file.set_len(mib * 1024 * 1024).unwrap();
+    drop(file);
+    let mk = std::process::Command::new("mke2fs")
+        .args([
+            "-t", "ext4", "-F", "-q", "-b", "4096", "-I", "256", "-J", "size=8",
+            "-O", "none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize",
+            "-E", "lazy_itable_init=0,lazy_journal_init=0",
+        ])
+        .arg(&image_path)
+        .output()
+        .expect("mke2fs");
+    assert!(mk.status.success(), "mke2fs failed: {}", String::from_utf8_lossy(&mk.stderr));
+    let prep = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sys, pathlib; sys.path.insert(0, sys.argv[1]); import namespace_oracle; namespace_oracle.prepare(pathlib.Path(sys.argv[2]))",
+        ])
+        .arg(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../toolchains/ext4"))
+        .arg(&image_path)
+        .output()
+        .expect("prepare journal");
+    assert!(prep.status.success(), "prepare journal failed: {}", String::from_utf8_lossy(&prep.stderr));
+    (dir, image_path)
+}
+
+fn flush_stable_and_fsck(image_path: &std::path::Path, stable: &BTreeMap<u64, Vec<u8>>) {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new().read(true).write(true).open(image_path).unwrap();
+    for (&sector, bytes) in stable {
+        out.seek(SeekFrom::Start(sector * 512)).unwrap();
+        out.write_all(bytes).unwrap();
+    }
+    out.sync_all().unwrap();
+    drop(out);
+    let fsck = std::process::Command::new("e2fsck").args(["-fn"]).arg(image_path).output().expect("e2fsck");
+    assert!(
+        fsck.status.success(),
+        "e2fsck -fn failed on {}:\n{}\n{}",
+        image_path.display(),
+        String::from_utf8_lossy(&fsck.stdout),
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+}
+
+#[test]
+fn out_of_order_write_on_depth_ge1_rekeys_ancestors_and_passes_e2fsck() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, OpenKind, ReadMount, SessionEvent,
+        owner::{Owner, Request},
+    };
+    let (dir, image_path) = make_fresh_ext4_image("ooo-depth1", 64);
+    let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+    let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+    let cache = Cache::new(disk, 2 * 1024 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_lazy_checkpoint();
+    let mut owner = Owner::new(session).ok().unwrap();
+    let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+        let id = owner.submit(req).map_err(|(e, _)| e)?;
+        for _ in 0..500_000 {
+            owner.poll();
+            if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; }
+        }
+        panic!("owner request timeout");
+    };
+    let SessionEvent::Opened(root, _) = run(&mut owner, Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true }).unwrap() else { panic!("root") };
+    let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+    let SessionEvent::Opened(file, _) = run(&mut owner, Request::CreateOpen { directory: root, name: "ooo.bin".into(), options: opts }).unwrap() else { panic!("create") };
+
+    // Write 6 disjoint blocks starting at logical 100 -> grows inline root to depth 1 with ei_block=100.
+    let mut expected_blocks: BTreeMap<u64, u8> = BTreeMap::new();
+    for (step, blk) in [100u64, 102, 104, 106, 108, 110].into_iter().enumerate() {
+        let fill = 0x41u8 + step as u8;
+        let res = run(&mut owner, Request::Write { file, offset: Some(blk * 4096), bytes: vec![fill; 4096], seconds: 123456790 + step as u64, nanos: 0 }).unwrap();
+        assert!(matches!(res, SessionEvent::Written { .. }));
+        expected_blocks.insert(blk, fill);
+    }
+    // Out-of-order writes BEFORE ei_block=100 (rekeying root index from 100 -> 50 -> 0) and in-between.
+    for (step, (blk, fill)) in [(50u64, 0xA1u8), (0, 0xB2), (25, 0xC3), (101, 0xD4)].into_iter().enumerate() {
+        let res = run(&mut owner, Request::Write { file, offset: Some(blk * 4096), bytes: vec![fill; 4096], seconds: 123456810 + step as u64, nanos: 0 }).unwrap();
+        assert!(matches!(res, SessionEvent::Written { .. }));
+        expected_blocks.insert(blk, fill);
+    }
+    // Verify all written blocks and surrounding sparse holes.
+    for blk in [0u64, 1, 25, 26, 50, 51, 99, 100, 101, 102, 103, 110] {
+        let SessionEvent::Read(data) = run(&mut owner, Request::Read { file, offset: blk * 4096, length: 4096 }).unwrap() else { panic!("read") };
+        let expect_byte = expected_blocks.get(&blk).copied().unwrap_or(0);
+        assert!(data.as_ref().iter().all(|&b| b == expect_byte), "mismatch at logical block {blk}");
+    }
+    let _ = run(&mut owner, Request::Close(file)).unwrap();
+    let _ = run(&mut owner, Request::Close(root)).unwrap();
+    if owner.begin_checkpoint(true).unwrap() {
+        for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+    }
+    assert!(!owner.failed());
+    let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+    flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    let stat = std::process::Command::new("debugfs").args(["-R", "stat /ooo.bin"]).arg(&image_path).output().unwrap();
+    assert!(String::from_utf8_lossy(&stat.stdout).contains("(ETB0)"), "expected external extent leaf");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn depth_two_plus_extent_tree_splits_and_mid_leaf_out_of_order_writes_pass_e2fsck() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, OpenKind, ReadMount, SessionEvent,
+        owner::{Owner, Request, WriteBatchEntry, WriteRun},
+    };
+    let (dir, image_path) = make_fresh_ext4_image("depth2-splits", 128);
+    let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+    let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+    let cache = Cache::new(disk, 4 * 1024 * 1024).ok().unwrap();
+    let mut mount = ReadMount::start(cache).unwrap();
+    let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+    let mut session = session.into_writable().ok().unwrap();
+    session.enable_lazy_checkpoint();
+    let mut owner = Owner::new(session).ok().unwrap();
+    let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+        let id = owner.submit(req).map_err(|(e, _)| e)?;
+        for _ in 0..500_000 {
+            owner.poll();
+            if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; }
+        }
+        panic!("owner request timeout");
+    };
+    let SessionEvent::Opened(root, _) = run(&mut owner, Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true }).unwrap() else { panic!("root") };
+    let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+    let SessionEvent::Opened(file, _) = run(&mut owner, Request::CreateOpen { directory: root, name: "deep.bin".into(), options: opts }).unwrap() else { panic!("create") };
+
+    // Insert 1,720 non-mergeable extents (6 leaves -> depth 2, beyond 5 leaves!) starting at logical 2000.
+    let total_extents = 1720u64;
+    let mut idx = 0u64;
+    let mut ts = 123457000u64;
+    while idx < total_extents {
+        let batch = (total_extents - idx).min(128);
+        let mut runs = Vec::with_capacity(batch as usize);
+        for j in 0..batch {
+            let k = idx + j;
+            let fill = ((k % 251) as u8).max(1);
+            runs.push(WriteRun { offset: (2000 + k * 2) * 4096, bytes: vec![fill; 4096].into() });
+        }
+        let res = run(&mut owner, Request::WriteBatch {
+            entries: vec![WriteBatchEntry { file, runs, min_size: None }],
+            seconds: ts,
+            nanos: 0,
+        }).unwrap();
+        assert!(matches!(res, SessionEvent::WrittenBatch { .. }));
+        idx += batch;
+        ts += 1;
+    }
+
+    // Mid-leaf split inside full leaf 0 (logical 2001 between 2000 and 2002) at depth 2!
+    let res = run(&mut owner, Request::Write { file, offset: Some(2001 * 4096), bytes: vec![0xE1; 4096], seconds: ts + 1, nanos: 0 }).unwrap();
+    assert!(matches!(res, SessionEvent::Written { .. }));
+    // Out-of-order write at logical 0 on depth-2 tree -> rekeys both external depth-1 index AND inline root!
+    let res = run(&mut owner, Request::Write { file, offset: Some(0), bytes: vec![0xE2; 4096], seconds: ts + 2, nanos: 0 }).unwrap();
+    assert!(matches!(res, SessionEvent::Written { .. }));
+    // Out-of-order write at logical 1000 between 0 and 2000.
+    let res = run(&mut owner, Request::Write { file, offset: Some(1000 * 4096), bytes: vec![0xE3; 4096], seconds: ts + 3, nanos: 0 }).unwrap();
+    assert!(matches!(res, SessionEvent::Written { .. }));
+
+    // Verify reads across the depth-2 tree.
+    for (blk, expect_byte) in [
+        (0u64, 0xE2u8), (1, 0), (1000, 0xE3), (1999, 0),
+        (2000, 1), (2001, 0xE1), (2002, 1), (2003, 0),
+        (2000 + 340 * 2, ((340 % 251) as u8).max(1)),
+        (2000 + 1719 * 2, ((1719 % 251) as u8).max(1)),
+    ] {
+        let SessionEvent::Read(data) = run(&mut owner, Request::Read { file, offset: blk * 4096, length: 4096 }).unwrap() else { panic!("read") };
+        assert!(data.as_ref().iter().all(|&b| b == expect_byte), "mismatch at logical block {blk}");
+    }
+
+    let _ = run(&mut owner, Request::Close(file)).unwrap();
+    let _ = run(&mut owner, Request::Close(root)).unwrap();
+    if owner.begin_checkpoint(true).unwrap() {
+        for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+    }
+    assert!(!owner.failed());
+    let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+    flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    let stat = std::process::Command::new("debugfs").args(["-R", "stat /deep.bin"]).arg(&image_path).output().unwrap();
+    let stat_text = String::from_utf8_lossy(&stat.stdout);
+    assert!(stat_text.contains("(ETB1)"), "expected depth >= 2 extent tree:\n{stat_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fragmented_one_block_and_cross_group_metadata_allocation_pass_e2fsck() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, OpenKind, ReadMount, SessionEvent,
+        owner::{Owner, Request},
+    };
+    let read_group_free = |image_path: &std::path::Path, group: u64| -> u32 {
+        let mut f = File::open(image_path).unwrap();
+        let mut gd = [0u8; 64];
+        f.seek(SeekFrom::Start(4096 + group * 64)).unwrap();
+        f.read_exact(&mut gd).unwrap();
+        u32::from(u16::from_le_bytes(gd[12..14].try_into().unwrap()))
+            | (u32::from(u16::from_le_bytes(gd[44..46].try_into().unwrap())) << 16)
+    };
+
+    // Part 1: Real 1-block checkerboard fragmentation (no artificial bitmap edits) -> 32 KiB write passes e2fsck.
+    {
+        let (dir, image_path) = make_fresh_ext4_image("fragmented-1blk-real", 32);
+        let initial_free = read_group_free(&image_path, 0) as usize;
+        assert!(initial_free > 128, "expected >128 free blocks in 32 MiB image, got {initial_free}");
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let cache = Cache::new(disk, 2 * 1024 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let session = session.into_writable().ok().unwrap();
+        let mut owner = Owner::new(session).ok().unwrap();
+        let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+            let id = owner.submit(req).map_err(|(e, _)| e)?;
+            for _ in 0..500_000 { owner.poll(); if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; } }
+            panic!("owner timeout");
+        };
+        let SessionEvent::Opened(root, _) = run(&mut owner, Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true }).unwrap() else { panic!("root") };
+        let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+
+        // Consume all large contiguous runs with a real filler file, leaving ~64 blocks.
+        let SessionEvent::Opened(fill, _) = run(&mut owner, Request::CreateOpen { directory: root, name: "fill.bin".into(), options: opts }).unwrap() else { panic!("fill") };
+        let bulk_blocks = initial_free.saturating_sub(64);
+        let mut written_blocks = 0usize;
+        while written_blocks < bulk_blocks {
+            let chunk = (bulk_blocks - written_blocks).min(64);
+            let res = run(&mut owner, Request::Write { file: fill, offset: None, bytes: vec![0x11u8; chunk * 4096], seconds: 123456800, nanos: 0 }).unwrap();
+            assert!(matches!(res, SessionEvent::Written { .. }));
+            written_blocks += chunk;
+        }
+        let _ = run(&mut owner, Request::Close(fill)).unwrap();
+
+        // Create 1-block files sequentially until disk is completely full.
+        let mut created_small = 0usize;
+        for i in 0..128usize {
+            let name = format!("s{i}.bin");
+            let f = match run(&mut owner, Request::CreateOpen { directory: root, name: name.clone(), options: opts }) {
+                Ok(SessionEvent::Opened(f, _)) => f,
+                Err(Error::NoSpace) => break,
+                Err(e) => panic!("unexpected create error: {e:?}"),
+                Ok(_) => panic!("unexpected create event"),
+            };
+            match run(&mut owner, Request::Write { file: f, offset: None, bytes: vec![0x22u8; 4096], seconds: 123456801, nanos: 0 }) {
+                Ok(SessionEvent::Written { .. }) => {
+                    let _ = run(&mut owner, Request::Close(f)).unwrap();
+                    created_small += 1;
+                }
+                Err(Error::NoSpace) => {
+                    let _ = run(&mut owner, Request::Close(f)).unwrap();
+                    let _ = run(&mut owner, Request::Remove { directory: root, name, directory_entry: false, seconds: 123456802, nanos: 0 }).unwrap();
+                    break;
+                }
+                Err(e) => panic!("unexpected write error: {e:?}"),
+                Ok(_) => panic!("unexpected write event"),
+            }
+        }
+        assert!(created_small >= 24, "expected >=24 small files, got {created_small}");
+
+        // Delete every even small file, leaving ONLY isolated 1-block free holes (no 2-block contiguous runs).
+        for i in (0..created_small).step_by(2) {
+            let _ = run(&mut owner, Request::Remove { directory: root, name: format!("s{i}.bin"), directory_entry: false, seconds: 123456803, nanos: 0 }).unwrap();
+        }
+
+        // Now write a 32 KiB (8-block) file across those isolated 1-block holes!
+        let payload: Vec<u8> = (0..32 * 1024usize).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let SessionEvent::Opened(target, _) = run(&mut owner, Request::CreateOpen { directory: root, name: "frag.bin".into(), options: opts }).unwrap() else { panic!("target") };
+        let res = run(&mut owner, Request::Write { file: target, offset: None, bytes: payload.clone(), seconds: 123456804, nanos: 0 }).unwrap();
+        assert!(matches!(res, SessionEvent::Written { bytes: 32768, .. }));
+        let SessionEvent::Read(readback) = run(&mut owner, Request::Read { file: target, offset: 0, length: payload.len() }).unwrap() else { panic!("readback") };
+        assert_eq!(readback.as_ref(), payload.as_slice());
+
+        let _ = run(&mut owner, Request::Close(target)).unwrap();
+        let _ = run(&mut owner, Request::Close(root)).unwrap();
+        if owner.begin_checkpoint(true).unwrap() {
+            for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+        }
+        assert!(!owner.failed());
+        let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+        flush_stable_and_fsck(&image_path, &state.borrow().stable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part 2: Cross-group metadata block allocation when group 0 has EXACTLY 1 free block left (real files, passes e2fsck).
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/ext4-port/test-cross-group-meta");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let image_path = dir.join("disk.raw");
+    let file = File::create(&image_path).unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    drop(file);
+    let mk = std::process::Command::new("mke2fs")
+        .args([
+            "-t", "ext4", "-F", "-q", "-b", "4096", "-g", "8192", "-I", "256", "-J", "size=8",
+            "-O", "none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize",
+            "-E", "lazy_itable_init=0,lazy_journal_init=0",
+        ])
+        .arg(&image_path)
+        .output()
+        .expect("mke2fs");
+    assert!(mk.status.success(), "mke2fs failed: {}", String::from_utf8_lossy(&mk.stderr));
+    let prep = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sys, pathlib; sys.path.insert(0, sys.argv[1]); import namespace_oracle; namespace_oracle.prepare(pathlib.Path(sys.argv[2]))",
+        ])
+        .arg(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../toolchains/ext4"))
+        .arg(&image_path)
+        .output()
+        .expect("prepare journal");
+    assert!(prep.status.success(), "prepare journal failed: {}", String::from_utf8_lossy(&prep.stderr));
+
+    // Create /cross.bin with 4 disjoint inline extents in group 0, then fill remaining group 0 blocks down to 1 free block.
+    {
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let cache = Cache::new(disk, 2 * 1024 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let session = session.into_writable().ok().unwrap();
+        let mut owner = Owner::new(session).ok().unwrap();
+        let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+            let id = owner.submit(req).map_err(|(e, _)| e)?;
+            for _ in 0..500_000 { owner.poll(); if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; } }
+            panic!("owner timeout");
+        };
+        let SessionEvent::Opened(root, _) = run(&mut owner, Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true }).unwrap() else { panic!("root") };
+        let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+        let SessionEvent::Opened(file, _) = run(&mut owner, Request::CreateOpen { directory: root, name: "cross.bin".into(), options: opts }).unwrap() else { panic!("create") };
+        for i in 0u64..4 {
+            let res = run(&mut owner, Request::Write { file, offset: Some((i * 2) * 4096), bytes: vec![0x30 + i as u8; 4096], seconds: 123456810 + i, nanos: 0 }).unwrap();
+            assert!(matches!(res, SessionEvent::Written { .. }));
+        }
+        let _ = run(&mut owner, Request::Close(file)).unwrap();
+        let _ = run(&mut owner, Request::Close(root)).unwrap();
+        if owner.begin_checkpoint(true).unwrap() {
+            for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+        }
+        let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+        flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    }
+
+    // Fill group 0 down to EXACTLY 1 free block using a real file /fill_g0.bin.
+    let g0_free_before_fill = read_group_free(&image_path, 0) as usize;
+    let g1_free_before_fill = read_group_free(&image_path, 1) as usize;
+    assert!(g0_free_before_fill >= 2 && g1_free_before_fill >= 16, "unexpected group free counts: g0={g0_free_before_fill}, g1={g1_free_before_fill}");
+    {
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let cache = Cache::new(disk, 2 * 1024 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let session = session.into_writable().ok().unwrap();
+        let mut owner = Owner::new(session).ok().unwrap();
+        let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+            let id = owner.submit(req).map_err(|(e, _)| e)?;
+            for _ in 0..500_000 { owner.poll(); if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; } }
+            panic!("owner timeout");
+        };
+        let SessionEvent::Opened(root, _) = run(&mut owner, Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true }).unwrap() else { panic!("root") };
+        let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+        let SessionEvent::Opened(fill, _) = run(&mut owner, Request::CreateOpen { directory: root, name: "fill_g0.bin".into(), options: opts }).unwrap() else { panic!("fill_g0") };
+        let mut remaining = g0_free_before_fill - 1;
+        while remaining > 0 {
+            let chunk = remaining.min(64);
+            let res = run(&mut owner, Request::Write { file: fill, offset: None, bytes: vec![0x77u8; chunk * 4096], seconds: 123456820, nanos: 0 }).unwrap();
+            assert!(matches!(res, SessionEvent::Written { .. }));
+            remaining -= chunk;
+        }
+        let _ = run(&mut owner, Request::Close(fill)).unwrap();
+        let _ = run(&mut owner, Request::Close(root)).unwrap();
+        if owner.begin_checkpoint(true).unwrap() {
+            for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+        }
+        let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+        flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    }
+    let g0_free_mid = read_group_free(&image_path, 0);
+    let g1_free_mid = read_group_free(&image_path, 1);
+    assert_eq!(g0_free_mid, 1, "expected group 0 to have exactly 1 free block left, got {g0_free_mid} (g1={g1_free_mid})");
+
+    // Write 5th disjoint extent: data takes group 0's last free block; metadata leaf MUST allocate from group 1!
+    {
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let cache = Cache::new(disk, 2 * 1024 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let session = session.into_writable().ok().unwrap();
+        let mut owner = Owner::new(session).ok().unwrap();
+        let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+            let id = owner.submit(req).map_err(|(e, _)| e)?;
+            for _ in 0..500_000 { owner.poll(); if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; } }
+            panic!("owner timeout");
+        };
+        let SessionEvent::Opened(file, _) = run(&mut owner, Request::Open { path: "/cross.bin".into(), kind: OpenKind::Regular, follow: true }).unwrap() else { panic!("open cross.bin") };
+        let res = run(&mut owner, Request::Write { file, offset: Some(8 * 4096), bytes: vec![0x34u8; 4096], seconds: 123456850, nanos: 0 }).unwrap();
+        assert!(matches!(res, SessionEvent::Written { .. }));
+        for i in 0u64..5 {
+            let SessionEvent::Read(data) = run(&mut owner, Request::Read { file, offset: (i * 2) * 4096, length: 4096 }).unwrap() else { panic!("read") };
+            assert!(data.as_ref().iter().all(|&b| b == 0x30 + i as u8), "mismatch at extent {i}");
+        }
+        let _ = run(&mut owner, Request::Close(file)).unwrap();
+        if owner.begin_checkpoint(true).unwrap() {
+            for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+        }
+        let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+        flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    }
+    assert_eq!(read_group_free(&image_path, 0), 0, "group 0 last free block should have been consumed");
+    assert_eq!(read_group_free(&image_path, 1), g1_free_mid - 1, "metadata leaf block should have been allocated from group 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn large_multi_tx_truncate_and_unlink_beyond_64_nodes_preserve_free_space_and_crash_safety() {
+    use aluminos_block::cache::Cache;
+    use aluminos_ext4::{
+        CreateOptions, OpenKind, ReadMount, SessionEvent,
+        owner::{Owner, Request, WriteBatchEntry, WriteRun},
+    };
+    let (dir, image_path) = make_fresh_ext4_image("large-trunc-unlink", 256);
+
+    // Helper: create a file with 73 extent leaves (> 64 tree nodes, 24,576 disjoint 4 KiB extents).
+    let build_huge_file = |image_path: &std::path::Path, file_name: &str, base_ts: u64| {
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let cache = Cache::new(disk, 4 * 1024 * 1024).ok().unwrap();
+        let mut mount = ReadMount::start(cache).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let mut session = session.into_writable().ok().unwrap();
+        session.enable_lazy_checkpoint();
+        let mut owner = Owner::new(session).ok().unwrap();
+        let run = |owner: &mut Owner<Cache<Disk>>, req: Request| -> Result<SessionEvent, Error> {
+            let id = owner.submit(req).map_err(|(e, _)| e)?;
+            for _ in 0..1_000_000 { owner.poll(); if let Some((done, res)) = owner.take() { assert_eq!(done, id); return res; } }
+            panic!("owner timeout");
+        };
+        let SessionEvent::Opened(root, _) = run(&mut owner, Request::Open { path: "/".into(), kind: OpenKind::Directory, follow: true }).unwrap() else { panic!("root") };
+        let opts = CreateOptions { mode: 0o100644, uid: 0, gid: 0, generation: 1, ..create_options() };
+        let SessionEvent::Opened(file, _) = run(&mut owner, Request::CreateOpen { directory: root, name: file_name.into(), options: opts }).unwrap() else { panic!("create") };
+        let total_extents = 24_576u64; // 73 leaves (> 64 extent tree nodes)
+        let mut idx = 0u64;
+        let mut ts = base_ts;
+        while idx < total_extents {
+            let batch = (total_extents - idx).min(256);
+            let mut runs = Vec::with_capacity(batch as usize);
+            for j in 0..batch {
+                let k = idx + j;
+                let fill = ((k % 251) as u8).max(1);
+                runs.push(WriteRun { offset: (k * 2) * 4096, bytes: vec![fill; 4096].into() });
+            }
+            let res = run(&mut owner, Request::WriteBatch {
+                entries: vec![WriteBatchEntry { file, runs, min_size: None }],
+                seconds: ts,
+                nanos: 0,
+            }).unwrap();
+            assert!(matches!(res, SessionEvent::WrittenBatch { .. }));
+            idx += batch;
+            ts += 1;
+        }
+        let _ = run(&mut owner, Request::Close(file)).unwrap();
+        let _ = run(&mut owner, Request::Close(root)).unwrap();
+        if owner.begin_checkpoint(true).unwrap() {
+            for _ in 0..500_000 { if !owner.checkpoint_active() { break; } let _ = owner.poll(); }
+        }
+        assert!(!owner.failed());
+        let _ = owner.into_session().ok().unwrap().release().ok().unwrap().into_inner().ok().unwrap();
+        flush_stable_and_fsck(image_path, &state.borrow().stable);
+    };
+
+    let read_sb_free = |image_path: &std::path::Path| -> u64 {
+        let mut f = File::open(image_path).unwrap();
+        let mut sb = [0u8; 1024];
+        f.seek(SeekFrom::Start(1024)).unwrap();
+        f.read_exact(&mut sb).unwrap();
+        u64::from(u32::from_le_bytes(sb[12..16].try_into().unwrap()))
+            | (u64::from(u32::from_le_bytes(sb[344..348].try_into().unwrap())) << 32)
+    };
+
+    let free_initial = read_sb_free(&image_path);
+
+    // Part A: Multi-transaction truncate on a > 64-node file, verifying intermediate crash safety!
+    build_huge_file(&image_path, "huge_trunc.bin", 123458000);
+    let free_after_huge = read_sb_free(&image_path);
+    assert!(free_after_huge + 24_600 <= free_initial, "huge file should consume > 24,600 blocks");
+    {
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let mut mount = ReadMount::start(disk).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let mut session = session.into_writable().ok().unwrap();
+        session.open_path("/huge_trunc.bin").unwrap();
+        let SessionEvent::Opened(file, _) = session_event(&mut session) else { panic!("open huge_trunc") };
+        let target_size = 10 * 4096 + 137;
+        session.truncate(file, target_size, 123459000, 0).unwrap();
+        // Drive truncate step-by-step and capture an intermediate clean transaction snapshot!
+        let mut intermediate_snapshot: Option<BTreeMap<u64, Vec<u8>>> = None;
+        let mut last_flushes = state.borrow().flushes;
+        let mut done_ev = None;
+        for _ in 0..500_000 {
+            if let Some(ev) = session.poll().unwrap() {
+                done_ev = Some(ev);
+                break;
+            }
+            let s = state.borrow();
+            if intermediate_snapshot.is_none() && s.flushes > last_flushes && s.stable.get(&2).is_some_and(|sb| sb[96] & 4 == 0) {
+                intermediate_snapshot = Some(s.stable.clone());
+            }
+            last_flushes = s.flushes;
+        }
+        assert!(matches!(done_ev, Some(SessionEvent::Truncated { file: f, size }) if f == file && size == target_size));
+        // Verify intermediate snapshot (after partial tx 1) is 100% e2fsck-clean!
+        let mid_stable = intermediate_snapshot.expect("expected at least one intermediate clean transaction during >64-node truncate");
+        let mid_path = dir.join("mid-crash.raw");
+        std::fs::copy(&image_path, &mid_path).unwrap();
+        flush_stable_and_fsck(&mid_path, &mid_stable);
+        let mid_free = read_sb_free(&mid_path);
+        assert!(mid_free > free_after_huge, "intermediate truncate tx must already have freed blocks");
+
+        // Verify surviving prefix + zeroed tail, then truncate(0).
+        session.read_at(file, 0, 4096).unwrap();
+        let SessionEvent::Read(b0) = session_event(&mut session) else { panic!("read 0") };
+        assert!(b0.as_ref().iter().all(|&b| b == 1));
+        session.read_at(file, 10 * 4096, 4096).unwrap();
+        let SessionEvent::Read(b10) = session_event(&mut session) else { panic!("read 10") };
+        assert_eq!(b10.len(), 137);
+        assert!(b10.as_ref().iter().all(|&b| b == 5));
+
+        session.truncate(file, 0, 123459001, 0).unwrap();
+        assert!(matches!(session_event(&mut session), SessionEvent::Truncated { size: 0, .. }));
+        session.close(file).unwrap();
+        assert!(session.release().is_ok());
+        flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    }
+    assert_eq!(read_sb_free(&image_path), free_initial, "truncate(0) must restore all data and extent-tree blocks");
+
+    // Part B: Multi-transaction unlink on a > 64-node closed regular file!
+    build_huge_file(&image_path, "huge_unlink.bin", 123460000);
+    let free_after_second = read_sb_free(&image_path);
+    assert!(free_after_second + 24_600 <= free_initial);
+    {
+        let state = Rc::new(RefCell::new(State { large_transfers: true, ..State::default() }));
+        let disk = Disk { file: File::open(&image_path).unwrap(), state: state.clone(), queue: Vec::new(), delay: false, reads: 0, readonly: false, flush: true };
+        let mut mount = ReadMount::start(disk).unwrap();
+        let session = loop { if let Some(s) = mount.poll().unwrap() { break s; } };
+        let mut session = session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();
+        let SessionEvent::Opened(root, _) = session_event(&mut session) else { panic!("open root") };
+        session.unlink(root, "huge_unlink.bin", 123461000, 0).unwrap();
+        let mut unlinked = false;
+        for _ in 0..500_000 {
+            if let Some(ev) = session.poll().unwrap() {
+                assert!(matches!(ev, SessionEvent::Unlinked { directory } if directory == root));
+                unlinked = true;
+                break;
+            }
+        }
+        assert!(unlinked, "multi-tx unlink did not complete");
+        session.open_path("/huge_unlink.bin").unwrap();
+        let mut not_found = false;
+        for _ in 0..10_000 {
+            match session.poll() {
+                Ok(None) => {}
+                Err(Error::NotFound) => { not_found = true; break; }
+                Err(e) => panic!("unexpected open error after unlink: {e:?}"),
+                Ok(Some(_)) => panic!("unlinked file unexpectedly opened"),
+            }
+        }
+        assert!(not_found);
+        session.close(root).unwrap();
+        assert!(session.release().is_ok());
+        flush_stable_and_fsck(&image_path, &state.borrow().stable);
+    }
+    assert_eq!(read_sb_free(&image_path), free_initial, "multi-tx unlink must restore all freed data and metadata blocks");
     let _ = std::fs::remove_dir_all(&dir);
 }

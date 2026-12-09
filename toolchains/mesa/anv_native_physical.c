@@ -5,6 +5,25 @@
 #include <stdio.h>
 #endif
 
+__attribute__((weak)) extern uint64_t aluminos_anv_sys_available_bytes(void);
+
+static void
+aluminos_anv_update_meminfo(struct anv_physical_device *device)
+{
+   if (!device || !device->sys.size) return;
+   uint64_t avail = device->sys.available;
+   if (aluminos_anv_sys_available_bytes) {
+      uint64_t live = aluminos_anv_sys_available_bytes();
+      if (live) avail = live;
+   }
+   /* Keep at least 2 MiB reported so anv_get_memory_budget's 90% / 1 MiB
+    * floor never trips assert(0 < heap_budget && heap_budget <= heap_size). */
+   uint64_t min_avail = device->sys.size < (2ull << 20) ? device->sys.size : (2ull << 20);
+   if (avail < min_avail) avail = min_avail;
+   if (avail > device->sys.size) avail = device->sys.size;
+   device->sys.available = avail;
+}
+
 /* Vulkan 1.1 + KHR_swapchain requires the device-group presentation queries.
  * Each native ANV device presents its own images to one whole window. */
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -242,7 +261,7 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->vk.supported_extensions.EXT_external_memory_host = false;
    device->vk.supported_extensions.EXT_image_drm_format_modifier = false;
    device->vk.supported_extensions.EXT_map_memory_placed = false;
-   device->vk.supported_extensions.EXT_memory_budget = false;
+   device->vk.supported_extensions.EXT_memory_budget = true;
    device->vk.supported_extensions.EXT_pci_bus_info = false;
    device->vk.supported_extensions.EXT_physical_device_drm = false;
    device->vk.supported_extensions.EXT_queue_family_foreign = false;
@@ -269,7 +288,7 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->vk.supported_extensions.EXT_present_timing = false;
    device->vk.supported_extensions.KHR_swapchain_maintenance1 = false;
    device->vk.supported_extensions.EXT_swapchain_maintenance1 = false;
-   device->vk.supported_extensions.KHR_swapchain_mutable_format = false;
+   device->vk.supported_extensions.KHR_swapchain_mutable_format = true;
    device->vk.supported_extensions.KHR_display_swapchain = false;
    device->vk.supported_extensions.EXT_display_control = false;
    device->vk.supported_extensions.EXT_full_screen_exclusive = false;

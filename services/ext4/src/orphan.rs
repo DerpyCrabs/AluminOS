@@ -108,12 +108,14 @@ enum ReclaimState<D:BlockDevice>{
 /// This recovery operation requires an exclusive device, with no live file
 /// handles. It returns durable commit authority; checkpoint/finalization remain
 /// explicit. An over-limit tree or chain is rejected without partial cleanup.
-pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,target:Option<u32>,previous:u32,seconds:u64,ns:u32}
+pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,target:Option<u32>,previous:u32,seconds:u64,ns:u32,allow_partial:bool,partial_remaining:bool}
 impl<D:BlockDevice> ReclaimOrphan<D>{
     pub fn start(owner:crate::DirtyCheckpoint<D>,limit:usize,seconds:u64,ns:u32)->Result<Self,Error>{
         if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported)}
-        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),target:None,previous:0,seconds,ns})
+        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),target:None,previous:0,seconds,ns,allow_partial:false,partial_remaining:false})
     }
+    pub(crate) fn with_partial(mut self)->Self{self.allow_partial=true;self}
+    pub(crate) fn has_more_work(&self)->bool{self.partial_remaining}
     pub(crate) fn predecessor(&self)->u32{self.previous}
     /// Reclaim one selected member after validating the complete chain. The
     /// caller must hold exclusive ownership and have no live handles for this
@@ -132,12 +134,22 @@ impl<D:BlockDevice> ReclaimOrphan<D>{
                     let index=if let Some(number)=self.target{chain.inodes.iter().position(|i|i.number==number).ok_or(Error::NotFound)?}else{0};
                     let predecessor=index.checked_sub(1).map(|i|chain.inodes[i].clone());self.previous=predecessor.as_ref().map_or(0,|i|i.number);
                     let head=chain.inodes.remove(index);let ranges=chain.device.0.image.ranges.try_copy()?;
-                    self.state=ReclaimState::Prepare(crate::Truncate::orphan(chain.device,head,ranges,predecessor,self.seconds,self.ns)?);Ok(None)
+                    let mut op=crate::Truncate::orphan(chain.device,head,ranges,predecessor,self.seconds,self.ns)?;
+                    if self.allow_partial{op=op.with_partial();}
+                    self.state=ReclaimState::Prepare(op);Ok(None)
                 },
             },
             ReclaimState::Prepare(mut op)=>match op.poll_orphan()?{
                 None=>{self.state=ReclaimState::Prepare(op);Ok(None)},
-                Some((device,blocks))=>{self.state=ReclaimState::Commit(device.0.commit(&blocks,self.seconds,self.ns)?);Ok(None)},
+                Some((device,blocks))=>{
+                    self.partial_remaining=op.has_more_work();
+                    let commit=if op.is_partial_mode() {
+                        device.0.commit_durable(&blocks,self.seconds,self.ns)?
+                    } else {
+                        device.0.commit(&blocks,self.seconds,self.ns)?
+                    };
+                    self.state=ReclaimState::Commit(commit);Ok(None)
+                },
             },
             ReclaimState::Commit(mut op)=>match op.poll()?{
                 None=>{self.state=ReclaimState::Commit(op);Ok(None)},Some(done)=>Ok(Some(done)),

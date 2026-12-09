@@ -30,6 +30,7 @@ extern "C" bool aluminos_derpbird_window_closes_with(void const*, u64, bool);
 extern "C" void aluminos_derpbird_window_destroy(void*);
 extern "C" bool aluminos_derpbird_change_bookmarks(u8 const*, size_t, void*, bool (*)(void*, u8 const*, size_t));
 extern "C" bool aluminos_derpbird_download_action(u8 const*, size_t, u8, bool, void*, void (*)(void*, u8));
+extern "C" bool aluminos_derpbird_open_download_exe(u8 const*, size_t);
 extern "C" bool aluminos_derpbird_window_request(void*, u8 const*, size_t, u32, u32, u32, void*, bool (*)(void*, u8 const*, size_t), void*, void (*)(void*, u8 const*, size_t));
 
 #ifdef ALUMINOS_CURRENT_DESKTOP
@@ -1305,6 +1306,15 @@ private:
         auto selected = TRY(String::formatted("{}{}", DerpBirdDialogFiles::root, path.substring_view(root.length())));
         // Check the completed destination still resolves to a regular file.
         auto file = TRY(DerpBirdDialogFiles::open_file(selected.bytes_as_string_view()));
+        if (open) {
+            auto base = destination.basename();
+            if (base.length() > 4 && base.substring_view(base.length() - 4).equals_ignoring_ascii_case(".exe"sv)) {
+                if (aluminos_derpbird_open_download_exe(
+                        reinterpret_cast<u8 const*>(path.characters_without_null_termination()),
+                        path.length()))
+                    return JsonValue {};
+            }
+        }
         if (m_picker || m_revealing_file) finish_files({});
         JsonObject spec;
         if (open) {

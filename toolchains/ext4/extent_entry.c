@@ -296,3 +296,258 @@ int aluminos_ext4_extent_new_root(void *bytes,size_t size) {
     native_init_root((struct ext4_extent_header *)storage.bytes);
     __builtin_memcpy(bytes,storage.bytes,60);return 0;
 }
+
+/* Insert into an already admitted leaf at any logical position, including
+ * before the first extent of an external 4096-byte leaf. When an external
+ * leaf's first key decreases, the caller must rekey ancestor index nodes
+ * in the same transaction. Returns -EOPNOTSUPP if the leaf is full and
+ * cannot merge. */
+int aluminos_ext4_extent_insert_any(void *bytes,size_t size,uint32_t parent,
+                                    uint64_t limit,uint32_t seed,uint32_t logical,
+                                    uint64_t physical,uint32_t count,int unwritten,
+                                    valid_range valid,void *owner,
+                                    uint32_t *new_first_key,int *first_changed) {
+    if(!bytes||!valid||(size!=60&&size!=4096)||!count||count>32768||
+       (unwritten!=0&&unwritten!=1)||(unwritten&&count==32768)||
+       physical>=(1ULL<<48)||count>(1ULL<<48)-physical||
+       (uint64_t)logical+count>limit||!valid(owner,physical,count))return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(bytes,size,size==60?0:1,0,parent,logical,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(bytes,size,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} storage;
+    __builtin_memcpy(storage.bytes,bytes,size);
+    struct ext4_extent_header *h=(void *)storage.bytes;
+    if(size==4096&&!h->eh_entries)return -EINVAL;
+    for(unsigned i=0;i<h->eh_entries;i++) {
+        struct ext4_extent *ex=EXT_FIRST_EXTENT(h)+i;
+        uint64_t start=ex->ee_block,len=ext4_ext_get_actual_len(ex),block=ext4_ext_pblock(ex);
+        if((logical<start+len&&start<(uint64_t)logical+count)||
+           (physical<block+len&&block<physical+count))return -EINVAL;
+    }
+    struct inode inode={0,valid,owner};struct ext4_ext_path path={.p_hdr=h};
+    ext4_ext_binsearch(&inode,&path,logical);
+    struct ext4_extent ex={.ee_block=logical,.ee_len=count};
+    ext4_ext_store_pblock(&ex,physical);if(unwritten)ext4_ext_mark_unwritten(&ex);
+    error=native_insert_leaf(&inode,&path,&ex);if(error)return error;
+    uint32_t first=EXT_FIRST_EXTENT(h)->ee_block;
+    struct inode check={size==60?0:1,valid,owner};ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent_entries(&check,h,size==4096?first:0,&bad,0))return -EINVAL;
+    if(aluminos_ext4_extent_limit(storage.bytes,size,limit)!=0)return -EINVAL;
+    if(size==4096)native_extent_csum(seed,h);
+    __builtin_memcpy(bytes,storage.bytes,size);
+    if(new_first_key)*new_first_key=first;
+    if(first_changed)*first_changed=(size==4096&&first<parent)?1:0;
+    return 0;
+}
+
+/* Update an index entry's ei_block from old_key down to new_key for a given
+ * child block after an out-of-order insert lowered the child's first key. */
+int aluminos_ext4_extent_rekey_index(void *bytes,size_t size,unsigned depth,
+                                     uint32_t parent_key,uint64_t limit,
+                                     uint32_t seed,uint64_t child_block,
+                                     uint32_t old_key,uint32_t new_key,
+                                     valid_range valid,void *owner,
+                                     int *first_changed) {
+    if(!bytes||!valid||(size!=60&&size!=4096)||!depth||depth>5||
+       (size==4096&&depth==5)||new_key>=old_key||child_block>=(1ULL<<48))return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(bytes,size,size==60?depth:depth+1,depth,
+                                        parent_key,old_key,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(bytes,size,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} storage;
+    __builtin_memcpy(storage.bytes,bytes,size);
+    struct ext4_extent_header *h=(void *)storage.bytes;
+    unsigned target=h->eh_entries;
+    for(unsigned i=0;i<h->eh_entries;i++) {
+        struct ext4_extent_idx *ix=EXT_FIRST_INDEX(h)+i;
+        for(unsigned j=0;j<i;j++)
+            if(ext4_idx_pblock(ix)==ext4_idx_pblock(EXT_FIRST_INDEX(h)+j))return -EINVAL;
+        if(ext4_idx_pblock(ix)==child_block&&ix->ei_block==old_key)target=i;
+    }
+    if(target==h->eh_entries)return -EINVAL;
+    if(target>0&&new_key<=EXT_FIRST_INDEX(h)[target-1].ei_block)return -EINVAL;
+    EXT_FIRST_INDEX(h)[target].ei_block=cpu_to_le32(new_key);
+    uint32_t first=EXT_FIRST_INDEX(h)[0].ei_block;
+    struct inode check={size==60?depth:depth+1,valid,owner};ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent_entries(&check,h,size==4096?first:0,&bad,depth))return -EINVAL;
+    if(aluminos_ext4_extent_limit(storage.bytes,size,limit)!=0)return -EINVAL;
+    if(size==4096)native_extent_csum(seed,h);
+    __builtin_memcpy(bytes,storage.bytes,size);
+    if(first_changed)*first_changed=(size==4096&&target==0)?1:0;
+    return 0;
+}
+
+/* Split a full 4096-byte leaf at its midpoint into (old_leaf, new_leaf) and
+ * insert (logical, physical, count, unwritten) into the appropriate half.
+ * Both leaves are validated and checksummed before either output is modified. */
+int aluminos_ext4_extent_split_leaf(void *old_leaf,size_t old_size,
+                                    void *new_leaf,size_t new_size,
+                                    uint32_t parent_key,uint64_t limit,
+                                    uint32_t seed,uint32_t logical,
+                                    uint64_t physical,uint32_t count,int unwritten,
+                                    valid_range valid,void *owner,
+                                    uint32_t *right_first_key,
+                                    uint32_t *left_first_key,
+                                    int *left_first_changed) {
+    if(!old_leaf||!new_leaf||old_size!=4096||new_size!=4096||!valid||!right_first_key||
+       !count||count>32768||(unwritten!=0&&unwritten!=1)||(unwritten&&count==32768)||
+       physical>=(1ULL<<48)||count>(1ULL<<48)-physical||
+       (uint64_t)logical+count>limit||!valid(owner,physical,count))return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(old_leaf,4096,1,0,parent_key,logical,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(old_leaf,4096,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} left,right;
+    __builtin_memcpy(left.bytes,old_leaf,4096);
+    struct ext4_extent_header *lh=(void *)left.bytes;
+    if(lh->eh_entries<2)return -EINVAL;
+    for(unsigned i=0;i<lh->eh_entries;i++) {
+        struct ext4_extent *ex=EXT_FIRST_EXTENT(lh)+i;
+        uint64_t start=ex->ee_block,len=ext4_ext_get_actual_len(ex),block=ext4_ext_pblock(ex);
+        if((logical<start+len&&start<(uint64_t)logical+count)||
+           (physical<block+len&&block<physical+count))return -EINVAL;
+    }
+    unsigned total=lh->eh_entries;
+    unsigned mid=total/2;
+    unsigned rcount=total-mid;
+    native_init_leaf(right.bytes);
+    struct ext4_extent_header *rh=(void *)right.bytes;
+    __builtin_memcpy(EXT_FIRST_EXTENT(rh),EXT_FIRST_EXTENT(lh)+mid,rcount*sizeof(struct ext4_extent));
+    rh->eh_entries=(uint16_t)rcount;
+    __builtin_memset(EXT_FIRST_EXTENT(lh)+mid,0,rcount*sizeof(struct ext4_extent));
+    lh->eh_entries=(uint16_t)mid;
+    uint32_t split_key=EXT_FIRST_EXTENT(rh)->ee_block;
+    struct ext4_extent_header *target=(logical<split_key)?lh:rh;
+    struct inode local={0,valid,owner};
+    struct ext4_ext_path path={.p_hdr=target};
+    ext4_ext_binsearch(&local,&path,logical);
+    struct ext4_extent ex={.ee_block=logical,.ee_len=count};
+    ext4_ext_store_pblock(&ex,physical);if(unwritten)ext4_ext_mark_unwritten(&ex);
+    error=native_insert_leaf(&local,&path,&ex);if(error)return error;
+    if(!lh->eh_entries||!rh->eh_entries)return -EINVAL;
+    uint32_t l_first=EXT_FIRST_EXTENT(lh)->ee_block;
+    uint32_t r_first=EXT_FIRST_EXTENT(rh)->ee_block;
+    if(l_first>=r_first)return -EINVAL;
+    struct inode check={1,valid,owner};ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent_entries(&check,lh,l_first,&bad,0))return -EINVAL;
+    if(!ext4_valid_extent_entries(&check,rh,r_first,&bad,0))return -EINVAL;
+    if(aluminos_ext4_extent_limit(left.bytes,4096,r_first)!=0)return -EINVAL;
+    if(aluminos_ext4_extent_limit(right.bytes,4096,limit)!=0)return -EINVAL;
+    native_extent_csum(seed,lh);
+    native_extent_csum(seed,rh);
+    __builtin_memcpy(old_leaf,left.bytes,4096);
+    __builtin_memcpy(new_leaf,right.bytes,4096);
+    *right_first_key=r_first;
+    if(left_first_key)*left_first_key=l_first;
+    if(left_first_changed)*left_first_changed=(l_first<parent_key)?1:0;
+    return 0;
+}
+
+/* Insert (key, child_block) into a non-full index node (inline 60B or external
+ * 4096B) at its sorted position. Returns -EOPNOTSUPP if the node is full. */
+int aluminos_ext4_extent_insert_index(void *bytes,size_t size,unsigned depth,
+                                      uint32_t parent_key,uint64_t limit,
+                                      uint32_t seed,uint32_t key,uint64_t child_block,
+                                      valid_range valid,void *owner,
+                                      int *first_changed) {
+    if(!bytes||!valid||(size!=60&&size!=4096)||!depth||depth>5||
+       (size==4096&&depth==5)||child_block>=(1ULL<<48)||
+       !valid(owner,child_block,1)||(uint64_t)key>=limit)return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(bytes,size,size==60?depth:depth+1,depth,
+                                        parent_key,key,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(bytes,size,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} storage;
+    __builtin_memcpy(storage.bytes,bytes,size);
+    struct ext4_extent_header *h=(void *)storage.bytes;
+    if(h->eh_entries==h->eh_max)return -EOPNOTSUPP;
+    for(unsigned i=0;i<h->eh_entries;i++) {
+        struct ext4_extent_idx *ix=EXT_FIRST_INDEX(h)+i;
+        if(ix->ei_block==key||ext4_idx_pblock(ix)==child_block)return -EINVAL;
+    }
+    struct inode index={size==60?depth:depth+1,valid,owner};
+    struct ext4_ext_path path={.p_hdr=h};
+    ext4_ext_binsearch_idx(&index,&path,key);
+    if(key==path.p_idx->ei_block)return -EINVAL;
+    error=native_insert_index(&index,&path,key,child_block);if(error)return error;
+    for(unsigned i=0;i<h->eh_entries;i++)EXT_FIRST_INDEX(h)[i].ei_unused=0;
+    uint32_t first=EXT_FIRST_INDEX(h)->ei_block;
+    ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent_entries(&index,h,size==4096?first:0,&bad,depth))return -EINVAL;
+    if(aluminos_ext4_extent_limit(storage.bytes,size,limit)!=0)return -EINVAL;
+    if(size==4096)native_extent_csum(seed,h);
+    __builtin_memcpy(bytes,storage.bytes,size);
+    if(first_changed)*first_changed=(size==4096&&first<parent_key)?1:0;
+    return 0;
+}
+
+/* Split a full 4096-byte external index node at its midpoint into
+ * (old_idx, new_idx) and insert (key, child_block) into the appropriate half. */
+int aluminos_ext4_extent_split_index(void *old_idx,size_t old_size,
+                                     void *new_idx,size_t new_size,
+                                     unsigned depth,uint32_t parent_key,
+                                     uint64_t limit,uint32_t seed,
+                                     uint32_t key,uint64_t child_block,
+                                     valid_range valid,void *owner,
+                                     uint32_t *right_first_key,
+                                     uint32_t *left_first_key,
+                                     int *left_first_changed) {
+    if(!old_idx||!new_idx||old_size!=4096||new_size!=4096||!valid||!right_first_key||
+       !depth||depth>=5||child_block>=(1ULL<<48)||
+       !valid(owner,child_block,1)||(uint64_t)key>=limit)return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(old_idx,4096,depth+1,depth,
+                                        parent_key,key,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(old_idx,4096,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} left,right;
+    __builtin_memcpy(left.bytes,old_idx,4096);
+    struct ext4_extent_header *lh=(void *)left.bytes;
+    if(lh->eh_entries<2)return -EINVAL;
+    for(unsigned i=0;i<lh->eh_entries;i++) {
+        struct ext4_extent_idx *ix=EXT_FIRST_INDEX(lh)+i;
+        if(ix->ei_block==key||ext4_idx_pblock(ix)==child_block)return -EINVAL;
+    }
+    unsigned total=lh->eh_entries;
+    unsigned mid=total/2;
+    unsigned rcount=total-mid;
+    __builtin_memset(right.bytes,0,4096);
+    struct ext4_extent_header *rh=(void *)right.bytes;
+    rh->eh_magic=cpu_to_le16(EXT4_EXT_MAGIC);
+    rh->eh_entries=(uint16_t)rcount;
+    rh->eh_max=cpu_to_le16((4096-12)/12);
+    rh->eh_depth=cpu_to_le16((uint16_t)depth);
+    rh->eh_generation=0;
+    __builtin_memcpy(EXT_FIRST_INDEX(rh),EXT_FIRST_INDEX(lh)+mid,rcount*sizeof(struct ext4_extent_idx));
+    __builtin_memset(EXT_FIRST_INDEX(lh)+mid,0,rcount*sizeof(struct ext4_extent_idx));
+    lh->eh_entries=(uint16_t)mid;
+    uint32_t split_key=EXT_FIRST_INDEX(rh)->ei_block;
+    struct ext4_extent_header *target=(key<split_key)?lh:rh;
+    struct inode index={depth+1,valid,owner};
+    struct ext4_ext_path path={.p_hdr=target};
+    ext4_ext_binsearch_idx(&index,&path,key);
+    if(key==path.p_idx->ei_block)return -EINVAL;
+    error=native_insert_index(&index,&path,key,child_block);if(error)return error;
+    for(unsigned i=0;i<lh->eh_entries;i++)EXT_FIRST_INDEX(lh)[i].ei_unused=0;
+    for(unsigned i=0;i<rh->eh_entries;i++)EXT_FIRST_INDEX(rh)[i].ei_unused=0;
+    if(!lh->eh_entries||!rh->eh_entries)return -EINVAL;
+    uint32_t l_first=EXT_FIRST_INDEX(lh)->ei_block;
+    uint32_t r_first=EXT_FIRST_INDEX(rh)->ei_block;
+    if(EXT_LAST_INDEX(lh)->ei_block>=r_first)return -EINVAL;
+    ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent_entries(&index,lh,l_first,&bad,depth))return -EINVAL;
+    if(!ext4_valid_extent_entries(&index,rh,r_first,&bad,depth))return -EINVAL;
+    if(aluminos_ext4_extent_limit(left.bytes,4096,r_first)!=0)return -EINVAL;
+    if(aluminos_ext4_extent_limit(right.bytes,4096,limit)!=0)return -EINVAL;
+    native_extent_csum(seed,lh);
+    native_extent_csum(seed,rh);
+    __builtin_memcpy(old_idx,left.bytes,4096);
+    __builtin_memcpy(new_idx,right.bytes,4096);
+    *right_first_key=r_first;
+    if(left_first_key)*left_first_key=l_first;
+    if(left_first_changed)*left_first_changed=(l_first<parent_key)?1:0;
+    return 0;
+}

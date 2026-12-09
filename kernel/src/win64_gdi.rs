@@ -57,6 +57,28 @@ pub(crate) fn snapshot_window_surface(hwnd: u64) -> Option<WindowSurfaceSnapshot
     guard.as_ref()?.snapshot_window_surface(hwnd)
 }
 
+fn present_window_surface(hwnd: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    let native_id = rt::native_window_id(hwnd);
+    if native_id == 0 {
+        return;
+    }
+    if let Some(snap) = snapshot_window_surface(hwnd) {
+        let mut bgra = Vec::with_capacity(snap.pixels.len().saturating_mul(4));
+        for px in snap.pixels {
+            bgra.extend_from_slice(&px.to_le_bytes());
+        }
+        crate::desktop_window::publish_software_frame(
+            native_id,
+            snap.width,
+            snap.height,
+            bgra,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Safe Guest Memory & Window Sizing Helpers
 // ---------------------------------------------------------------------------
@@ -800,7 +822,13 @@ pub(crate) fn GetWindowDC(hWnd: u64) -> u64 {
 }
 
 pub(crate) fn ReleaseDC(hWnd: u64, hDC: u64) -> i32 {
-    kernel(|_| i32::from(with_gdi(|gdi| gdi.release_dc(hWnd, hDC))))
+    kernel(|_| {
+        let ok = with_gdi(|gdi| gdi.release_dc(hWnd, hDC));
+        if ok && hWnd != 0 {
+            present_window_surface(hWnd);
+        }
+        i32::from(ok)
+    })
 }
 
 pub(crate) fn BeginPaint(hWnd: u64, lpPaint: u64) -> u64 {
@@ -832,7 +860,11 @@ pub(crate) fn EndPaint(hWnd: u64, lpPaint: u64) -> i32 {
         } else {
             0
         };
-        i32::from(with_gdi(|gdi| gdi.end_paint(hWnd, paint_hdc)))
+        let ok = with_gdi(|gdi| gdi.end_paint(hWnd, paint_hdc));
+        if ok && hWnd != 0 {
+            present_window_surface(hWnd);
+        }
+        i32::from(ok)
     })
 }
 

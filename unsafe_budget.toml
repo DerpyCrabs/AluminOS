@@ -108,7 +108,7 @@ version = 1
 "drivers/virtio/tests/device.rs" = 1
 "drivers/virtio/tests/support/mod.rs" = 2
 
-"kernel/src/derpbird_controller.rs" = 28 # Controller handle, borrowed WebUI inputs and native view retirement.
+"kernel/src/derpbird_controller.rs" = 31 # Controller handle, borrowed WebUI inputs, download exe launch and native view retirement.
 
 # Native input adapter reviewed in audits/2026-10-26-input-window-source.md.
 
@@ -541,7 +541,7 @@ version = 1
 "arch/x86_64/tco.rs" = 12
 "kernel/src/boot_console.rs" = 2
 "kernel/src/desktop_window.rs" = 15 # ADR0141: independently reviewed native boundary.
-"kernel/src/intel/intel_application.rs" = 37
+"kernel/src/intel/intel_application.rs" = 38
 "kernel/src/intel/intel_memory.rs" = 34
 "kernel/src/intel/intel_owner.rs" = 123
 "kernel/src/intel/intel_scene.rs" = 10

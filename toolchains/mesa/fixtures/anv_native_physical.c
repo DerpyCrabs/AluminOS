@@ -22,7 +22,7 @@ static void list_addtail(struct list_head *node, struct list_head *head)
 { node->prev = head->prev; node->next = head; head->prev->next = node; head->prev = node; }
 struct vk_instance { int alloc; struct {const char *app_name;} app_info; struct {struct list_head list;} physical_devices; };
 struct intel_device_info {
-   int kmd_type, verx10; uint64_t gtt_size; bool no_jay, has_ray_tracing, has_userptr_uapi, has_mmap_offset,
+   int kmd_type, ver, verx10; uint64_t gtt_size; bool no_jay, has_ray_tracing, has_userptr_uapi, has_mmap_offset,
         has_aux_map, has_systolic;
    struct {struct {int mem; struct {uint64_t size, free;} mappable;} sram;} mem;
 };
@@ -289,7 +289,7 @@ int main(void)
    for (failure = 0; failure <= 10; failure++) {
       allocations = live = bases = drircs = layouts = properties = generations = 0;
       struct anv_instance instance = {.native_owner = &failure, .native_info = {
-         .kmd_type = INTEL_KMD_TYPE_ALUMINOS, .verx10 = 125, .gtt_size = 1ull << 48,
+         .kmd_type = INTEL_KMD_TYPE_ALUMINOS, .ver = 12, .verx10 = 125, .gtt_size = 1ull << 48,
          .has_aux_map = true, .has_systolic = true,
          .mem.sram.mappable = {.size = 1ull << 30, .free = 1ull << 29},
       }};
@@ -317,6 +317,14 @@ int main(void)
       assert(d->memory.default_buffer_mem_types == 0x7 && d->memory.dynamic_visible_mem_types == 0x38);
       assert(d->vk.supported_extensions.KHR_swapchain);
       assert(d->vk.supported_extensions.KHR_incremental_present);
+      assert(d->vk.supported_extensions.KHR_swapchain_mutable_format);
+      assert(d->vk.supported_extensions.EXT_memory_budget);
+      d->sys.available = 0;
+      aluminos_anv_update_meminfo(d);
+      assert(d->sys.available == (2ull << 20));
+      d->sys.available = d->sys.size * 2;
+      aluminos_anv_update_meminfo(d);
+      assert(d->sys.available == d->sys.size);
       assert(d->vk.supported_features.shaderFloat16 && d->vk.supported_features.computeFullSubgroups);
       assert(d->vk.supported_features.shaderStorageImageExtendedFormats && d->vk.supported_features.multiDrawIndirect);
       assert(d->queue.family_count == (instance.native_vcs_ready ? 2u : 1u) && d->queue.families[0].queueCount == 1 && d->queue.families[0].queueFlags == 7);
@@ -326,7 +334,7 @@ int main(void)
       }
       assert(d->vk.supported_sync_types[0] == &aluminos_nvk_sync_type && !d->vk.supported_sync_types[1]);
       assert(d->vk.supported_extensions.KHR_video_decode_h264 == instance.native_vcs_ready);
-      assert(!d->vk.supported_extensions.KHR_external_memory_fd && !d->vk.supported_extensions.EXT_memory_budget);
+      assert(!d->vk.supported_extensions.KHR_external_memory_fd);
       assert(!d->vk.supported_extensions.EXT_physical_device_drm && !d->vk.supported_extensions.INTEL_performance_query);
       assert(!d->vk.supported_extensions.KHR_present_wait && !d->vk.supported_extensions.EXT_swapchain_maintenance1);
       assert(d->vk.supported_features.samplerYcbcrConversion == instance.native_vcs_ready);

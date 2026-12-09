@@ -95,9 +95,23 @@ struct BatchStat {
     results: Vec<crate::Metadata>,
     reader: ReadInode<MuxPort>,
 }
+struct ContinueTruncate {
+    inode: u32,
+    target_size: u64,
+    file: FileId,
+    seconds: u64,
+    ns: u32,
+}
+struct PendingOrphanDrain {
+    inode: u32,
+    seconds: u64,
+    ns: u32,
+    close_file: Option<FileId>,
+    final_refresh: Option<RefreshSet>,
+}
 enum State {
     Sync(MuxPort,FileId,u32,bool),
-    Reclaiming(crate::ReclaimOrphan<MuxPort>,FileId),
+    Reclaiming(crate::ReclaimOrphan<MuxPort>,Option<FileId>),
     DirtyFinishing(crate::FinishCheckpoint<MuxPort>,Option<RefreshSet>),
     FlushingPending(crate::Commit<MuxPort>,PendingFlushFollowup),
     AsyncFlushHome(crate::AsyncHomeWrite<MuxPort>,PendingFlushFollowup),
@@ -107,7 +121,7 @@ enum State {
     Creating(crate::Create<MuxPort>,u32,FileId),
     LinkLookup(InspectDirectory<MuxPort>),
     LinkRead(super::readlink::ReadLink<MuxPort>),
-    Truncating(crate::Truncate<MuxPort>,u32,u64,FileId),
+    Truncating(crate::Truncate<MuxPort>,u32,u64,FileId,u64,u32),
     ChangingMode(super::chmod::Chmod<MuxPort>,u32,FileId),
     Appending(crate::Append<MuxPort>,u32,usize,FileId,u64),
     WritingBatch(crate::Append<MuxPort>,[u32;MAX_GROUP_INODES],usize),
@@ -145,6 +159,8 @@ pub struct ReadSession<D:BlockDevice> {
     next:u64,
     journal:Option<super::JournalLease>,
     orphans:Vec<(u32,u64,u32)>,
+    continue_truncate:Option<ContinueTruncate>,
+    orphan_drain:Option<PendingOrphanDrain>,
     alloc_group_hint:u32,
     inode_group_hint:u32,
     lazy_checkpoint:bool,
@@ -260,6 +276,10 @@ impl<D:BlockDevice> WriteSession<D> {
             crate::owner::Request::Write { .. } => {
                 j.pending_has_freed || j.pending_tx_len() >= 64
             }
+            crate::owner::Request::Remove { .. }
+            | crate::owner::Request::RemoveChecked { .. }
+            | crate::owner::Request::RemovePathChecked { .. }
+            | crate::owner::Request::RenameChecked { .. } => j.pending_tx_len() >= 64,
             crate::owner::Request::Create { .. }
             | crate::owner::Request::CreateChecked { .. }
             | crate::owner::Request::CreatePathChecked { .. }
@@ -268,10 +288,6 @@ impl<D:BlockDevice> WriteSession<D> {
             | crate::owner::Request::OpenOrCreateChecked { .. }
             | crate::owner::Request::OpenOrCreatePathChecked { .. }
             | crate::owner::Request::Symlink { .. }
-            | crate::owner::Request::Remove { .. }
-            | crate::owner::Request::RemoveChecked { .. }
-            | crate::owner::Request::RemovePathChecked { .. }
-            | crate::owner::Request::RenameChecked { .. }
             | crate::owner::Request::RenameNoReplace { .. }
             | crate::owner::Request::Link { .. }
             | crate::owner::Request::Chmod { .. } => j.pending_tx_len() >= 200,
@@ -340,12 +356,12 @@ impl<D:BlockDevice> WriteSession<D> {
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
         let op=match resume(port,ranges,snapshot).truncate(size,seconds,ns) {
-            Ok(op)=>op,
+            Ok(op)=>op.with_partial(),
             Err(e)=>{s.mux.close_foreground();return Err(e);}
         };
         s.invalidate_data_write(number);
         let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
-        s.state=State::Truncating(op,number,size,id);
+        s.state=State::Truncating(op,number,size,id,seconds,ns);
         s.active_conflict=ActiveConflict::Inode(number);
         Ok(())
     }
@@ -444,11 +460,11 @@ impl<D:BlockDevice> WriteSession<D> {
             },
             Kind::Rename|Kind::Replace=>{
                 let op=if let Some(j)=journal{crate::Rename::owned(port,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,j)}else{crate::Rename::admitted(port,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)};
-                op.map(|op|State::Renaming(if kind==Kind::Replace{op.replacing(open_inodes)}else{op},parents,directory))
+                op.map(|op|State::Renaming(if kind==Kind::Replace{op.replacing(open_inodes).allow_orphan_fallback()}else{op},parents,directory))
             },
             Kind::Unlink|Kind::Rmdir=>{
                 let op=if let Some(j)=journal{crate::Unlink::owned_with_parent(port,ranges,parent_inode,old.as_bytes(),seconds,ns,open_inodes,j)}else{crate::Unlink::admitted(port,ranges,number,old.as_bytes(),seconds,ns,open_inodes)};
-                op.map(|op|State::Unlinking(if kind==Kind::Rmdir{op.directory()}else{op},number,directory))
+                op.map(|op|State::Unlinking(if kind==Kind::Rmdir{op.directory()}else{op.allow_orphan_fallback()},number,directory))
             },
         };
         let next_state=match next_state {
@@ -878,6 +894,8 @@ impl<D:BlockDevice> ReadSession<D> {
             next:1,
             journal:None,
             orphans:Vec::new(),
+            continue_truncate:None,
+            orphan_drain:None,
             alloc_group_hint:0,
             inode_group_hint:0,
             lazy_checkpoint:false,
@@ -1194,11 +1212,12 @@ impl<D:BlockDevice> ReadSession<D> {
                 Some(j)=>j.bind(port),
                 None=>{self.mux.close_foreground();return Err(Error::State);}
             };
-            let op=match crate::ReclaimOrphan::selected(owner,number,64,seconds,ns) {
-                Ok(op)=>op,
+            let limit=(self.orphans.len()+2).clamp(64,4096);
+            let op=match crate::ReclaimOrphan::selected(owner,number,limit,seconds,ns) {
+                Ok(op)=>op.with_partial(),
                 Err(e)=>{self.mux.close_foreground();return Err(e);}
             };
-            self.state=State::Reclaiming(op,id);
+            self.state=State::Reclaiming(op,Some(id));
             self.active_conflict=ActiveConflict::All;
             return Ok(())
         }
@@ -1260,6 +1279,21 @@ impl<D:BlockDevice> ReadSession<D> {
         self.active_conflict=ActiveConflict::None;
     }
 
+    fn start_orphan_drain(&mut self, port: MuxPort, journal: super::JournalLease) -> Result<(), Error> {
+        let drain = self.orphan_drain.as_ref().ok_or(Error::State)?;
+        let limit = (self.orphans.len() + 2).clamp(64, 4096);
+        let op = crate::ReclaimOrphan::selected(
+            journal.bind(port),
+            drain.inode,
+            limit,
+            drain.seconds,
+            drain.ns,
+        )?.with_partial();
+        self.state = State::Reclaiming(op, drain.close_file);
+        self.active_conflict = ActiveConflict::All;
+        Ok(())
+    }
+
     /// Advance the active foreground state machine once without calling `mux.pump()`.
     pub(crate) fn poll_foreground(&mut self)->Result<Option<SessionEvent>,Error> {
         let res=self.poll_foreground_inner();
@@ -1273,13 +1307,33 @@ impl<D:BlockDevice> ReadSession<D> {
 
     fn poll_foreground_inner(&mut self)->Result<Option<SessionEvent>,Error> {
         match core::mem::replace(&mut self.state,State::Failed) {
-            State::Reclaiming(mut op,id)=>match op.poll()?{
-                None=>{self.state=State::Reclaiming(op,id);Ok(None)},
+            State::Reclaiming(mut op,close_file)=>match op.poll()?{
+                None=>{self.state=State::Reclaiming(op,close_file);Ok(None)},
                 Some(done)=>{
-                    let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
-                    self.orphans.retain(|&(n,_,_)|n!=number);
-                    self.lookup_cache.invalidate_inode(number);
-                    self.after_commit(done,RefreshSet::one(op.predecessor(),SessionEvent::Closed(id)),true)
+                    if op.has_more_work() {
+                        if self.orphan_drain.is_none() {
+                            let id=close_file.ok_or(Error::State)?;
+                            let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
+                            let &(_,seconds,ns)=self.orphans.iter().find(|&&(n,_,_)|n==number).ok_or(Error::State)?;
+                            self.orphan_drain=Some(PendingOrphanDrain{inode:number,seconds,ns,close_file:Some(id),final_refresh:None});
+                        }
+                        let dummy=SessionEvent::Closed(close_file.unwrap_or(FileId{session:0,id:0}));
+                        return self.after_commit(done,RefreshSet::one(0,dummy),true);
+                    }
+                    let drain=self.orphan_drain.take();
+                    if let Some(id)=close_file {
+                        let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
+                        self.orphans.retain(|&(n,_,_)|n!=number);
+                        self.lookup_cache.invalidate_inode(number);
+                        self.after_commit(done,RefreshSet::one(op.predecessor(),SessionEvent::Closed(id)),true)
+                    } else {
+                        let mut refresh=drain.and_then(|d|d.final_refresh).ok_or(Error::State)?;
+                        let pred=op.predecessor();
+                        if pred!=0&&!refresh.numbers.contains(&pred) {
+                            if let Some(slot)=refresh.numbers.iter_mut().find(|n|**n==0) { *slot=pred; }
+                        }
+                        self.after_commit(done,refresh,true)
+                    }
                 },
             },
             State::FlushingPending(mut commit, followup)=>match commit.poll()? {
@@ -1324,6 +1378,10 @@ impl<D:BlockDevice> ReadSession<D> {
                 Some(done)=>{
                     let (port,mut journal)=done.image.lease();
                     journal.compound_tx=self.compound_tx;
+                    if self.orphan_drain.is_some() {
+                        self.start_orphan_drain(port,journal)?;
+                        return Ok(None);
+                    }
                     let Some(refresh)=refresh else {
                         self.journal=Some(journal);
                         drop(port);self.return_idle();
@@ -1381,6 +1439,10 @@ impl<D:BlockDevice> ReadSession<D> {
                         return Ok(None);
                     }
                     let (port,journal)=image.lease();
+                    if self.orphan_drain.is_some() {
+                        self.start_orphan_drain(port,journal)?;
+                        return Ok(None);
+                    }
                     if refresh.numbers[0]==0 {
                         let SessionEvent::Closed(id)=refresh.event else{return Err(Error::State)};
                         let index=self.index(id)?;self.files.swap_remove(index);self.journal=Some(journal);
@@ -1430,9 +1492,14 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>self.after_commit(done,RefreshSet::one(number,SessionEvent::ModeChanged(id)),false),
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
-            State::Truncating(mut op,number,size,id)=>match op.poll() {
-                Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},
-                Ok(Some(done))=>self.after_commit(done,RefreshSet::one(number,SessionEvent::Truncated{file:id,size}),true),
+            State::Truncating(mut op,number,size,id,seconds,ns)=>match op.poll() {
+                Ok(None)=>{self.state=State::Truncating(op,number,size,id,seconds,ns);Ok(None)},
+                Ok(Some(done))=>{
+                    if op.has_more_work() {
+                        self.continue_truncate=Some(ContinueTruncate{inode:number,target_size:size,file:id,seconds,ns});
+                    }
+                    self.after_commit(done,RefreshSet::one(number,SessionEvent::Truncated{file:id,size}),true)
+                },
                 Err(error)=>{let journal=op.take_journal();if let Ok((port,_))=op.into_unmodified(){self.journal=journal;drop(port);self.return_idle();}Err(error)},
             },
             State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
@@ -1460,6 +1527,13 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
+                    if let Some((orphan_ino,seconds,ns))=op.orphan_reclaim_pending() {
+                        self.lookup_cache.invalidate_inode(orphan_ino);
+                        self.last_meta.inodes=[orphan_ino,0];
+                        let final_refresh=RefreshSet::pair(parent,0,SessionEvent::Unlinked{directory});
+                        self.orphan_drain=Some(PendingOrphanDrain{inode:orphan_ino,seconds,ns,close_file:None,final_refresh:Some(final_refresh)});
+                        return self.after_commit(done,RefreshSet::one(parent,SessionEvent::Unlinked{directory}),false);
+                    }
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let removed = op.removed_inode().unwrap_or(0);
                     if removed != 0 {self.lookup_cache.invalidate_inode(removed);}
@@ -1489,6 +1563,15 @@ impl<D:BlockDevice> ReadSession<D> {
                     }else{self.state=State::Renaming(op,parent,directory);Ok(None)}
                 },
                 Ok(Some(done))=>{
+                    if let Some((orphan_ino,seconds,ns))=op.orphan_reclaim_pending() {
+                        let moved=op.target()?;
+                        self.lookup_cache.invalidate_inode(orphan_ino);
+                        self.last_meta.inodes=[moved,orphan_ino];
+                        let final_refresh=RefreshSet::quad(parent[0],moved,if parent[1]!=parent[0]{parent[1]}else{0},0,SessionEvent::Renamed{directory});
+                        self.orphan_drain=Some(PendingOrphanDrain{inode:orphan_ino,seconds,ns,close_file:None,final_refresh:Some(final_refresh)});
+                        let step_refresh=RefreshSet::pair(parent[0],if parent[1]!=parent[0]{parent[1]}else{0},SessionEvent::Renamed{directory});
+                        return self.after_commit(done,step_refresh,false);
+                    }
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let moved = op.target()?;
                     let victim_ino = op.victim_inode();
@@ -1506,7 +1589,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
                 Some(done)=>{
                     self.bump_directory_versions(&refresh)?;
-                    self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,Some(refresh))}else{State::Finishing(done.finish()?,Some(refresh))};Ok(None)
+                    self.state=if !self.orphans.is_empty()||self.orphan_drain.is_some(){State::DirtyFinishing(done.keep_dirty()?,Some(refresh))}else{State::Finishing(done.finish()?,Some(refresh))};Ok(None)
                 },
             },
             State::Finishing(mut op,refresh)=>match op.poll()? {
@@ -1538,6 +1621,16 @@ impl<D:BlockDevice> ReadSession<D> {
                         }else{ReadInode::start(port,number)?};
                         self.state=State::Refresh(reader,refresh);Ok(None)
                     }else{
+                        if let Some(cont)=self.continue_truncate.take() {
+                            let index=self.index(cont.file)?;
+                            let snapshot=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
+                            let ranges=self.mux.ranges.try_copy()?;
+                            let op=resume(port,ranges,snapshot).truncate(cont.target_size,cont.seconds,cont.ns)?.with_partial();
+                            let op=if let Some(journal)=self.journal.take(){op.with_journal(journal,self.orphans.iter().any(|&(n,_,_)|n==cont.inode))}else{op};
+                            self.state=State::Truncating(op,cont.inode,cont.target_size,cont.file,cont.seconds,cont.ns);
+                            self.active_conflict=ActiveConflict::Inode(cont.inode);
+                            return Ok(None);
+                        }
                         if let SessionEvent::Closed(id)=refresh.event{let index=self.index(id)?;self.files.swap_remove(index);}
                         drop(port);self.return_idle();Ok(Some(refresh.event))
                     }

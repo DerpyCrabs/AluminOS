@@ -108,6 +108,15 @@ pub fn physical_memory_bytes() -> Option<u64> {
     Some(bytes)
 }
 
+/// Live `(total_bytes, available_bytes)` physical RAM budget, counting
+/// reclaimable clean file-cache pages as available (like Linux `MemAvailable`).
+pub fn memory_budget() -> Option<(u64, u64)> {
+    let (total, free) = FRAMES.get()?.memory_budget();
+    let reclaimable = crate::file_cache::stats().clean_bytes as u64;
+    let available = free.saturating_add(reclaimable).min(total);
+    Some((total, available))
+}
+
 #[inline]
 fn cpu_slot_index() -> usize {
     current_cpu_index().unwrap_or(0) % MAX_CPUS

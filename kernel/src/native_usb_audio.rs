@@ -72,7 +72,6 @@ impl Output {
                 let mut candidates = crate::usb_audio::list().into_iter()
                     .filter(|d| d.available && d.format.channels == 2 && d.format.sample_rate == 48000);
                 let candidate = candidates.next()?;
-                if candidates.next().is_some() { return None; }
                 let mut device = crate::usb_audio::claim(crate::application_runtime::services()?.host, candidate.key).ok()?;
                 device.set_queue_depth(DEPTH).ok()?;
                 self.device = Some(device);

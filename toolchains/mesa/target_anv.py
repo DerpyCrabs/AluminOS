@@ -190,7 +190,7 @@ def adapt_physical(text):
     text = replace_once(text, 'static VkQueueFamilyProperties\nget_anv_queue_family_properties_template(',
                         '#include "anv_native_physical.c"\n\nstatic VkQueueFamilyProperties\nget_anv_queue_family_properties_template(')
     text = replace_once(text, '   anv_update_meminfo(device, device->local_fd);',
-                        '   /* EXT_memory_budget is not exposed by the native backend. */')
+                        '   aluminos_anv_update_meminfo(device);')
     start = text.index('                  prop->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR')
     end = text.index('\n               }', start)
     text = text[:start] + '                  prop->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;' + text[end:]

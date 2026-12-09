@@ -32,7 +32,7 @@ use aluminos_win64::{
         RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
         RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
         RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
-        RI_MOUSE_WHEEL, RawInputPacket, WM_ACTIVATEAPP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
+        RI_MOUSE_WHEEL, RawInputPacket, WM_ACTIVATEAPP, WM_CHAR, WM_CLOSE, WM_CREATE,
         WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
         WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
         WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WinMsg, WinPoint,
@@ -1561,6 +1561,7 @@ struct ModuleTlsTemplate {
 
 const EXT4_HEAP_LIMIT: usize = 64 * 1024;
 const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_FILE_MAPPING_BYTES: u64 = 1u64 << 40; // 1 TiB disk-backed file mapping ceiling
 const EXT4_READ_CHUNK: usize = 1024 * 1024;
 
 enum Ext4FileBuf {
@@ -1679,6 +1680,16 @@ enum MappingData {
         len: usize,
     },
     Writable(Arc<spin::Mutex<Ext4FileBuf>>),
+    /// Lazy disk-backed mapping for large files (> CLEAN_FILE_MAX_BYTES up to 1 TiB).
+    /// `CreateFileMapping` returns in O(1) with 0 RAM; `MapViewOfFile` materializes
+    /// only the requested `[offset .. offset + view_len]` window from cache / ext4.
+    FileBacked {
+        path: Arc<str>,
+        inode: u32,
+        file_size: u64,
+        max_size: u64,
+        readonly: bool,
+    },
 }
 
 impl MappingData {
@@ -1686,6 +1697,7 @@ impl MappingData {
         match self {
             Self::ReadOnly { len, .. } => *len,
             Self::Writable(buf) => buf.lock().len(),
+            Self::FileBacked { max_size, .. } => (*max_size).min(usize::MAX as u64) as usize,
         }
     }
 }
@@ -2086,6 +2098,8 @@ fn mapped_view_query(addr: u64) -> Option<(u64, u64, u32)> {
                 let prot = match data {
                     MappingData::ReadOnly { .. } => PAGE_READONLY,
                     MappingData::Writable(_) => PAGE_READWRITE,
+                    MappingData::FileBacked { readonly: true, .. } => PAGE_READONLY,
+                    MappingData::FileBacked { readonly: false, .. } => PAGE_READWRITE,
                 };
                 return Some((*view_base, aligned_len, prot));
             }
@@ -3736,10 +3750,12 @@ pub(crate) fn launch(arguments: &[u8]) -> bool {
             }
         }
     };
-    if !(path.starts_with("/native/win64/") || path.starts_with("/native/games/"))
+    if !(path.starts_with("/native/win64/")
+        || path.starts_with("/native/games/")
+        || path.starts_with("/home/browser/Downloads/"))
         || path.split('/').any(|seg| seg == "..") {
         crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-run path={path} error=path-outside-native-win64"
+            "AluminOS: win64-run path={path} error=path-outside-allowed-dirs"
         ));
         return false;
     }
@@ -4678,7 +4694,16 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     PROCESS_EXITING.store(false, Ordering::Release);
     DISPLAY_MODE_OVERRIDE.store(0, Ordering::Release);
     crate::win64_crt::reset_crt_state();
-    let raw = read_ext4_file_mapped(path)?;
+    let mut launch_path = String::from(path);
+    let mut raw = read_ext4_file_mapped(&launch_path)?;
+    if matches!(
+        aluminos_win64::nsis::classify_executable(&raw),
+        aluminos_win64::nsis::ExecutableKind::Pe32Nsis { .. }
+    ) {
+        launch_path = crate::win64_installer::install_pe32_nsis(&launch_path, &raw)?;
+        raw = read_ext4_file_mapped(&launch_path)?;
+    }
+    let path = launch_path.as_str();
     let pe = PeImage::parse(&raw).map_err(|_| "pe-parse-failed")?;
     crate::application_runtime::log_line(format_args!(
         "AluminOS: win64-load-parsed path={path} file_bytes={} image_bytes={} deps={}",
@@ -4865,6 +4890,9 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     mapping_reset_all();
     search_reset_all();
     flush_stdout_batch(true);
+    if let Some(reg_bytes) = read_ext4_file_opt("/native/win64/registry.bin") {
+        let _ = crate::win64_registry::restore_snapshot(&reg_bytes);
+    }
     set_current_dir_shared(alloc::format!("C:{}", exe_dir.replace('/', "\\")));
     *SYNC_ENGINE.lock() = Some(NtSyncEngine::new());
     if let Some(ref stdin_path) = stdin_redirect {
@@ -5160,6 +5188,10 @@ fn retire_process(env: &HostEnv) {
     crate::win64_sysapi::reset_process_state();
     crate::win64_winhttp::reset_process_state();
     crate::win64_audio::reset_process();
+    let reg_snap = crate::win64_registry::serialize_snapshot();
+    if !reg_snap.is_empty() {
+        let _ = write_ext4_file_opt("/native/win64/registry.bin", &reg_snap);
+    }
     crate::win64_registry::reset_process();
     crate::win64_gdi::reset_process();
     crate::win64_winsock::reset_process();
@@ -5284,12 +5316,16 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
         // Clear architectural TF before delivering EXCEPTION_SINGLE_STEP to VEH
         // (matches Windows x64 kernel semantics; VEH may set EFlags.TF to continue stepping).
         frame.rflags &= !0x0100;
+    } else if (frame.rflags & 0x200) == 0 {
+        // Never attempt Win64 `#PF` handling or lock retries if the fault
+        // occurred inside an IRQ-masked kernel critical section.
+        return 0;
     }
     let fault_addr = frame.fault_addr;
     let write_flag = if (frame.error_code & 2) != 0 { 1u64 } else { 0u64 };
     let exec_flag = (frame.error_code & 16) != 0;
 
-    let (exception_code, handlers, ranges) = {
+    let (exception_code, handlers, ranges, thread_stack) = {
         let Some(mut guard) = ACTIVE.try_lock() else {
             // ACTIVE is currently held (by a peer CPU that may be waiting on a TLB
             // shootdown); return 1 to retry the faulting instruction with IF=1.
@@ -5373,12 +5409,12 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
         for m in &proc_state.modules {
             ranges.push((m.base, m.end));
         }
-        (code, handlers, ranges)
+        let thread_stack = proc_state
+            .stacks
+            .get(&frame.teb_va)
+            .map(|s| (s.start, s.end));
+        (code, handlers, ranges, thread_stack)
     };
-
-    if handlers.is_empty() {
-        return 0;
-    }
 
     let mut record = ExceptionRecord {
         exception_code,
@@ -5420,7 +5456,35 @@ extern "C" fn win64_pf_handler(frame: &mut Win64TrapFrame) -> u64 {
             return 1;
         }
     }
+
+    // Isolate unhandled faults in Win64 guest code so a crashing app/game
+    // terminates cleanly instead of halting the entire operating system.
+    let in_guest_code =
+        frame.rip == 0 || ranges.iter().any(|&(s, e)| frame.rip >= s && frame.rip < e);
+    if !is_single_step && in_guest_code && (frame.rflags & 0x200) != 0 {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-unhandled-pf code={exception_code:#x} rip={:#x} addr={fault_addr:#x} err={:#x} -> terminating app",
+            frame.rip, frame.error_code
+        ));
+        if let Some((start, end)) = thread_stack {
+            let safe_low = start.saturating_add(64 * 1024);
+            let safe_high = end.saturating_sub(4096);
+            if frame.rsp < safe_low || frame.rsp > safe_high {
+                frame.rsp = safe_high;
+            }
+        }
+        frame.rsp = (frame.rsp & !0xf).wrapping_sub(8);
+        frame.rcx = u64::from(exception_code);
+        frame.rip = win64_fault_exit_trampoline as *const () as u64;
+        return 1;
+    }
     0
+}
+
+win64_fn! {
+fn win64_fault_exit_trampoline(code: u32) -> ! {
+    win32_exit_process(code)
+}
 }
 
 fn srw_word(lock_va: u64) -> Option<&'static AtomicU64> {
@@ -12149,8 +12213,6 @@ fn win32_def_window_proc(hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> i64
     }
     if msg == WM_CLOSE {
         win32_destroy_window(hwnd);
-    } else if msg == WM_DESTROY {
-        win32_post_quit_message(0);
     }
     0
 }
@@ -13937,10 +13999,15 @@ fn create_file_mapping_impl(
             } else {
                 maximum
             };
-            if size == 0 || size > MAX_FILE_BYTES as u64 {
+            let is_disk_backing = matches!(backing.as_ref(), Some(MapBacking::Disk { .. }));
+            let max_allowed = if is_disk_backing {
+                MAX_FILE_MAPPING_BYTES
+            } else {
+                MAX_FILE_BYTES as u64
+            };
+            if size == 0 || size > max_allowed {
                 return 0;
             }
-            let size = size as usize;
             let writable_backing = if !is_readonly_prot {
                 match backing.as_ref() {
                     Some(MapBacking::Disk { path, file_size, .. }) => {
@@ -13966,7 +14033,7 @@ fn create_file_mapping_impl(
                     let is_dirty = dirty_meta.logical_size.is_some()
                         || dirty_meta.disk_valid_limit.is_some()
                         || crate::win64_page_cache::has_pending_write(&path);
-                    let clean_arc = if is_dirty {
+                    let clean_arc = if is_dirty || size > crate::win64_page_cache::CLEAN_FILE_MAX_BYTES as u64 {
                         None
                     } else if !crate::win64_page_cache::has_dirty_files()
                         && let Some((arc, clean_epoch)) = cached_clean
@@ -13990,6 +14057,7 @@ fn create_file_mapping_impl(
                         None
                     };
                     if let Some(arc) = clean_arc {
+                        let size = size as usize;
                         if is_readonly_prot && size <= arc.len() {
                             MappingData::ReadOnly {
                                 bytes: arc,
@@ -14003,7 +14071,18 @@ fn create_file_mapping_impl(
                             data[..end].copy_from_slice(&arc[..end]);
                             MappingData::Writable(Arc::new(spin::Mutex::new(data)))
                         }
+                    } else if size > crate::win64_page_cache::CLEAN_FILE_MAX_BYTES as u64 {
+                        // O(1) lazy disk-backed mapping for large files (multi-GB UE5 .pak/.ucas):
+                        // zero eager RAM allocation; MapViewOfFile reads only the mapped window.
+                        MappingData::FileBacked {
+                            path,
+                            inode,
+                            file_size,
+                            max_size: size,
+                            readonly: is_readonly_prot,
+                        }
                     } else if is_dirty {
+                        let size = size as usize;
                         // Serve coherent mapping of a dirty file from RAM/overlay
                         // without forcing a synchronous NVMe flush.
                         let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
@@ -14055,6 +14134,7 @@ fn create_file_mapping_impl(
                         }
                         MappingData::Writable(Arc::new(spin::Mutex::new(data)))
                     } else {
+                        let size = size as usize;
                         let Ok(backend) = get_backend() else { return 0 };
                         let _read_pin = crate::browser_smp::homes().pin_current();
                         let fc_key_gen = fc_key.map(|k| (k, crate::file_cache::inode_generation(k)));
@@ -14161,6 +14241,7 @@ fn create_file_mapping_impl(
                     }
                 }
                 Some(MapBacking::Ram(buf)) => {
+                    let size = size as usize;
                     let Ok(mut data) = Ext4FileBuf::zeroed(size) else {
                         return 0;
                     };
@@ -14169,6 +14250,7 @@ fn create_file_mapping_impl(
                     MappingData::Writable(Arc::new(spin::Mutex::new(data)))
                 }
                 None => {
+                    let size = size as usize;
                     let Ok(data) = Ext4FileBuf::zeroed(size) else {
                         return 0;
                     };
@@ -14253,6 +14335,119 @@ fn win32_map_view_of_file(
                         None
                     };
                     mapped_view_insert(addr, MappingData::Writable(Arc::clone(buf)), view_backing);
+                    addr
+                }
+                MappingData::FileBacked {
+                    ref path,
+                    inode,
+                    file_size,
+                    max_size,
+                    readonly,
+                } => {
+                    if offset >= max_size {
+                        return 0;
+                    }
+                    let rem = max_size - offset;
+                    let view_len_u64 = if bytes == 0 { rem } else { bytes as u64 };
+                    if view_len_u64 == 0
+                        || view_len_u64 > rem
+                        || view_len_u64 > MAX_FILE_BYTES as u64
+                    {
+                        return 0;
+                    }
+                    let view_len = view_len_u64 as usize;
+                    let Ok(mut data) = Ext4FileBuf::zeroed(view_len) else {
+                        return 0;
+                    };
+                    let dirty_meta = crate::win64_page_cache::read_meta(path);
+                    let logical_size = dirty_meta.logical_size.unwrap_or(file_size).max(file_size);
+                    let read_len = logical_size.saturating_sub(offset).min(view_len_u64) as usize;
+                    if read_len > 0 {
+                        let cached_ok = crate::win64_page_cache::try_read_exact(
+                            path,
+                            offset,
+                            &mut data[..read_len],
+                        );
+                        if !cached_ok {
+                            let Ok(backend) = get_backend() else { return 0 };
+                            let _read_pin = crate::browser_smp::homes().pin_current();
+                            let Ok(owned) = backend.open(path.as_bytes(), read_options()) else {
+                                return 0;
+                            };
+                            let disk_size = owned.opened_size().unwrap_or_else(|| {
+                                backend.metadata(&owned).map_or(0, |m| m.length)
+                            });
+                            let disk_valid_end = dirty_meta
+                                .disk_valid_limit
+                                .map_or(disk_size, |l| l.min(disk_size));
+                            let disk_read_len = disk_valid_end
+                                .saturating_sub(offset)
+                                .min(read_len as u64) as usize;
+                            let fc_key = (inode != 0).then(|| {
+                                crate::file_cache::InodeKey::new(crate::file_cache::ROOT_MOUNT, inode)
+                            });
+                            if disk_read_len > 0 {
+                                // Fast path: copy any already-cached clean 64 KiB folios first,
+                                // falling back to direct ext4 reads only on misses.
+                                let mut pos = 0usize;
+                                while pos < disk_read_len {
+                                    let cur_off = offset + pos as u64;
+                                    let folio_idx = cur_off / crate::file_cache::FOLIO_BYTES as u64;
+                                    let folio_off = (cur_off % crate::file_cache::FOLIO_BYTES as u64) as usize;
+                                    let step = (crate::file_cache::FOLIO_BYTES - folio_off)
+                                        .min(disk_read_len - pos);
+                                    if let Some(key) = fc_key
+                                        && let Some((folio, _)) =
+                                            crate::file_cache::try_get_clean_folio(key, folio_idx)
+                                        && folio_off + step <= folio.len()
+                                    {
+                                        data[pos..pos + step]
+                                            .copy_from_slice(&folio[folio_off..folio_off + step]);
+                                        pos += step;
+                                        continue;
+                                    }
+                                    // Batch consecutive misses up to EXT4_READ_CHUNK.
+                                    let miss_start = pos;
+                                    let miss_end = (pos + EXT4_READ_CHUNK).min(disk_read_len);
+                                    if read_ext4_exact(
+                                        &mut data[miss_start..miss_end],
+                                        |rel, dst| {
+                                            backend
+                                                .read_at(&owned, offset + miss_start as u64 + rel, dst)
+                                                .map_err(|_| "ext4-read-failed")
+                                        },
+                                    )
+                                    .is_err()
+                                    {
+                                        return 0;
+                                    }
+                                    pos = miss_end;
+                                }
+                            }
+                            crate::win64_page_cache::overlay_read(
+                                path,
+                                offset,
+                                &mut data[..read_len],
+                            );
+                        }
+                    }
+                    let addr = data.as_mut_ptr() as u64;
+                    let view_backing =
+                        if !readonly && (access & 0x0002) != 0 && (access & 0x0001) == 0 {
+                            Some(MappedViewBacking {
+                                path: Arc::clone(path),
+                                file_offset: offset,
+                                view_len,
+                                file_size,
+                            })
+                        } else {
+                            None
+                        };
+                    mapped_view_insert(
+                        addr,
+                        MappingData::Writable(Arc::new(spin::Mutex::new(data))),
+                        view_backing,
+                    );
                     addr
                 }
             }
@@ -16806,6 +17001,13 @@ pub(crate) mod cp2077 {
     }
     pub fn window_exists(hwnd: u64) -> i32 {
         win32_is_window(hwnd)
+    }
+    pub fn native_window_id(hwnd: u64) -> u64 {
+        ACTIVE
+            .lock()
+            .as_ref()
+            .and_then(|p| p.windows.get(hwnd).map(|w| w.native_id))
+            .unwrap_or(0)
     }
     pub fn rect(hwnd: u64, out: *mut WinRect) -> i32 {
         win32_get_client_rect(hwnd, out)

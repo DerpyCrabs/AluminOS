@@ -24,6 +24,63 @@ pub(crate) fn reset_process_state() {
     HANDLES.lock().clear();
 }
 
+/// Performs a synchronous native HTTPS GET from kernel/Win64 thread context
+/// using AluminOS's native TLS 1.3 + DNS + HTTP/1.1 worker channel.
+pub(crate) fn fetch_https_bytes(
+    host: &str,
+    path: &str,
+    timeout_ms: u32,
+) -> Result<Vec<u8>, &'static str> {
+    let Some(channel) = browser_http::global() else {
+        return Err("https-channel-unavailable");
+    };
+    let Some(roots) = cached_public_roots() else {
+        return Err("https-roots-unavailable");
+    };
+    let dns_server = browser_http::active_dns_server();
+    let work = aluminos_http::worker::Work {
+        destination: aluminos_http::worker::Destination::Resolve {
+            server_name: String::from(host),
+            authority: host.as_bytes().to_vec(),
+            port: 443,
+            dns_server,
+        },
+        request: aluminos_http::client::Request {
+            method: b"GET".to_vec(),
+            path: path.as_bytes().to_vec(),
+            headers: alloc::vec![
+                aluminos_http::Header::new(b"User-Agent", b"Valve/Steam HTTP Client 1.0"),
+                aluminos_http::Header::new(b"Accept", b"*/*"),
+            ],
+            body: Vec::new(),
+        },
+        roots,
+        limits: aluminos_http::client::Limits::unbounded(),
+    };
+    let key = channel.submit_kernel(work).map_err(|_| "https-submit-failed")?;
+    let deadline = rt::now_ns().saturating_add(u64::from(timeout_ms.max(10_000)) * 1_000_000);
+    loop {
+        if let Some(resp) = channel.poll_kernel(key) {
+            if resp.error.is_some() {
+                return Err("https-request-failed");
+            }
+            if !(200..300).contains(&resp.status) {
+                return Err("https-non-2xx");
+            }
+            return Ok(resp.body);
+        }
+        if channel.finished() {
+            channel.abandon_kernel(key);
+            return Err("https-channel-closed");
+        }
+        if rt::now_ns() >= deadline {
+            channel.abandon_kernel(key);
+            return Err("https-timeout");
+        }
+        rt::sleep(2);
+    }
+}
+
 fn cached_public_roots() -> Option<Vec<Vec<u8>>> {
     PUBLIC_ROOTS
         .call_once(|| aluminos_tls::public_roots().ok())

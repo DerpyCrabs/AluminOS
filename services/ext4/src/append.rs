@@ -2,9 +2,10 @@
 //! ranges. Small writes (up to 8 data blocks) keep full-data journaling for
 //! minimal barrier overhead; larger writes up to `MAX_WRITE_BYTES` use
 //! `data=ordered` (coalesced multi-block data writes + flush barrier before
-//! metadata-only JBD2 commit). Fragmented large writes fall back cleanly across
-//! multiple extents, while single-block fragmentation and splitting already-deep
-//! trees remain explicit unsupported operations.
+//! metadata-only JBD2 commit). Fragmented writes fall back cleanly down to
+//! single-block extents, metadata allocation scans across all block groups,
+//! and extent trees support out-of-order inserts and full splits across
+//! depths 0..=5.
 extern crate alloc;
 use alloc::{collections::BTreeMap, vec::Vec};
 use aluminos_block::{BlockDevice,Completion};
@@ -17,15 +18,26 @@ const SMALL_JOURNAL_DATA_BLOCKS:usize=8;
 unsafe extern "C" {
     fn aluminos_ext4_extent_branch(root:*mut c_void,size:usize,old_leaf:*const c_void,old_length:usize,old_block:u64,leaf:*mut c_void,length:usize,new_block:u64,seed:u32,parent_key:u32,logical:u32,physical:u64,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_grow_root(root:*mut c_void,size:usize,leaf:*mut c_void,length:usize,physical:u64,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_extent_insert_any(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,new_first_key:*mut u32,first_changed:*mut c_int)->c_int;
+    fn aluminos_ext4_extent_rekey_index(bytes:*mut c_void,size:usize,depth:u32,parent_key:u32,limit:u64,seed:u32,child_block:u64,old_key:u32,new_key:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,first_changed:*mut c_int)->c_int;
+    fn aluminos_ext4_extent_split_leaf(old_leaf:*mut c_void,old_size:usize,new_leaf:*mut c_void,new_size:usize,parent_key:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,right_first_key:*mut u32,left_first_key:*mut u32,left_first_changed:*mut c_int)->c_int;
+    fn aluminos_ext4_extent_insert_index(bytes:*mut c_void,size:usize,depth:u32,parent_key:u32,limit:u64,seed:u32,key:u32,child_block:u64,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,first_changed:*mut c_int)->c_int;
+    fn aluminos_ext4_extent_split_index(old_idx:*mut c_void,old_size:usize,new_idx:*mut c_void,new_size:usize,depth:u32,parent_key:u32,limit:u64,seed:u32,key:u32,child_block:u64,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,right_first_key:*mut u32,left_first_key:*mut u32,left_first_changed:*mut c_int)->c_int;
     fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_bitmap_find(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,data:*const c_void,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_bitmap_init_uninit(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_bitmap_change(s:*mut c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,first:u32,count:u32,allocate:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
-    fn aluminos_ext4_extent_insert(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_inode_grow_many(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_orphan_grow_many(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
+}
+struct PathNode {
+    block: Option<u64>,
+    depth: u32,
+    parent: u32,
+    limit: u64,
+    bytes: Vec<u8>,
 }
 struct DataRun {start_block:u64,bytes:WriteBytes}
 impl DataRun {
@@ -47,11 +59,32 @@ fn overlaps_data(runs:&[DataRun],block:u64,count:u32)->bool {
         run.start_block<end&&block<run_end
     })
 }
-struct AllocationView<'a> {ranges:&'a ReservedRanges,nodes:&'a [u64],tail:Option<u64>,data_runs:&'a [DataRun],metadata:&'a [JournalBlock]}
+struct AllocationView<'a> {
+    ranges:&'a ReservedRanges,
+    nodes:&'a [u64],
+    tail:Option<u64>,
+    data_runs:&'a [DataRun],
+    metadata:&'a [JournalBlock],
+    meta_blocks:&'a [u64],
+    pending_data:Option<(u64,u32)>,
+}
 extern "C" fn alloc_valid(owner:*mut c_void,block:u64,count:u32)->c_int {
     // SAFETY: the synchronous C calls below borrow this live context only.
     let view=unsafe{&*owner.cast::<AllocationView<'_>>()};
-    i32::from(view.ranges.permits_data(block,count)&&view.tail.is_none_or(|n|n<block||n>=block+u64::from(count))&&view.nodes.iter().all(|&n|n<block||n>=block+u64::from(count))&&!overlaps_data(view.data_runs,block,count)&&view.metadata.iter().all(|b|b.block<block||b.block>=block+u64::from(count)))
+    let Some(end)=block.checked_add(u64::from(count)) else {return 0;};
+    let pending_ok=view.pending_data.is_none_or(|(p,c)|{
+        let Some(pe)=p.checked_add(u64::from(c)) else {return false;};
+        end<=p||block>=pe
+    });
+    i32::from(
+        view.ranges.permits_data(block,count)
+        &&pending_ok
+        &&view.tail.is_none_or(|n|n<block||n>=end)
+        &&view.nodes.iter().all(|&n|n<block||n>=end)
+        &&view.meta_blocks.iter().all(|&n|n<block||n>=end)
+        &&!overlaps_data(view.data_runs,block,count)
+        &&view.metadata.iter().all(|b|b.block<block||b.block>=end)
+    )
 }
 pub(crate) struct BatchItem {
     pub(crate) inode: Inode,
@@ -147,8 +180,9 @@ fn normalize_runs(runs: Vec<(u64, WriteBytes)>) -> Result<Vec<(u64, WriteBytes)>
 pub struct Append<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,input:WriteBytes,seconds:u64,ns:u32,
     stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,effective_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
-    nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
+    nodes:Vec<u64>,path:Vec<PathNode>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,prepared:Option<Vec<u8>>,metadata:Vec<JournalBlock>,allocation_count:u32,
     group:u32,group_hint:u32,groups_scanned:u32,last_allocated_group:Option<u32>,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,total_allocated:u32,fragmented:bool,
+    meta_needed:usize,meta_blocks:Vec<u64>,meta_group:u32,meta_groups_scanned:u32,meta_desc_block:Option<u64>,meta_desc:Vec<u8>,meta_bitmap_block:u64,
     current_orphan:bool,extra_runs:Vec<(u64,WriteBytes)>,extra_run_idx:usize,batch_extra_end:usize,remaining_items:Vec<BatchItem>,item_idx:usize,max_data_blocks:usize,
     journal:Option<(super::JournalLease,bool)>,durable_commit:bool,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
     data_runs:Vec<DataRun>,data_block_count:usize,data_pending:Vec<(u64,u32)>,data_run_index:usize,data_run_offset:usize,data_depth:usize,data_max_blocks:usize,
@@ -182,11 +216,14 @@ impl<D:BlockDevice> ReadHandle<D> {
         if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
         let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        let mut path=Vec::new();path.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        let mut meta_blocks=Vec::new();meta_blocks.try_reserve_exact(6).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let effective_size=r.inode.size;
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:WriteBytes::Owned(owned(input)?),seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,effective_size,consumed:0,tail:None,
-            root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
+            root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,path,leaf:Vec::new(),leaf_block:None,
             superpage:Vec::new(),descriptor:Vec::new(),prepared:None,metadata:Vec::new(),allocation_count:0,group:0,group_hint:0,groups_scanned:0,last_allocated_group:None,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,total_allocated:0,
-            fragmented:false,current_orphan:false,extra_runs:Vec::new(),extra_run_idx:0,batch_extra_end:0,remaining_items:Vec::new(),item_idx:0,max_data_blocks:crate::MAX_WRITE_BYTES/4096+2,
+            fragmented:false,meta_needed:0,meta_blocks,meta_group:0,meta_groups_scanned:0,meta_desc_block:None,meta_desc:Vec::new(),meta_bitmap_block:0,
+            current_orphan:false,extra_runs:Vec::new(),extra_run_idx:0,batch_extra_end:0,remaining_items:Vec::new(),item_idx:0,max_data_blocks:crate::MAX_WRITE_BYTES/4096+2,
             journal:None,durable_commit:false,blocks:Vec::new(),open:None,commit:None,
             data_runs:Vec::new(),data_block_count:0,data_pending:Vec::new(),data_run_index:0,data_run_offset:0,data_depth:0,data_max_blocks:0})
     }
@@ -255,6 +292,10 @@ impl<D:BlockDevice> Append<D> {
         let capacity = device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes = Vec::new();
         nodes.try_reserve_exact(5).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        let mut path = Vec::new();
+        path.try_reserve_exact(5).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+        let mut meta_blocks = Vec::new();
+        meta_blocks.try_reserve_exact(6).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
         let mut first = items.remove(0);
         let (start, input) = first.runs.remove(0);
         let extra_runs = first.runs;
@@ -286,6 +327,7 @@ impl<D:BlockDevice> Append<D> {
             parent: 0,
             limit: 1u64 << 32,
             nodes,
+            path,
             leaf: Vec::new(),
             leaf_block: None,
             superpage: Vec::new(),
@@ -304,6 +346,13 @@ impl<D:BlockDevice> Append<D> {
             allocated: 0,
             total_allocated: 0,
             fragmented: false,
+            meta_needed: 0,
+            meta_blocks,
+            meta_group: 0,
+            meta_groups_scanned: 0,
+            meta_desc_block: None,
+            meta_desc: Vec::new(),
+            meta_bitmap_block: 0,
             current_orphan: first.orphan,
             extra_runs,
             extra_run_idx: 0,
@@ -369,10 +418,15 @@ impl<D:BlockDevice> Append<D> {
         self.parent=0;
         self.limit=1u64<<32;
         self.nodes.clear();
+        self.path.clear();
         self.leaf.clear();
         self.leaf_block=None;
         self.descriptor.clear();
         self.descriptor_block=None;
+        self.meta_needed=0;
+        self.meta_blocks.clear();
+        self.meta_desc.clear();
+        self.meta_desc_block=None;
         self.allocated=0;
         self.allocation_count=0;
         self.groups_scanned=0;
@@ -397,24 +451,33 @@ impl<D:BlockDevice> Append<D> {
         // SAFETY for all native calls in this owner: exact owned buffers,
         // disjoint mutable slices and live borrowed callback contexts; no C
         // routine retains pointers or issues I/O.
-        let kind=unsafe{aluminos_ext4_extent_step(data.as_ptr().cast(),data.len(),self.root_depth,self.depth,self.parent,logical,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),output.as_mut_ptr())};
+        let (kind, limit_rc, gap_limit_rc) = unsafe {
+            let k = aluminos_ext4_extent_step(data.as_ptr().cast(),data.len(),self.root_depth,self.depth,self.parent,logical,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),output.as_mut_ptr());
+            let l = if k >= 0 { aluminos_ext4_extent_limit(data.as_ptr().cast(),data.len(),self.limit) } else { 0 };
+            let g = if k >= 0 && l == 0 && self.gap {
+                aluminos_ext4_extent_limit(data.as_ptr().cast(),data.len(),self.inode.size.div_ceil(4096).max(1).min(self.limit))
+            } else { 0 };
+            (k, l, g)
+        };
         if kind<0{return status(kind);}
-        status(unsafe{aluminos_ext4_extent_limit(data.as_ptr().cast(),data.len(),self.limit)})?;
+        status(limit_rc)?;
         // During a gap write, walk the old right edge first. Existing
         // preallocation beyond EOF needs conversion and must not be exposed.
-        if self.gap&&unsafe{aluminos_ext4_extent_limit(data.as_ptr().cast(),data.len(),self.inode.size.div_ceil(4096).max(1).min(self.limit))}!=0{return Err(Error::Unsupported)}
+        if self.gap&&gap_limit_rc!=0{return Err(Error::Unsupported)}
         if self.gap&&kind!=2{
             if kind==1&&self.inode.size%4096!=0{
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();self.tail=Some(output[0]);return self.submit(output[0],11)
             }
             if kind!=0{return Err(Error::Unsupported)}
             self.gap=false;self.logical=u32::try_from(self.start/4096).map_err(|_|Error::Unsupported)?;
-            self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
+            self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();self.path.clear();
             return self.map(owned(&self.inode.root)?);
         }
         match kind {
             2=>{
                 if self.depth==0||self.nodes.contains(&output[0]){return Err(Error::Corrupt);}
+                let cur_block=if self.depth==self.root_depth{None}else{self.nodes.last().copied()};
+                self.path.push(PathNode{block:cur_block,depth:self.depth,parent:self.parent,limit:self.limit,bytes:data});
                 self.nodes.push(output[0]);self.depth-=1;self.parent=output[1] as u32;self.limit=self.limit.min(output[2]);
                 self.submit(output[0],2)
             },
@@ -656,6 +719,276 @@ impl<D:BlockDevice> Append<D> {
         }
         Ok(())
     }
+    fn rekey_ancestors(&mut self,start_idx:usize,child_block:u64,old_key:u32,new_key:u32)->Result<(),Error> {
+        let mut idx=start_idx;
+        let mut cur_child=child_block;
+        let mut cur_old=old_key;
+        loop {
+            let (node_block,depth,parent_key,limit)={
+                let node=&self.path[idx];
+                (node.block,node.depth,node.parent,node.limit)
+            };
+            let mut first_changed:c_int=0;
+            let rc=unsafe{
+                aluminos_ext4_extent_rekey_index(
+                    self.path[idx].bytes.as_mut_ptr().cast(),
+                    self.path[idx].bytes.len(),
+                    depth,parent_key,limit,self.inode.seed,cur_child,cur_old,new_key,
+                    valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),&mut first_changed,
+                )
+            };
+            status(rc)?;
+            if let Some(blk)=node_block {
+                if first_changed!=0 { self.path[idx].parent=new_key; }
+                let staged=owned(&self.path[idx].bytes)?;
+                self.metadata_block(blk,&staged)?;
+                if first_changed==0||idx==0 { break; }
+                cur_child=blk;
+                cur_old=parent_key;
+                idx-=1;
+            }else{
+                self.inode.root.copy_from_slice(&self.path[idx].bytes);
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn count_meta_blocks_needed(&self)->Result<usize,Error> {
+        if self.root_depth==0 { return Ok(1); }
+        let mut needed=1usize;
+        for idx in (0..self.path.len()).rev() {
+            let entries=u16::from_le_bytes(self.path[idx].bytes[2..4].try_into().unwrap());
+            let max=u16::from_le_bytes(self.path[idx].bytes[4..6].try_into().unwrap());
+            if entries<max { return Ok(needed); }
+            if idx==0 {
+                if self.root_depth>=5 { return Err(Error::Unsupported); }
+                needed+=1;
+                return Ok(needed);
+            }
+            needed+=1;
+        }
+        Ok(needed)
+    }
+    fn apply_tree_split(&mut self)->Result<(),Error> {
+        let count=self.allocation_count;
+        let seed=self.inode.seed;
+        let meta_count=self.meta_blocks.len();
+        if meta_count!=self.meta_needed||meta_count==0 { return Err(Error::State); }
+        let mut to_stage:Vec<(u64,Vec<u8>)>=Vec::new();
+        to_stage.try_reserve_exact(meta_count*2+2).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        let mut need_rekey:Option<(usize,u64,u32,u32)>=None;
+        let ranges_ptr=(&self.ranges as *const ReservedRanges).cast_mut().cast();
+        if self.root_depth==0 {
+            let blk=self.meta_blocks[0];
+            let mut new_leaf=owned(&[0u8;4096])?;
+            let mut new_first:u32=0;
+            let mut first_changed:c_int=0;
+            let rc=unsafe{
+                let r1=aluminos_ext4_extent_grow_root(self.leaf.as_mut_ptr().cast(),60,new_leaf.as_mut_ptr().cast(),4096,blk,seed,valid,ranges_ptr);
+                if r1!=0 { r1 } else {
+                    self.inode.root.copy_from_slice(&self.leaf);
+                    let leaf_parent=u32::from_le_bytes(new_leaf[12..16].try_into().unwrap());
+                    let r2=aluminos_ext4_extent_insert_any(new_leaf.as_mut_ptr().cast(),4096,leaf_parent,self.limit,seed,self.logical,self.physical,count,0,valid,ranges_ptr,&mut new_first,&mut first_changed);
+                    if r2!=0 { r2 } else if first_changed!=0 {
+                        let mut dummy:c_int=0;
+                        aluminos_ext4_extent_rekey_index(self.inode.root.as_mut_ptr().cast(),60,1,0,1u64<<32,seed,blk,leaf_parent,new_first,valid,ranges_ptr,&mut dummy)
+                    } else { 0 }
+                }
+            };
+            status(rc)?;
+            to_stage.push((blk,new_leaf));
+            self.root_depth=1;
+        } else {
+            let leaf_blk=self.leaf_block.ok_or(Error::State)?;
+            let leaf_entries=u16::from_le_bytes(self.leaf[2..4].try_into().unwrap()) as usize;
+            let last_end=if leaf_entries>0 {
+                let at=12+(leaf_entries-1)*12;
+                let st=u32::from_le_bytes(self.leaf[at..at+4].try_into().unwrap());
+                let enc=u16::from_le_bytes(self.leaf[at+4..at+6].try_into().unwrap());
+                let len=if enc>32768{enc-32768}else{enc};
+                u64::from(st)+u64::from(len)
+            } else { u64::MAX };
+            let parent_idx=self.path.len().checked_sub(1).ok_or(Error::State)?;
+            let parent_entries=u16::from_le_bytes(self.path[parent_idx].bytes[2..4].try_into().unwrap());
+            let parent_max=u16::from_le_bytes(self.path[parent_idx].bytes[4..6].try_into().unwrap());
+            let parent_has_room=parent_entries<parent_max;
+            let right_edge_fast=self.limit==(1u64<<32)&&u64::from(self.logical)>=last_end&&(parent_has_room||self.path.len()==1);
+            let mut new_leaf=owned(&[0u8;4096])?;
+            let new_leaf_blk=self.meta_blocks[0];
+            if right_edge_fast {
+                if !parent_has_room {
+                    let grown_blk=self.meta_blocks[1];
+                    let mut grown=owned(&[0u8;4096])?;
+                    let rc=unsafe{
+                        let r1=aluminos_ext4_extent_grow_root(self.path[0].bytes.as_mut_ptr().cast(),60,grown.as_mut_ptr().cast(),4096,grown_blk,seed,valid,ranges_ptr);
+                        if r1!=0 { r1 } else {
+                            let key=u32::from_le_bytes(grown[12..16].try_into().unwrap());
+                            aluminos_ext4_extent_branch(grown.as_mut_ptr().cast(),4096,self.leaf.as_ptr().cast(),4096,leaf_blk,new_leaf.as_mut_ptr().cast(),4096,new_leaf_blk,seed,key,self.logical,self.physical,count,valid,ranges_ptr)
+                        }
+                    };
+                    status(rc)?;
+                    self.inode.root.copy_from_slice(&self.path[0].bytes);
+                    to_stage.push((grown_blk,grown));
+                    to_stage.push((new_leaf_blk,new_leaf));
+                    self.root_depth+=1;
+                } else {
+                    let p_parent=self.path[parent_idx].parent;
+                    let p_blk=self.path[parent_idx].block;
+                    let rc=unsafe{
+                        aluminos_ext4_extent_branch(self.path[parent_idx].bytes.as_mut_ptr().cast(),self.path[parent_idx].bytes.len(),self.leaf.as_ptr().cast(),4096,leaf_blk,new_leaf.as_mut_ptr().cast(),4096,new_leaf_blk,seed,p_parent,self.logical,self.physical,count,valid,ranges_ptr)
+                    };
+                    status(rc)?;
+                    if let Some(blk)=p_blk { to_stage.push((blk,owned(&self.path[parent_idx].bytes)?)); }
+                    else { self.inode.root.copy_from_slice(&self.path[parent_idx].bytes); }
+                    to_stage.push((new_leaf_blk,new_leaf));
+                }
+            } else {
+                let mut right_key:u32=0;
+                let mut left_first:u32=0;
+                let mut left_changed:c_int=0;
+                let rc=unsafe{
+                    aluminos_ext4_extent_split_leaf(
+                        self.leaf.as_mut_ptr().cast(),4096,new_leaf.as_mut_ptr().cast(),4096,
+                        self.parent,self.limit,seed,self.logical,self.physical,count,0,
+                        valid,ranges_ptr,&mut right_key,&mut left_first,&mut left_changed,
+                    )
+                };
+                status(rc)?;
+                let old_leaf=core::mem::take(&mut self.leaf);
+                to_stage.push((leaf_blk,old_leaf));
+                to_stage.push((new_leaf_blk,new_leaf));
+                if left_changed!=0 {
+                    need_rekey=Some((parent_idx,leaf_blk,self.parent,left_first));
+                }
+                if let Some((start_idx,cblk,old_k,new_k))=need_rekey.take() {
+                    self.rekey_ancestors(start_idx,cblk,old_k,new_k)?;
+                }
+                let mut promote_key=right_key;
+                let mut promote_blk=new_leaf_blk;
+                let mut next_meta=1usize;
+                for idx in (0..self.path.len()).rev() {
+                    let entries=u16::from_le_bytes(self.path[idx].bytes[2..4].try_into().unwrap());
+                    let max=u16::from_le_bytes(self.path[idx].bytes[4..6].try_into().unwrap());
+                    let depth=self.path[idx].depth;
+                    let parent_key=self.path[idx].parent;
+                    let limit=self.path[idx].limit;
+                    let node_blk=self.path[idx].block;
+                    let ranges_ptr=(&self.ranges as *const ReservedRanges).cast_mut().cast();
+                    if entries<max {
+                        let mut fc:c_int=0;
+                        let rc=unsafe{
+                            aluminos_ext4_extent_insert_index(
+                                self.path[idx].bytes.as_mut_ptr().cast(),self.path[idx].bytes.len(),
+                                depth,parent_key,limit,seed,promote_key,promote_blk,
+                                valid,ranges_ptr,&mut fc,
+                            )
+                        };
+                        status(rc)?;
+                        if let Some(blk)=node_blk { to_stage.push((blk,owned(&self.path[idx].bytes)?)); }
+                        else { self.inode.root.copy_from_slice(&self.path[idx].bytes); }
+                        break;
+                    } else if idx>0 {
+                        let new_idx_blk=self.meta_blocks[next_meta];
+                        next_meta+=1;
+                        let mut new_idx=owned(&[0u8;4096])?;
+                        let mut next_right_key:u32=0;
+                        let mut lfk:u32=0;
+                        let mut lfc:c_int=0;
+                        let rc=unsafe{
+                            aluminos_ext4_extent_split_index(
+                                self.path[idx].bytes.as_mut_ptr().cast(),4096,
+                                new_idx.as_mut_ptr().cast(),4096,
+                                depth,parent_key,limit,seed,promote_key,promote_blk,
+                                valid,ranges_ptr,&mut next_right_key,&mut lfk,&mut lfc,
+                            )
+                        };
+                        status(rc)?;
+                        let old_idx_blk=node_blk.ok_or(Error::State)?;
+                        to_stage.push((old_idx_blk,owned(&self.path[idx].bytes)?));
+                        to_stage.push((new_idx_blk,new_idx));
+                        promote_key=next_right_key;
+                        promote_blk=new_idx_blk;
+                    } else {
+                        let grown_blk=self.meta_blocks[next_meta];
+                        let mut grown=owned(&[0u8;4096])?;
+                        let mut fc:c_int=0;
+                        let rc=unsafe{
+                            let r1=aluminos_ext4_extent_grow_root(self.path[0].bytes.as_mut_ptr().cast(),60,grown.as_mut_ptr().cast(),4096,grown_blk,seed,valid,ranges_ptr);
+                            if r1!=0 { r1 } else {
+                                let grown_parent=u32::from_le_bytes(grown[12..16].try_into().unwrap());
+                                aluminos_ext4_extent_insert_index(grown.as_mut_ptr().cast(),4096,self.root_depth,grown_parent,1u64<<32,seed,promote_key,promote_blk,valid,ranges_ptr,&mut fc)
+                            }
+                        };
+                        status(rc)?;
+                        self.inode.root.copy_from_slice(&self.path[0].bytes);
+                        to_stage.push((grown_blk,grown));
+                        self.root_depth+=1;
+                        break;
+                    }
+                }
+            }
+        }
+        for (blk,bytes) in to_stage { self.metadata_block(blk,&bytes)?; }
+        self.allocated=self.allocated.checked_add(meta_count as u32).ok_or(Error::Unsupported)?;
+        self.meta_blocks.clear();
+        self.meta_needed=0;
+        Ok(())
+    }
+    fn finish_allocated_data_run(&mut self,count:u32)->Result<(),Error> {
+        let batch_end=self.batch_extra_end;
+        self.batch_extra_end=0;
+        if batch_end>self.extra_run_idx
+            && self.consumed==0
+            && self.start%4096==0
+            && self.input.len()%4096==0
+            && (count as usize)*4096>self.input.len()
+        {
+            let first_blks=(self.input.len()/4096) as u32;
+            self.push_data_run(self.physical,first_blks,0,self.input.len())?;
+            let mut cur_phys=self.physical+u64::from(first_blks);
+            let mut rem_blks=count-first_blks;
+            while rem_blks>0 && self.extra_run_idx<batch_end {
+                let (next_start,next_bytes)=core::mem::take(&mut self.extra_runs[self.extra_run_idx]);
+                self.extra_run_idx+=1;
+                self.start=next_start;
+                self.input=next_bytes;
+                self.consumed=0;
+                let run_blks=u32::try_from(self.input.len()/4096).map_err(|_|Error::Unsupported)?;
+                let take_blks=rem_blks.min(run_blks);
+                self.push_data_run(cur_phys,take_blks,0,(take_blks as usize)*4096)?;
+                cur_phys+=u64::from(take_blks);
+                rem_blks-=take_blks;
+            }
+            if rem_blks!=0{return Err(Error::Corrupt);}
+        }else{
+            let byte_off=((self.start+self.consumed as u64)%4096) as usize;
+            let total_bytes=(count as usize).checked_mul(4096).ok_or(Error::Unsupported)?;
+            let input_len=(total_bytes-byte_off).min(self.input.len()-self.consumed);
+            self.push_data_run(self.physical,count,byte_off,input_len)?;
+        }
+        self.stage=14;
+        Ok(())
+    }
+    fn meta_bitmap_read(&mut self)->Result<(),Error> {
+        let Some(desc_page)=self.meta_desc_block else { self.stage=15; return Ok(()); };
+        while self.meta_groups_scanned<self.groups && 1+u64::from(self.meta_group)/64==desc_page {
+            let offset=(self.meta_group as usize%64)*64;
+            let desc=&self.meta_desc[offset..offset+64];
+            let mut zones=[0u64;8];
+            status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.meta_group,desc.as_ptr().cast(),zones.as_mut_ptr())})?;
+            let free_blocks=u32::from(u16::from_le_bytes(desc[12..14].try_into().unwrap()))
+                |(u32::from(u16::from_le_bytes(desc[44..46].try_into().unwrap()))<<16);
+            if free_blocks==0 {
+                self.meta_groups_scanned+=1;
+                self.meta_group=if self.meta_group+1<self.groups{self.meta_group+1}else{0};
+                continue;
+            }
+            self.meta_bitmap_block=zones[0];
+            return self.submit(self.meta_bitmap_block,17);
+        }
+        self.stage=15;
+        Ok(())
+    }
     fn advance(&mut self)->Result<(),Error>{
         if self.consumed>0 {
             self.effective_size=self.effective_size.max(self.start.saturating_add(self.consumed as u64));
@@ -673,12 +1006,12 @@ impl<D:BlockDevice> Append<D> {
         }
         self.logical=u32::try_from((self.start+self.consumed as u64)/4096).map_err(|_|Error::Unsupported)?;
         self.root_depth=u32::from(u16::from_le_bytes(self.inode.root[6..8].try_into().unwrap()));
-        self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
+        self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();self.path.clear();
         self.map(owned(&self.inode.root)?)
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
-        if matches!(self.stage,0..=6|10|11|14)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
+        if matches!(self.stage,0..=6|10|11|14..=17)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
             // All preparation reads have completed and no write was submitted.
             // Keep only the exclusive transport/ranges recoverable; staged inode,
             // bitmap and extent changes must never escape as admitted metadata.
@@ -706,10 +1039,10 @@ impl<D:BlockDevice> Append<D> {
             2=>if let Some(data)=self.read()?{self.map(data)?;},
             3=>{
                 if self.groups_scanned>=self.groups{
-                    if self.fragmented&&self.allocation_count>2 {
-                        // Fall back to smaller contiguous extents on fragmented volumes
-                        // rather than failing large writes when shorter runs exist.
-                        self.allocation_count=(self.allocation_count/2).max(2);
+                    if self.fragmented&&self.allocation_count>1 {
+                        // Fall back to smaller contiguous extents down to 1 block on
+                        // fragmented volumes rather than failing writes when free blocks exist.
+                        self.allocation_count=(self.allocation_count/2).max(1);
                         self.groups_scanned=0;self.fragmented=false;
                         self.group=if self.groups>0{self.group_hint%self.groups}else{0};
                     }else{
@@ -723,7 +1056,7 @@ impl<D:BlockDevice> Append<D> {
             5=>if let Some(mut data)=self.read()? {
                 let offset=(self.group as usize%64)*64;let count=self.allocation_count;
                 let bg_flags=u16::from_le_bytes(self.descriptor[offset+18..offset+20].try_into().unwrap());
-                let view=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,data_runs:&self.data_runs,metadata:&self.metadata};let owner=(&view as *const AllocationView<'_>).cast_mut().cast();
+                let view=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,data_runs:&self.data_runs,metadata:&self.metadata,meta_blocks:&[],pending_data:None};let owner=(&view as *const AllocationView<'_>).cast_mut().cast();
                 let mut desc_tmp=[0u8;64];
                 let mut bmp_tmp=Vec::new();
                 let (result, initialized) = unsafe {
@@ -758,99 +1091,96 @@ impl<D:BlockDevice> Append<D> {
                 self.group_hint=self.group;
                 let per_group=u32::from_le_bytes(self.superpage[1024+32..1024+36].try_into().unwrap());
                 let first=u32::try_from(self.physical-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
-                status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,first,count,1,alloc_valid,owner)})?;
+                let mut new_first:u32=0;
+                let mut first_changed:c_int=0;
+                let (chg_rc,inserted)=unsafe{
+                    let rc=aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,first,count,1,alloc_valid,owner);
+                    if rc!=0 { (rc,0) } else {
+                        (0,aluminos_ext4_extent_insert_any(self.leaf.as_mut_ptr().cast(),self.leaf.len(),self.parent,self.limit,self.inode.seed,self.logical,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),&mut new_first,&mut first_changed))
+                    }
+                };
+                status(chg_rc)?;
                 self.allocated+=count;
-                let inserted=unsafe{aluminos_ext4_extent_insert(self.leaf.as_mut_ptr().cast(),self.leaf.len(),self.parent,self.limit,self.inode.seed,self.logical,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())};
-                if inserted==-95&&self.root_depth<=1 {
-                    let mut block=0;
-                    let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),1,alloc_valid,owner,&mut block)};
-                    // A full selected group is not proof of global ENOSPC.
-                    if result==-28{return Err(Error::Unsupported);}
-                    status(result)?;
-                    let bit=u32::try_from(block-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
-                    status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,owner)})?;
-                    let mut leaf=owned(&[0;4096])?;
-                    if self.root_depth==0 {
-                    status(unsafe{aluminos_ext4_extent_grow_root(self.leaf.as_mut_ptr().cast(),60,leaf.as_mut_ptr().cast(),4096,block,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
-                    self.inode.root.copy_from_slice(&self.leaf);self.parent=u32::from_le_bytes(leaf[12..16].try_into().unwrap());
-                    status(unsafe{aluminos_ext4_extent_insert(leaf.as_mut_ptr().cast(),4096,self.parent,self.limit,self.inode.seed,self.logical,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
-                    }else{
-                        let full=u16::from_le_bytes(self.inode.root[2..4].try_into().unwrap())==u16::from_le_bytes(self.inode.root[4..6].try_into().unwrap());
-                        let mut index=Vec::new();let mut index_block=0;
-                        if full {
-                            let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),1,alloc_valid,owner,&mut index_block)};
-                            if result==-28{return Err(Error::Unsupported);}status(result)?;
-                            let bit=u32::try_from(index_block-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
-                            status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,owner)})?;
-                            index=owned(&[0;4096])?;
-                            status(unsafe{aluminos_ext4_extent_grow_root(self.inode.root.as_mut_ptr().cast(),60,index.as_mut_ptr().cast(),4096,index_block,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                if inserted==-95 {
+                    let needed=self.count_meta_blocks_needed()?;
+                    self.meta_needed=needed;
+                    self.meta_blocks.clear();
+                    while self.meta_blocks.len()<needed {
+                        let mview=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,data_runs:&self.data_runs,metadata:&self.metadata,meta_blocks:&self.meta_blocks,pending_data:Some((self.physical,count))};
+                        let mowner=(&mview as *const AllocationView<'_>).cast_mut().cast();
+                        let mut blk=0u64;
+                        let r=unsafe{
+                            let f=aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),1,alloc_valid,mowner,&mut blk);
+                            if f!=0 { f } else {
+                                match blk.checked_sub(u64::from(self.group)*u64::from(per_group)).and_then(|d|u32::try_from(d).ok()) {
+                                    Some(bit)=>aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,mowner),
+                                    None=>-22,
+                                }
+                            }
+                        };
+                        if r==-28 { break; }
+                        status(r)?;
+                        self.meta_blocks.push(blk);
+                    }
+                    let descriptor=core::mem::take(&mut self.descriptor);
+                    self.metadata_block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;self.descriptor=descriptor;
+                    self.metadata_block(self.bitmap_block,&data)?;
+                    if self.meta_blocks.len()==needed {
+                        self.apply_tree_split()?;
+                        self.finish_allocated_data_run(count)?;
+                    } else {
+                        self.meta_groups_scanned=1;
+                        self.meta_group=if self.group+1<self.groups{self.group+1}else{0};
+                        self.meta_desc_block=None;
+                        self.meta_desc.clear();
+                        self.stage=15;
+                    }
+                } else {
+                    status(inserted)?;
+                    if let Some(block)=self.leaf_block {
+                        let leaf=core::mem::take(&mut self.leaf);
+                        self.metadata_block(block,&leaf)?;
+                        if first_changed!=0 {
+                            let parent_idx=self.path.len().checked_sub(1).ok_or(Error::State)?;
+                            self.rekey_ancestors(parent_idx,block,self.parent,new_first)?;
                         }
-                        let parent=if full{&mut index[..]}else{&mut self.inode.root[..]};
-                        let key=u32::from_le_bytes(parent[12..16].try_into().unwrap());
-                        status(unsafe{aluminos_ext4_extent_branch(parent.as_mut_ptr().cast(),parent.len(),self.leaf.as_ptr().cast(),4096,self.leaf_block.ok_or(Error::State)?,leaf.as_mut_ptr().cast(),4096,block,self.inode.seed,key,self.logical,self.physical,count,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
-                        if full{self.metadata_block(index_block,&index)?;self.allocated+=1;}
+                    } else {
+                        self.inode.root.copy_from_slice(&self.leaf);
                     }
-                    self.leaf=leaf;self.leaf_block=Some(block);self.allocated+=1;
-                }else{status(inserted)?;}
-                if let Some(block)=self.leaf_block{
-                    let leaf=core::mem::take(&mut self.leaf);self.metadata_block(block,&leaf)?;
-                }else{self.inode.root.copy_from_slice(&self.leaf);}
-                let descriptor=core::mem::take(&mut self.descriptor);
-                self.metadata_block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;self.descriptor=descriptor;
-                self.metadata_block(self.bitmap_block,&data)?;
-                let batch_end=self.batch_extra_end;
-                self.batch_extra_end=0;
-                if batch_end>self.extra_run_idx
-                    && self.consumed==0
-                    && self.start%4096==0
-                    && self.input.len()%4096==0
-                    && (count as usize)*4096>self.input.len()
-                {
-                    let first_blks=(self.input.len()/4096) as u32;
-                    self.push_data_run(self.physical,first_blks,0,self.input.len())?;
-                    let mut cur_phys=self.physical+u64::from(first_blks);
-                    let mut rem_blks=count-first_blks;
-                    while rem_blks>0 && self.extra_run_idx<batch_end {
-                        let (next_start,next_bytes)=core::mem::take(&mut self.extra_runs[self.extra_run_idx]);
-                        self.extra_run_idx+=1;
-                        self.start=next_start;
-                        self.input=next_bytes;
-                        self.consumed=0;
-                        let run_blks=u32::try_from(self.input.len()/4096).map_err(|_|Error::Unsupported)?;
-                        let take_blks=rem_blks.min(run_blks);
-                        self.push_data_run(cur_phys,take_blks,0,(take_blks as usize)*4096)?;
-                        cur_phys+=u64::from(take_blks);
-                        rem_blks-=take_blks;
-                    }
-                    if rem_blks!=0{return Err(Error::Corrupt);}
-                }else{
-                    let byte_off=((self.start+self.consumed as u64)%4096) as usize;
-                    let total_bytes=(count as usize).checked_mul(4096).ok_or(Error::Unsupported)?;
-                    let input_len=(total_bytes-byte_off).min(self.input.len()-self.consumed);
-                    self.push_data_run(self.physical,count,byte_off,input_len)?;
+                    let descriptor=core::mem::take(&mut self.descriptor);
+                    self.metadata_block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;self.descriptor=descriptor;
+                    self.metadata_block(self.bitmap_block,&data)?;
+                    self.finish_allocated_data_run(count)?;
                 }
-                self.stage=14;
             },
             6=>if let Some(mut data)=self.read()? {
                 let offset=self.inode.disk_offset;if data[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt);}
                 let root=&self.inode.root[..];
                 let mut dirty=[0u8;1024];
                 let has_more_items=self.item_idx<self.remaining_items.len();
-                if let Some((journal,_))=&self.journal{
-                    if self.current_orphan||!has_more_items {
-                        status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.superpage[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
-                    }
-                }
                 let orphan=self.journal.is_some()&&self.current_orphan;
                 let resize=if orphan{aluminos_ext4_orphan_grow_many}else{aluminos_ext4_inode_grow_many};
-                let superblock=if orphan{&dirty[..]}else{&self.superpage[1024..2048]};
                 let mut remaining_allocated=self.allocated;
-                loop {
-                    let step=remaining_allocated.min(32768);
-                    status(unsafe{resize(superblock.as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,step,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
-                    remaining_allocated-=step;
-                    if remaining_allocated==0{break;}
-                }
+                let rc=unsafe{
+                    let mut err=0;
+                    if let Some((journal,_))=&self.journal {
+                        if self.current_orphan||!has_more_items {
+                            err=aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.superpage[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast());
+                        }
+                    }
+                    if err==0 {
+                        let superblock=if orphan{&dirty[..]}else{&self.superpage[1024..2048]};
+                        loop {
+                            let step=remaining_allocated.min(32768);
+                            err=resize(superblock.as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,step,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast());
+                            if err!=0 { break; }
+                            remaining_allocated-=step;
+                            if remaining_allocated==0 { break; }
+                        }
+                    }
+                    err
+                };
+                status(rc)?;
                 self.total_allocated=self.total_allocated.checked_add(self.allocated).ok_or(Error::Unsupported)?;
                 self.metadata_block(self.inode.disk_block,&data)?;
                 if has_more_items {
@@ -1006,6 +1336,86 @@ impl<D:BlockDevice> Append<D> {
                 }
             },
             14=>self.advance()?,
+            15=>{
+                if self.meta_blocks.len()==self.meta_needed {
+                    self.apply_tree_split()?;
+                    self.finish_allocated_data_run(self.allocation_count)?;
+                } else if self.meta_groups_scanned>=self.groups {
+                    return Err(Error::NoSpace);
+                } else {
+                    let page=1+u64::from(self.meta_group)/64;
+                    if self.meta_desc_block==Some(page) { self.meta_bitmap_read()?; }
+                    else { self.submit(page,16)?; }
+                }
+            },
+            16=>if let Some(data)=self.read()? {
+                self.meta_desc=data;
+                self.meta_desc_block=Some(self.expected/8);
+                self.meta_bitmap_read()?;
+            },
+            17=>if let Some(mut data)=self.read()? {
+                let offset=(self.meta_group as usize%64)*64;
+                let bg_flags=u16::from_le_bytes(self.meta_desc[offset+18..offset+20].try_into().unwrap());
+                let per_group=u32::from_le_bytes(self.superpage[1024+32..1024+36].try_into().unwrap());
+                let mut desc_tmp=[0u8;64];
+                let mut bmp_tmp=Vec::new();
+                let mut uninit_ready=false;
+                let mut allocated_any=false;
+                if (bg_flags&2)!=0 {
+                    desc_tmp.copy_from_slice(&self.meta_desc[offset..offset+64]);
+                    bmp_tmp.try_reserve_exact(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                    bmp_tmp.resize(4096,0);
+                    uninit_ready=true;
+                }
+                let rc=unsafe{
+                    let mut err:c_int=0;
+                    if uninit_ready {
+                        let ranges_owner=(&self.ranges as *const ReservedRanges).cast_mut().cast();
+                        err=aluminos_ext4_bitmap_init_uninit(
+                            self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,
+                            self.meta_group,desc_tmp.as_mut_ptr().cast(),64,bmp_tmp.as_mut_ptr().cast(),4096,
+                            valid,ranges_owner,
+                        );
+                    }
+                    while err==0 && self.meta_blocks.len()<self.meta_needed {
+                        let mview=AllocationView{ranges:&self.ranges,nodes:&self.nodes,tail:self.tail,data_runs:&self.data_runs,metadata:&self.metadata,meta_blocks:&self.meta_blocks,pending_data:Some((self.physical,self.allocation_count))};
+                        let mowner=(&mview as *const AllocationView<'_>).cast_mut().cast();
+                        let mut blk=0u64;
+                        let find_rc=if uninit_ready {
+                            aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.meta_group,desc_tmp.as_ptr().cast(),bmp_tmp.as_ptr().cast(),1,alloc_valid,mowner,&mut blk)
+                        } else {
+                            aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.meta_group,self.meta_desc[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),1,alloc_valid,mowner,&mut blk)
+                        };
+                        if find_rc==-28 { break; }
+                        if find_rc!=0 { err=find_rc; break; }
+                        if uninit_ready {
+                            self.meta_desc[offset..offset+64].copy_from_slice(&desc_tmp);
+                            data=core::mem::take(&mut bmp_tmp);
+                            uninit_ready=false;
+                        }
+                        let Some(bit)=blk.checked_sub(u64::from(self.meta_group)*u64::from(per_group)).and_then(|d|u32::try_from(d).ok()) else { err=-22; break; };
+                        let chg_rc=aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.meta_group,self.meta_desc[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,mowner);
+                        if chg_rc!=0 { err=chg_rc; break; }
+                        self.meta_blocks.push(blk);
+                        allocated_any=true;
+                    }
+                    err
+                };
+                status(rc)?;
+                if allocated_any {
+                    let mdesc=core::mem::take(&mut self.meta_desc);
+                    self.metadata_block(self.meta_desc_block.ok_or(Error::State)?,&mdesc)?;
+                    self.meta_desc=mdesc;
+                    self.metadata_block(self.meta_bitmap_block,&data)?;
+                    self.descriptor_block=None;
+                    self.descriptor.clear();
+                }
+                if self.meta_blocks.len()<self.meta_needed {
+                    self.meta_groups_scanned+=1;
+                    self.meta_group=if self.meta_group+1<self.groups{self.meta_group+1}else{0};
+                }
+                self.stage=15;
+            },
             _=>return Err(Error::State),
         }
         Ok(None)

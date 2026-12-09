@@ -69,6 +69,11 @@ fn device_snapshot(gpu:&Retained,frames:&crate::frame_owner::Frames)->(Snapshot,
     (snapshot,hwconfig)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_anv_sys_available_bytes() -> u64 {
+    crate::folio_pool::memory_budget().map_or(0, |(_, avail)| avail)
+}
+
 pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames){
     let (snapshot,_hwconfig)=device_snapshot(&gpu,frames);
     let mut pixels = alloc::vec![0u8; 96 * 64 * 4];

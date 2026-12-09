@@ -7,6 +7,7 @@ use aluminos_scheduler::Thread;
 use crate::mesa_gpu::PublishedGpuImage;
 use crate::native_window::{Geometry,Output};
 use crate::browser_owner::{BrowserOwner,shell_owner};
+use aluminos_browser_interaction::NativeServices;
 use aluminos_desktop::WindowId;
 use aluminos_scene::{Color,Rect};
 
@@ -44,6 +45,30 @@ static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
 static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
 static INPUT_EPOCH:AtomicU64=AtomicU64::new(0);
 static DRAINED_EPOCH:AtomicU64=AtomicU64::new(0);
+static RELATIVE_POINTER_WINDOW:AtomicU64=AtomicU64::new(0);
+static SHARED_CLIPBOARD:spin::Mutex<Option<alloc::string::String>>=spin::Mutex::new(None);
+static CLIPBOARD_PUSH_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
+static CLIPBOARD_LAST_GEN:AtomicU64=AtomicU64::new(0);
+
+pub(crate) fn clipboard_get()->Option<alloc::string::String>{
+    SHARED_CLIPBOARD.lock().clone()
+}
+
+pub(crate) fn clipboard_set(text:Option<alloc::string::String>){
+    *SHARED_CLIPBOARD.lock() = text;
+    CLIPBOARD_PUSH_PENDING.store(true,Ordering::Release);
+    if endpoint().is_some() {
+        shell_owner().notify_compositor();
+    }
+}
+
+pub(crate) fn set_relative_pointer(id:u64,enabled:bool){
+    if enabled {
+        RELATIVE_POINTER_WINDOW.store(id,Ordering::Release);
+    } else {
+        let _ = RELATIVE_POINTER_WINDOW.compare_exchange(id,0,Ordering::AcqRel,Ordering::Acquire);
+    }
+}
 pub(crate) fn input_epoch()->u64{INPUT_EPOCH.load(Ordering::Acquire)}
 pub(crate) fn has_pending_input()->bool{INPUT_EPOCH.load(Ordering::Acquire)!=DRAINED_EPOCH.load(Ordering::Acquire)}
 pub(crate) fn mark_input_drained(epoch:u64){DRAINED_EPOCH.store(epoch,Ordering::Release);}
@@ -51,23 +76,85 @@ pub(crate) fn mark_input_drained(epoch:u64){DRAINED_EPOCH.store(epoch,Ordering::
 struct FullscreenSeat {
     reports: aluminos_usb::input_queue::Queue,
     keys: crate::shutdown_chord::Keys,
+    alt_down: bool,
 }
 static INPUT:LocalLock<Option<FullscreenSeat>>=LocalLock::new(None);
 
 pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_input::Event>>){
-    if batches.is_empty() || SCANOUT.load(Ordering::Acquire)!=EXCLUSIVE{return;}
-    let shutdown=INPUT.with(|focus| {
-        if SCANOUT.load(Ordering::Acquire)!=EXCLUSIVE{return false;}
-        let seat=focus.get_or_insert_with(Default::default);
-        let mut shutdown=false;
-        for batch in batches.drain(..){
-            for event in &batch{shutdown|=seat.keys.observe(*event);}
-            seat.reports.push(&batch);
+    if batches.is_empty() { return; }
+    if SCANOUT.load(Ordering::Acquire) == EXCLUSIVE {
+        let (shutdown, alt_tab) = INPUT.with(|focus| {
+            if SCANOUT.load(Ordering::Acquire) != EXCLUSIVE { return (false, false); }
+            let seat = focus.get_or_insert_with(Default::default);
+            let mut shutdown = false;
+            let mut alt_tab = false;
+            for batch in batches.drain(..) {
+                for event in &batch {
+                    shutdown |= seat.keys.observe(*event);
+                    if let aluminos_input::Event::Key { key, state } = *event {
+                        match key {
+                            aluminos_input::Key::LeftAlt | aluminos_input::Key::RightAlt => {
+                                seat.alt_down = state != aluminos_input::KeyState::Released;
+                            }
+                            aluminos_input::Key::Tab
+                                if seat.alt_down && state == aluminos_input::KeyState::Pressed =>
+                            {
+                                alt_tab = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                seat.reports.push(&batch);
+            }
+            INPUT_EPOCH.fetch_add(1, Ordering::Release);
+            (shutdown, alt_tab)
+        });
+        if alt_tab { release_scanout(); }
+        if shutdown { crate::browser_guest::request_shutdown(); }
+        return;
+    }
+    // Windowed FPS relative-mouse mode: intercept unclamped relative deltas
+    // before the desktop cursor clamps at screen edges.
+    let rel_window = RELATIVE_POINTER_WINDOW.load(Ordering::Acquire);
+    if rel_window != 0 {
+        let mut dx = 0i32;
+        let mut dy = 0i32;
+        for batch in batches.iter_mut() {
+            batch.retain(|ev| match *ev {
+                aluminos_input::Event::Relative { axis: aluminos_input::Axis::X, delta } => {
+                    dx = dx.saturating_add(i32::from(delta));
+                    false
+                }
+                aluminos_input::Event::Relative { axis: aluminos_input::Axis::Y, delta } => {
+                    dy = dy.saturating_add(i32::from(delta));
+                    false
+                }
+                _ => true,
+            });
         }
-        INPUT_EPOCH.fetch_add(1,Ordering::Release);
-        shutdown
-    });
-    if shutdown{crate::browser_guest::request_shutdown();}
+        batches.retain(|b| !b.is_empty());
+        if dx != 0 || dy != 0 {
+            WINDOW_INPUT.with(|queue| {
+                if let Some(last) = queue.back_mut()
+                    && last.kind == 2 && last.flags == 1 && last.window == rel_window
+                {
+                    last.x += dx as f32;
+                    last.y += dy as f32;
+                } else if queue.len() < 256 {
+                    queue.push_back(crate::native_window::Input {
+                        window: rel_window,
+                        kind: 2,
+                        flags: 1,
+                        x: dx as f32,
+                        y: dy as f32,
+                        ..Default::default()
+                    });
+                }
+                INPUT_EPOCH.fetch_add(1, Ordering::Release);
+            });
+        }
+    }
 }
 
 pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
@@ -161,7 +248,12 @@ pub extern "C" fn aluminos_desktop_sdl_stop(){
 }
 
 enum Update {
-    Fullscreen(u64,bool), Resume, Frame(u64,usize,bool,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),Retire(u64,usize),Close(u64),
+    Fullscreen(u64,bool),
+    Resume,
+    Frame(u64,usize,bool,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),
+    SoftwareFrame(u64,u64,u32,u32,alloc::vec::Vec<u8>),
+    Retire(u64,usize),
+    Close(u64),
 }
 // Fence polling and release run on the compositor, and the WSI holds each slot
 // until its release and fence completion. No producer stack address is queued.
@@ -170,7 +262,29 @@ static UPDATES:LocalLock<VecDeque<Update>>=LocalLock::new(VecDeque::new());
 static RESUME_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static CLOSED_WINDOWS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
 pub(crate) fn has_pending_updates()->bool{
-    RESUME_PENDING.load(Ordering::Acquire) || UPDATES.with(|state| !state.is_empty())
+    RESUME_PENDING.load(Ordering::Acquire)
+        || CLIPBOARD_PUSH_PENDING.load(Ordering::Acquire)
+        || UPDATES.with(|state| !state.is_empty())
+}
+pub(crate) fn publish_software_frame(id:u64,width:u32,height:u32,bgra:alloc::vec::Vec<u8>){
+    if id == 0 || width == 0 || height == 0 || endpoint().is_none() { return; }
+    let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|p| p.checked_mul(4)) else { return; };
+    if bgra.len() < expected { return; }
+    let application = {
+        let cur = SDL_APPLICATION.load(Ordering::Acquire);
+        if cur == 0 { 5 } else { cur }
+    };
+    UPDATES.with(|state| {
+        if let Some(Update::SoftwareFrame(_w, app, cw, ch, cbuf)) = state.iter_mut().rev().find(|u| matches!(u, Update::SoftwareFrame(w, ..) if *w == id)) {
+            *app = application;
+            *cw = width;
+            *ch = height;
+            *cbuf = bgra;
+            return;
+        }
+        state.push_back(Update::SoftwareFrame(id, application, width, height, bgra));
+    });
+    shell_owner().notify_compositor();
 }
 fn push(update:Update){
     if matches!(update, Update::Resume) {
@@ -260,7 +374,10 @@ pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)
     use crate::{browser_input::{Command,Dispatch},native_window::Input};
     let mut event=Input{window:id,..Default::default()};
     match command {
-        Command::ViewFocus{active,..}=>{event.kind=5;event.flags=u32::from(active);}
+        Command::ViewFocus{active,..}=>{
+            if !active { set_relative_pointer(id, false); }
+            event.kind=5;event.flags=u32::from(active);
+        }
         Command::ViewKey{key,state,..}=>{
             if state==aluminos_input::KeyState::Repeat{return Dispatch::Completed;}
             event.kind=1;event.code=crate::native_application::scancode(key);
@@ -295,6 +412,26 @@ pub(crate) fn take_close(id:u64)->bool {
     CLOSE_REQUESTS.with(|state| state.remove(&id))
 }
 pub(crate) fn tick(owner:&BrowserOwner)->bool {
+    // Sync Win64 <-> BrowserOwner clipboard cleanly on the compositor owner thread.
+    if CLIPBOARD_PUSH_PENDING.swap(false, Ordering::AcqRel) {
+        let text = SHARED_CLIPBOARD.lock().clone();
+        let new_gen = owner.with_interaction(|i| {
+            let cb = i.clipboard();
+            match text {
+                Some(s) => cb.set(s),
+                None => cb.clear(),
+            }
+            cb.generation()
+        });
+        CLIPBOARD_LAST_GEN.store(new_gen, Ordering::Release);
+    } else {
+        let cb_gen = owner.with_interaction(|i| i.clipboard().generation());
+        if cb_gen != CLIPBOARD_LAST_GEN.load(Ordering::Acquire) {
+            let text = owner.with_interaction(|i| i.clipboard().paste());
+            *SHARED_CLIPBOARD.lock() = text;
+            CLIPBOARD_LAST_GEN.store(cb_gen, Ordering::Release);
+        }
+    }
     // Handle Resume out-of-band before queued Update::Frame entries so a
     // mailbox frame waiting for window_output_ready can never deadlock
     // SCANOUT == RESTORING.
@@ -420,6 +557,54 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
                 if s.desktop.has_damage() { s.render(); }
             });
         }
+        Update::SoftwareFrame(id,application,width,height,mut bgra)=>{
+            if CLOSED_WINDOWS.with(|set| set.contains(&id)) { return true; }
+            let stride = (width as usize).saturating_mul(4);
+            let Ok(mut frame) = aluminos_scene::Frame::new(width, height, stride) else {
+                return true;
+            };
+            let need = stride.saturating_mul(height as usize);
+            if bgra.len() < need { return true; }
+            for px in bgra[..need].chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            frame.bytes_mut()[..need].copy_from_slice(&bgra[..need]);
+            let Ok(image) = frame.freeze() else { return true; };
+            owner.state(|s|{
+                let fullscreen=s.sdl_windows.fullscreen.contains(&id);
+                if !s.sdl_windows.mapped.contains_key(&id) {
+                    let bounds=Rect{x:0,y:0,width,height:height.saturating_add(36)};
+                    let Ok(bounds)=aluminos_desktop::shell::fit_on_output(bounds,aluminos_desktop::shell::active_output(&s.desktop)) else {
+                        return;
+                    };
+                    let Ok(app)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,bounds,Color::rgba(0,0,0,255)) else {
+                        return;
+                    };
+                    let Some(w)=s.window_registry.window(app) else { return; };
+                    let source = crate::shell_native::launch_workspace(application >> 8);
+                    let app_name = match application as u8 {
+                        3 => "vkquake.desktop",
+                        5 => "win64.desktop",
+                        _ => "camera.desktop",
+                    };
+                    if let Some(rule) = s.desktop.launch_rule(source, app_name, None, None).cloned() {
+                        if s.desktop.route_launched_window(w, &rule).is_ok() {
+                            let _ = s.window_registry.observe_bounds(&s.desktop, app);
+                        }
+                    }
+                    s.shell_revision+=1;
+                    if fullscreen { let _ = s.desktop.set_fullscreen(w,true); }
+                    let _ = s.desktop.focus_window(w);
+                    s.sdl_windows.mapped.insert(id, (w,0,application as u8));
+                }
+                let Some(entry) = s.sdl_windows.mapped.get_mut(&id) else { return; };
+                if let Err(err) = s.desktop.set_configured_content(entry.0, image, 0) {
+                    crate::application_runtime::record(format_args!("desktop window={id} set_configured_content failed: {err:?}"));
+                    return;
+                }
+                if s.desktop.has_damage() { s.render(); }
+            });
+        }
         Update::Retire(id,chain)=>owner.state(|s|{
             if let Some((w,current,_))=s.sdl_windows.mapped.get(&id) && *current==chain {
                 if let Err(err) = s.desktop.clear_content(*w) {
@@ -430,6 +615,7 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             }
         }),
         Update::Close(id)=>owner.state(|s|{
+            set_relative_pointer(id, false);
             s.sdl_windows.fullscreen.remove(&id);
             if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){
                 let app = s.window_registry.live().find(|(_,_,window,_,_)|*window==w).map(|(app,_,_,_,_)| app);

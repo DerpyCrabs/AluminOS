@@ -288,32 +288,35 @@ fn mark_wavehdr_done_in_guest(hdr_ptr: u64) {
     }
 }
 
-fn mix_period_from_hub(
+fn mix_slice_from_hub(
     my_gen: u64,
-    period_frames: usize,
+    accum_slice: &mut [[i32; 2]],
+    target_period: usize,
     now_ns: u64,
-    accum: &mut [[i32; 2]],
-    out_samples: &mut [i16],
     events_to_signal: &mut Vec<u64>,
-) -> bool {
-    accum.fill([0, 0]);
-    let mut any_consumed = false;
+) -> usize {
+    accum_slice.fill([0, 0]);
+    let mut max_consumed = 0usize;
     let mut done_hdrs = Vec::new();
 
     {
         let mut hub = HUB.lock();
         if WORKER_GEN.load(Ordering::Acquire) != my_gen {
-            return false;
+            return 0;
         }
         for entry in hub.wasapi_streams.values_mut() {
             if !entry.state.started {
                 continue;
             }
-            let consumed = entry.state.ring.mix_into(accum);
-            if consumed > 0 {
-                any_consumed = true;
+            let consumed = entry.state.ring.mix_into(accum_slice);
+            if consumed > max_consumed {
+                max_consumed = consumed;
             }
-            if entry.state.on_hardware_consumed(consumed, now_ns) && entry.state.event_handle != 0 {
+            let wake_clock = entry.state.on_hardware_consumed(consumed, now_ns);
+            // Keep at least two hardware periods buffered ahead so 10 ms WASAPI
+            // games smoothly feed 21.3 ms HDA periods without silence gaps.
+            let need_refill = entry.state.ring.buffered_frames() < target_period.saturating_mul(2);
+            if (wake_clock || need_refill) && entry.state.event_handle != 0 {
                 events_to_signal.push(entry.state.event_handle);
             }
         }
@@ -323,9 +326,9 @@ fn mix_period_from_hub(
             if stream.paused {
                 continue;
             }
-            let consumed = stream.ring.mix_into(accum);
-            if consumed > 0 {
-                any_consumed = true;
+            let consumed = stream.ring.mix_into(accum_slice);
+            if consumed > max_consumed {
+                max_consumed = consumed;
             }
             let completed = stream.collect_completed_headers();
             for hdr_ptr in completed {
@@ -353,15 +356,7 @@ fn mix_period_from_hub(
         }
     }
 
-    if !any_consumed {
-        return false;
-    }
-
-    for i in 0..period_frames {
-        out_samples[i * 2] = accum[i][0].clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        out_samples[i * 2 + 1] = accum[i][1].clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-    }
-    true
+    max_consumed
 }
 
 fn pace_streams_without_hardware(my_gen: u64, now_ns: u64, events_to_signal: &mut Vec<u64>) {
@@ -409,6 +404,8 @@ unsafe extern "C" fn audio_pump_worker(arg: *mut c_void) -> *mut c_void {
     let wait_tok = aluminos_scheduler::WaitToken::new().ok();
     let mut sink: Option<ActiveNativeSink> = None;
     let mut accum: Vec<[i32; 2]> = Vec::new();
+    let mut staged_frames: usize = 0;
+    let mut starve_ticks: u32 = 0;
     let mut period_pcm: Vec<i16> = Vec::new();
     let mut events_to_signal: Vec<u64> = Vec::new();
     let mut idle_ticks: u32 = 0;
@@ -434,6 +431,8 @@ unsafe extern "C" fn audio_pump_worker(arg: *mut c_void) -> *mut c_void {
         if active && sink.is_none() {
             if let Some(opened) = ActiveNativeSink::try_open() {
                 accum.resize(opened.period_frames, [0, 0]);
+                staged_frames = 0;
+                starve_ticks = 0;
                 period_pcm.resize(opened.period_frames * 2, 0);
                 HW_PUMP_ACTIVE.store(true, Ordering::Release);
                 sink = Some(opened);
@@ -445,21 +444,54 @@ unsafe extern "C" fn audio_pump_worker(arg: *mut c_void) -> *mut c_void {
             if clk.status == 2 {
                 // Backend faulted; drop sink and fall back cleanly.
                 HW_PUMP_ACTIVE.store(false, Ordering::Release);
+                staged_frames = 0;
+                starve_ticks = 0;
                 if let Some(old) = sink.take() {
                     old.close();
                 }
                 pace_streams_without_hardware(my_gen, now_ns, &mut events_to_signal);
-            } else if clk.writable != 0 {
-                if mix_period_from_hub(
-                    my_gen,
-                    hw.period_frames,
-                    now_ns,
-                    &mut accum,
-                    &mut period_pcm,
-                    &mut events_to_signal,
-                ) {
-                    let _ = hw.submit(&period_pcm);
-                    let _ = hw.clock();
+            } else {
+                // Pull continuous audio into the staging buffer even before
+                // submitting so 10 ms WASAPI periods coalesce seamlessly into
+                // 21.3 ms HDA periods without silence padding.
+                let mut writable = clk.writable != 0;
+                for _ in 0..4 {
+                    if staged_frames < hw.period_frames {
+                        let got = mix_slice_from_hub(
+                            my_gen,
+                            &mut accum[staged_frames..hw.period_frames],
+                            hw.period_frames,
+                            now_ns,
+                            &mut events_to_signal,
+                        );
+                        if got > 0 {
+                            staged_frames += got;
+                            starve_ticks = 0;
+                        } else if staged_frames > 0 {
+                            starve_ticks = starve_ticks.saturating_add(1);
+                        }
+                    }
+                    let ready_to_submit = staged_frames >= hw.period_frames
+                        || (staged_frames > 0 && starve_ticks >= 3);
+                    if writable && ready_to_submit {
+                        if staged_frames < hw.period_frames {
+                            accum[staged_frames..hw.period_frames].fill([0, 0]);
+                        }
+                        for i in 0..hw.period_frames {
+                            period_pcm[i * 2] = accum[i][0]
+                                .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                                as i16;
+                            period_pcm[i * 2 + 1] = accum[i][1]
+                                .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                                as i16;
+                        }
+                        staged_frames = 0;
+                        starve_ticks = 0;
+                        let _ = hw.submit(&period_pcm);
+                        writable = hw.clock().writable != 0;
+                    } else {
+                        break;
+                    }
                 }
             }
         } else if active {

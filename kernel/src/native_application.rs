@@ -333,7 +333,13 @@ extern "C" fn window_visible(id:u64,visible:i32)->i32 {
  })
 }
 extern "C" fn window_title(id:u64,_:*const c_char)->i32 {i32::from(with_state(|s|window(s,id).is_some()))}
-extern "C" fn window_relative(id:u64,enabled:i32)->i32 {let Some(w)=with_state(|s|window(s,id))else{return 0;};w.relative.store(enabled!=0,Ordering::Release);1}
+extern "C" fn window_relative(id:u64,enabled:i32)->i32 {
+ let Some(w)=with_state(|s|window(s,id))else{return 0;};
+ let on = enabled != 0;
+ w.relative.store(on,Ordering::Release);
+ crate::desktop_window::set_relative_pointer(id, on);
+ 1
+}
 extern "C" fn window_destroy(id:u64){
  let is_desktop=with_state(|s|{
   let is_desktop=matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}));

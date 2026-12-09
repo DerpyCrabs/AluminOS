@@ -2890,6 +2890,8 @@ fn EmptyClipboard() -> u64 {
             return fail(1418) as u64; // ERROR_CLIPBOARD_NOT_OPEN
         }
         cb.formats.clear();
+        drop(cb);
+        crate::desktop_window::clipboard_set(None);
         1
     })
 }
@@ -2902,17 +2904,60 @@ fn SetClipboardData(format: u32, hmem: u64) -> u64 {
         if hmem != 0 {
             cb.formats.insert(format, hmem);
         }
+        drop(cb);
+        if hmem != 0 {
+            if format == 13 {
+                // CF_UNICODETEXT -> mirror UTF-8 into system desktop clipboard
+                if let Some(text) = wide(hmem) {
+                    crate::desktop_window::clipboard_set(Some(text));
+                }
+            } else if format == 1 {
+                // CF_TEXT -> mirror ANSI into system desktop clipboard
+                if let Some(text) = ansi(hmem) {
+                    crate::desktop_window::clipboard_set(Some(text));
+                }
+            }
+        }
         hmem
     })
 }
 fn GetClipboardData(format: u32) -> u64 {
     kernel(|_| {
+        if format == 13 || format == 1 {
+            if let Some(text) = crate::desktop_window::clipboard_get() {
+                if format == 13 {
+                    let mut units: Vec<u16> = text.encode_utf16().collect();
+                    units.push(0);
+                    let bytes = units.len() * 2;
+                    let ptr = rt::alloc(bytes, true);
+                    if ptr != 0 {
+                        copy(ptr, &units);
+                        CLIPBOARD.lock().formats.insert(13, ptr);
+                        return ptr;
+                    }
+                } else {
+                    let mut bytes = text.into_bytes();
+                    bytes.push(0);
+                    let ptr = rt::alloc(bytes.len(), true);
+                    if ptr != 0 {
+                        copy(ptr, &bytes);
+                        CLIPBOARD.lock().formats.insert(1, ptr);
+                        return ptr;
+                    }
+                }
+            }
+        }
         let cb = CLIPBOARD.lock();
         cb.formats.get(&format).copied().unwrap_or(0)
     })
 }
 fn IsClipboardFormatAvailable(format: u32) -> u64 {
-    kernel(|_| u64::from(CLIPBOARD.lock().formats.contains_key(&format)))
+    kernel(|_| {
+        if (format == 13 || format == 1) && crate::desktop_window::clipboard_get().is_some() {
+            return 1;
+        }
+        u64::from(CLIPBOARD.lock().formats.contains_key(&format))
+    })
 }
 fn RegisterClipboardFormatW(name: u64) -> u64 {
     kernel(|_| {
@@ -3049,15 +3094,11 @@ fixed_result!(fail(50) as u64;
     MessageBoxIndirectA(_a),
 );
 fixed_result!(0xc0000002;
-    BCryptDecrypt(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     BCryptDeriveKey(_a, _b, _c, _d, _e, _f, _g),
-    BCryptDestroyKey(_a),
     BCryptDestroySecret(_a),
-    BCryptEncrypt(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j),
     BCryptExportKey(_a, _b, _c, _d, _e, _f, _g),
     BCryptFinalizeKeyPair(_a, _b),
     BCryptGenerateKeyPair(_a, _b, _c, _d),
-    BCryptGenerateSymmetricKey(_a, _b, _c, _d, _e, _f, _g),
     BCryptImportKeyPair(_a, _b, _c, _d, _e, _f, _g),
     BCryptSecretAgreement(_a, _b, _c, _d),
     BCryptSignHash(_a, _b, _c, _d, _e, _f, _g, _h),
@@ -3202,22 +3243,25 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::GetFileSecurityW => GetFileSecurityW as *const (),
         ExtendedWin32Api::BCryptCloseAlgorithmProvider => BCryptCloseAlgorithmProvider as *const (),
         ExtendedWin32Api::BCryptCreateHash => BCryptCreateHash as *const (),
-        ExtendedWin32Api::BCryptDecrypt => BCryptDecrypt as *const (),
+        ExtendedWin32Api::BCryptDecrypt => crate::win64_crypto::BCryptDecrypt as *const (),
         ExtendedWin32Api::BCryptDeriveKey => BCryptDeriveKey as *const (),
         ExtendedWin32Api::BCryptDestroyHash => BCryptDestroyHash as *const (),
-        ExtendedWin32Api::BCryptDestroyKey => BCryptDestroyKey as *const (),
+        ExtendedWin32Api::BCryptDestroyKey => crate::win64_crypto::BCryptDestroyKey as *const (),
         ExtendedWin32Api::BCryptDestroySecret => BCryptDestroySecret as *const (),
-        ExtendedWin32Api::BCryptEncrypt => BCryptEncrypt as *const (),
+        ExtendedWin32Api::BCryptEncrypt => crate::win64_crypto::BCryptEncrypt as *const (),
         ExtendedWin32Api::BCryptExportKey => BCryptExportKey as *const (),
         ExtendedWin32Api::BCryptFinalizeKeyPair => BCryptFinalizeKeyPair as *const (),
         ExtendedWin32Api::BCryptFinishHash => BCryptFinishHash as *const (),
         ExtendedWin32Api::BCryptGenerateKeyPair => BCryptGenerateKeyPair as *const (),
-        ExtendedWin32Api::BCryptGenerateSymmetricKey => BCryptGenerateSymmetricKey as *const (),
+        ExtendedWin32Api::BCryptGenerateSymmetricKey => {
+            crate::win64_crypto::BCryptGenerateSymmetricKey as *const ()
+        }
         ExtendedWin32Api::BCryptGetProperty => BCryptGetProperty as *const (),
         ExtendedWin32Api::BCryptHashData => BCryptHashData as *const (),
         ExtendedWin32Api::BCryptImportKeyPair => BCryptImportKeyPair as *const (),
         ExtendedWin32Api::BCryptOpenAlgorithmProvider => BCryptOpenAlgorithmProvider as *const (),
         ExtendedWin32Api::BCryptSecretAgreement => BCryptSecretAgreement as *const (),
+        ExtendedWin32Api::BCryptSetProperty => crate::win64_crypto::BCryptSetProperty as *const (),
         ExtendedWin32Api::BCryptSignHash => BCryptSignHash as *const (),
         ExtendedWin32Api::BCryptVerifySignature => BCryptVerifySignature as *const (),
         ExtendedWin32Api::CM_Get_DevNode_PropertyW => CM_Get_DevNode_PropertyW as *const (),
@@ -3247,9 +3291,11 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::CryptDecodeObjectEx => CryptDecodeObjectEx as *const (),
         ExtendedWin32Api::CryptEncodeObjectEx => CryptEncodeObjectEx as *const (),
         ExtendedWin32Api::CryptHashCertificate2 => CryptHashCertificate2 as *const (),
+        ExtendedWin32Api::CryptProtectData => crate::win64_crypto::CryptProtectData as *const (),
         ExtendedWin32Api::CryptQueryObject => CryptQueryObject as *const (),
         ExtendedWin32Api::CryptStringToBinaryA => CryptStringToBinaryA as *const (),
         ExtendedWin32Api::CryptStringToBinaryW => CryptStringToBinaryW as *const (),
+        ExtendedWin32Api::CryptUnprotectData => crate::win64_crypto::CryptUnprotectData as *const (),
         ExtendedWin32Api::PFXImportCertStore => PFXImportCertStore as *const (),
         ExtendedWin32Api::MiniDumpWriteDump => MiniDumpWriteDump as *const (),
         ExtendedWin32Api::SymCleanup => SymCleanup as *const (),

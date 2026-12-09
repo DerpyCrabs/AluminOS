@@ -346,9 +346,23 @@ impl HashObject {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AesMode {
+    Cbc,
+    Ecb,
+    Gcm,
+}
+
 struct Provider {
     alg: Option<Algorithm>,
+    is_aes: bool,
+    aes_mode: AesMode,
     hmac: bool,
+}
+
+struct SymmetricKey {
+    key: Vec<u8>,
+    mode: AesMode,
 }
 
 struct Handles<T> {
@@ -379,12 +393,14 @@ impl<T> Handles<T> {
 struct CryptoTable {
     providers: Handles<Provider>,
     hashes: Handles<HashObject>,
+    keys: Handles<SymmetricKey>,
     contexts: Handles<u32>,
     legacy_hashes: Handles<HashObject>,
 }
 static CRYPTO: Mutex<CryptoTable> = Mutex::new(CryptoTable {
     providers: Handles::new(0x4400_0000),
     hashes: Handles::new(0x4500_0000),
+    keys: Handles::new(0x4580_0000),
     contexts: Handles::new(0x4600_0000),
     legacy_hashes: Handles::new(0x4700_0000),
 });
@@ -393,6 +409,7 @@ pub(crate) fn reset_process_state() {
     *CRYPTO.lock() = CryptoTable {
         providers: Handles::new(0x4400_0000),
         hashes: Handles::new(0x4500_0000),
+        keys: Handles::new(0x4580_0000),
         contexts: Handles::new(0x4600_0000),
         legacy_hashes: Handles::new(0x4700_0000),
     };
@@ -423,6 +440,45 @@ fn acquire(out: u64, prov_type: u32) -> u32 {
     })
 }
 
+fn dpapi_machine_key() -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"AluminOS-Win64-DPAPI-v1-MachineKey");
+    h.finalize().into()
+}
+
+fn dpapi_nonce(plain: &[u8], aad: &[u8]) -> [u8; 12] {
+    static COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut h = Sha256::new();
+    h.update(&seq.to_le_bytes());
+    h.update(&(plain.len() as u64).to_le_bytes());
+    h.update(aad);
+    h.update(plain);
+    let digest = h.finalize();
+    let mut out = [0u8; 12];
+    out.copy_from_slice(&digest[..12]);
+    out
+}
+
+fn read_dpapi_entropy(blob_ptr: u64) -> Result<Vec<u8>, u32> {
+    if blob_ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let len = get::<u32>(blob_ptr).ok_or(87u32)? as usize;
+    let ptr = get::<u64>(blob_ptr + 8).ok_or(87u32)?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if len > 65536 || ptr == 0 {
+        return Err(87);
+    }
+    let mut out = alloc::vec![0u8; len];
+    if !read_bytes(ptr, &mut out) {
+        return Err(87);
+    }
+    Ok(out)
+}
+
 win64_fn! {
     pub(crate) fn BCryptOpenAlgorithmProvider(out: u64, alg_id: u64, _impl_id: u64, flags: u32) -> u32 {
         kernel(|_| {
@@ -434,11 +490,14 @@ win64_fn! {
             };
             let name = name.to_ascii_uppercase();
             let alg = Algorithm::from_name(&name);
-            if alg.is_none() && name != "RNG" {
+            let is_aes = name == "AES";
+            if alg.is_none() && !is_aes && name != "RNG" {
                 return NOT_FOUND;
             }
             let Some(handle) = CRYPTO.lock().providers.insert(Provider {
                 alg,
+                is_aes,
+                aes_mode: AesMode::Cbc,
                 hmac: flags & 8 != 0,
             }) else {
                 return NO_MEMORY;
@@ -471,17 +530,32 @@ win64_fn! {
                 return BAD_PARAM;
             };
             let table = CRYPTO.lock();
-            let alg = if let Some(provider) = table.providers.entries.get(&obj) {
-                provider.alg
+            let (alg, is_aes) = if let Some(provider) = table.providers.entries.get(&obj) {
+                (provider.alg, provider.is_aes)
             } else if let Some(hash) = table.hashes.entries.get(&obj) {
-                Some(hash.alg)
+                (Some(hash.alg), false)
+            } else if table.keys.entries.contains_key(&obj) {
+                (None, true)
             } else {
                 return BAD_HANDLE;
             };
-            let value = match (name.as_str(), alg) {
-                ("ObjectLength", _) => 64,
-                ("HashDigestLength", Some(alg)) => alg.size(),
-                ("BlockLength", Some(alg)) => alg.block_size(),
+            if is_aes && name == "AuthTagLength" {
+                // BCRYPT_AUTH_TAG_LENGTHS_STRUCT { dwMinLength, dwMaxLength, dwIncrement }
+                put(result_len, 12u32);
+                if out == 0 {
+                    return 0;
+                }
+                if out_len < 12 {
+                    return TOO_SMALL;
+                }
+                put(out, [16u32, 16u32, 0u32]);
+                return 0;
+            }
+            let value = match (name.as_str(), alg, is_aes) {
+                ("ObjectLength", _, _) => 64,
+                ("HashDigestLength", Some(alg), _) => alg.size(),
+                ("BlockLength", Some(alg), _) => alg.block_size(),
+                ("BlockLength", None, true) => 16,
                 _ => return NOT_FOUND,
             };
             put(result_len, 4u32);
@@ -570,6 +644,401 @@ win64_fn! {
             } else {
                 BAD_HANDLE
             }
+        })
+    }
+
+    pub(crate) fn BCryptSetProperty(
+        obj: u64,
+        prop: u64,
+        input: u64,
+        _input_len: u32,
+        _flags: u32,
+    ) -> u32 {
+        kernel(|_| {
+            let Some(name) = wide(prop) else {
+                return BAD_PARAM;
+            };
+            let mut table = CRYPTO.lock();
+            if name == "ChainingMode" {
+                let Some(val) = wide(input) else {
+                    return BAD_PARAM;
+                };
+                let mode = match val.as_str() {
+                    "ChainingModeCBC" => AesMode::Cbc,
+                    "ChainingModeECB" => AesMode::Ecb,
+                    "ChainingModeGCM" => AesMode::Gcm,
+                    _ => return NOT_FOUND,
+                };
+                if let Some(p) = table.providers.entries.get_mut(&obj) {
+                    p.aes_mode = mode;
+                    return 0;
+                }
+                if let Some(k) = table.keys.entries.get_mut(&obj) {
+                    k.mode = mode;
+                    return 0;
+                }
+                return BAD_HANDLE;
+            }
+            if table.providers.entries.contains_key(&obj)
+                || table.keys.entries.contains_key(&obj)
+                || table.hashes.entries.contains_key(&obj)
+            {
+                0
+            } else {
+                BAD_HANDLE
+            }
+        })
+    }
+
+    pub(crate) fn BCryptGenerateSymmetricKey(
+        alg: u64,
+        key_out: u64,
+        _key_obj: u64,
+        _key_obj_len: u32,
+        secret: u64,
+        secret_len: u32,
+        _flags: u32,
+    ) -> u32 {
+        kernel(|_| {
+            if key_out == 0 || secret == 0 || (secret_len != 16 && secret_len != 32) {
+                return BAD_PARAM;
+            }
+            let mut table = CRYPTO.lock();
+            let Some(provider) = table.providers.entries.get(&alg) else {
+                return BAD_HANDLE;
+            };
+            if !provider.is_aes {
+                return BAD_PARAM;
+            }
+            let mode = provider.aes_mode;
+            let mut key = alloc::vec![0u8; secret_len as usize];
+            if !read_bytes(secret, &mut key) {
+                return BAD_PARAM;
+            }
+            let Some(handle) = table.keys.insert(SymmetricKey { key, mode }) else {
+                return NO_MEMORY;
+            };
+            put(key_out, handle);
+            0
+        })
+    }
+
+    pub(crate) fn BCryptDestroyKey(key: u64) -> u32 {
+        kernel(|_| {
+            if CRYPTO.lock().keys.entries.remove(&key).is_some() {
+                0
+            } else {
+                BAD_HANDLE
+            }
+        })
+    }
+
+    pub(crate) fn BCryptEncrypt(
+        key_handle: u64,
+        input: u64,
+        input_len: u32,
+        padding_info: u64,
+        iv_ptr: u64,
+        iv_len: u32,
+        output: u64,
+        output_len: u32,
+        result_len: u64,
+        flags: u32,
+    ) -> u32 {
+        kernel(|_| {
+            if result_len == 0 || (input_len != 0 && input == 0) {
+                return BAD_PARAM;
+            }
+            let (key_bytes, mode) = {
+                let table = CRYPTO.lock();
+                let Some(k) = table.keys.entries.get(&key_handle) else {
+                    return BAD_HANDLE;
+                };
+                (k.key.clone(), k.mode)
+            };
+            let pkcs7 = (flags & 1) != 0; // BCRYPT_BLOCK_PADDING
+            let expected_len = match mode {
+                AesMode::Gcm => input_len as usize,
+                AesMode::Cbc | AesMode::Ecb => {
+                    if pkcs7 {
+                        let rem = (input_len as usize) % 16;
+                        (input_len as usize) + (16 - rem)
+                    } else {
+                        if input_len % 16 != 0 {
+                            return BAD_PARAM;
+                        }
+                        input_len as usize
+                    }
+                }
+            };
+            if output == 0 {
+                put(result_len, expected_len as u32);
+                return 0;
+            }
+            if (output_len as usize) < expected_len {
+                put(result_len, expected_len as u32);
+                return TOO_SMALL;
+            }
+            let mut plain = alloc::vec![0u8; input_len as usize];
+            if input_len != 0 && !read_bytes(input, &mut plain) {
+                return BAD_PARAM;
+            }
+            let out_bytes = match mode {
+                AesMode::Gcm => {
+                    if padding_info == 0 {
+                        return BAD_PARAM;
+                    }
+                    let nonce_ptr = get::<u64>(padding_info + 8).unwrap_or(0);
+                    let nonce_len = get::<u32>(padding_info + 16).unwrap_or(0) as usize;
+                    let aad_ptr = get::<u64>(padding_info + 24).unwrap_or(0);
+                    let aad_len = get::<u32>(padding_info + 32).unwrap_or(0) as usize;
+                    let tag_ptr = get::<u64>(padding_info + 40).unwrap_or(0);
+                    let tag_len = get::<u32>(padding_info + 48).unwrap_or(0) as usize;
+                    if nonce_ptr == 0 || nonce_len != 12 || tag_ptr == 0 || tag_len < 12 || tag_len > 16 {
+                        return BAD_PARAM;
+                    }
+                    let mut nonce = [0u8; 12];
+                    if !read_bytes(nonce_ptr, &mut nonce) {
+                        return BAD_PARAM;
+                    }
+                    let mut aad = alloc::vec![0u8; aad_len];
+                    if aad_len != 0 && (aad_ptr == 0 || !read_bytes(aad_ptr, &mut aad)) {
+                        return BAD_PARAM;
+                    }
+                    let Ok((ct, tag)) = aluminos_tls::symmetric::aes_gcm_encrypt(
+                        &key_bytes, &nonce, &aad, &plain,
+                    ) else {
+                        return BAD_PARAM;
+                    };
+                    if !copy(tag_ptr, &tag[..tag_len]) {
+                        return BAD_PARAM;
+                    }
+                    ct
+                }
+                AesMode::Cbc => {
+                    let mut iv = [0u8; 16];
+                    if iv_ptr != 0 {
+                        if iv_len < 16 || !read_bytes(iv_ptr, &mut iv) {
+                            return BAD_PARAM;
+                        }
+                    }
+                    let Ok(ct) = aluminos_tls::symmetric::aes_cbc_encrypt(
+                        &key_bytes, &mut iv, &plain, pkcs7,
+                    ) else {
+                        return BAD_PARAM;
+                    };
+                    if iv_ptr != 0 {
+                        let _ = copy(iv_ptr, &iv);
+                    }
+                    ct
+                }
+                AesMode::Ecb => {
+                    let Ok(ct) = aluminos_tls::symmetric::aes_ecb_encrypt(&key_bytes, &plain, pkcs7)
+                    else {
+                        return BAD_PARAM;
+                    };
+                    ct
+                }
+            };
+            if !out_bytes.is_empty() && !copy(output, &out_bytes) {
+                return BAD_PARAM;
+            }
+            put(result_len, out_bytes.len() as u32);
+            0
+        })
+    }
+
+    pub(crate) fn BCryptDecrypt(
+        key_handle: u64,
+        input: u64,
+        input_len: u32,
+        padding_info: u64,
+        iv_ptr: u64,
+        iv_len: u32,
+        output: u64,
+        output_len: u32,
+        result_len: u64,
+        flags: u32,
+    ) -> u32 {
+        kernel(|_| {
+            if result_len == 0 || (input_len != 0 && input == 0) {
+                return BAD_PARAM;
+            }
+            let (key_bytes, mode) = {
+                let table = CRYPTO.lock();
+                let Some(k) = table.keys.entries.get(&key_handle) else {
+                    return BAD_HANDLE;
+                };
+                (k.key.clone(), k.mode)
+            };
+            let pkcs7 = (flags & 1) != 0;
+            if output == 0 {
+                put(result_len, input_len);
+                return 0;
+            }
+            let mut cipher = alloc::vec![0u8; input_len as usize];
+            if input_len != 0 && !read_bytes(input, &mut cipher) {
+                return BAD_PARAM;
+            }
+            let plain = match mode {
+                AesMode::Gcm => {
+                    if padding_info == 0 {
+                        return BAD_PARAM;
+                    }
+                    let nonce_ptr = get::<u64>(padding_info + 8).unwrap_or(0);
+                    let nonce_len = get::<u32>(padding_info + 16).unwrap_or(0) as usize;
+                    let aad_ptr = get::<u64>(padding_info + 24).unwrap_or(0);
+                    let aad_len = get::<u32>(padding_info + 32).unwrap_or(0) as usize;
+                    let tag_ptr = get::<u64>(padding_info + 40).unwrap_or(0);
+                    let tag_len = get::<u32>(padding_info + 48).unwrap_or(0) as usize;
+                    if nonce_ptr == 0 || nonce_len != 12 || tag_ptr == 0 || tag_len != 16 {
+                        return BAD_PARAM;
+                    }
+                    let mut nonce = [0u8; 12];
+                    let mut tag = [0u8; 16];
+                    if !read_bytes(nonce_ptr, &mut nonce) || !read_bytes(tag_ptr, &mut tag) {
+                        return BAD_PARAM;
+                    }
+                    let mut aad = alloc::vec![0u8; aad_len];
+                    if aad_len != 0 && (aad_ptr == 0 || !read_bytes(aad_ptr, &mut aad)) {
+                        return BAD_PARAM;
+                    }
+                    match aluminos_tls::symmetric::aes_gcm_decrypt(
+                        &key_bytes, &nonce, &aad, &cipher, &tag,
+                    ) {
+                        Ok(pt) => pt,
+                        Err(aluminos_tls::symmetric::SymmetricError::AuthFailed) => {
+                            return 0xc000_a002; // STATUS_AUTH_TAG_MISMATCH
+                        }
+                        Err(_) => return BAD_PARAM,
+                    }
+                }
+                AesMode::Cbc => {
+                    let mut iv = [0u8; 16];
+                    if iv_ptr != 0 {
+                        if iv_len < 16 || !read_bytes(iv_ptr, &mut iv) {
+                            return BAD_PARAM;
+                        }
+                    }
+                    let Ok(pt) = aluminos_tls::symmetric::aes_cbc_decrypt(
+                        &key_bytes, &mut iv, &cipher, pkcs7,
+                    ) else {
+                        return BAD_PARAM;
+                    };
+                    if iv_ptr != 0 {
+                        let _ = copy(iv_ptr, &iv);
+                    }
+                    pt
+                }
+                AesMode::Ecb => {
+                    let Ok(pt) = aluminos_tls::symmetric::aes_ecb_decrypt(&key_bytes, &cipher, pkcs7)
+                    else {
+                        return BAD_PARAM;
+                    };
+                    pt
+                }
+            };
+            put(result_len, plain.len() as u32);
+            if (output_len as usize) < plain.len() {
+                return TOO_SMALL;
+            }
+            if !plain.is_empty() && !copy(output, &plain) {
+                return BAD_PARAM;
+            }
+            0
+        })
+    }
+
+    pub(crate) fn CryptProtectData(
+        data_in: u64,
+        _desc: u64,
+        opt_entropy: u64,
+        _reserved: u64,
+        _prompt: u64,
+        _flags: u32,
+        data_out: u64,
+    ) -> u32 {
+        legacy_call(|| {
+            if data_in == 0 || data_out == 0 {
+                return Err(87);
+            }
+            let in_len = get::<u32>(data_in).ok_or(87u32)? as usize;
+            let in_ptr = get::<u64>(data_in + 8).ok_or(87u32)?;
+            if in_len > 16 * 1024 * 1024 || (in_len != 0 && in_ptr == 0) {
+                return Err(87);
+            }
+            let mut plain = alloc::vec![0u8; in_len];
+            if in_len != 0 && !read_bytes(in_ptr, &mut plain) {
+                return Err(87);
+            }
+            let aad = read_dpapi_entropy(opt_entropy)?;
+            let key = dpapi_machine_key();
+            let nonce = dpapi_nonce(&plain, &aad);
+            let (ct, tag) = aluminos_tls::symmetric::aes_gcm_encrypt(&key, &nonce, &aad, &plain)
+                .map_err(|_| 87u32)?;
+            let mut blob = Vec::with_capacity(4 + 12 + 16 + ct.len());
+            blob.extend_from_slice(b"ADP1");
+            blob.extend_from_slice(&nonce);
+            blob.extend_from_slice(&tag);
+            blob.extend_from_slice(&ct);
+            let out_ptr = crate::win64_runtime::cp2077::alloc(blob.len().max(1), true);
+            if out_ptr == 0 {
+                return Err(8u32);
+            }
+            if !copy(out_ptr, &blob) {
+                return Err(87);
+            }
+            put(data_out, blob.len() as u32);
+            put(data_out + 8, out_ptr);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn CryptUnprotectData(
+        data_in: u64,
+        desc_out: u64,
+        opt_entropy: u64,
+        _reserved: u64,
+        _prompt: u64,
+        _flags: u32,
+        data_out: u64,
+    ) -> u32 {
+        legacy_call(|| {
+            if data_in == 0 || data_out == 0 {
+                return Err(87);
+            }
+            let in_len = get::<u32>(data_in).ok_or(87u32)? as usize;
+            let in_ptr = get::<u64>(data_in + 8).ok_or(87u32)?;
+            if in_len < 32 || in_len > 16 * 1024 * 1024 || in_ptr == 0 {
+                return Err(13); // ERROR_INVALID_DATA
+            }
+            let mut blob = alloc::vec![0u8; in_len];
+            if !read_bytes(in_ptr, &mut blob) || &blob[..4] != b"ADP1" {
+                return Err(13);
+            }
+            let aad = read_dpapi_entropy(opt_entropy)?;
+            let key = dpapi_machine_key();
+            let plain = aluminos_tls::symmetric::aes_gcm_decrypt(
+                &key,
+                &blob[4..16],
+                &aad,
+                &blob[32..],
+                &blob[16..32],
+            )
+            .map_err(|_| 13u32)?;
+            let out_ptr = crate::win64_runtime::cp2077::alloc(plain.len().max(1), true);
+            if out_ptr == 0 {
+                return Err(8u32);
+            }
+            if !plain.is_empty() && !copy(out_ptr, &plain) {
+                return Err(87);
+            }
+            if desc_out != 0 {
+                put(desc_out, 0u64);
+            }
+            put(data_out, plain.len() as u32);
+            put(data_out + 8, out_ptr);
+            Ok(())
         })
     }
 

@@ -18,3 +18,4 @@ pub mod winhttp;
 pub mod winsock;
 pub mod vulkan;
 pub mod printf;
+pub mod nsis;

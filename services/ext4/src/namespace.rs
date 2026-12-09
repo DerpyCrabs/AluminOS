@@ -29,7 +29,7 @@ enum State<D:BlockDevice> {
     Primary(D),Reclaim(crate::Truncate<D>),Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Noop(D),Rejected(D),Terminal,
 }
 struct Change<D:BlockDevice> {
-    victim:Option<Inode>,destination:Option<(usize,u32)>,moved:Option<Inode>,dotdot:Option<JournalBlock>,ancestors:Vec<u32>,state:State<D>,journal:Option<super::JournalLease>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,retain:Option<u32>,orphaned:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
+    victim:Option<Inode>,destination:Option<(usize,u32)>,moved:Option<Inode>,dotdot:Option<JournalBlock>,ancestors:Vec<u32>,state:State<D>,journal:Option<super::JournalLease>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,retain:Option<u32>,orphaned:bool,allow_orphan_fallback:bool,orphan_reclaim_pending:Option<u32>,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
 }
 pub(crate) fn validate_name(bytes:&[u8])->Result<(),Error> {
     if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
@@ -97,13 +97,18 @@ impl<D:BlockDevice> Change<D> {
             status(unsafe{aluminos_ext4_orphan_add((&mut (*pages.add(pi)).bytes)[1024..2048].as_mut_ptr().cast(),1024,capacity,inode.number,(&mut (*pages.add(ii)).bytes)[inode.disk_offset..inode.disk_offset+256].as_mut_ptr().cast(),256,self.seconds,self.ns)})?;
         }
         let journal=self.journal.take().ok_or(Error::State)?;
-        self.state=State::Commit(journal.bind(device).commit(&self.pages,self.seconds,self.ns)?);self.pages=Vec::new();Ok(())
+        let commit=if self.orphan_reclaim_pending.is_some() {
+            journal.bind(device).commit_durable(&self.pages,self.seconds,self.ns)?
+        } else {
+            journal.bind(device).commit(&self.pages,self.seconds,self.ns)?
+        };
+        self.state=State::Commit(commit);self.pages=Vec::new();Ok(())
     }
     fn with_reader(reader:InspectFile<D>,parents:[u32;2],old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error> {
         let old=name(old)?;let new=name(new)?;
         let pages=Vec::new();
         let mut metadata=Vec::new();metadata.try_reserve_exact(4).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Self{victim:None,destination:None,moved:None,dotdot:None,ancestors:Vec::new(),state:State::Open(reader),journal:None,kind:Kind::Rename,open_inodes:Vec::new(),reclaimed:false,retain:None,orphaned:false,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
+        Ok(Self{victim:None,destination:None,moved:None,dotdot:None,ancestors:Vec::new(),state:State::Open(reader),journal:None,kind:Kind::Rename,open_inodes:Vec::new(),reclaimed:false,retain:None,orphaned:false,allow_orphan_fallback:false,orphan_reclaim_pending:None,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();if !matches!(self.state,State::Rejected(_))&&(result.is_err()||matches!(result,Ok(Some(_)))){self.state=State::Terminal;}result
@@ -290,7 +295,13 @@ impl<D:BlockDevice> Change<D> {
                     }else if self.reclaimed {
                         let target=self.metadata.last().ok_or(Error::State)?.clone();let parent=self.metadata[0].clone();
                         let mut op=crate::Truncate::reclaim(device,target,self.ranges.take().ok_or(Error::State)?,core::mem::take(&mut self.pages),parent,self.seconds,self.ns)?;
-                        if self.victim.is_some(){self.metadata.pop();self.metadata.remove(0);op=op.namespace_inodes(core::mem::take(&mut self.metadata));}
+                        if self.victim.is_some(){
+                            let mid_len=self.metadata.len().saturating_sub(2);
+                            let mut extra=Vec::new();
+                            extra.try_reserve_exact(mid_len).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                            for inode in &self.metadata[1..self.metadata.len()-1] { extra.push(inode.clone()); }
+                            op=op.namespace_inodes(extra);
+                        }
                         self.state=State::Reclaim(if let Some(journal)=self.journal.take(){op.with_journal(journal,false)}else{op});
                     }else if self.orphaned {device.try_read(0,8).map_err(Error::Io)?;self.state=State::Primary(device);}
                     else if self.journal.is_some(){self.commit_owned(device)?;}else{self.state=State::Journal(OpenJournal::start(device)?);}
@@ -335,7 +346,25 @@ impl<D:BlockDevice> Change<D> {
             State::Reclaim(mut op)=>match op.poll(){
                 Ok(None)=>self.state=State::Reclaim(op),
                 Ok(Some(done))=>return Ok(Some(done)),
-                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.ranges=Some(ranges);self.state=State::Rejected(device);}return Err(error)},
+                Err(error)=>{
+                    let journal=op.take_journal();
+                    let exceeded=op.exceeded_single_tx();
+                    if let Ok((device,ranges,ns_pages))=op.into_reclaim_unmodified(){
+                        self.journal=journal;self.ranges=Some(ranges);
+                        if exceeded&&self.allow_orphan_fallback&&self.seconds>u64::from(self.inodes)&&self.metadata.last().is_some_and(|i|i.mode&0xf000==0x8000){
+                            self.pages=ns_pages;
+                            self.reclaimed=false;
+                            self.orphaned=true;
+                            self.orphan_reclaim_pending=self.metadata.last().map(|i|i.number);
+                            let mut device=device;
+                            device.try_read(0,8).map_err(Error::Io)?;
+                            self.state=State::Primary(device);
+                            return Ok(None);
+                        }
+                        self.state=State::Rejected(device);
+                    }
+                    return Err(error)
+                },
             },
             State::Commit(mut op)=>{let result=op.poll()?;if result.is_none(){self.state=State::Commit(op);}return Ok(result);},
             State::Terminal|State::Noop(_)|State::Rejected(_)=>return Err(Error::State),
@@ -351,6 +380,8 @@ impl<D:BlockDevice> Rename<D> {
     /// identities must be supplied by the exclusive filesystem owner.
     /// Replacing a distinct directory is currently unsupported.
     pub(crate) fn replacing(mut self,open_inodes:Vec<u32>)->Self{self.change.kind=Kind::Replace;self.change.open_inodes=open_inodes;self}
+    pub(crate) fn allow_orphan_fallback(mut self)->Self{self.change.allow_orphan_fallback=true;self}
+    pub(crate) fn orphan_reclaim_pending(&self)->Option<(u32,u64,u32)>{self.change.orphan_reclaim_pending.map(|n|(n,self.change.seconds,self.change.ns))}
     pub(crate) fn noop(&self)->bool{matches!(self.change.state,State::Noop(_))}
     pub(crate) fn victim(&self)->u32{if self.change.reclaimed{0}else{self.change.victim.as_ref().map_or(0,|i|i.number)}}
     pub(crate) fn victim_inode(&self)->u32{self.change.victim.as_ref().map_or(0,|i|i.number)}
@@ -391,6 +422,8 @@ impl<D:BlockDevice> Link<D> {
 pub struct Unlink<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Unlink<D> {
     pub(crate) fn directory(mut self)->Self{self.change.kind=Kind::Rmdir;self}
+    pub(crate) fn allow_orphan_fallback(mut self)->Self{self.change.allow_orphan_fallback=true;self}
+    pub(crate) fn orphan_reclaim_pending(&self)->Option<(u32,u64,u32)>{self.change.orphan_reclaim_pending.map(|n|(n,self.change.seconds,self.change.ns))}
 
     pub(crate) fn owned_with_parent(device:D,ranges:ReservedRanges,parent:Inode,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>,journal:super::JournalLease)->Result<Self,Error>{
         let directory=parent.number;
