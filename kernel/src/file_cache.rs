@@ -134,6 +134,19 @@ impl<T> AlignedRwLock<T> {
             _mask,
         }
     }
+
+    #[inline]
+    fn try_write(&self) -> Option<MaskedWriteGuard<'_, T>> {
+        #[cfg(not(test))]
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let guard = self.lock.try_write()?;
+        Some(MaskedWriteGuard {
+            guard,
+            seq: &self.seq.0,
+            #[cfg(not(test))]
+            _mask,
+        })
+    }
 }
 
 const STAT_CPUS: usize = 64;
@@ -455,6 +468,38 @@ fn evict_clean_if_needed() {
             apply_delta(&CLEAN_BYTES, -(removed as isize));
         }
     }
+}
+
+/// Non-blocking clean page-cache reclaim invoked under physical memory pressure
+/// (e.g. from `frame_owner::Frames::allocate` on `OutOfMemory`). Uses `try_write`
+/// on each shard so it can never deadlock even if the caller already holds a
+/// shard lock or was invoked nested inside another cache path.
+pub fn reclaim_clean_pages(target_bytes: usize) -> usize {
+    if target_bytes == 0 || CLEAN_BYTES.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let mut reclaimed = 0usize;
+    let mut empty_streak = 0usize;
+    let mut steps = 0usize;
+    let max_steps = NUM_SHARDS * 64;
+    while reclaimed < target_bytes && empty_streak < NUM_SHARDS && steps < max_steps {
+        steps += 1;
+        let idx = EVICT_CURSOR.fetch_add(1, Ordering::Relaxed) & (NUM_SHARDS - 1);
+        let Some(mut shard) = SHARDS[idx].try_write() else {
+            empty_streak += 1;
+            continue;
+        };
+        let removed = shard.evict_one_clean();
+        drop(shard);
+        if removed == 0 {
+            empty_streak += 1;
+        } else {
+            empty_streak = 0;
+            reclaimed = reclaimed.saturating_add(removed);
+            apply_delta(&CLEAN_BYTES, -(removed as isize));
+        }
+    }
+    reclaimed
 }
 
 fn evict_whole_clean_if_needed() {

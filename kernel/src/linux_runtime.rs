@@ -11197,12 +11197,15 @@ fn dispatch_syscall_inner(
         | SYS_UTIMENSAT | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT => 0,
         SYS_UMASK => proc_arc.umask_val.swap((a0 as u32) & 0o777, Ordering::Relaxed) as i64,
         SYS_STATFS | SYS_FSTATFS => {
+            let (total_bytes, free_bytes) = crate::ext4_mount::volume_space_bytes();
+            let total_blocks = (total_bytes / 4096).max(1);
+            let free_blocks = (free_bytes / 4096).min(total_blocks);
             let sf = LinuxStatfs {
                 f_type: 0xef53,
                 f_bsize: 4096,
-                f_blocks: 128 * 1024 * 1024,
-                f_bfree: 96 * 1024 * 1024,
-                f_bavail: 96 * 1024 * 1024,
+                f_blocks: total_blocks,
+                f_bfree: free_blocks,
+                f_bavail: free_blocks,
                 f_files: 32 * 1024 * 1024,
                 f_ffree: 30 * 1024 * 1024,
                 f_fsid: [1, 0],

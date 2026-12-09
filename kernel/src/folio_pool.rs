@@ -202,6 +202,73 @@ pub fn drain() -> usize {
     returned
 }
 
+/// Non-blocking drain of cached folios from unlocked per-CPU magazines and
+/// global shards back to `Frames` under physical memory pressure.
+pub fn try_drain() -> usize {
+    let mut returned = 0usize;
+    for slot in &CPU_SLOTS {
+        loop {
+            let (batch, count) = with_local_interrupts_masked(|| {
+                let Some(mut guard) = slot.0.try_lock() else {
+                    return ([const { None }; SMALL_BATCH], 0);
+                };
+                guard.small.pop_batch::<SMALL_BATCH>(SMALL_BATCH)
+            });
+            if count == 0 {
+                break;
+            }
+            drop(batch);
+            returned += count;
+            STAT_SMALL_FRAME_RETURNS.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        loop {
+            let (batch, count) = with_local_interrupts_masked(|| {
+                let Some(mut guard) = slot.0.try_lock() else {
+                    return ([const { None }; LARGE_BATCH], 0);
+                };
+                guard.large.pop_batch::<LARGE_BATCH>(LARGE_BATCH)
+            });
+            if count == 0 {
+                break;
+            }
+            drop(batch);
+            returned += count;
+            STAT_LARGE_FRAME_RETURNS.fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+    for shard in &SHARD_SLOTS {
+        loop {
+            let (batch, count) = with_local_interrupts_masked(|| {
+                let Some(mut guard) = shard.0.try_lock() else {
+                    return ([const { None }; SMALL_BATCH], 0);
+                };
+                guard.small.pop_batch::<SMALL_BATCH>(SMALL_BATCH)
+            });
+            if count == 0 {
+                break;
+            }
+            drop(batch);
+            returned += count;
+            STAT_SMALL_FRAME_RETURNS.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        loop {
+            let (batch, count) = with_local_interrupts_masked(|| {
+                let Some(mut guard) = shard.0.try_lock() else {
+                    return ([const { None }; LARGE_BATCH], 0);
+                };
+                guard.large.pop_batch::<LARGE_BATCH>(LARGE_BATCH)
+            });
+            if count == 0 {
+                break;
+            }
+            drop(batch);
+            returned += count;
+            STAT_LARGE_FRAME_RETURNS.fetch_add(count as u64, Ordering::Relaxed);
+        }
+    }
+    returned
+}
+
 fn alloc_from_frames(class: FolioClass) -> Option<Pages<'static>> {
     let frames = *FRAMES.get()?;
     let pages = class.pages();

@@ -129,6 +129,7 @@ mod owned {
     static PREZERO_2M_POOL: spin::Mutex<Vec<Pages<'static>>> = spin::Mutex::new(Vec::new());
     static PREZERO_SCRUBBER_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
     static PREZERO_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+    static RECLAIMING: AtomicBool = AtomicBool::new(false);
 
     pub struct FrameOwner {
         frames: Frames,
@@ -244,7 +245,7 @@ mod owned {
             match self.allocate_from(&self.pool, pages, alignment_pages, true) {
                 Ok(p) => Ok(p),
                 Err(Error::Allocation(FrameError::OutOfMemory)) => {
-                    Self::drain_prezero_pool();
+                    Self::reclaim_for_oom(pages);
                     self.allocate_from(&self.pool, pages, alignment_pages, true)
                 }
                 Err(e) => Err(e),
@@ -257,10 +258,23 @@ mod owned {
             match self.allocate_from(&self.pool, pages, alignment_pages, false) {
                 Ok(p) => Ok(p),
                 Err(Error::Allocation(FrameError::OutOfMemory)) => {
-                    Self::drain_prezero_pool();
+                    Self::reclaim_for_oom(pages);
                     self.allocate_from(&self.pool, pages, alignment_pages, false)
                 }
                 Err(e) => Err(e),
+            }
+        }
+        fn reclaim_for_oom(pages: u64) {
+            Self::drain_prezero_pool();
+            if RECLAIMING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let needed_bytes = (pages as usize).saturating_mul(PAGE_SIZE as usize);
+                let target_bytes = needed_bytes.saturating_mul(4).max(32 * 1024 * 1024);
+                let _ = crate::file_cache::reclaim_clean_pages(target_bytes);
+                let _ = crate::folio_pool::try_drain();
+                RECLAIMING.store(false, Ordering::Release);
             }
         }
         /// Returns `true` once when the pre-zero pool dropped below low-water

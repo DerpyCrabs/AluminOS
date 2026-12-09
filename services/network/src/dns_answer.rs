@@ -12,13 +12,15 @@ pub struct DestinationAnswer {
     pub addresses: Vec<[u8; 4]>,
 }
 
-fn hostname(packet: &DnsPacket<&[u8]>, encoded: &[u8]) -> Result<String, Error> {
+fn hostname(packet: &DnsPacket<&[u8]>, encoded: &[u8], allow_underscore: bool) -> Result<String, Error> {
     let mut name = String::new();
     for label in packet.parse_name(encoded) {
         let label = label.map_err(|_| Error::DnsFailed)?;
-        if !label.first().is_some_and(u8::is_ascii_alphanumeric)
-            || !label.last().is_some_and(u8::is_ascii_alphanumeric)
-            || !label.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        let valid_edge = |c: &u8| c.is_ascii_alphanumeric() || (allow_underscore && *c == b'_');
+        let valid_mid = |c: &u8| c.is_ascii_alphanumeric() || *c == b'-' || (allow_underscore && *c == b'_');
+        if !label.first().is_some_and(valid_edge)
+            || !label.last().is_some_and(valid_edge)
+            || !label.iter().all(valid_mid)
             || name.len() + usize::from(!name.is_empty()) + label.len() > 253
         {
             return Err(Error::DnsFailed);
@@ -41,7 +43,7 @@ pub fn parse(bytes: &[u8], transaction: u16, requested: &str) -> Result<Option<D
         return Ok(None);
     }
     let (records, question) = DnsQuestion::parse(packet.payload()).map_err(|_| Error::DnsFailed)?;
-    let original = hostname(&packet, question.name)?;
+    let original = hostname(&packet, question.name, false)?;
     if question.type_ != DnsQueryType::A || !original.eq_ignore_ascii_case(requested.trim_end_matches('.')) {
         return Ok(None);
     }
@@ -56,10 +58,10 @@ pub fn parse(bytes: &[u8], transaction: u16, requested: &str) -> Result<Option<D
         for _ in 0..packet.answer_record_count() {
             let (rest, record) = DnsRecord::parse(remaining).map_err(|_| Error::DnsFailed)?;
             remaining = rest;
-            if hostname(&packet, record.name)? != *current { continue; }
+            if hostname(&packet, record.name, true)? != *current { continue; }
             match record.data {
                 DnsRecordData::Cname(encoded) => {
-                    let target = hostname(&packet, encoded)?;
+                    let target = hostname(&packet, encoded, true)?;
                     if alias.as_ref().is_some_and(|existing| existing != &target) { return Err(Error::DnsFailed); }
                     alias = Some(target);
                 }
@@ -167,5 +169,55 @@ impl Query {
 
     pub fn next_wake(&self) -> Option<u64> {
         self.result.is_none().then_some(self.retry_at.unwrap_or(self.deadline).min(self.deadline))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cname_targets_with_underscores_are_accepted() {
+        // Minimal DNS response: store.steampowered.com -> _edge.cdn.example -> 198.51.100.7
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes()); // txid
+        pkt.extend_from_slice(&0x8180u16.to_be_bytes()); // standard response, no error
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+        pkt.extend_from_slice(&2u16.to_be_bytes()); // ANCOUNT=2
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+        pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+        let qname_off = pkt.len() as u16;
+        for label in ["store", "steampowered", "com"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+        // Answer 1: CNAME -> _edge.cdn.example
+        pkt.extend_from_slice(&(0xc000u16 | qname_off).to_be_bytes());
+        pkt.extend_from_slice(&5u16.to_be_bytes()); // TYPE=CNAME
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // CLASS=IN
+        pkt.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        let mut cname = Vec::new();
+        for label in ["_edge", "cdn", "example"] {
+            cname.push(label.len() as u8);
+            cname.extend_from_slice(label.as_bytes());
+        }
+        cname.push(0);
+        pkt.extend_from_slice(&(cname.len() as u16).to_be_bytes());
+        let cname_off = pkt.len() as u16;
+        pkt.extend_from_slice(&cname);
+        // Answer 2: A for _edge.cdn.example -> 198.51.100.7
+        pkt.extend_from_slice(&(0xc000u16 | cname_off).to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // TYPE=A
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // CLASS=IN
+        pkt.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        pkt.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+        pkt.extend_from_slice(&[198, 51, 100, 7]);
+
+        let ans = parse(&pkt, 0x1234, "store.steampowered.com").unwrap().unwrap();
+        assert_eq!(ans.aliases, alloc::vec!["_edge.cdn.example"]);
+        assert_eq!(ans.addresses, alloc::vec![[198, 51, 100, 7]]);
     }
 }

@@ -427,7 +427,7 @@ fn malformed_io_and_uncertain_doorbells_retain_requests_until_reset() {
 fn io_timeout_is_terminal_without_replay_or_payload_reuse() {
     let (mut c,state,ns)=io_model();state.borrow_mut().io_delay=true;
     c.submit_write(&ns,0,&[0x5a;512]).unwrap();
-    for _ in 0..1100 {if c.poll_io()==Err(Error::Timeout){break;}}
+    for _ in 0..10100 {if c.poll_io()==Err(Error::Timeout){break;}}
     assert_eq!(c.poll_io(),Err(Error::Controller));assert_eq!(c.pending_io(),1);
     assert_eq!(c.submit_flush(&ns),Err(Error::Controller));assert_eq!(state.borrow().io_commands.len(),1);
     state.borrow_mut().no_stop=true;drop(c);assert_eq!(state.borrow().drops,0);
@@ -558,7 +558,7 @@ fn recovery_after_timeout_or_bad_completion_requires_cancel_before_reuse() {
             let mut s=state.borrow_mut();s.io_delay=timeout;s.io_bad_cid=!timeout;
         }
         c.submit_read(&ns,0,1).unwrap();
-        if timeout {for _ in 0..1100 {if c.poll_io()==Err(Error::Timeout){break;}}}
+        if timeout {for _ in 0..10100 {if c.poll_io()==Err(Error::Timeout){break;}}}
         else {assert_eq!(c.poll_io(),Err(Error::Completion));}
         assert_eq!(c.restart_io(),Err(Error::Busy));
         assert_eq!(c.cancel_all().unwrap().iter().flatten().count(),1);
@@ -654,7 +654,7 @@ fn irq_wait_is_nonconsuming_and_rechecks_completion_or_expired_deadline() {
     assert!(c.prepare_wait().unwrap());assert!(c.prepare_wait().unwrap());assert_eq!(c.pending_io(),1);
     assert_eq!(c.poll_io().unwrap().unwrap().sector,0);assert!(!c.prepare_wait().unwrap());
     c.submit_read(&ns,8,1).unwrap();
-    for _ in 0..1100 {if c.prepare_wait().unwrap(){break;}}
+    for _ in 0..10100 {if c.prepare_wait().unwrap(){break;}}
     assert!(c.prepare_wait().unwrap());assert_eq!(c.poll_io(),Err(Error::Timeout));
     c.cancel_all().unwrap();c.restart_io().unwrap();assert!(!c.prepare_wait().unwrap());
     assert_eq!(state.borrow().events.iter().filter(|&&e|e=="irq-enable").count(),1);

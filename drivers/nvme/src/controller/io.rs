@@ -5,7 +5,7 @@
 use super::*;
 use alloc::vec::Vec;
 use crate::identify::{Namespace, Range};
-const IO_TIMEOUT_NS: u64 = 1_000_000_000;
+const IO_TIMEOUT_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BounceSlot {

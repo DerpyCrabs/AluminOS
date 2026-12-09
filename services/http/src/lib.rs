@@ -303,6 +303,12 @@ impl Response {
                 input = &input[1..];
                 if self.header.ends_with(b"\r\n\r\n") {
                     let (status, headers, length) = self.headers()?;
+                    if (100..=199).contains(&status) {
+                        // RFC 9110 §15.2: skip 1xx interim responses (e.g. 103 Early Hints)
+                        // and continue parsing the final response headers.
+                        self.header.clear();
+                        continue;
+                    }
                     push(&mut events, Event::Headers { status, headers })?;
                     self.remaining = length;
                     if length.is_none() {
@@ -323,14 +329,15 @@ impl Response {
         let mut lines = text.split("\r\n");
         let status = lines.next().ok_or(Error::Invalid)?.as_bytes();
         if status.len() < 13
-            || &status[..9] != b"HTTP/1.1 "
+            || (&status[..9] != b"HTTP/1.1 " && &status[..9] != b"HTTP/1.0 ")
             || status[12] != b' '
             || !value(&status[13..])
         {
             return Err(Error::Invalid);
         }
         let code = decimal(&status[9..12])?;
-        if !(200..=599).contains(&code) {
+        let is_interim = (100..=199).contains(&code) && code != 101;
+        if !is_interim && !(200..=599).contains(&code) {
             return Err(Error::Unsupported);
         }
         let mut headers = Vec::new();
@@ -353,7 +360,12 @@ impl Response {
                 chunked = true;
             }
             if name.eq_ignore_ascii_case("content-encoding") {
-                if coded || !(v.eq_ignore_ascii_case(b"identity") || self.allow_gzip && code != 206 && v.eq_ignore_ascii_case(b"gzip")) { return Err(Error::Unsupported); }
+                let gzip_ok = self.allow_gzip
+                    && code != 206
+                    && (v.eq_ignore_ascii_case(b"gzip") || v.eq_ignore_ascii_case(b"x-gzip"));
+                if coded || !(v.eq_ignore_ascii_case(b"identity") || gzip_ok) {
+                    return Err(Error::Unsupported);
+                }
                 coded = true;
             }
             if name.eq_ignore_ascii_case("content-length") {
@@ -363,6 +375,12 @@ impl Response {
                 length = Some(decimal(v)?);
             }
             push(&mut headers, Header { name: copy(name.as_bytes())?, value: copy(v)? })?;
+        }
+        if is_interim {
+            if length.is_some() || chunked || coded {
+                return Err(Error::Invalid);
+            }
+            return Ok((code as u16, headers, Some(0)));
         }
         if chunked && length.is_some() {
             return Err(Error::Invalid);

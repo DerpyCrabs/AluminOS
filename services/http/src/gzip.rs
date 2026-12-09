@@ -300,7 +300,8 @@ impl ContentResponse {
                         && !matches!(status, 204 | 304)
                         && headers.iter().any(|h| {
                             h.name.eq_ignore_ascii_case(b"content-encoding")
-                                && h.value.eq_ignore_ascii_case(b"gzip")
+                                && (h.value.eq_ignore_ascii_case(b"gzip")
+                                    || h.value.eq_ignore_ascii_case(b"x-gzip"))
                         })
                     {
                         self.decoder = Some(Decoder::try_new()?);

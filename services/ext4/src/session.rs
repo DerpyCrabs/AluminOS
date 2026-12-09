@@ -891,6 +891,21 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn device(&self)->&D{&self.mux.device}
     pub fn tx_flushes(&self)->u64{self.tx_flushes}
     pub fn last_reply_meta(&self)->ReplyMeta{self.last_meta}
+    pub fn volume_space_bytes(&self)->(u64,u64){
+        let total_blocks = self.mux.ranges.blocks;
+        let free_blocks = if let Some(journal) = &self.journal {
+            if journal.superblock.len() >= 348 {
+                let lo = u32::from_le_bytes(journal.superblock[12..16].try_into().unwrap());
+                let hi = u32::from_le_bytes(journal.superblock[344..348].try_into().unwrap());
+                (u64::from(lo) | (u64::from(hi) << 32)).min(total_blocks)
+            } else {
+                self.mux.ranges.initial_free_blocks
+            }
+        } else {
+            self.mux.ranges.initial_free_blocks
+        };
+        (total_blocks.saturating_mul(4096), free_blocks.saturating_mul(4096))
+    }
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
     pub fn release(self)->Result<D,Self> {

@@ -26,11 +26,18 @@ pub trait Entropy: core::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct Runtime {
     hybrid: hybrid::Group,
+    p256: EcdhP256,
+    p384: EcdhP384,
     entropy: &'static dyn Entropy,
 }
 impl Runtime {
     pub const fn new(entropy: &'static dyn Entropy) -> Self {
-        Self { entropy, hybrid: hybrid::Group(entropy) }
+        Self {
+            entropy,
+            hybrid: hybrid::Group(entropy),
+            p256: EcdhP256(entropy),
+            p384: EcdhP384(entropy),
+        }
     }
     pub(crate) fn provider(&'static self) -> crypto::CryptoProvider {
         crypto::CryptoProvider {
@@ -45,7 +52,7 @@ impl Runtime {
                 TLS12_ECDHE_RSA_AES256_GCM,
                 TLS12_ECDHE_RSA_CHACHA20,
             ],
-            kx_groups: vec![&self.hybrid, self],
+            kx_groups: vec![&self.hybrid, self, &self.p256, &self.p384],
             signature_verification_algorithms: verify::ALGORITHMS,
             secure_random: self,
             key_provider: self,
@@ -113,6 +120,114 @@ impl crypto::ActiveKeyExchange for Exchange {
     }
     fn group(&self) -> rustls::NamedGroup {
         rustls::NamedGroup::X25519
+    }
+}
+#[derive(Debug)]
+struct EcdhP256(&'static dyn Entropy);
+struct P256Exchange {
+    secret: p256::SecretKey,
+    public: [u8; 65],
+}
+impl SupportedKxGroup for EcdhP256 {
+    fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
+        let mut seed = [0u8; 32];
+        for _ in 0..16 {
+            if self.0.fill(&mut seed).is_err() {
+                seed.zeroize();
+                return Err(rustls::Error::FailedToGetRandomBytes);
+            }
+            if let Ok(secret) = p256::SecretKey::from_slice(&seed) {
+                seed.zeroize();
+                let encoded = p256::EncodedPoint::from(secret.public_key());
+                let public: [u8; 65] = encoded
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
+                return Ok(Box::new(P256Exchange { secret, public }));
+            }
+        }
+        seed.zeroize();
+        Err(rustls::Error::FailedToGetRandomBytes)
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp256r1
+    }
+}
+impl crypto::ActiveKeyExchange for P256Exchange {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<crypto::SharedSecret, rustls::Error> {
+        use p256::elliptic_curve::point::AffineCoordinates;
+        let peer_pk = p256::PublicKey::from_sec1_bytes(peer)
+            .map_err(|_| rustls::PeerMisbehaved::InvalidKeyShare)?;
+        let shared = (p256::ProjectivePoint::from(peer_pk.as_affine())
+            * *self.secret.to_nonzero_scalar().as_ref())
+            .to_affine();
+        if bool::from(p256::elliptic_curve::group::prime::PrimeCurveAffine::is_identity(&shared)) {
+            return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+        }
+        let mut x = shared.x();
+        let secret = crypto::SharedSecret::from(x.as_slice());
+        x.zeroize();
+        Ok(secret)
+    }
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp256r1
+    }
+}
+#[derive(Debug)]
+struct EcdhP384(&'static dyn Entropy);
+struct P384Exchange {
+    secret: p384::SecretKey,
+    public: [u8; 97],
+}
+impl SupportedKxGroup for EcdhP384 {
+    fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
+        let mut seed = [0u8; 48];
+        for _ in 0..16 {
+            if self.0.fill(&mut seed).is_err() {
+                seed.zeroize();
+                return Err(rustls::Error::FailedToGetRandomBytes);
+            }
+            if let Ok(secret) = p384::SecretKey::from_slice(&seed) {
+                seed.zeroize();
+                let encoded = p384::EncodedPoint::from(secret.public_key());
+                let public: [u8; 97] = encoded
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
+                return Ok(Box::new(P384Exchange { secret, public }));
+            }
+        }
+        seed.zeroize();
+        Err(rustls::Error::FailedToGetRandomBytes)
+    }
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp384r1
+    }
+}
+impl crypto::ActiveKeyExchange for P384Exchange {
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<crypto::SharedSecret, rustls::Error> {
+        use p384::elliptic_curve::point::AffineCoordinates;
+        let peer_pk = p384::PublicKey::from_sec1_bytes(peer)
+            .map_err(|_| rustls::PeerMisbehaved::InvalidKeyShare)?;
+        let shared = (p384::ProjectivePoint::from(peer_pk.as_affine())
+            * *self.secret.to_nonzero_scalar().as_ref())
+            .to_affine();
+        if bool::from(p384::elliptic_curve::group::prime::PrimeCurveAffine::is_identity(&shared)) {
+            return Err(rustls::PeerMisbehaved::InvalidKeyShare.into());
+        }
+        let mut x = shared.x();
+        let secret = crypto::SharedSecret::from(x.as_slice());
+        x.zeroize();
+        Ok(secret)
+    }
+    fn pub_key(&self) -> &[u8] {
+        &self.public
+    }
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp384r1
     }
 }
 macro_rules! suite {
@@ -202,3 +317,53 @@ static TLS12_ECDHE_RSA_CHACHA20: rustls::SupportedCipherSuite = suite12!(
     &aead::Tls12ChaCha20,
     u64::MAX
 );
+
+#[cfg(test)]
+mod kx_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    #[derive(Debug)]
+    struct TestEntropy(AtomicU8);
+    impl Entropy for TestEntropy {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), EntropyError> {
+            let mut v = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            for b in bytes.iter_mut() {
+                *b = v;
+                v = v.wrapping_mul(37).wrapping_add(13);
+            }
+            Ok(())
+        }
+    }
+
+    static ENTROPY: TestEntropy = TestEntropy(AtomicU8::new(1));
+
+    #[test]
+    fn p256_and_p384_ecdhe_agree_and_reject_invalid_peer_keys() {
+        let p256 = EcdhP256(&ENTROPY);
+        let a = p256.start().unwrap();
+        let b = p256.start().unwrap();
+        let a_pub = a.pub_key().to_vec();
+        let b_pub = b.pub_key().to_vec();
+        assert_eq!(a_pub.len(), 65);
+        assert_eq!(a_pub[0], 0x04);
+        assert_eq!(
+            a.complete(&b_pub).unwrap().secret_bytes(),
+            b.complete(&a_pub).unwrap().secret_bytes()
+        );
+        assert!(p256.start().unwrap().complete(&[0u8; 65]).is_err());
+
+        let p384 = EcdhP384(&ENTROPY);
+        let a = p384.start().unwrap();
+        let b = p384.start().unwrap();
+        let a_pub = a.pub_key().to_vec();
+        let b_pub = b.pub_key().to_vec();
+        assert_eq!(a_pub.len(), 97);
+        assert_eq!(a_pub[0], 0x04);
+        assert_eq!(
+            a.complete(&b_pub).unwrap().secret_bytes(),
+            b.complete(&a_pub).unwrap().secret_bytes()
+        );
+        assert!(p384.start().unwrap().complete(&[0u8; 97]).is_err());
+    }
+}

@@ -143,6 +143,7 @@ impl<D: BlockDevice> Worker<D> {
     pub fn failed(&self)->bool{self.owner.failed()&&self.work.iter().all(Option::is_none)}
     pub fn device(&self)->&D{self.owner.device()}
     pub fn tx_flushes(&self)->u64{self.owner.tx_flushes()}
+    pub fn volume_space_bytes(&self)->(u64,u64){self.owner.volume_space_bytes()}
     pub fn prepare_progress(&mut self) -> Result<crate::ProgressState, Error> {
         if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_))))
             || matches!(self.internal, Some(InternalWork::Ready(_)))

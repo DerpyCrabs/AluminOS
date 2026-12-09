@@ -702,3 +702,13 @@ fn small_read_does_not_retain_oversized_completion_backing(){
     assert_eq!(bytes.as_ref(),b"A");assert!(bytes.capacity()<=4096);
     assert_ne!(bytes.as_ptr() as usize,trace.borrow().last_buffer);
 }
+
+#[test]
+fn volume_space_bytes_reports_real_superblock_capacity_and_free_bytes() {
+    let (disk, _trace) = setup(0);
+    let mut mount = aluminos_ext4::ReadMount::start(disk).unwrap();
+    let session = (0..10000).find_map(|_| mount.poll().unwrap()).expect("mount");
+    let (total, free) = session.volume_space_bytes();
+    assert_eq!(total, 32768 * 4096);
+    assert!(free > 0 && free < total, "unexpected free bytes: {free} / {total}");
+}

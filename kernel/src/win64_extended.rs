@@ -2627,16 +2627,21 @@ fn GetWindowLongA(hwnd: u64, index: i32) -> i32 {
     })
 }
 fn GetDiskFreeSpaceW(_path: u64, sectors: u64, bytes: u64, free: u64, total: u64) -> u32 {
+    let (total_bytes, free_bytes) = crate::ext4_mount::volume_space_bytes();
+    let cluster = 4096u64;
+    let total_clusters = (total_bytes / cluster).min(u64::from(u32::MAX)) as u32;
+    let free_clusters = (free_bytes / cluster).min(u64::from(u32::MAX)) as u32;
     put(sectors, 8u32);
     put(bytes, 512u32);
-    put(free, 1u32 << 24);
-    put(total, 1u32 << 25);
+    put(free, free_clusters);
+    put(total, total_clusters);
     1
 }
 fn GetDiskFreeSpaceExW(_path: u64, available: u64, total: u64, free: u64) -> u32 {
-    put(available, 64u64 << 30);
-    put(total, 128u64 << 30);
-    put(free, 64u64 << 30);
+    let (total_bytes, free_bytes) = crate::ext4_mount::volume_space_bytes();
+    put(available, free_bytes);
+    put(total, total_bytes);
+    put(free, free_bytes);
     1
 }
 fn GetDriveTypeW(_path: u64) -> u32 { 3 }

@@ -19,9 +19,9 @@ pub(crate) fn destination(origin: ParsedOrigin, fixture: &Route) -> (Destination
             authority: origin.authority, endpoint: fixture.endpoint }), true)
     } else if origin.secure {
         (Destination::Resolve { server_name: origin.server_name, authority: origin.authority,
-            port: origin.port, dns_server: [10, 0, 2, 3] }, false)
+            port: origin.port, dns_server: crate::browser_http::active_dns_server() }, false)
     } else {
         (Destination::ResolvePlain { server_name: origin.server_name, authority: origin.authority,
-            port: origin.port, dns_server: [10, 0, 2, 3] }, false)
+            port: origin.port, dns_server: crate::browser_http::active_dns_server() }, false)
     }
 }

@@ -924,6 +924,8 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         DIAG_PEAK_DEV_READS.store(st.peak_device_reads as u64, Ordering::Relaxed);
                     }
                     DIAG_TX_FLUSHES.store(worker.tx_flushes(), Ordering::Relaxed);
+                    let (vol_total, vol_free) = worker.volume_space_bytes();
+                    crate::ext4_mount::update_volume_space(vol_total, vol_free);
                 }
                 (worker.has_background_work() || wb_job.is_some() || mat_job.is_some(), worker.has_uncheckpointed_journal())
             };

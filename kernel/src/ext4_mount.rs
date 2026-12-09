@@ -4,7 +4,27 @@
 #![forbid(unsafe_code)]
 use alloc::{boxed::Box,rc::Rc};
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, Ordering};
 use aluminos_acpi::host::Host;
+
+static VOLUME_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static VOLUME_FREE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn update_volume_space(total: u64, free: u64) {
+    VOLUME_TOTAL_BYTES.store(total, Ordering::Relaxed);
+    VOLUME_FREE_BYTES.store(free.min(total), Ordering::Relaxed);
+}
+
+/// Returns `(total_bytes, free_bytes)` of the mounted ext4 root volume.
+/// Falls back to a conservative 128 GiB / 64 GiB placeholder only before mount.
+pub(crate) fn volume_space_bytes() -> (u64, u64) {
+    let total = VOLUME_TOTAL_BYTES.load(Ordering::Relaxed);
+    if total == 0 {
+        return (128u64 << 30, 64u64 << 30);
+    }
+    let free = VOLUME_FREE_BYTES.load(Ordering::Relaxed).min(total);
+    (total, free)
+}
 use aluminos_scheduler::{Exit,RunResult,Task,Thread,WaitToken};
 use aluminos_block::BlockDevice;
 use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
@@ -78,7 +98,10 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
             let mut writable=session.into_writable().map_err(|_|"ext4 writable mount")?;
             writable.enable_compound_transactions();
             writable.enable_metadata_readahead();
-            return aluminos_ext4::owner::Owner::new(writable).map_err(|_|"ext4 owner")
+            let owner = aluminos_ext4::owner::Owner::new(writable).map_err(|_|"ext4 owner")?;
+            let (total, free) = owner.volume_space_bytes();
+            update_volume_space(total, free);
+            return Ok(owner)
         }
         if host.now_ns()>=deadline{return Err("ext4 mount timeout")}
     }

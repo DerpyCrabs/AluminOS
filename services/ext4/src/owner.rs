@@ -407,6 +407,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn outstanding(&self)->usize {
         self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())+self.coalesced_rest.len()+self.coalesced_batches.len()
     }
+    pub fn volume_space_bytes(&self)->(u64,u64) { self.session.volume_space_bytes() }
     pub fn reserved_payload(&self)->usize {self.payload}
     pub fn has_background_reads(&self)->bool{self.session.has_background_reads()}
     pub fn has_uncheckpointed_journal(&self)->bool{self.session.has_uncheckpointed_journal()}

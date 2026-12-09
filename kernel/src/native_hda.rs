@@ -150,10 +150,37 @@ pub extern "C" fn aluminos_hda_v1_clock(token:u64)->Clock {
         if a.playing.get(){
             let mut device = a.device.borrow_mut();
             let d = device.as_mut()?;
-            let (position,next,writable) = d.clock().inspect_err(|error| { a.failed.set(true); (a.report)(format_args!("stream clock failed error={error:?}")); }).ok()?;
+            let mut pending = a.pending.borrow_mut();
+            let recover_stream = |d: &mut crate::hda_device::Device,
+                                  streams: &mut Streams,
+                                  pending: &mut VecDeque<(u64, PeriodReceipt<CHANNELS>)>,
+                                  reason: core::fmt::Arguments<'_>|
+             -> Result<(aluminos_hda::pcm::Position, u64, bool), ()> {
+                while let Some((_, receipt)) = pending.pop_front() {
+                    streams.complete(receipt);
+                }
+                let _ = d.end();
+                let Some(output) = d.default_output() else {
+                    a.failed.set(true);
+                    (a.report)(format_args!("stream recovery failed (no output): {reason}"));
+                    return Err(());
+                };
+                if let Err(err) = d.begin(output) {
+                    a.failed.set(true);
+                    (a.report)(format_args!("stream recovery begin failed output={output} err={err:?} ({reason})"));
+                    return Err(());
+                }
+                d.clock().map_err(|err| {
+                    a.failed.set(true);
+                    (a.report)(format_args!("stream recovery clock failed err={err:?} ({reason})"));
+                })
+            };
+            let (position,next,writable) = match d.clock() {
+                Ok(v) => v,
+                Err(error) => recover_stream(d, &mut streams, &mut pending, format_args!("clock error={error:?}")).ok()?,
+            };
             observed_ns = position.observed_ns;
             a.played.set(position.frames);
-            let mut pending = a.pending.borrow_mut();
             while pending.front().is_some_and(|(end,_)| *end <= position.frames){
                 streams.complete(pending.pop_front().unwrap().1);
             }
@@ -166,10 +193,14 @@ pub extern "C" fn aluminos_hda_v1_clock(token:u64)->Clock {
                     }
                     Ok(None) => {
                         // Cyclic DMA replays old slots unless each consumed period is replaced.
-                        if d.write(&[0; FRAMES*2]).is_err(){a.failed.set(true);return None;}
+                        if let Err(error) = d.write(&[0; FRAMES*2]) {
+                            let _ = recover_stream(d, &mut streams, &mut pending, format_args!("silence write error={error:?}")).ok()?;
+                        }
                     }
                     Err(aluminos_audio::Error::Busy) => {}
-                    Err(_) => {a.failed.set(true);return None;}
+                    Err(error) => {
+                        let _ = recover_stream(d, &mut streams, &mut pending, format_args!("pump error={error:?}")).ok()?;
+                    }
                 }
             }
         }

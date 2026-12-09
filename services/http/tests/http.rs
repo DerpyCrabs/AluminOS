@@ -255,3 +255,19 @@ fn request_and_response_metadata_and_streamed_bodies_exceed_old_policy_ceilings(
     let mut extension = b"1;x=".to_vec(); extension.extend(vec![b'a'; 9000]); extension.extend_from_slice(b"\r\nz\r\n0\r\n\r\n");
     parser.feed(&extension).unwrap(); assert!(parser.complete());
 }
+
+#[test]
+fn early_hints_and_http10_are_accepted() {
+    let wire = b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let mut parser = Response::new(16, false);
+    let events = parser.feed(wire).unwrap();
+    assert!(matches!(&events[0], Event::Headers { status: 200, .. }));
+    assert!(matches!(&events[1], Event::Body(b) if b == b"ok"));
+    assert!(matches!(&events[2], Event::Complete));
+    assert!(parser.complete());
+
+    let mut p10 = Response::new(16, false);
+    let e10 = p10.feed(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nabc").unwrap();
+    assert!(matches!(&e10[0], Event::Headers { status: 200, .. }));
+    assert!(p10.complete());
+}

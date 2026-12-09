@@ -539,14 +539,15 @@ impl State {
     pub fn start_ws(&mut self, origin: aluminos_browser_services::ParsedOrigin,
         request: aluminos_http::worker::WsRequest, proxy: Option<(String, u16)>) -> u64 {
         if self.stopped { return 0; }
+        let dns_server = crate::browser_http::active_dns_server();
         let (destination, fixture) = match proxy {
             Some((proxy_host, proxy_port)) => (Destination::HttpProxy {
                 server_name: origin.server_name, authority: origin.authority, port: origin.port,
-                proxy_host, proxy_port, dns_server: [10, 0, 2, 3],
+                proxy_host, proxy_port, dns_server,
             }, false),
             None if request.secure => crate::browser_route::destination(origin, &self.route),
             None => (Destination::Resolve { server_name: origin.server_name, authority: origin.authority,
-                port: origin.port, dns_server: [10, 0, 2, 3] }, false),
+                port: origin.port, dns_server }, false),
         };
         let roots = if !request.secure { Vec::new() } else if fixture { self.roots.clone() } else { self.public_roots.clone() };
         self.http.start_ws(aluminos_http::worker::WsWork { destination, request, roots }).unwrap_or(0)
@@ -593,7 +594,7 @@ impl State {
         let (destination, fixture) = match proxy {
             Some((proxy_host, proxy_port)) => (Destination::HttpProxy {
                 server_name: origin.server_name, authority: origin.authority, port: origin.port,
-                proxy_host, proxy_port, dns_server: [10, 0, 2, 3],
+                proxy_host, proxy_port, dns_server: crate::browser_http::active_dns_server(),
             }, false),
             None => crate::browser_route::destination(origin, &self.route),
         };

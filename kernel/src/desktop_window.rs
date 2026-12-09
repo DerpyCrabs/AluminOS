@@ -324,8 +324,11 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             let windows=&mut s.sdl_windows;
             if enabled {windows.fullscreen.insert(id);} else {windows.fullscreen.remove(&id);}
             if let Some(&(window,_,_))=windows.mapped.get(&id) {
-                s.desktop.set_fullscreen(window,enabled).expect("SDL fullscreen transition");
-                if s.desktop.has_damage() { s.render(); }
+                if let Err(err) = s.desktop.set_fullscreen(window,enabled) {
+                    crate::application_runtime::record(format_args!("desktop window={id} set_fullscreen({enabled}) failed: {err:?}"));
+                } else if s.desktop.has_damage() {
+                    s.render();
+                }
             }
         }),
         Update::Resume=>{
@@ -369,44 +372,83 @@ pub(crate) fn tick(owner:&BrowserOwner)->bool {
             };
             owner.state(|s|{
                 let fullscreen=s.sdl_windows.fullscreen.contains(&id);
-                let windows=&mut s.sdl_windows.mapped;
-                let entry=windows.entry(id).or_insert_with(||{
+                if !s.sdl_windows.mapped.contains_key(&id) {
                     let bounds=Rect{x:0,y:0,width,height:height.saturating_add(36)};
-                    let bounds=aluminos_desktop::shell::fit_on_output(bounds,aluminos_desktop::shell::active_output(&s.desktop)).expect("SDL window placement");
-                    let app=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,bounds,Color::rgba(0,0,0,255)).expect("SDL window registration");
-                    let w=s.window_registry.window(app).expect("registered SDL window");
+                    let Ok(bounds)=aluminos_desktop::shell::fit_on_output(bounds,aluminos_desktop::shell::active_output(&s.desktop)) else {
+                        crate::application_runtime::record(format_args!("desktop window={id} fit_on_output failed for {width}x{height}"));
+                        return;
+                    };
+                    let Ok(app)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,bounds,Color::rgba(0,0,0,255)) else {
+                        crate::application_runtime::record(format_args!("desktop window={id} registry create failed"));
+                        return;
+                    };
+                    let Some(w)=s.window_registry.window(app) else {
+                        crate::application_runtime::record(format_args!("desktop window={id} missing registered window"));
+                        return;
+                    };
                     let source = crate::shell_native::launch_workspace(application >> 8);
-                    let app_name = if application as u8 == 3 { "vkquake.desktop" } else { "camera.desktop" };
+                    let app_name = match application as u8 {
+                        3 => "vkquake.desktop",
+                        5 => "win64.desktop",
+                        _ => "camera.desktop",
+                    };
                     if let Some(rule) = s.desktop.launch_rule(source, app_name, None, None).cloned() {
                         if s.desktop.route_launched_window(w, &rule).is_ok() {
-                            s.window_registry.observe_bounds(&s.desktop, app).expect("registered routed SDL window");
+                            if let Err(err) = s.window_registry.observe_bounds(&s.desktop, app) {
+                                crate::application_runtime::record(format_args!("desktop window={id} observe_bounds failed: {err:?}"));
+                            }
                         }
                     }
                     s.shell_revision+=1;
-                    if fullscreen {s.desktop.set_fullscreen(w,true).expect("SDL fullscreen");}
-                    s.desktop.focus_window(w).expect("SDL focus");
+                    if fullscreen {
+                        if let Err(err) = s.desktop.set_fullscreen(w,true) {
+                            crate::application_runtime::record(format_args!("desktop window={id} initial fullscreen failed: {err:?}"));
+                        }
+                    }
+                    if let Err(err) = s.desktop.focus_window(w) {
+                        crate::application_runtime::record(format_args!("desktop window={id} initial focus failed: {err:?}"));
+                    }
                     crate::application_runtime::record(format_args!("desktop SDL window={id} frame={width}x{height}"));
-                    (w,chain,application as u8)
-                });
+                    s.sdl_windows.mapped.insert(id, (w,chain,application as u8));
+                }
+                let Some(entry) = s.sdl_windows.mapped.get_mut(&id) else { return; };
                 entry.1=chain;
-                s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()).expect("SDL image");
+                if let Err(err) = s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()) {
+                    crate::application_runtime::record(format_args!("desktop window={id} set_configured_gpu_content failed: {err:?}"));
+                    return;
+                }
                 if s.desktop.has_damage() { s.render(); }
             });
         }
         Update::Retire(id,chain)=>owner.state(|s|{
             if let Some((w,current,_))=s.sdl_windows.mapped.get(&id) && *current==chain {
-                s.desktop.clear_content(*w).expect("SDL content retirement");
-                if s.desktop.has_damage() { s.render(); }
+                if let Err(err) = s.desktop.clear_content(*w) {
+                    crate::application_runtime::record(format_args!("desktop window={id} clear_content failed: {err:?}"));
+                } else if s.desktop.has_damage() {
+                    s.render();
+                }
             }
         }),
         Update::Close(id)=>owner.state(|s|{
             s.sdl_windows.fullscreen.remove(&id);
-            if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){let app=s.window_registry.live().find(|(_,_,window,_,_)|*window==w).expect("registered SDL window").0;
-                let close=s.window_registry.begin_close(app).expect("SDL close");
-                s.window_registry.finish_close(&mut s.desktop,close,true).expect("SDL window retirement");
+            if let Some((w,_,_))=s.sdl_windows.mapped.remove(&id){
+                let app = s.window_registry.live().find(|(_,_,window,_,_)|*window==w).map(|(app,_,_,_,_)| app);
+                if let Some(app) = app {
+                    match s.window_registry.begin_close(app) {
+                        Ok(close) => {
+                            if let Err(err) = s.window_registry.finish_close(&mut s.desktop,close,true) {
+                                crate::application_runtime::record(format_args!("desktop window={id} finish_close failed: {err:?}"));
+                            }
+                        }
+                        Err(err) => {
+                            crate::application_runtime::record(format_args!("desktop window={id} begin_close failed: {err:?}"));
+                        }
+                    }
+                }
                 take_close(id);
                 s.shell_revision+=1;
-                s.render();}
+                s.render();
+            }
         }),
     }
     true
