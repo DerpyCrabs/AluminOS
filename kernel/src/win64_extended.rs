@@ -1199,14 +1199,35 @@ fn RtlPcToFileHeader(pc: u64, out: u64) -> u64 {
     put(out, base);
     base
 }
-fn GetProcessId(_handle: u64) -> u32 {
-    rt::pid()
+fn GetProcessId(handle: u64) -> u32 {
+    if handle == u64::MAX {
+        return rt::pid();
+    }
+    kernel(|_| crate::win64_multiprocess::process_handle_pid(handle).unwrap_or(0))
 }
 fn TerminateProcess(handle: u64, code: u32) -> u32 {
     if handle == u64::MAX {
         rt::exit(code)
     }
-    1
+    let primary_term = kernel(|_| {
+        if let Some((_pid, is_primary, ev)) =
+            crate::win64_multiprocess::terminate_process_handle(handle, code)
+        {
+            if is_primary {
+                return Some(true);
+            }
+            if ev != 0 {
+                let _ = rt::set_event(ev);
+            }
+            return Some(false);
+        }
+        None
+    });
+    match primary_term {
+        Some(true) => rt::exit(code),
+        Some(false) => 1,
+        None => fail(6),
+    }
 }
 fn RaiseFailFastException(_record: u64, _context: u64, _flags: u32) {
     rt::exit(1)
@@ -1515,8 +1536,20 @@ fn HeapQueryInformation(_heap: u64, class: u32, out: u64, size: usize, len: u64)
     }
     1
 }
-fn GetExitCodeProcess(_handle: u64, out: u64) -> u32 {
-    put(out, 259u32) as u32
+fn GetExitCodeProcess(handle: u64, out: u64) -> u32 {
+    if out == 0 {
+        return fail(87);
+    }
+    if handle == u64::MAX {
+        return put(out, 259u32) as u32;
+    }
+    kernel(|_| {
+        if let Some(code) = crate::win64_multiprocess::get_exit_code(handle) {
+            put(out, code) as u32
+        } else {
+            fail(6)
+        }
+    })
 }
 fn K32EnumProcesses(buf: u64, size: u32, used: u64) -> u32 {
     if size < 4 || !put(buf, rt::pid()) {
@@ -2745,7 +2778,6 @@ fixed_result!(1;
     VirtualLock(_a, _b),
     VirtualUnlock(_a, _b),
     RtlAddFunctionTable(_a, _b, _c),
-    DisconnectNamedPipe(_a),
     SetSystemTime(_a),
     AddAccessAllowedAceEx(_a, _b, _c, _d, _e),
     AddAce(_a, _b, _c, _d, _e),
@@ -2807,26 +2839,76 @@ fixed_result!(fail(50) as u64;
     RegisterDeviceNotificationW(_a, _b, _c),
     UnregisterDeviceNotification(_a),
 );
+fn create_process_common(
+    app: Option<String>,
+    cmd: Option<String>,
+    flags: u32,
+    cwd: Option<String>,
+    si: u64,
+    pi: u64,
+) -> u32 {
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    if pi == 0 {
+        return fail(87);
+    }
+    let std_handles = if si != 0 {
+        let si_flags = get::<u32>(si + 60).unwrap_or(0);
+        if (si_flags & STARTF_USESTDHANDLES) != 0 {
+            Some([
+                get::<u64>(si + 80).unwrap_or(0),
+                get::<u64>(si + 88).unwrap_or(0),
+                get::<u64>(si + 96).unwrap_or(0),
+            ])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match rt::spawn_child_process(
+        app.as_deref(),
+        cmd.as_deref(),
+        cwd.as_deref(),
+        std_handles,
+        flags,
+    ) {
+        Ok((h_proc, h_thread, pid, tid)) => {
+            put(pi, h_proc);
+            put(pi + 8, h_thread);
+            put(pi + 16, pid);
+            put(pi + 20, tid);
+            1
+        }
+        Err(code) => fail(code),
+    }
+}
 win64_fn! {
-fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, _flags: u32, _env: u64, _cwd: u64, _si: u64, _pi: u64) -> u32 {
+fn DisconnectNamedPipe(pipe: u64) -> u64 {
     kernel(|_| {
-        let a = wide(app).unwrap_or_default();
-        let c = wide(cmd).unwrap_or_default();
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-create-process-w app={a:?} cmd={c:?}"
-        ));
-        fail(50)
+        match crate::win64_multiprocess::disconnect_named_pipe(pipe) {
+            Ok(()) => 1,
+            Err(code) => u64::from(fail(code)),
+        }
     })
 }
-fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, _flags: u32, _env: u64, _cwd: u64, _si: u64, _pi: u64) -> u32 {
+fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
     kernel(|_| {
-        let a = ansi(app).unwrap_or_default();
-        let c = ansi(cmd).unwrap_or_default();
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-create-process-a app={a:?} cmd={c:?}"
-        ));
-        fail(50)
+        let a = wide(app);
+        let c = wide(cmd);
+        let d = wide(cwd);
+        create_process_common(a, c, flags, d, si, pi)
     })
+}
+fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+    kernel(|_| {
+        let a = ansi(app);
+        let c = ansi(cmd);
+        let d = ansi(cwd);
+        create_process_common(a, c, flags, d, si, pi)
+    })
+}
+fn CreateProcessAsUserA(_tok: u64, app: u64, cmd: u64, pa: u64, ta: u64, inh: u32, flags: u32, env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+    CreateProcessA(app, cmd, pa, ta, inh, flags, env, cwd, si, pi)
 }
 }
 
@@ -3141,7 +3223,6 @@ fixed_result!(0;
     GetNLSVersionEx(_a, _b, _c),
     CallNamedPipeA(_a, _b, _c, _d, _e, _f, _g),
     EnumResourceLanguagesA(_a, _b, _c, _d, _e),
-    CreateProcessAsUserA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k),
     GetAce(_a, _b, _c),
     TranslateNameA(_a, _b, _c, _d, _e),
     DeleteSecurityContext(_a),

@@ -1950,16 +1950,21 @@ fn mapping_find_by_name(wanted: &str) -> Option<u64> {
     if NAMED_MAPPINGS_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    for shard in &MAPPING_SHARDS {
-        let guard = shard.lock();
-        if let Some((&h, _)) = guard
-            .iter()
-            .find(|(_, m)| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
-        {
-            return Some(h);
+    let found = {
+        let mut hit = None;
+        for shard in &MAPPING_SHARDS {
+            let guard = shard.lock();
+            if let Some((_, m)) = guard
+                .iter()
+                .find(|(_, m)| m.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)))
+            {
+                hit = Some(m.clone());
+                break;
+            }
         }
-    }
-    None
+        hit
+    };
+    found.map(mapping_insert)
 }
 
 fn flush_mapped_view_entry(data: &MappingData, backing: &MappedViewBacking, rel_off: usize, req_len: usize) -> bool {
@@ -2278,6 +2283,7 @@ struct Win64Process {
     cmd_line_w: Vec<u16>,
     _peb: Box<Peb>,
     _teb: Box<Teb>,
+    child_pebs: Vec<Box<Peb>>,
     tls_pointers: Box<[u64; MAX_TLS_MODULES]>,
     tls_blocks: Vec<Vec<u8>>,
     tls_expansion_blocks: Vec<Box<[u64; 1024]>>,
@@ -2784,6 +2790,7 @@ struct PthreadWorkerJob {
     param: u64,
     peb_va: u64,
     poolable: bool,
+    is_child_main: bool,
 }
 
 const WORKER_POOL_MAX: usize = 64;
@@ -2984,6 +2991,11 @@ fn execute_win64_pthread_job(
     }
     drop(tls_pointers);
     finish_worker_tid(job.tid, exit_code);
+    if job.is_child_main {
+        if let Some(ev) = crate::win64_multiprocess::mark_child_exited(job.pid as u32, exit_code) {
+            let _ = win32_set_event(ev);
+        }
+    }
 }
 
 unsafe extern "C" fn run_win64_pthread_worker(arg: *mut c_void) -> *mut c_void {
@@ -3088,6 +3100,20 @@ fn win64_worker_stack_bytes(requested: usize) -> usize {
 }
 
 pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u32, stack_size: usize, flags: u32) -> u64 {
+    let caller_pid = win32_get_current_process_id();
+    let child_ctx = crate::win64_multiprocess::with_child(caller_pid, |c| (u64::from(c.pid), c.peb_va));
+    spawn_win64_thread_for_process(child_ctx, start_routine, param, out_tid, stack_size, flags, false)
+}
+
+fn spawn_win64_thread_for_process(
+    override_proc: Option<(u64, u64)>,
+    start_routine: u64,
+    param: u64,
+    out_tid: *mut u32,
+    stack_size: usize,
+    flags: u32,
+    is_child_main: bool,
+) -> u64 {
     let fail = |reason: &str, status: core::fmt::Arguments<'_>| {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: win64-create-thread-fail reason={reason} status={status} live_workers={}",
@@ -3105,7 +3131,8 @@ pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u
             .modules
             .iter()
             .any(|m| start_routine >= m.base && start_routine < m.end);
-        (p.pid, p.peb_va, valid)
+        let (pid, peb_va) = override_proc.unwrap_or((p.pid, p.peb_va));
+        (pid, peb_va, valid)
     };
     if !valid {
         return fail("invalid-start-routine", format_args!("n/a"));
@@ -3132,7 +3159,7 @@ pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u
         None
     };
     let reserve = win64_worker_stack_bytes(stack_size);
-    let poolable = reserve == WIN64_WORKER_STACK_BYTES;
+    let poolable = !is_child_main && reserve == WIN64_WORKER_STACK_BYTES;
     let job = PthreadWorkerJob {
         handle,
         suspended,
@@ -3142,6 +3169,7 @@ pub(crate) fn spawn_win64_thread(start_routine: u64, param: u64, out_tid: *mut u
         param,
         peb_va,
         poolable,
+        is_child_main,
     };
     let mut pt = ptr::null_mut();
     let pooled_slot = if poolable {
@@ -4200,9 +4228,15 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileB
             names.push(s.as_str());
         }
     }
+    let child_dirs = crate::win64_multiprocess::all_child_exe_dirs();
     for name in names {
         if !exe_dir.is_empty() {
             candidates.push(alloc::format!("{exe_dir}/{name}"));
+        }
+        for cdir in &child_dirs {
+            if cdir != exe_dir {
+                candidates.push(alloc::format!("{cdir}/{name}"));
+            }
         }
         candidates.push(alloc::format!("/native/win64/dlls/{name}"));
         candidates.push(alloc::format!("/native/win64/{name}"));
@@ -4680,6 +4714,254 @@ fn game_command_line_preserves_windows_argument_boundaries() {
         r#""/native/games/Cyberpunk 2077/bin/x64/Cyberpunk2077.exe" --benchmark "two words" "a\"b" "C:\game data\\""#);
 }
 
+fn prepare_pe_into_owned_res(
+    pe: &PeImage<'_>,
+    load_base: u64,
+    teb_va: u64,
+    missing_import: &mut Option<String>,
+) -> Result<LoadedImagePlan, aluminos_win64::pe::PeError> {
+    // SAFETY: caller committed `image_bytes >= pe.size_of_image` RW pages exclusively owned here.
+    let image_dest = unsafe {
+        core::slice::from_raw_parts_mut(load_base as *mut u8, pe.size_of_image as usize)
+    };
+    LoadedImagePlan::prepare_into(pe, load_base, image_dest, &mut |dll, sym| {
+        match resolve_import_symbol(dll, sym, teb_va, 0) {
+            Some(addr) => Some(addr),
+            None => {
+                if missing_import.is_none() {
+                    *missing_import = Some(alloc::format!("{dll}!{sym:?}"));
+                }
+                None
+            }
+        }
+    })
+    .and_then(validate_tls_callbacks)
+}
+
+fn resolve_child_exe_path(exe_token: &str, cwd: Option<&str>, parent_exe_dir: &str) -> Option<String> {
+    let backend = get_backend().ok()?;
+    let mut candidates: Vec<String> = Vec::new();
+    let has_sep = exe_token.contains('\\') || exe_token.contains('/');
+    let has_ext = exe_token
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .is_some_and(|b| b.contains('.'));
+    let push_with_exe = |out: &mut Vec<String>, base: String| {
+        if !has_ext {
+            out.push(alloc::format!("{base}.exe"));
+        }
+        out.push(base);
+    };
+    if has_sep {
+        push_with_exe(&mut candidates, normalize_win_path(exe_token));
+    } else {
+        if let Some(d) = cwd {
+            let norm_dir = normalize_win_path(d);
+            push_with_exe(&mut candidates, alloc::format!("{}/{exe_token}", norm_dir.trim_end_matches('/')));
+        }
+        if !parent_exe_dir.is_empty() {
+            push_with_exe(&mut candidates, alloc::format!("{}/{exe_token}", parent_exe_dir.trim_end_matches('/')));
+        }
+        push_with_exe(&mut candidates, alloc::format!("/native/win64/Steam/{exe_token}"));
+        push_with_exe(&mut candidates, alloc::format!("/native/win64/{exe_token}"));
+    }
+    for cand in candidates {
+        if let Some((resolved, stat)) = resolve_ext4_path_with_stat(backend, &cand) {
+            if stat.kind == crate::win64_page_cache::CachedFileKind::Regular {
+                return Some(String::from(resolved.as_ref()));
+            }
+        }
+    }
+    None
+}
+
+fn spawn_child_process_impl(
+    app: Option<&str>,
+    cmd: Option<&str>,
+    cwd: Option<&str>,
+    std_handles_opt: Option<[u64; 3]>,
+    flags: u32,
+) -> Result<(u64, u64, u32, u32), u32> {
+    let env = HOST_ENV.get().ok_or(8u32)?;
+    let (exe_token, full_cmd) =
+        crate::win64_multiprocess::parse_create_process_spec(app, cmd).ok_or(87u32)?;
+    let parent_pid = win32_get_current_process_id();
+    let (parent_exe_dir, parent_env, parent_std) = {
+        if let Some(res) = crate::win64_multiprocess::with_child(parent_pid, |c| {
+            (c.exe_dir.clone(), c.env_vars.clone(), c.std_handles)
+        }) {
+            res
+        } else {
+            let guard = ACTIVE.lock();
+            let p = guard.as_ref().ok_or(6u32)?;
+            (p.exe_dir.clone(), p.env_vars.clone(), p.std_handles)
+        }
+    };
+    let Some(mut launch_path) = resolve_child_exe_path(&exe_token, cwd, &parent_exe_dir) else {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-create-process-not-found exe={exe_token:?} cmd={full_cmd:?}"
+        ));
+        return Err(2); // ERROR_FILE_NOT_FOUND
+    };
+    let mut raw = read_ext4_file_mapped(&launch_path).map_err(|_| 2u32)?;
+    if matches!(
+        aluminos_win64::nsis::classify_executable(&raw),
+        aluminos_win64::nsis::ExecutableKind::Pe32Nsis { .. }
+    ) {
+        launch_path = crate::win64_installer::install_pe32_nsis(&launch_path, &raw)
+            .map_err(|_| 193u32)?;
+        raw = read_ext4_file_mapped(&launch_path).map_err(|_| 2u32)?;
+    }
+    let pe = PeImage::parse(&raw).map_err(|_| 193u32)?; // ERROR_BAD_EXE_FORMAT
+    let image_bytes = ((u64::from(pe.size_of_image) + PAGE_BYTES - 1) / PAGE_BYTES) * PAGE_BYTES;
+    if image_bytes == 0 || image_bytes > MAX_FILE_BYTES as u64 {
+        return Err(193);
+    }
+    let image_pages = (image_bytes / PAGE_BYTES) as usize;
+    let image_align = if image_bytes >= HUGEPAGE_BYTES { HUGEPAGE_BYTES } else { 65536 };
+    let mut image_res = env
+        .host
+        .reserve_owned(image_bytes, image_align)
+        .map_err(|_| 8u32)?;
+    if commit_pe_backing_huge(env, &mut image_res, &pe, image_pages).is_err() {
+        if let Ok(retired) = env.host.retire_reserved(image_res) {
+            retired.release();
+        }
+        return Err(8);
+    }
+    let load_base = image_res.address();
+    let child_exe_dir = launch_path
+        .rfind('/')
+        .map_or_else(|| parent_exe_dir.clone(), |i| String::from(&launch_path[..i]));
+    let child_pid = NEXT_PID.fetch_add(1, Ordering::Relaxed) as u32;
+    let mut child_peb = Box::new(Peb::init(load_base, win64_cpu_count() as u32));
+    child_peb.process_heap = PROCESS_HEAP_HANDLE;
+    let child_peb_va = (&*child_peb as *const Peb) as u64;
+    child_peb.process_parameters = child_peb_va + 0x400;
+
+    let mut cmd_line_a = full_cmd.as_bytes().to_vec();
+    cmd_line_a.push(0);
+    let mut cmd_line_w: Vec<u16> = full_cmd.encode_utf16().collect();
+    cmd_line_w.push(0);
+    let exit_event = fast_sync_alloc(FAST_KIND_MANUAL_EVENT, 0, 1).ok_or(8u32)?;
+    let std_handles = std_handles_opt.unwrap_or(parent_std);
+
+    // Pre-register child record so DLL lookup sees `child_exe_dir` during import resolution.
+    let proc_handle = crate::win64_multiprocess::register_child(
+        crate::win64_multiprocess::ChildProcessRecord {
+            pid: child_pid,
+            image_base: load_base,
+            peb_va: child_peb_va,
+            exe_path: launch_path.clone(),
+            exe_dir: child_exe_dir.clone(),
+            cmd_line_a,
+            cmd_line_w,
+            env_vars: parent_env,
+            std_handles,
+            exit_event,
+            exit_code: aluminos_win64::process::STILL_ACTIVE,
+            exited: false,
+            terminated: false,
+        },
+    )
+    .ok_or(8u32)?;
+
+    let teb_va = current_teb_any();
+    for dep in &pe.imports_dlls {
+        if is_ucrt_pe_contract(dep) {
+            let _ = load_pe_dll_into_active("ucrtbase.dll", teb_va);
+            continue;
+        }
+        if !is_vulkan_dll(dep) && !is_crt_dll(dep) && lookup_builtin_module(dep).is_none() {
+            let _ = load_pe_dll_into_active(dep, teb_va);
+        }
+    }
+
+    let mut missing_import: Option<String> = None;
+    let plan = match prepare_pe_into_owned_res(&pe, load_base, teb_va, &mut missing_import) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(m) = missing_import {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-child-missing-import path={launch_path} {m}"
+                ));
+            }
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-child-prepare-error path={launch_path} {err:?}"
+            ));
+            if let Ok(retired) = env.host.retire_reserved(image_res) {
+                retired.release();
+            }
+            let _ = crate::win64_multiprocess::mark_child_exited(child_pid, 1);
+            let _ = crate::win64_multiprocess::close_process_handle(proc_handle);
+            return Err(193);
+        }
+    };
+    drop(pe);
+    drop(raw);
+
+    let entry_va = plan.entry_va;
+    {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            if let Ok(retired) = env.host.retire_reserved(image_res) {
+                retired.release();
+            }
+            return Err(6);
+        };
+        let (pages, _tls_cbs) = match finish_pe_tls_and_protect(p, &plan, env, &mut image_res, image_pages, false) {
+            Ok(res) => res,
+            Err(_) => {
+                if let Ok(retired) = env.host.retire_reserved(image_res) {
+                    retired.release();
+                }
+                return Err(8);
+            }
+        };
+        p.child_pebs.push(child_peb);
+        p.insert_region(VirtualRegion {
+            backing: VirtualBacking::Reservation(image_res),
+            allocation_protect: PAGE_READONLY,
+            pages,
+            dirty_bytes: image_bytes,
+            all_backed: false,
+            rw_only: false,
+            lazy_chunks: None,
+        });
+        p.modules.push(LoadedModule {
+            name: basename_lower(&launch_path),
+            full_path: launch_path.clone(),
+            base: load_base,
+            end: load_base + image_bytes,
+            entry: entry_va,
+            pdata_rva: plan.pdata.start as u32,
+            pdata_size: plan.pdata.len() as u32,
+            attached: true,
+            exports: plan.exports,
+        });
+    }
+
+    let mut child_tid_val: u32 = 0;
+    let thread_handle = spawn_win64_thread_for_process(
+        Some((u64::from(child_pid), child_peb_va)),
+        entry_va,
+        0,
+        &mut child_tid_val as *mut u32,
+        0,
+        flags & 0x4, // CREATE_SUSPENDED
+        true,
+    );
+    if thread_handle == 0 {
+        let _ = crate::win64_multiprocess::mark_child_exited(child_pid, 1);
+        let _ = crate::win64_multiprocess::close_process_handle(proc_handle);
+        return Err(8);
+    }
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: win64-child-spawned pid={child_pid} tid={child_tid_val} path={launch_path} base={load_base:#x} entry={entry_va:#x}"
+    ));
+    Ok((proc_handle, thread_handle, child_pid, child_tid_val))
+}
+
 fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -> Result<u32, &'static str> {
     if PROCESS_EXITING.load(Ordering::Acquire) {
         if LIVE_WORKERS.load(Ordering::Acquire) != 0 {
@@ -4864,6 +5146,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         cmd_line_w,
         _peb: peb,
         _teb: teb,
+        child_pebs: Vec::new(),
         tls_pointers,
         tls_blocks: Vec::new(),
         tls_expansion_blocks: Vec::new(),
@@ -4889,6 +5172,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     fast_file_reset_all();
     mapping_reset_all();
     search_reset_all();
+    let primary_exit_ev = fast_sync_alloc(FAST_KIND_MANUAL_EVENT, 0, 1).unwrap_or(0);
+    crate::win64_multiprocess::init_primary(pid as u32, primary_exit_ev);
     flush_stdout_batch(true);
     if let Some(reg_bytes) = read_ext4_file_opt("/native/win64/registry.bin") {
         let _ = crate::win64_registry::restore_snapshot(&reg_bytes);
@@ -4918,51 +5203,36 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     }
 
     let mut missing_import: Option<String> = None;
-    let plan = {
-        // SAFETY: image_res has `image_bytes >= pe.size_of_image` committed RW pages exclusively owned here.
-        let image_dest = unsafe {
-            core::slice::from_raw_parts_mut(load_base as *mut u8, pe.size_of_image as usize)
-        };
-        match LoadedImagePlan::prepare_into(&pe, load_base, image_dest, &mut |dll, sym| {
-            match resolve_import_symbol(dll, sym, teb_va, 0) {
-                Some(addr) => Some(addr),
-                None => {
-                    if missing_import.is_none() {
-                        missing_import = Some(alloc::format!("{dll}!{sym:?}"));
-                    }
-                    None
-                }
-            }
-        }).and_then(validate_tls_callbacks) {
-            Ok(p) => p,
-            Err(err) => {
-                if let Some(m) = missing_import {
-                    crate::application_runtime::log_line(format_args!(
-                        "AluminOS: win64-missing-import {m}"
-                    ));
-                }
+    let plan = match prepare_pe_into_owned_res(&pe, load_base, teb_va, &mut missing_import) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(m) = missing_import {
                 crate::application_runtime::log_line(format_args!(
-                    "AluminOS: win64-prepare-error {err:?}"
+                    "AluminOS: win64-missing-import {m}"
                 ));
-                if let Ok(retired) = env.host.retire_reserved(image_res) {
-                    retired.release();
-                }
-                clear_pf_handler();
-                clear_seh_handlers();
-                fast_file_reset_all();
-                mapping_reset_all();
-                search_reset_all();
-                *SYNC_ENGINE.lock() = None;
-                while VA_CACHE_SCRUB_IN_FLIGHT.load(Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
-    VA_CACHE_SCRUB_WAKE.store(false, Ordering::Release);
-    let finished = ACTIVE.lock().take();
-                if let Some(finished) = finished {
-                    finished.retire_all(env.host);
-                }
-                return Err("pe-prepare-failed");
             }
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-prepare-error {err:?}"
+            ));
+            if let Ok(retired) = env.host.retire_reserved(image_res) {
+                retired.release();
+            }
+            clear_pf_handler();
+            clear_seh_handlers();
+            let _ = crate::win64_multiprocess::reset_all();
+            fast_file_reset_all();
+            mapping_reset_all();
+            search_reset_all();
+            *SYNC_ENGINE.lock() = None;
+            while VA_CACHE_SCRUB_IN_FLIGHT.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            VA_CACHE_SCRUB_WAKE.store(false, Ordering::Release);
+            let finished = ACTIVE.lock().take();
+            if let Some(finished) = finished {
+                finished.retire_all(env.host);
+            }
+            return Err("pe-prepare-failed");
         }
     };
 
@@ -5198,6 +5468,7 @@ fn retire_process(env: &HostEnv) {
 
     clear_pf_handler();
     clear_seh_handlers();
+    let _ = crate::win64_multiprocess::reset_all();
     fast_sync_reset_all();
     fast_file_reset_all();
     mapping_reset_all();
@@ -6069,6 +6340,22 @@ fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64)
     if handles.is_empty() || handles.len() > 64 {
         return WAIT_FAILED;
     }
+    let mut resolved_buf = [0u64; 64];
+    let handles = if handles.iter().any(|&h| crate::win64_multiprocess::is_process_handle_range(h)) {
+        for (i, &h) in handles.iter().enumerate() {
+            if crate::win64_multiprocess::is_process_handle_range(h) {
+                let Some(ev) = crate::win64_multiprocess::process_wait_event(h) else {
+                    return WAIT_FAILED;
+                };
+                resolved_buf[i] = ev;
+            } else {
+                resolved_buf[i] = h;
+            }
+        }
+        &resolved_buf[..handles.len()]
+    } else {
+        handles
+    };
     if handles.len() == 1 && is_fast_sync_handle(handles[0]) {
         return wait_single_fast(handles[0], timeout_ms, tid);
     }
@@ -6730,6 +7017,22 @@ fn open_win32_file_with_flags(
 ) -> u64 {
     const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
     const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    if crate::win64_multiprocess::is_named_pipe_path(path_str) {
+        let pid = win32_get_current_process_id();
+        return match crate::win64_multiprocess::open_named_pipe_client(path_str, pid) {
+            Ok((handle, events)) => {
+                for ev in events {
+                    let _ = win32_set_event(ev);
+                }
+                win32_set_last_error_teb(teb, 0);
+                handle
+            }
+            Err(code) => {
+                win32_set_last_error_teb(teb, code);
+                INVALID_HANDLE_VALUE
+            }
+        };
+    }
     let trimmed = path_str
         .strip_prefix(r"\\.\")
         .or_else(|| path_str.strip_prefix(r"\\?\"))
@@ -7960,7 +8263,13 @@ win64_fn! {
 fn win32_get_std_handle(kind: u32) -> u64 {
     let index = STD_INPUT_HANDLE.wrapping_sub(kind) as usize;
     if index >= 3 { return INVALID_HANDLE_VALUE; }
-    crate::win64_extended::kernel(|_| ACTIVE.lock().as_ref().map_or(INVALID_HANDLE_VALUE, |p| p.std_handles[index]))
+    let pid = win32_get_current_process_id();
+    crate::win64_extended::kernel(|_| {
+        if let Some(h) = crate::win64_multiprocess::with_child(pid, |c| c.std_handles[index]) {
+            return h;
+        }
+        ACTIVE.lock().as_ref().map_or(INVALID_HANDLE_VALUE, |p| p.std_handles[index])
+    })
 }
 
 fn win32_flush_file_buffers(handle: u64) -> i32 {
@@ -8015,6 +8324,22 @@ fn win32_write_file(
                     written.write(bytes);
                 }
                 return 1;
+            }
+            if let Some(res) = crate::win64_multiprocess::named_pipe_write(handle, slice, |ms| {
+                win32_sleep(ms);
+            }) {
+                return match res {
+                    Ok(n) => {
+                        if !written.is_null() {
+                            written.write(n as u32);
+                        }
+                        1
+                    }
+                    Err(code) => {
+                        win32_set_last_error_teb(teb, code);
+                        0
+                    }
+                };
             }
             if let Some(res) = crate::win64_sysinfo_fs::pipe_write(handle, slice) {
                 return match res {
@@ -8155,10 +8480,22 @@ fn win32_write_console_a(
 
 fn win32_exit_process(code: u32) -> ! {
     // SAFETY: invoked directly from Win64 ExitProcess thunk (or unhandled SEH)
-    // with TEB GS active. Mark process exiting and wake all peers before unwinding.
+    // with TEB GS active. Child processes exit only themselves; primary requests shutdown.
     unsafe {
-        with_kernel_gs(|_| {
-            request_shutdown();
+        with_kernel_gs(|teb_va| {
+            let pid = if teb_va == 0 {
+                0
+            } else {
+                ((teb_va + 0x40) as *const u64).read_volatile() as u32
+            };
+            if crate::win64_multiprocess::is_child_pid(pid) {
+                if let Some(ev) = crate::win64_multiprocess::mark_child_exited(pid, code) {
+                    let _ = win32_set_event(ev);
+                }
+            } else {
+                crate::win64_multiprocess::signal_shutdown();
+                request_shutdown();
+            }
         });
         exit_win64_thread(code)
     }
@@ -9475,6 +9812,8 @@ fn win32_get_handle_information(handle: u64, flags: *mut u32) -> i32 {
     } else {
         crate::win64_extended::kernel(|_| {
             matches!(handle, CONSOLE_STDIN_HANDLE | CONSOLE_STDOUT_HANDLE | CONSOLE_STDERR_HANDLE | CONSOLE_NULL_HANDLE)
+                || crate::win64_multiprocess::is_process_handle(handle)
+                || crate::win64_multiprocess::is_named_pipe_handle(handle)
                 || crate::win64_sysinfo_fs::is_pipe_handle(handle)
                 || crate::win64_sync_once::is_iocp_handle(handle)
                 || SYNC_ENGINE.lock().as_mut().is_some_and(|sync| sync_handle_exists(sync, handle))
@@ -9541,6 +9880,12 @@ fn win32_close_handle(handle: u64) -> i32 {
         ) || (0x3500_0000..0x3800_0000).contains(&handle) {
             return 1;
         }
+        if crate::win64_multiprocess::close_process_handle(handle) {
+            return 1;
+        }
+        if crate::win64_multiprocess::named_pipe_close(handle) {
+            return 1;
+        }
         if crate::win64_sysinfo_fs::pipe_close(handle) {
             return 1;
         }
@@ -9567,19 +9912,60 @@ fn win32_duplicate_handle(
     dst_handle: *mut u64,
     _access: u32,
     _inherit: i32,
-    _options: u32,
+    options: u32,
 ) -> i32 {
+    const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001;
+    let close_src = (options & DUPLICATE_CLOSE_SOURCE) != 0;
     unsafe {
         with_kernel_gs(|teb_va| {
             if dst_handle.is_null() {
                 return 0;
             }
             if src_handle == u64::MAX {
+                let pid = if teb_va == 0 {
+                    crate::win64_multiprocess::primary_pid()
+                } else {
+                    ((teb_va + 0x40) as *const u64).read_volatile() as u32
+                };
+                if let Some(h) = crate::win64_multiprocess::open_process(pid) {
+                    dst_handle.write(h);
+                    return 1;
+                }
                 dst_handle.write(u64::MAX);
+                return 1;
+            }
+            if crate::win64_multiprocess::is_process_handle_range(src_handle) {
+                if let Some(h) = crate::win64_multiprocess::duplicate_process_handle(src_handle) {
+                    if close_src {
+                        let _ = crate::win64_multiprocess::close_process_handle(src_handle);
+                    }
+                    dst_handle.write(h);
+                    return 1;
+                }
+                return 0;
+            }
+            if crate::win64_multiprocess::is_named_pipe_handle_range(src_handle) {
+                if let Some(h) = crate::win64_multiprocess::named_pipe_duplicate(src_handle) {
+                    if close_src {
+                        let _ = crate::win64_multiprocess::named_pipe_close(src_handle);
+                    }
+                    dst_handle.write(h);
+                    return 1;
+                }
+                return 0;
+            }
+            if let Some(h) = crate::win64_sysinfo_fs::pipe_duplicate(src_handle) {
+                if close_src {
+                    let _ = crate::win64_sysinfo_fs::pipe_close(src_handle);
+                }
+                dst_handle.write(h);
                 return 1;
             }
             if is_fast_sync_handle(src_handle) {
                 if let Some(h) = fast_sync_duplicate(src_handle) {
+                    if close_src {
+                        let _ = fast_sync_close(src_handle);
+                    }
                     dst_handle.write(h);
                     return 1;
                 }
@@ -9587,6 +9973,9 @@ fn win32_duplicate_handle(
             }
             if is_fast_file_handle(src_handle) {
                 if let Some(h) = fast_file_duplicate(src_handle) {
+                    if close_src {
+                        let _ = fast_file_remove(src_handle);
+                    }
                     dst_handle.write(h);
                     return 1;
                 }
@@ -9595,6 +9984,9 @@ fn win32_duplicate_handle(
             if is_mapping_handle(src_handle) {
                 if let Some(obj) = mapping_get(src_handle) {
                     let new_h = mapping_insert(obj);
+                    if close_src {
+                        let _ = mapping_remove(src_handle);
+                    }
                     dst_handle.write(new_h);
                     return 1;
                 }
@@ -10004,6 +10396,25 @@ fn win32_read_file(
                     read_out.write(0);
                 }
                 return 1;
+            }
+            if let Some(res) = crate::win64_multiprocess::named_pipe_read(handle, dst, |ms| {
+                win32_sleep(ms);
+            }) {
+                return match res {
+                    Ok(n) => {
+                        if !read_out.is_null() {
+                            read_out.write(n as u32);
+                        }
+                        1
+                    }
+                    Err(code) => {
+                        if !read_out.is_null() {
+                            read_out.write(0);
+                        }
+                        win32_set_last_error_teb(teb, code);
+                        0
+                    }
+                };
             }
             if let Some(res) = crate::win64_sysinfo_fs::pipe_read(handle, dst) {
                 return match res {
@@ -10798,8 +11209,12 @@ fn win32_switch_to_thread() -> i32 {
 
 fn win32_get_module_handle_a(name: *const u8) -> u64 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb_va| {
             if name.is_null() {
+                let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+                if let Some(base) = crate::win64_multiprocess::with_child(pid, |c| c.image_base) {
+                    return base;
+                }
                 ACTIVE.lock().as_ref().map_or(0, |p| p.image_base)
             } else if let Some(s) = read_ansi_string(name, 260) {
                 if let Some((_, h)) = lookup_builtin_module(&s) {
@@ -10820,8 +11235,12 @@ fn win32_get_module_handle_a(name: *const u8) -> u64 {
 
 fn win32_get_module_handle_w(name: *const u16) -> u64 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb_va| {
             if name.is_null() {
+                let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+                if let Some(base) = crate::win64_multiprocess::with_child(pid, |c| c.image_base) {
+                    return base;
+                }
                 ACTIVE.lock().as_ref().map_or(0, |p| p.image_base)
             } else if let Some(s) = read_wide_string(name, 260) {
                 if let Some((_, h)) = lookup_builtin_module(&s) {
@@ -11215,7 +11634,11 @@ fn win32_heap_size(_heap: u64, _flags: u32, ptr_val: u64) -> usize {
 
 fn win32_get_command_line_a() -> *const u8 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb_va| {
+            let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+            if let Some(ptr) = crate::win64_multiprocess::with_child(pid, |c| c.cmd_line_a.as_ptr()) {
+                return ptr;
+            }
             ACTIVE
                 .lock()
                 .as_ref()
@@ -11226,7 +11649,11 @@ fn win32_get_command_line_a() -> *const u8 {
 
 fn win32_get_command_line_w() -> *const u16 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb_va| {
+            let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+            if let Some(ptr) = crate::win64_multiprocess::with_child(pid, |c| c.cmd_line_w.as_ptr()) {
+                return ptr;
+            }
             ACTIVE
                 .lock()
                 .as_ref()
@@ -11441,26 +11868,34 @@ fn win32_load_library_ex_w(name: *const u16, _file: u64, _flags: u32) -> u64 {
 
 fn win32_get_module_file_name_a(hmod: u64, buf: *mut u8, size: u32) -> u32 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb_va| {
             if buf.is_null() || size == 0 {
                 return 0;
             }
-            let path = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| {
-                    let s = if hmod != 0 {
-                        p.modules
-                            .iter()
-                            .find(|m| m.base == hmod)
-                            .map(|m| m.full_path.as_str())
-                            .unwrap_or(p.exe_path.as_str())
-                    } else {
-                        p.exe_path.as_str()
-                    };
-                    to_win_path(s)
-                })
-                .unwrap_or_default();
+            let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+            let child_exe = if hmod == 0 {
+                crate::win64_multiprocess::with_child(pid, |c| to_win_path(&c.exe_path))
+            } else {
+                None
+            };
+            let path = child_exe.unwrap_or_else(|| {
+                ACTIVE
+                    .lock()
+                    .as_ref()
+                    .map(|p| {
+                        let s = if hmod != 0 {
+                            p.modules
+                                .iter()
+                                .find(|m| m.base == hmod)
+                                .map(|m| m.full_path.as_str())
+                                .unwrap_or(p.exe_path.as_str())
+                        } else {
+                            p.exe_path.as_str()
+                        };
+                        to_win_path(s)
+                    })
+                    .unwrap_or_default()
+            });
             let n = path.len().min((size as usize).saturating_sub(1));
             ptr::copy_nonoverlapping(path.as_ptr(), buf, n);
             buf.add(n).write(0);
@@ -11471,26 +11906,36 @@ fn win32_get_module_file_name_a(hmod: u64, buf: *mut u8, size: u32) -> u32 {
 
 fn win32_get_module_file_name_w(hmod: u64, buf: *mut u16, size: u32) -> u32 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb_va| {
             if buf.is_null() || size == 0 {
                 return 0;
             }
-            let wide: Vec<u16> = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| {
-                    let s = if hmod != 0 {
-                        p.modules
-                            .iter()
-                            .find(|m| m.base == hmod)
-                            .map(|m| m.full_path.as_str())
-                            .unwrap_or(p.exe_path.as_str())
-                    } else {
-                        p.exe_path.as_str()
-                    };
-                    to_win_path(s).encode_utf16().collect()
+            let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+            let child_wide: Option<Vec<u16>> = if hmod == 0 {
+                crate::win64_multiprocess::with_child(pid, |c| {
+                    to_win_path(&c.exe_path).encode_utf16().collect()
                 })
-                .unwrap_or_default();
+            } else {
+                None
+            };
+            let wide: Vec<u16> = child_wide.unwrap_or_else(|| {
+                ACTIVE
+                    .lock()
+                    .as_ref()
+                    .map(|p| {
+                        let s = if hmod != 0 {
+                            p.modules
+                                .iter()
+                                .find(|m| m.base == hmod)
+                                .map(|m| m.full_path.as_str())
+                                .unwrap_or(p.exe_path.as_str())
+                        } else {
+                            p.exe_path.as_str()
+                        };
+                        to_win_path(s).encode_utf16().collect()
+                    })
+                    .unwrap_or_default()
+            });
             let n = wide.len().min((size as usize).saturating_sub(1));
             ptr::copy_nonoverlapping(wide.as_ptr(), buf, n);
             buf.add(n).write(0);
@@ -13714,8 +14159,14 @@ fn win32_init_once_execute_once(
     }
 }
 
-fn win32_open_process(_access: u32, _inherit: i32, _pid: u32) -> u64 {
-    u64::MAX
+fn win32_open_process(_access: u32, _inherit: i32, pid: u32) -> u64 {
+    crate::win64_extended::kernel(|_| {
+        if let Some(h) = crate::win64_multiprocess::open_process(pid) {
+            return h;
+        }
+        win32_set_last_error(87); // ERROR_INVALID_PARAMETER
+        0
+    })
 }
 
 fn win32_process_id_to_session_id(_pid: u32, out: *mut u32) -> i32 {
@@ -13726,7 +14177,7 @@ fn win32_process_id_to_session_id(_pid: u32, out: *mut u32) -> i32 {
 }
 
 fn win32_query_full_process_image_name_w(
-    _proc: u64,
+    proc_handle: u64,
     _flags: u32,
     buf: *mut u16,
     size_ptr: *mut u32,
@@ -13735,12 +14186,22 @@ fn win32_query_full_process_image_name_w(
         return 0;
     }
     unsafe {
-        with_kernel_gs(|_| {
-            let wide: Vec<u16> = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| to_win_path(&p.exe_path).encode_utf16().collect())
-                .unwrap_or_default();
+        with_kernel_gs(|teb_va| {
+            let child_path = if proc_handle != u64::MAX && proc_handle != 0 {
+                crate::win64_multiprocess::process_exe_path(proc_handle)
+            } else {
+                let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
+                crate::win64_multiprocess::with_child(pid, |c| c.exe_path.clone())
+            };
+            let wide: Vec<u16> = child_path
+                .map(|p| to_win_path(&p).encode_utf16().collect())
+                .unwrap_or_else(|| {
+                    ACTIVE
+                        .lock()
+                        .as_ref()
+                        .map(|p| to_win_path(&p.exe_path).encode_utf16().collect())
+                        .unwrap_or_default()
+                });
             let cap = size_ptr.read() as usize;
             if cap <= wide.len() {
                 return 0;
@@ -16232,6 +16693,15 @@ pub(crate) mod cp2077 {
     }
     pub fn open_file_mapping(name: &str) -> u64 {
         mapping_find_by_name(name).unwrap_or(0)
+    }
+    pub fn spawn_child_process(
+        app: Option<&str>,
+        cmd: Option<&str>,
+        cwd: Option<&str>,
+        std_handles: Option<[u64; 3]>,
+        flags: u32,
+    ) -> Result<(u64, u64, u32, u32), u32> {
+        spawn_child_process_impl(app, cmd, cwd, std_handles, flags)
     }
     pub fn map_view_of_file(handle: u64, access: u32, off_hi: u32, off_lo: u32, bytes: usize) -> u64 {
         win32_map_view_of_file(handle, access, off_hi, off_lo, bytes)

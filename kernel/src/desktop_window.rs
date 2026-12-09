@@ -226,10 +226,30 @@ pub(crate) fn launch_vkquake(arguments:&[u8])->bool {
     endpoint().is_some() && unsafe{aluminos_vkquake_launch(arguments.as_ptr(),arguments.len(),crate::shell_native::aluminos_shell_launch_source_v1())}
 }
 static SDL_APPLICATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SDL_REFCOUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->bool {
     let Some(e)=endpoint() else{return false};
-    if application == 0 || SDL_APPLICATION.compare_exchange(0, (source << 8) | u64::from(application), Ordering::AcqRel, Ordering::Acquire).is_err() { return false; }
+    if application == 0 { return false; }
+    let tagged = (source << 8) | u64::from(application);
+    let cur = SDL_APPLICATION.load(Ordering::Acquire);
+    if cur != 0 {
+        // Allow concurrent Win64 processes (app 5) to share the active desktop GPU session.
+        if (cur & 0xFF) == u64::from(application) && application == 5 {
+            SDL_REFCOUNT.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        return false;
+    }
+    if SDL_APPLICATION.compare_exchange(0, tagged, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        let cur = SDL_APPLICATION.load(Ordering::Acquire);
+        if (cur & 0xFF) == u64::from(application) && application == 5 {
+            SDL_REFCOUNT.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        return false;
+    }
+    SDL_REFCOUNT.store(1, Ordering::Release);
     CLOSED_WINDOWS.with(|set| set.clear());
     match e {
         Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
@@ -241,6 +261,10 @@ pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->boo
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_stop(){
+    let prev = SDL_REFCOUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(1))).unwrap_or(0);
+    if prev > 1 {
+        return;
+    }
     crate::native_application::stop();
     release_scanout();
     CLOSED_WINDOWS.with(|set| set.clear());

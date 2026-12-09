@@ -1051,83 +1051,145 @@ fn UpdateProcThreadAttribute(
 fn DeleteProcThreadAttributeList(_list: u64) {}
 
 fn CreateNamedPipeA(
-    _name: u64,
+    name: u64,
     _open_mode: u32,
-    _pipe_mode: u32,
-    _max_inst: u32,
-    _out_buf: u32,
-    _in_buf: u32,
+    pipe_mode: u32,
+    max_inst: u32,
+    out_buf: u32,
+    in_buf: u32,
     _timeout: u32,
     _sec: u64,
 ) -> u64 {
-    let h = rt::event(0, 0, 1);
-    if h == 0 {
-        fail(8);
-        return u64::MAX;
-    }
-    h
+    kernel(|_| {
+        let Some(pipe_name) = ansi(name) else {
+            fail(123);
+            return u64::MAX;
+        };
+        let pid = rt::pid();
+        match crate::win64_multiprocess::create_named_pipe(
+            &pipe_name, pid, pipe_mode, max_inst, out_buf, in_buf,
+        ) {
+            Ok(h) => h,
+            Err(code) => {
+                fail(code);
+                u64::MAX
+            }
+        }
+    })
 }
 
 fn CreateNamedPipeW(
-    _name: u64,
+    name: u64,
     _open_mode: u32,
-    _pipe_mode: u32,
-    _max_inst: u32,
-    _out_buf: u32,
-    _in_buf: u32,
+    pipe_mode: u32,
+    max_inst: u32,
+    out_buf: u32,
+    in_buf: u32,
     _timeout: u32,
     _sec: u64,
 ) -> u64 {
-    let h = rt::event(0, 0, 1);
-    if h == 0 {
-        fail(8);
-        return u64::MAX;
-    }
-    h
+    kernel(|_| {
+        let Some(pipe_name) = wide(name) else {
+            fail(123);
+            return u64::MAX;
+        };
+        let pid = rt::pid();
+        match crate::win64_multiprocess::create_named_pipe(
+            &pipe_name, pid, pipe_mode, max_inst, out_buf, in_buf,
+        ) {
+            Ok(h) => h,
+            Err(code) => {
+                fail(code);
+                u64::MAX
+            }
+        }
+    })
 }
 
 fn ConnectNamedPipe(pipe: u64, overlapped: u64) -> u32 {
     if pipe == 0 || pipe == u64::MAX {
         return fail(6); // ERROR_INVALID_HANDLE
     }
-    if overlapped != 0 {
-        // Standard overlapped named-pipe listener semantics: pending until a client connects.
-        return fail(997); // ERROR_IO_PENDING
-    }
-    let _ = rt::wait_single(pipe, u32::MAX);
-    fail(109) // ERROR_BROKEN_PIPE
+    kernel(|_| {
+        let overlapped_event = if overlapped != 0 {
+            Some(get::<u64>(overlapped + 24).unwrap_or(0))
+        } else {
+            None
+        };
+        match crate::win64_multiprocess::connect_named_pipe(pipe, overlapped_event, |ms| {
+            rt::sleep(ms);
+        }) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(code) => fail(code),
+        }
+    })
 }
 
 fn GetNamedPipeHandleStateA(
-    _pipe: u64,
-    _state: u64,
-    _cur: u64,
-    _max_count: u64,
-    _collect_time: u64,
-    _user: u64,
-    _max_user: u32,
+    pipe: u64,
+    state: u64,
+    cur: u64,
+    max_count: u64,
+    collect_time: u64,
+    user: u64,
+    max_user: u32,
 ) -> u32 {
-    fail(50)
+    GetNamedPipeHandleStateW(pipe, state, cur, max_count, collect_time, user, max_user)
 }
 
 fn GetNamedPipeHandleStateW(
-    _pipe: u64,
-    _state: u64,
-    _cur: u64,
+    pipe: u64,
+    state: u64,
+    cur: u64,
     _max_count: u64,
     _collect_time: u64,
-    _user: u64,
-    _max_user: u32,
+    user: u64,
+    max_user: u32,
 ) -> u32 {
-    fail(50)
+    kernel(|_| {
+        let Some((mode, instances)) = crate::win64_multiprocess::named_pipe_get_state(pipe) else {
+            return fail(6);
+        };
+        if state != 0 {
+            put(state, mode);
+        }
+        if cur != 0 {
+            put(cur, instances);
+        }
+        if user != 0 && max_user > 0 {
+            put(user, 0u16);
+        }
+        1
+    })
 }
 
-fn SetNamedPipeHandleState(_pipe: u64, _mode: u64, _max_count: u64, _collect_time: u64) -> u32 {
-    fail(50)
+fn SetNamedPipeHandleState(pipe: u64, mode_ptr: u64, _max_count: u64, _collect_time: u64) -> u32 {
+    kernel(|_| {
+        let mode = if mode_ptr != 0 { get::<u32>(mode_ptr) } else { None };
+        if crate::win64_multiprocess::named_pipe_set_state(pipe, mode) {
+            1
+        } else {
+            fail(6)
+        }
+    })
 }
 
-fn WaitNamedPipeW(_name: u64, _timeout: u32) -> u32 {
-    fail(2)
+fn WaitNamedPipeW(name: u64, timeout: u32) -> u32 {
+    kernel(|_| {
+        let Some(pipe_name) = wide(name) else {
+            return fail(123);
+        };
+        match crate::win64_multiprocess::wait_named_pipe(
+            &pipe_name,
+            timeout,
+            || rt::now_ns() / 1_000_000,
+            |ms| rt::sleep(ms),
+        ) {
+            Ok(()) => 1,
+            Err(code) => fail(code),
+        }
+    })
 }
 
 fn RegisterWaitForSingleObject(

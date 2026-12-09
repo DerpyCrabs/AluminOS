@@ -12,13 +12,17 @@ use alloc::{vec, vec::Vec};
 use aluminos_net::{MacAddress, NetworkDevice};
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
-    socket::{dhcpv4, tcp},
+    socket::{dhcpv4, tcp, udp},
     time::{Duration, Instant},
-    wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address},
+    wire::{EthernetAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address},
 };
 
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
 pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_UDP_SOCKETS: usize = 64;
+const UDP_PACKET_SLOTS: usize = 32;
+const UDP_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_UDP_PAYLOAD_BYTES: usize = 65_507;
 pub const BUFFER_BYTES: usize = 1024 * 1024;
 // Receive credit is independent of the application's outbound write quantum.
 // 1 MiB activates RFC 7323 window scaling (shift=4) in smoltcp 0.14.0 for
@@ -38,7 +42,7 @@ pub struct Config {
     /// also configure smoltcp's established inactivity timeout.
     pub connect_timeout_ms: u32,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: [u8; 4],
     pub port: u16,
@@ -47,6 +51,10 @@ pub struct Endpoint {
 /// Never mix handles from different Network instances. Reused slots reject old IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Connection(u64);
+/// Opaque UDP socket identity scoped to its issuing Network. Never mix handles
+/// from different Network instances. Reused slots reject old IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UdpSocket(u64);
 /// Opaque query identity scoped to its issuing Network. Never mix owners.
 /// Result consumption or cancellation permanently invalidates this identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +108,10 @@ struct Entry {
     closing: bool,
     failed: bool,
 }
+struct UdpEntry {
+    id: UdpSocket,
+    socket: SocketHandle,
+}
 pub trait RuntimeService: Send {
     fn drive(&mut self, network: &mut Network, now_ms: u64) -> u64;
 }
@@ -115,6 +127,9 @@ pub struct Network {
     lease_dns: Option<[u8; 4]>,
     entries: Vec<Entry>,
     free_tcp_sockets: Vec<tcp::Socket<'static>>,
+    udp_entries: Vec<UdpEntry>,
+    next_udp: u64,
+    next_udp_port: u16,
     dns_entries: Vec<dns_answer::Query>,
     next_dns: u64,
     config: Config,
@@ -126,6 +141,39 @@ pub struct Network {
 }
 fn unicast(a: [u8; 4]) -> bool {
     a[0] != 0 && a[0] < 224 && a[0] != 127 && a != [255; 4]
+}
+fn valid_udp_destination(a: [u8; 4]) -> bool {
+    unicast(a) || a == [255, 255, 255, 255]
+}
+fn udp_port_occupied(sockets: &SocketSet<'_>, port: u16) -> bool {
+    sockets.iter().any(|(_, socket)| {
+        matches!(socket, smoltcp::socket::Socket::Udp(u) if u.endpoint().port == port)
+    })
+}
+fn available_ephemeral_udp_port(cursor: &mut u16, sockets: &SocketSet<'_>) -> Option<u16> {
+    let mut port = if *cursor < 49152 { 49152 } else { *cursor };
+    for _ in 0..16384u16 {
+        let candidate = port;
+        port = if port == u16::MAX { 49152 } else { port + 1 };
+        if !udp_port_occupied(sockets, candidate) {
+            *cursor = port;
+            return Some(candidate);
+        }
+    }
+    None
+}
+fn udp_packet_buffer() -> Result<udp::PacketBuffer<'static>, Error> {
+    let mut metadata = Vec::new();
+    metadata
+        .try_reserve_exact(UDP_PACKET_SLOTS)
+        .map_err(|_| Error::Capacity)?;
+    metadata.resize_with(UDP_PACKET_SLOTS, || udp::PacketMetadata::EMPTY);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(UDP_BUFFER_BYTES)
+        .map_err(|_| Error::Capacity)?;
+    bytes.resize(UDP_BUFFER_BYTES, 0);
+    Ok(udp::PacketBuffer::new(metadata, bytes))
 }
 fn instant(ms: u64) -> Result<Instant, Error> {
     // smoltcp stores microseconds in i64; leave arithmetic headroom.
@@ -232,6 +280,9 @@ impl Network {
             lease_dns: None,
             entries: Vec::new(),
             free_tcp_sockets: Vec::new(),
+            udp_entries: Vec::new(),
+            next_udp: 1,
+            next_udp_port: 49152 + ((config.random_seed >> 16) as u16 & 0x3fff),
             dns_entries: Vec::new(),
             next_dns: 1,
             config,
@@ -255,7 +306,12 @@ impl Network {
         self.lease_dns
     }
 
-    pub fn needs_background_poll(&self) -> bool { self.dhcp.is_some() || self.has_service() || self.time_client.is_some() }
+    pub fn needs_background_poll(&self) -> bool {
+        self.dhcp.is_some()
+            || self.has_service()
+            || self.time_client.is_some()
+            || !self.udp_entries.is_empty()
+    }
 
     fn update_lease(&mut self) -> Result<(), Error> {
         let Some(handle) = self.dhcp else { return Ok(()); };
@@ -643,6 +699,102 @@ impl Network {
         self.sockets
             .get_mut::<tcp::Socket>(self.entries[i].socket)
             .close();
+        Ok(())
+    }
+    fn udp_index(&self, id: UdpSocket) -> Result<usize, Error> {
+        self.udp_entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(Error::InvalidConnection)
+    }
+    /// Open and bind an IPv4 UDP socket. Passing `local_port == 0` assigns an
+    /// unused ephemeral port in `49152..=65535`.
+    pub fn open_udp(&mut self, local_port: u16) -> Result<(UdpSocket, u16), Error> {
+        if self.udp_entries.len() >= MAX_UDP_SOCKETS {
+            return Err(Error::Capacity);
+        }
+        let next = self.next_udp.checked_add(1).ok_or(Error::Exhausted)?;
+        let port = if local_port == 0 {
+            available_ephemeral_udp_port(&mut self.next_udp_port, &self.sockets)
+                .ok_or(Error::WouldBlock)?
+        } else {
+            if udp_port_occupied(&self.sockets, local_port) {
+                return Err(Error::InvalidEndpoint);
+            }
+            local_port
+        };
+        self.udp_entries.try_reserve(1).map_err(|_| Error::Capacity)?;
+        let mut socket = udp::Socket::new(udp_packet_buffer()?, udp_packet_buffer()?);
+        socket.bind(port).map_err(|_| Error::InvalidEndpoint)?;
+        let id = UdpSocket(self.next_udp);
+        self.next_udp = next;
+        let handle = self.sockets.add(socket);
+        self.udp_entries.push(UdpEntry {
+            id,
+            socket: handle,
+        });
+        Ok((id, port))
+    }
+    /// Enqueue one outbound IPv4 UDP datagram for transmission on the next poll.
+    pub fn udp_send_to(&mut self, id: UdpSocket, dst: Endpoint, payload: &[u8]) -> Result<(), Error> {
+        let i = self.udp_index(id)?;
+        if !valid_udp_destination(dst.address)
+            || dst.port == 0
+            || payload.len() > MAX_UDP_PAYLOAD_BYTES
+        {
+            return Err(Error::InvalidEndpoint);
+        }
+        if self.dhcp.is_some() && self.config.address == [0; 4] {
+            return Err(Error::WouldBlock);
+        }
+        let endpoint = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(dst.address)), dst.port);
+        let socket = self.sockets.get_mut::<udp::Socket>(self.udp_entries[i].socket);
+        socket
+            .send_slice(payload, endpoint)
+            .map_err(|err| match err {
+                udp::SendError::BufferFull => Error::WouldBlock,
+                udp::SendError::Unaddressable => Error::InvalidEndpoint,
+            })
+    }
+    /// Dequeue the next received IPv4 UDP datagram into `out`, returning its
+    /// source endpoint and copied byte count, or `Ok(None)` if no datagram is queued.
+    pub fn udp_recv_from(
+        &mut self,
+        id: UdpSocket,
+        out: &mut [u8],
+    ) -> Result<Option<(Endpoint, usize)>, Error> {
+        let i = self.udp_index(id)?;
+        let socket = self.sockets.get_mut::<udp::Socket>(self.udp_entries[i].socket);
+        if !socket.can_recv() {
+            return Ok(None);
+        }
+        let Ok((payload, meta)) = socket.recv() else {
+            return Ok(None);
+        };
+        let IpAddress::Ipv4(addr) = meta.endpoint.addr;
+        let copied = payload.len().min(out.len());
+        out[..copied].copy_from_slice(&payload[..copied]);
+        Ok(Some((
+            Endpoint {
+                address: addr.octets(),
+                port: meta.endpoint.port,
+            },
+            copied,
+        )))
+    }
+    /// Returns true if at least one inbound UDP datagram is queued on `id`.
+    pub fn udp_can_recv(&self, id: UdpSocket) -> Result<bool, Error> {
+        let i = self.udp_index(id)?;
+        Ok(self
+            .sockets
+            .get::<udp::Socket>(self.udp_entries[i].socket)
+            .can_recv())
+    }
+    /// Close and remove a UDP socket, immediately releasing its bound local port.
+    pub fn close_udp(&mut self, id: UdpSocket) -> Result<(), Error> {
+        let i = self.udp_index(id)?;
+        let entry = self.udp_entries.swap_remove(i);
+        self.sockets.remove(entry.socket);
         Ok(())
     }
     /// One bounded driver completion pass, <=16 stack tokens and <=8 TX attempts.

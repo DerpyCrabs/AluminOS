@@ -1,4 +1,4 @@
-//! Real Win64 Winsock2 (`ws2_32.dll`) TCP, loopback TCP/UDP, and DNS subsystem
+//! Real Win64 Winsock2 (`ws2_32.dll`) TCP/UDP, loopback TCP/UDP, and DNS subsystem
 //! backed by AluminOS's native `aluminos_network::Network` stack.
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
@@ -22,7 +22,7 @@ use alloc::{
 use aluminos_acpi::host::Host;
 use aluminos_network::{
     Connection, DNS_TIMEOUT_MS, DnsQuery, Endpoint, Error as NetError, Network, ReceiveStatus,
-    State as NetTcpState,
+    State as NetTcpState, UdpSocket,
 };
 use aluminos_win64::winsock::{
     AF_INET, AF_INET6, AF_UNSPEC, AI_CANONNAME, AI_NUMERICHOST, AI_NUMERICSERV, AI_PASSIVE,
@@ -52,6 +52,11 @@ const MAX_WSAPOLL_ENTRIES: usize = 1024;
 const HOSTENT_BLOCK_BYTES: usize = 512;
 const MAX_RESOLVED_ADDRS: usize = 16;
 const MAX_CANON_BYTES: usize = 256;
+const FD_READ: i32 = 1 << 0;
+const FD_WRITE: i32 = 1 << 1;
+const FD_ACCEPT: i32 = 1 << 3;
+const FD_CONNECT: i32 = 1 << 4;
+const FD_CLOSE: i32 = 1 << 5;
 
 // ---------------------------------------------------------------------------
 // Socket & network bridge state
@@ -94,6 +99,12 @@ enum SocketTransport {
     LoopbackUdp {
         rx_datagrams: VecDeque<([u8; 4], u16, Vec<u8>)>,
     },
+    NativeUdp {
+        handle: Option<UdpSocket>,
+        local_port: u16,
+        tx_datagrams: VecDeque<([u8; 4], u16, Vec<u8>)>,
+        rx_datagrams: VecDeque<([u8; 4], u16, Vec<u8>)>,
+    },
 }
 
 struct SocketEntry {
@@ -106,6 +117,7 @@ struct SocketEntry {
     local_port: u16,
     peer_ip: [u8; 4],
     peer_port: u16,
+    event_select: Option<(u64, i32)>,
     transport: SocketTransport,
 }
 
@@ -163,6 +175,8 @@ impl ResolvedBatch {
 static SOCKETS: Mutex<BTreeMap<u64, SocketEntry>> = Mutex::new(BTreeMap::new());
 static DNS_QUERIES: Mutex<BTreeMap<u64, DnsSlot>> = Mutex::new(BTreeMap::new());
 static NET_RETIRED: Mutex<Vec<NetRetireCmd>> = Mutex::new(Vec::new());
+static PENDING_UDP_CLOSES: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
+static PENDING_WSA_EVENTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static ADDRINFO_CHAINS: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
 static HOSTENT_SLOTS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -177,13 +191,14 @@ static LOCAL_IPV4_PACKED: AtomicU32 = AtomicU32::new(0);
 static SOCKET_EVENT: spin::Once<Option<Arc<Event>>> = spin::Once::new();
 
 /// Clears all per-process Winsock2 handles, DNS slots, and metadata cleanly.
-/// Any active native TCP connections are queued for release on the network owner.
+/// Any active native TCP/UDP handles are queued for release on the network owner.
 pub(crate) fn reset_process() {
     let mut retired = Vec::new();
+    let mut retired_udp = Vec::new();
     {
         let mut table = SOCKETS.lock();
         for entry in table.values_mut() {
-            collect_retired_transport(&mut entry.transport, &mut retired);
+            collect_retired_transport(&mut entry.transport, &mut retired, &mut retired_udp);
         }
         table.clear();
     }
@@ -196,10 +211,19 @@ pub(crate) fn reset_process() {
         }
         dns.clear();
     }
+    let mut wake = false;
     if !retired.is_empty() {
         NET_RETIRED.lock().extend(retired);
+        wake = true;
+    }
+    if !retired_udp.is_empty() {
+        PENDING_UDP_CLOSES.lock().extend(retired_udp);
+        wake = true;
+    }
+    if wake {
         wake_network_worker();
     }
+    PENDING_WSA_EVENTS.lock().clear();
     ADDRINFO_CHAINS.lock().clear();
     HOSTENT_SLOTS.lock().clear();
     NEXT_SOCKET_HANDLE.store(FIRST_SOCKET_HANDLE, Ordering::Release);
@@ -212,7 +236,11 @@ pub(crate) fn reset_process_state() {
     reset_process();
 }
 
-fn collect_retired_transport(transport: &mut SocketTransport, out: &mut Vec<NetRetireCmd>) {
+fn collect_retired_transport(
+    transport: &mut SocketTransport,
+    out: &mut Vec<NetRetireCmd>,
+    out_udp: &mut Vec<UdpSocket>,
+) {
     match transport {
         SocketTransport::NativeTcp { conn, .. } => {
             if let Some(c) = conn.take() {
@@ -231,16 +259,24 @@ fn collect_retired_transport(transport: &mut SocketTransport, out: &mut Vec<NetR
                 out.push(NetRetireCmd::Release(c));
             }
         }
+        SocketTransport::NativeUdp { handle, .. } => {
+            if let Some(h) = handle.take() {
+                out_udp.push(h);
+            }
+        }
         SocketTransport::Unattached
         | SocketTransport::LoopbackTcp { .. }
         | SocketTransport::LoopbackUdp { .. } => {}
     }
 }
 
-/// Returns true while any native Winsock TCP socket, DNS lookup, or retirement
+/// Returns true while any native Winsock TCP/UDP socket, DNS lookup, or retirement
 /// needs network owner polling.
 pub(crate) fn has_pending_network_work() -> bool {
     if !NET_RETIRED.lock().is_empty() {
+        return true;
+    }
+    if !PENDING_UDP_CLOSES.lock().is_empty() {
         return true;
     }
     if !DNS_QUERIES.lock().is_empty() {
@@ -250,12 +286,14 @@ pub(crate) fn has_pending_network_work() -> bool {
     table.values().any(|entry| {
         matches!(
             entry.transport,
-            SocketTransport::NativeTcp { .. } | SocketTransport::NativeListener { .. }
+            SocketTransport::NativeTcp { .. }
+                | SocketTransport::NativeListener { .. }
+                | SocketTransport::NativeUdp { .. }
         )
     })
 }
 
-/// Drives all pending Winsock2 native TCP sockets and DNS queries directly on
+/// Drives all pending Winsock2 native TCP/UDP sockets and DNS queries directly on
 /// the `aluminos_network::Network` owner CPU. Returns an optional next poll
 /// timestamp in milliseconds when work remains active.
 pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
@@ -265,9 +303,12 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
     }
     let local_ip = cached_local_ipv4();
     let mut changed = false;
+    let mut immediate_poll = false;
     let mut any_active = false;
+    let mut pending_events: Vec<u64> = Vec::new();
+    let mut udp_rx_buf: Option<Vec<u8>> = None;
 
-    // 1. Retire closed/abandoned native handles first.
+    // 1. Retire closed/abandoned native TCP/DNS/UDP handles first.
     let retired = {
         let mut queue = NET_RETIRED.lock();
         core::mem::take(&mut *queue)
@@ -285,6 +326,13 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                 let _ = net.cancel_resolve(q);
             }
         }
+    }
+    let retired_udp = {
+        let mut queue = PENDING_UDP_CLOSES.lock();
+        core::mem::take(&mut *queue)
+    };
+    for h in retired_udp {
+        let _ = net.close_udp(h);
     }
 
     // 2. Drive DNS queries.
@@ -549,6 +597,116 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                         any_active = true;
                     }
                 }
+                SocketTransport::NativeUdp {
+                    handle,
+                    local_port,
+                    tx_datagrams,
+                    rx_datagrams,
+                } => {
+                    if handle.is_none()
+                        && !matches!(entry.state, SocketState::Closed | SocketState::Failed(_))
+                    {
+                        match net.open_udp(*local_port) {
+                            Ok((h, bound_port)) => {
+                                *handle = Some(h);
+                                *local_port = bound_port;
+                                entry.local_port = bound_port;
+                                if entry.local_ip == [0; 4] && local_ip != [0; 4] {
+                                    entry.local_ip = local_ip;
+                                }
+                                any_active = true;
+                            }
+                            Err(NetError::WouldBlock) => {
+                                any_active = true;
+                            }
+                            Err(err) => {
+                                let wsa =
+                                    if matches!(err, NetError::InvalidEndpoint) && *local_port != 0
+                                    {
+                                        WSAEADDRINUSE
+                                    } else {
+                                        map_net_error(err)
+                                    };
+                                entry.state = SocketState::Failed(wsa);
+                                entry.options.set_last_error(wsa);
+                                changed = true;
+                                if let Some((ev, mask)) = entry.event_select
+                                    && (mask & (FD_READ | FD_WRITE | FD_CLOSE)) != 0
+                                {
+                                    pending_events.push(ev);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(h) = *handle {
+                        let was_tx_full = tx_datagrams.len() >= MAX_UDP_QUEUE_LEN;
+                        while let Some((dst_ip, dst_port, payload)) = tx_datagrams.pop_front() {
+                            match net.udp_send_to(
+                                h,
+                                Endpoint {
+                                    address: dst_ip,
+                                    port: dst_port,
+                                },
+                                &payload,
+                            ) {
+                                Ok(()) => {
+                                    immediate_poll = true;
+                                }
+                                Err(NetError::WouldBlock) => {
+                                    tx_datagrams.push_front((dst_ip, dst_port, payload));
+                                    break;
+                                }
+                                Err(_) => {
+                                    // Drop invalid/unaddressable datagram without tearing down socket.
+                                }
+                            }
+                        }
+                        if was_tx_full && tx_datagrams.len() < MAX_UDP_QUEUE_LEN {
+                            changed = true;
+                            if let Some((ev, mask)) = entry.event_select
+                                && (mask & FD_WRITE) != 0
+                            {
+                                pending_events.push(ev);
+                            }
+                        }
+
+                        let mut got_rx = false;
+                        while rx_datagrams.len() < MAX_UDP_QUEUE_LEN
+                            && net.udp_can_recv(h).unwrap_or(false)
+                        {
+                            if udp_rx_buf.is_none() {
+                                let mut b = Vec::new();
+                                if b.try_reserve_exact(MAX_UDP_DATAGRAM_BYTES).is_ok() {
+                                    b.resize(MAX_UDP_DATAGRAM_BYTES, 0);
+                                    udp_rx_buf = Some(b);
+                                }
+                            }
+                            let Some(buf) = udp_rx_buf.as_mut() else {
+                                break;
+                            };
+                            match net.udp_recv_from(h, buf) {
+                                Ok(Some((ep, n))) => {
+                                    rx_datagrams.push_back((
+                                        ep.address,
+                                        ep.port,
+                                        buf[..n].to_vec(),
+                                    ));
+                                    got_rx = true;
+                                    changed = true;
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                        if got_rx
+                            && let Some((ev, mask)) = entry.event_select
+                            && (mask & FD_READ) != 0
+                        {
+                            pending_events.push(ev);
+                        }
+                        any_active = true;
+                    }
+                }
                 SocketTransport::Unattached
                 | SocketTransport::LoopbackTcp { .. }
                 | SocketTransport::LoopbackUdp { .. } => {}
@@ -556,8 +714,14 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
         }
     }
 
+    if !pending_events.is_empty() {
+        PENDING_WSA_EVENTS.lock().extend(pending_events);
+    }
     if changed {
         NET_NOTIFY_PENDING.store(true, Ordering::Release);
+        return Some(now_ms);
+    }
+    if immediate_poll {
         return Some(now_ms);
     }
     if any_active {
@@ -571,6 +735,17 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
 pub(crate) fn flush_notifications() {
     if NET_NOTIFY_PENDING.swap(false, Ordering::AcqRel) {
         notify_sockets();
+    }
+    let events = {
+        let mut queue = PENDING_WSA_EVENTS.lock();
+        if queue.is_empty() {
+            Vec::new()
+        } else {
+            core::mem::take(&mut *queue)
+        }
+    };
+    for ev in events {
+        let _ = rt::set_event(ev);
     }
 }
 
@@ -769,7 +944,8 @@ fn socket_readable_len(entry: &SocketEntry) -> usize {
     match &entry.transport {
         SocketTransport::NativeTcp { rx_queue, .. }
         | SocketTransport::LoopbackTcp { rx_queue, .. } => rx_queue.len(),
-        SocketTransport::LoopbackUdp { rx_datagrams } => {
+        SocketTransport::LoopbackUdp { rx_datagrams }
+        | SocketTransport::NativeUdp { rx_datagrams, .. } => {
             rx_datagrams.front().map_or(0, |d| d.2.len())
         }
         SocketTransport::NativeListener { .. } | SocketTransport::Unattached => 0,
@@ -788,7 +964,8 @@ fn is_socket_readable(entry: &SocketEntry) -> bool {
                 || *peer_eof
                 || matches!(entry.state, SocketState::Closed | SocketState::Failed(_))
         }
-        SocketTransport::LoopbackUdp { rx_datagrams } => !rx_datagrams.is_empty(),
+        SocketTransport::LoopbackUdp { rx_datagrams }
+        | SocketTransport::NativeUdp { rx_datagrams, .. } => !rx_datagrams.is_empty(),
         SocketTransport::NativeListener {
             accepted_native,
             accepted_loopback,
@@ -813,6 +990,13 @@ fn is_socket_writable(entry: &SocketEntry) -> bool {
                 && tx_queue.len() < (entry.options.snd_buf as usize).max(4096)
         }
         SocketTransport::LoopbackTcp { .. } => entry.state == SocketState::Connected,
+        SocketTransport::NativeUdp { tx_datagrams, .. } => {
+            tx_datagrams.len() < MAX_UDP_QUEUE_LEN
+                && !matches!(
+                    entry.state,
+                    SocketState::Connecting | SocketState::Closed | SocketState::Failed(_)
+                )
+        }
         SocketTransport::LoopbackUdp { .. } | SocketTransport::Unattached => !matches!(
             entry.state,
             SocketState::Connecting | SocketState::Closed | SocketState::Failed(_)
@@ -1066,7 +1250,61 @@ fn send_core(
                     return SendStep::Err(WSAEADDRNOTAVAIL);
                 }
                 if !is_loopback_or_any(dst_ip) {
-                    // AluminOS `aluminos_network::Network` does not expose raw external UDP sockets.
+                    if !is_network_available() {
+                        return SendStep::Err(WSAENETUNREACH);
+                    }
+                    let entry = table.get_mut(&sock).unwrap();
+                    if let SocketState::Failed(err) = entry.state {
+                        return SendStep::Err(err);
+                    }
+                    if entry.state == SocketState::Closed {
+                        return SendStep::Err(WSAECONNRESET);
+                    }
+                    if !matches!(entry.transport, SocketTransport::NativeUdp { .. }) {
+                        let existing_rx = match &mut entry.transport {
+                            SocketTransport::LoopbackUdp { rx_datagrams } => {
+                                core::mem::take(rx_datagrams)
+                            }
+                            _ => VecDeque::new(),
+                        };
+                        entry.transport = SocketTransport::NativeUdp {
+                            handle: None,
+                            local_port: entry.local_port,
+                            tx_datagrams: VecDeque::new(),
+                            rx_datagrams: existing_rx,
+                        };
+                        if entry.local_ip == [0; 4] {
+                            entry.local_ip = cached_local_ipv4();
+                        }
+                        if entry.state == SocketState::Unbound {
+                            entry.state = SocketState::Bound;
+                        }
+                    }
+                    if let SocketTransport::NativeUdp { tx_datagrams, .. } = &mut entry.transport {
+                        if tx_datagrams.len() < MAX_UDP_QUEUE_LEN {
+                            let sent_len = payload.len() as i32;
+                            tx_datagrams.push_back((dst_ip, dst_port, payload));
+                            drop(table);
+                            wake_network_worker();
+                            return SendStep::Done(sent_len);
+                        }
+                        if non_blocking {
+                            return SendStep::Err(WSAEWOULDBLOCK);
+                        }
+                        let rem = match start_deadline {
+                            Some(dl) => {
+                                let now = rt::now_ns();
+                                if now >= dl {
+                                    return SendStep::Err(WSAETIMEDOUT);
+                                }
+                                dl.saturating_sub(now)
+                            }
+                            None => 10_000_000,
+                        };
+                        drop(table);
+                        wake_network_worker();
+                        return SendStep::Wait(epoch, rem);
+                    }
                     return SendStep::Err(WSAEOPNOTSUPP);
                 }
                 let src_port = if entry.local_port != 0 {
@@ -1091,6 +1329,7 @@ fn send_core(
                         Err(e) => return SendStep::Err(e),
                     }
                 };
+                let mut dest_event: Option<u64> = None;
                 let delivered = if let Some(dest) = table.values_mut().find(|s| {
                     s.sock_type == SOCK_DGRAM
                         && s.local_port == dst_port
@@ -1098,16 +1337,25 @@ fn send_core(
                             || s.local_ip == [127, 0, 0, 1]
                             || s.local_ip == dst_ip)
                 }) {
-                    if let SocketTransport::LoopbackUdp { rx_datagrams } = &mut dest.transport {
-                        if rx_datagrams.len() < MAX_UDP_QUEUE_LEN {
-                            rx_datagrams.push_back(([127, 0, 0, 1], src_port, payload.clone()));
-                            true
-                        } else {
-                            false
+                    let pushed = match &mut dest.transport {
+                        SocketTransport::LoopbackUdp { rx_datagrams }
+                        | SocketTransport::NativeUdp { rx_datagrams, .. } => {
+                            if rx_datagrams.len() < MAX_UDP_QUEUE_LEN {
+                                rx_datagrams.push_back(([127, 0, 0, 1], src_port, payload.clone()));
+                                true
+                            } else {
+                                false
+                            }
                         }
-                    } else {
-                        false
+                        _ => false,
+                    };
+                    if pushed
+                        && let Some((ev, mask)) = dest.event_select
+                        && (mask & FD_READ) != 0
+                    {
+                        dest_event = Some(ev);
                     }
+                    pushed
                 } else {
                     false
                 };
@@ -1115,6 +1363,9 @@ fn send_core(
                 drop(table);
                 if delivered {
                     notify_sockets();
+                    if let Some(ev) = dest_event {
+                        let _ = rt::set_event(ev);
+                    }
                 }
                 return SendStep::Done(sent_len);
             }
@@ -1333,14 +1584,40 @@ fn recv_core(
             if sock_type == SOCK_DGRAM {
                 if !matches!(
                     entry.transport,
-                    SocketTransport::LoopbackUdp { .. } | SocketTransport::Unattached
+                    SocketTransport::LoopbackUdp { .. }
+                        | SocketTransport::NativeUdp { .. }
+                        | SocketTransport::Unattached
                 ) {
                     return RecvStep::Err(WSAEOPNOTSUPP);
                 }
-                if entry.state == SocketState::Connected && !is_loopback_or_any(entry.peer_ip) {
-                    return RecvStep::Err(WSAEOPNOTSUPP);
+                if let SocketState::Failed(err) = entry.state {
+                    return RecvStep::Err(err);
                 }
-                if let SocketTransport::LoopbackUdp { rx_datagrams } = &mut entry.transport
+                let mut wake_for_attach = false;
+                if matches!(
+                    entry.transport,
+                    SocketTransport::LoopbackUdp { .. } | SocketTransport::Unattached
+                ) && entry.local_port != 0
+                    && entry.local_ip[0] != 127
+                    && is_network_available()
+                {
+                    let existing_rx = match &mut entry.transport {
+                        SocketTransport::LoopbackUdp { rx_datagrams } => {
+                            core::mem::take(rx_datagrams)
+                        }
+                        _ => VecDeque::new(),
+                    };
+                    entry.transport = SocketTransport::NativeUdp {
+                        handle: None,
+                        local_port: entry.local_port,
+                        tx_datagrams: VecDeque::new(),
+                        rx_datagrams: existing_rx,
+                    };
+                    wake_for_attach = true;
+                }
+                let is_native = matches!(entry.transport, SocketTransport::NativeUdp { .. });
+                if let SocketTransport::LoopbackUdp { rx_datagrams }
+                | SocketTransport::NativeUdp { rx_datagrams, .. } = &mut entry.transport
                     && let Some((src_ip, src_port, data)) = rx_datagrams.front()
                 {
                     let truncated = data.len() > limit;
@@ -1352,12 +1629,21 @@ fn recv_core(
                     if !peek {
                         rx_datagrams.pop_front();
                     }
+                    if (is_native && !peek) || wake_for_attach {
+                        drop(table);
+                        wake_network_worker();
+                    }
                     if truncated {
                         return RecvStep::Err(WSAEMSGSIZE);
                     }
                     return RecvStep::Got(n, from, true);
                 }
-                if entry.options.non_blocking {
+                let is_non_blocking = entry.options.non_blocking;
+                if wake_for_attach {
+                    drop(table);
+                    wake_network_worker();
+                }
+                if is_non_blocking {
                     return RecvStep::Err(WSAEWOULDBLOCK);
                 }
                 let rem = match deadline {
@@ -1861,6 +2147,7 @@ pub(crate) fn socket(af: i32, sock_type: i32, protocol: i32) -> u64 {
                 local_port: 0,
                 peer_ip: [0; 4],
                 peer_port: 0,
+                event_select: None,
                 transport,
             },
         );
@@ -1897,6 +2184,7 @@ pub(crate) fn closesocket(sock: u64) -> i32 {
         let mut entry = SOCKETS.lock().remove(&sock)?;
         let mut peer_to_eof = None;
         let mut retired = Vec::new();
+        let mut retired_udp = Vec::new();
         match &mut entry.transport {
             SocketTransport::NativeTcp {
                 conn, tx_queue, ..
@@ -1909,8 +2197,8 @@ pub(crate) fn closesocket(sock: u64) -> i32 {
                     }
                 }
             }
-            SocketTransport::NativeListener { .. } => {
-                collect_retired_transport(&mut entry.transport, &mut retired);
+            SocketTransport::NativeListener { .. } | SocketTransport::NativeUdp { .. } => {
+                collect_retired_transport(&mut entry.transport, &mut retired, &mut retired_udp);
             }
             SocketTransport::LoopbackTcp { peer_handle, .. } => {
                 peer_to_eof = peer_handle.take();
@@ -1928,8 +2216,16 @@ pub(crate) fn closesocket(sock: u64) -> i32 {
             *peer_handle = None;
             *peer_eof = true;
         }
+        let mut wake = false;
         if !retired.is_empty() {
             NET_RETIRED.lock().extend(retired);
+            wake = true;
+        }
+        if !retired_udp.is_empty() {
+            PENDING_UDP_CLOSES.lock().extend(retired_udp);
+            wake = true;
+        }
+        if wake {
             wake_network_worker();
         }
         notify_sockets();
@@ -2013,6 +2309,26 @@ pub(crate) fn bind(sock: u64, addr: u64, addrlen: i32) -> i32 {
         entry.local_ip = ip;
         entry.local_port = port;
         entry.state = SocketState::Bound;
+        let mut wake_net = false;
+        if sock_type == SOCK_DGRAM && ip[0] != 127 && is_network_available() {
+            if !matches!(entry.transport, SocketTransport::NativeUdp { .. }) {
+                let existing_rx = match &mut entry.transport {
+                    SocketTransport::LoopbackUdp { rx_datagrams } => core::mem::take(rx_datagrams),
+                    _ => VecDeque::new(),
+                };
+                entry.transport = SocketTransport::NativeUdp {
+                    handle: None,
+                    local_port: port,
+                    tx_datagrams: VecDeque::new(),
+                    rx_datagrams: existing_rx,
+                };
+                wake_net = true;
+            }
+        }
+        drop(table);
+        if wake_net {
+            wake_network_worker();
+        }
         Ok::<_, i32>(())
     });
     match res {
@@ -2144,6 +2460,7 @@ pub(crate) fn accept(sock: u64, addr_out: u64, addrlen_out: u64) -> u64 {
                         local_port,
                         peer_ip,
                         peer_port,
+                        event_select: None,
                         transport: SocketTransport::NativeTcp {
                             conn: Some(conn),
                             pending_connect: None,
@@ -2220,10 +2537,43 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
         };
 
         if sock_type == SOCK_DGRAM {
-            let entry = table.get_mut(&sock).unwrap();
-            entry.peer_ip = dst_ip;
-            entry.peer_port = dst_port;
-            entry.state = SocketState::Connected;
+            let mut wake_net = false;
+            if !is_loopback_or_any(dst_ip) {
+                if !is_network_available() {
+                    return ConnectInit::Err(WSAENETUNREACH);
+                }
+                let entry = table.get_mut(&sock).unwrap();
+                entry.peer_ip = dst_ip;
+                entry.peer_port = dst_port;
+                if entry.local_ip == [0; 4] {
+                    entry.local_ip = cached_local_ipv4();
+                }
+                entry.state = SocketState::Connected;
+                if !matches!(entry.transport, SocketTransport::NativeUdp { .. }) {
+                    let existing_rx = match &mut entry.transport {
+                        SocketTransport::LoopbackUdp { rx_datagrams } => {
+                            core::mem::take(rx_datagrams)
+                        }
+                        _ => VecDeque::new(),
+                    };
+                    entry.transport = SocketTransport::NativeUdp {
+                        handle: None,
+                        local_port: entry.local_port,
+                        tx_datagrams: VecDeque::new(),
+                        rx_datagrams: existing_rx,
+                    };
+                    wake_net = true;
+                }
+            } else {
+                let entry = table.get_mut(&sock).unwrap();
+                entry.peer_ip = dst_ip;
+                entry.peer_port = dst_port;
+                entry.state = SocketState::Connected;
+            }
+            drop(table);
+            if wake_net {
+                wake_network_worker();
+            }
             return ConnectInit::Done;
         }
 
@@ -2288,6 +2638,7 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
                     local_port: dst_port,
                     peer_ip: [127, 0, 0, 1],
                     peer_port: client_port,
+                    event_select: None,
                     transport: SocketTransport::LoopbackTcp {
                         peer_handle: Some(sock),
                         rx_queue: VecDeque::new(),
@@ -2378,12 +2729,25 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
                         let now = rt::now_ns();
                         if now >= deadline {
                             let mut retired = Vec::new();
-                            collect_retired_transport(&mut entry.transport, &mut retired);
+                            let mut retired_udp = Vec::new();
+                            collect_retired_transport(
+                                &mut entry.transport,
+                                &mut retired,
+                                &mut retired_udp,
+                            );
                             entry.state = SocketState::Failed(WSAETIMEDOUT);
                             entry.options.set_last_error(WSAETIMEDOUT);
                             drop(table);
+                            let mut wake = false;
                             if !retired.is_empty() {
                                 NET_RETIRED.lock().extend(retired);
+                                wake = true;
+                            }
+                            if !retired_udp.is_empty() {
+                                PENDING_UDP_CLOSES.lock().extend(retired_udp);
+                                wake = true;
+                            }
+                            if wake {
                                 wake_network_worker();
                             }
                             return ConnectWait::Failed(WSAETIMEDOUT);
@@ -3684,19 +4048,22 @@ pub(crate) fn WSACloseEvent(event: u64) -> i32 {
 }
 
 pub(crate) fn WSAEventSelect(sock: u64, event: u64, network_events: i32) -> i32 {
-    const FD_READ: i32 = 1 << 0;
-    const FD_WRITE: i32 = 1 << 1;
-    const FD_ACCEPT: i32 = 1 << 3;
     let res = kernel(|_| {
         let mut table = SOCKETS.lock();
         let Some(entry) = table.get_mut(&sock) else {
             return Err(WSAENOTSOCK);
         };
-        if network_events != 0 {
+        if event == 0 || network_events == 0 {
+            entry.event_select = None;
+        } else {
+            entry.event_select = Some((event, network_events));
             entry.options.non_blocking = true;
         }
         let ready = ((network_events & (FD_READ | FD_ACCEPT)) != 0 && is_socket_readable(entry))
-            || ((network_events & FD_WRITE) != 0 && is_socket_writable(entry));
+            || ((network_events & FD_WRITE) != 0 && is_socket_writable(entry))
+            || ((network_events & FD_CONNECT) != 0
+                && matches!(entry.state, SocketState::Connected | SocketState::Failed(_)))
+            || ((network_events & FD_CLOSE) != 0 && is_socket_hup(entry));
         Ok(ready)
     });
     match res {
@@ -3716,9 +4083,6 @@ pub(crate) fn WSAEventSelect(sock: u64, event: u64, network_events: i32) -> i32 
 }
 
 pub(crate) fn WSAEnumNetworkEvents(sock: u64, event: u64, out_events: u64) -> i32 {
-    const FD_READ: i32 = 1 << 0;
-    const FD_WRITE: i32 = 1 << 1;
-    const FD_CLOSE: i32 = 1 << 5;
     if out_events == 0 {
         return fail_i32(WSAEFAULT);
     }
@@ -3730,6 +4094,9 @@ pub(crate) fn WSAEnumNetworkEvents(sock: u64, event: u64, out_events: u64) -> i3
         let mut mask = 0i32;
         if is_socket_readable(entry) {
             mask |= FD_READ;
+            if entry.state == SocketState::Listening {
+                mask |= FD_ACCEPT;
+            }
         }
         if is_socket_writable(entry) {
             mask |= FD_WRITE;

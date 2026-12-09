@@ -365,17 +365,18 @@ fn system_time(src: u64, dst: u64) -> u32 {
 
 struct PipeTable {
     next: u64,
-    // Keyed by process ID and the read end of each anonymous byte pipe.
-    buffers: BTreeMap<(u32, u64), VecDeque<u8>>,
-    // Tracks (read_closed, write_closed) per live pipe so EOF / broken-pipe
-    // semantics work cleanly and the entry is removed once both ends close.
-    closed: BTreeMap<(u32, u64), (bool, bool)>,
+    // Keyed globally by the read end handle so parent/child processes sharing
+    // inherited/duplicated anonymous pipes can communicate across PIDs.
+    buffers: BTreeMap<u64, VecDeque<u8>>,
+    // Tracks (read_refs, write_refs) per live pipe so EOF / broken-pipe and
+    // cross-process DuplicateHandle refcounting work cleanly.
+    refs: BTreeMap<u64, (u32, u32)>,
 }
 
 static PIPES: Mutex<PipeTable> = Mutex::new(PipeTable {
     next: 0x4300_0000,
     buffers: BTreeMap::new(),
-    closed: BTreeMap::new(),
+    refs: BTreeMap::new(),
 });
 static PIPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -388,7 +389,7 @@ pub(crate) fn reset_process_state() {
     {
         let mut table = PIPES.lock();
         table.buffers.clear();
-        table.closed.clear();
+        table.refs.clear();
         PIPE_COUNT.store(0, Ordering::Release);
     }
     {
@@ -407,38 +408,57 @@ pub(crate) fn is_pipe_handle(handle: u64) -> bool {
     if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
         return false;
     }
-    let pid = rt::pid();
     let table = PIPES.lock();
     let read_end = handle & !1;
     let is_write = (handle & 1) != 0;
-    if !table.buffers.contains_key(&(pid, read_end)) {
+    let Some(&(r, w)) = table.refs.get(&read_end) else {
         return false;
+    };
+    if is_write { w > 0 } else { r > 0 }
+}
+
+pub(crate) fn pipe_duplicate(handle: u64) -> Option<u64> {
+    if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
+        return None;
     }
-    let (read_closed, write_closed) = table.closed.get(&(pid, read_end)).copied().unwrap_or((false, false));
-    if is_write { !write_closed } else { !read_closed }
+    let mut table = PIPES.lock();
+    let read_end = handle & !1;
+    let is_write = (handle & 1) != 0;
+    let entry = table.refs.get_mut(&read_end)?;
+    if is_write {
+        if entry.1 == 0 {
+            return None;
+        }
+        entry.1 = entry.1.saturating_add(1);
+    } else {
+        if entry.0 == 0 {
+            return None;
+        }
+        entry.0 = entry.0.saturating_add(1);
+    }
+    Some(handle)
 }
 
 pub(crate) fn pipe_write(handle: u64, data: &[u8]) -> Option<Result<usize, u32>> {
     if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
         return None;
     }
-    let pid = rt::pid();
     let mut table = PIPES.lock();
     let read_end = handle & !1;
-    if !table.buffers.contains_key(&(pid, read_end)) {
+    if !table.buffers.contains_key(&read_end) {
         return None;
     }
     if (handle & 1) == 0 {
         return Some(Err(5)); // ERROR_ACCESS_DENIED: write to read end
     }
-    let (read_closed, write_closed) = table.closed.get(&(pid, read_end)).copied().unwrap_or((false, false));
-    if write_closed {
+    let (r, w) = table.refs.get(&read_end).copied().unwrap_or((0, 0));
+    if w == 0 {
         return Some(Err(6)); // ERROR_INVALID_HANDLE
     }
-    if read_closed {
+    if r == 0 {
         return Some(Err(109)); // ERROR_BROKEN_PIPE
     }
-    if let Some(buf) = table.buffers.get_mut(&(pid, read_end)) {
+    if let Some(buf) = table.buffers.get_mut(&read_end) {
         buf.extend(data);
     }
     Some(Ok(data.len()))
@@ -448,26 +468,21 @@ pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32
     if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
         return None;
     }
-    let pid = rt::pid();
     let read_end = handle & !1;
     loop {
         {
             let mut table = PIPES.lock();
-            if !table.buffers.contains_key(&(pid, read_end)) {
+            if !table.buffers.contains_key(&read_end) {
                 return None;
             }
             if (handle & 1) != 0 {
                 return Some(Err(5)); // ERROR_ACCESS_DENIED: read from write end
             }
-            let (read_closed, write_closed) = table
-                .closed
-                .get(&(pid, read_end))
-                .copied()
-                .unwrap_or((false, false));
-            if read_closed {
+            let (r, w) = table.refs.get(&read_end).copied().unwrap_or((0, 0));
+            if r == 0 {
                 return Some(Err(6)); // ERROR_INVALID_HANDLE
             }
-            let buf = table.buffers.get_mut(&(pid, read_end)).unwrap();
+            let buf = table.buffers.get_mut(&read_end).unwrap();
             if dst.is_empty() {
                 return Some(Ok(0));
             }
@@ -478,7 +493,7 @@ pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32
                 }
                 return Some(Ok(avail));
             }
-            if write_closed {
+            if w == 0 {
                 return Some(Err(109)); // ERROR_BROKEN_PIPE (EOF)
             }
         }
@@ -497,28 +512,26 @@ pub(crate) fn pipe_close(handle: u64) -> bool {
     if PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_pipe_handle_range(handle) {
         return false;
     }
-    let pid = rt::pid();
     let mut table = PIPES.lock();
     let read_end = handle & !1;
     let is_write = (handle & 1) != 0;
-    if !table.buffers.contains_key(&(pid, read_end)) {
+    let Some(state) = table.refs.get_mut(&read_end) else {
         return false;
-    }
-    let state = table.closed.entry((pid, read_end)).or_insert((false, false));
+    };
     if is_write {
-        if state.1 {
+        if state.1 == 0 {
             return false;
         }
-        state.1 = true;
+        state.1 -= 1;
     } else {
-        if state.0 {
+        if state.0 == 0 {
             return false;
         }
-        state.0 = true;
+        state.0 -= 1;
     }
-    if state.0 && state.1 {
-        table.buffers.remove(&(pid, read_end));
-        table.closed.remove(&(pid, read_end));
+    if state.0 == 0 && state.1 == 0 {
+        table.buffers.remove(&read_end);
+        table.refs.remove(&read_end);
         PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
     }
     true
@@ -895,14 +908,13 @@ pub(crate) fn TzSpecificLocalTimeToSystemTime(_tz: u64, local: u64, utc: u64) ->
 
 pub(crate) fn CreatePipe(read_out: u64, write_out: u64, _sec: u64, _size: u32) -> u32 {
     if read_out == 0 || write_out == 0 { return fail(87); }
-    let pid = rt::pid();
     kernel(|_| {
         let mut table = PIPES.lock();
         let read = table.next;
         let Some(next) = read.checked_add(2) else { return Err(8) };
         table.next = next;
-        table.buffers.insert((pid, read), VecDeque::new());
-        table.closed.remove(&(pid, read));
+        table.buffers.insert(read, VecDeque::new());
+        table.refs.insert(read, (1, 1));
         PIPE_COUNT.store(table.buffers.len(), Ordering::Release);
         put(read_out, read);
         put(write_out, read + 1);
@@ -911,13 +923,27 @@ pub(crate) fn CreatePipe(read_out: u64, write_out: u64, _sec: u64, _size: u32) -
 }
 
 pub(crate) fn PeekNamedPipe(pipe: u64, buf: u64, buf_size: u32, read_out: u64, avail_out: u64, left_out: u64) -> u32 {
-    let pid = rt::pid();
     kernel(|_| {
+        if crate::win64_multiprocess::is_named_pipe_handle(pipe) {
+            let cap = if buf == 0 { 0 } else { (buf_size as usize).min(64 * 1024) };
+            let mut tmp = alloc::vec![0u8; cap];
+            let Some(res) = crate::win64_multiprocess::named_pipe_peek(pipe, &mut tmp) else {
+                return Err(6);
+            };
+            let (copied, avail) = res?;
+            if copied > 0 && buf != 0 {
+                copy(buf, &tmp[..copied]);
+            }
+            put(read_out, copied as u32);
+            put(avail_out, avail.min(u32::MAX as usize) as u32);
+            put(left_out, 0u32);
+            return Ok(1);
+        }
         let table = PIPES.lock();
-        if table.closed.get(&(pid, pipe)).is_some_and(|&(read_closed, _)| read_closed) {
+        if table.refs.get(&pipe).is_none_or(|&(r, _)| r == 0) {
             return Err(6);
         }
-        let Some(bytes) = table.buffers.get(&(pid, pipe)) else { return Err(6) };
+        let Some(bytes) = table.buffers.get(&pipe) else { return Err(6) };
         let count = if buf == 0 { 0 } else { bytes.len().min(buf_size as usize) };
         let (front, back) = bytes.as_slices();
         let first = front.len().min(count);

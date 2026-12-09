@@ -387,7 +387,7 @@ pub(crate) fn BitBlt(
     rop: u32,
 ) -> i32 {
     kernel(|_| {
-        with_gdi(|gdi| {
+        let (ok, present_hwnd) = with_gdi(|gdi| {
             if hdcSrc != 0 {
                 sync_dc_dib_from_guest(gdi, hdcSrc);
             }
@@ -395,11 +395,21 @@ pub(crate) fn BitBlt(
                 sync_dc_dib_from_guest(gdi, hdc);
             }
             let ok = gdi.bit_blt(hdc, x, y, cx, cy, hdcSrc, x1, y1, rop);
-            if ok {
+            let hwnd = if ok {
                 sync_dc_dib_to_guest(gdi, hdc);
-            }
-            i32::from(ok)
-        })
+                match gdi.dc_target(hdc) {
+                    Some(SurfaceTarget::Window(h)) if h != 0 => Some(h),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (ok, hwnd)
+        });
+        if let Some(hwnd) = present_hwnd {
+            present_window_surface(hwnd);
+        }
+        i32::from(ok)
     })
 }
 
@@ -417,7 +427,7 @@ pub(crate) fn StretchBlt(
     rop: u32,
 ) -> i32 {
     kernel(|_| {
-        with_gdi(|gdi| {
+        let (ok, present_hwnd) = with_gdi(|gdi| {
             if hdcSrc != 0 {
                 sync_dc_dib_from_guest(gdi, hdcSrc);
             }
@@ -427,11 +437,21 @@ pub(crate) fn StretchBlt(
             let ok = gdi.stretch_blt(
                 hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, rop,
             );
-            if ok {
+            let hwnd = if ok {
                 sync_dc_dib_to_guest(gdi, hdcDest);
-            }
-            i32::from(ok)
-        })
+                match gdi.dc_target(hdcDest) {
+                    Some(SurfaceTarget::Window(h)) if h != 0 => Some(h),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (ok, hwnd)
+        });
+        if let Some(hwnd) = present_hwnd {
+            present_window_surface(hwnd);
+        }
+        i32::from(ok)
     })
 }
 
@@ -475,10 +495,10 @@ pub(crate) fn StretchDIBits(
         if lpBits != 0 && !read_guest_bytes(lpBits, &mut raw) {
             return 0;
         }
-        with_gdi(|gdi| {
+        let (lines, present_hwnd) = with_gdi(|gdi| {
             sync_dc_dib_from_guest(gdi, hdc);
             let Some(target) = gdi.dc_target(hdc) else {
-                return 0;
+                return (0, None);
             };
             let pat_color = gdi.dc_brush_color(hdc).unwrap_or(0x00FF_FFFF);
             let lines = if let Some(dst) = gdi.surface_mut(target) {
@@ -489,14 +509,22 @@ pub(crate) fn StretchDIBits(
             } else {
                 0
             };
+            let mut present_hwnd = None;
             if lines > 0 {
                 if let SurfaceTarget::Window(hwnd) = target {
                     gdi.bump_window_generation(hwnd);
+                    if hwnd != 0 {
+                        present_hwnd = Some(hwnd);
+                    }
                 }
                 sync_dc_dib_to_guest(gdi, hdc);
             }
-            lines
-        })
+            (lines, present_hwnd)
+        });
+        if let Some(hwnd) = present_hwnd {
+            present_window_surface(hwnd);
+        }
+        lines
     })
 }
 
@@ -543,10 +571,10 @@ pub(crate) fn SetDIBitsToDevice(
         if !read_guest_bytes(lpvBits, &mut raw) {
             return 0;
         }
-        with_gdi(|gdi| {
+        let (lines, present_hwnd) = with_gdi(|gdi| {
             sync_dc_dib_from_guest(gdi, hdc);
             let Some(target) = gdi.dc_target(hdc) else {
-                return 0;
+                return (0, None);
             };
             let lines = if let Some(dst) = gdi.surface_mut(target) {
                 set_dibits_to_surface(
@@ -556,14 +584,22 @@ pub(crate) fn SetDIBitsToDevice(
             } else {
                 0
             };
+            let mut present_hwnd = None;
             if lines > 0 {
                 if let SurfaceTarget::Window(hwnd) = target {
                     gdi.bump_window_generation(hwnd);
+                    if hwnd != 0 {
+                        present_hwnd = Some(hwnd);
+                    }
                 }
                 sync_dc_dib_to_guest(gdi, hdc);
             }
-            lines
-        })
+            (lines, present_hwnd)
+        });
+        if let Some(hwnd) = present_hwnd {
+            present_window_surface(hwnd);
+        }
+        lines
     })
 }
 

@@ -152,6 +152,7 @@ mod win64_desktop_ext;
 mod win64_gui_compat;
 mod win64_dwrite;
 mod win64_installer;
+mod win64_multiprocess;
 mod linux_vm;
 mod linux_runtime;
 mod linux_tmpfs;
