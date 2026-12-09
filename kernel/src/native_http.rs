@@ -213,6 +213,7 @@ impl Worker {
             if crate::browser_diagnostics::selected() == crate::browser_diagnostics::Diagnostic::SmpForeign && owned.engine.pending() == 0 { crate::component_runtime::fatal("HTTP panic needs pending output"); }
         }
         let previous_address = owned.engine.network_mut().ipv4_configuration().map(|c|c.address);
+        let previous_secondary = owned.secondary.as_mut().and_then(|(s, _)| s.network_mut().ipv4_configuration().map(|c| c.address));
         let clock = self.clock;
         let now = self.host.now_ns() / 1_000_000;
         let result = crate::native_operation::run_owned(scheduler, move || {
@@ -313,6 +314,10 @@ impl Worker {
         crate::shell_native::publish_network_lease(config.map(|c| c.address), matches!(owned.net, Net::Wifi { .. }));
         if previous_address != config.map(|c| c.address) {
             crate::application_runtime::record(format_args!("network IPv4 lease {:?}", config.map(|c| (c.address, c.prefix_len, c.gateway))));
+        }
+        let secondary_config = owned.secondary.as_mut().and_then(|(s, _)| s.network_mut().ipv4_configuration());
+        if previous_secondary != secondary_config.map(|c| c.address) {
+            crate::application_runtime::record(format_args!("secondary network IPv4 lease {:?}", secondary_config.map(|c| (c.address, c.prefix_len, c.gateway))));
         }
         self.owned = Some(owned);
         Ok(())

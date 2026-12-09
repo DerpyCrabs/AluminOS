@@ -433,14 +433,15 @@ impl<'a> Provider<'a>{
                             .into_boxed_slice()
                             .try_into()
                             .expect("LRC size");
-                    crate::intel_lrc::reset_client_state(
+                    crate::intel_lrc::reset_client_state_for(
                         &mut fresh[..],
                         crate::intel_lrc::GGTT,
                         crate::intel_lrc::RING_GGTT,
                         crate::intel_lrc::RING_BYTES,
-                        self.memory.ppgtt.address().get(),
+                        self.memory.hw_ppgtt_root(),
                         live_head,
                         live_tail,
+                        crate::intel_gpu::is_panther_lake(self.memory.pci_id),
                     )
                     .map_err(Error::Lrc)?;
                     fresh
@@ -559,7 +560,7 @@ impl<'a> Provider<'a>{
             if self.wake.is_none() {
                 self.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
                 if memory.scheduled {
-                    gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
+                    gt::apply_rcs_workarounds_for(&mut bus, memory.pci_id).map_err(Error::Wake)?;
                 }
             }
             let wake_now = self.host.now_ns();
@@ -1035,7 +1036,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             if p.wake.is_none() {
                 p.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
                 if memory.scheduled {
-                    gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
+                    gt::apply_rcs_workarounds_for(&mut bus, memory.pci_id).map_err(Error::Wake)?;
                 }
             }
             p.wake_hold_until = p.host.now_ns().saturating_add(WAKE_HOLD_NS);
@@ -1054,7 +1055,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         }
         let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let irq_event=p.interrupts.as_ref().map(|registration|registration.interrupt_event());
-        let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
+        let mut io=RcsIo{pci_id:memory.pci_id,ring:&mut memory.ring,context:&mut memory.context,
             fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,registers:&mut bus,
             interrupts:&mut p.irq_sources,route:p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,send:&mut p.ct_send,recv:&mut p.ct_recv,out:&mut out,
             irq_event:irq_event.as_deref(),
@@ -1155,6 +1156,7 @@ fn stream_poll_step(p: &mut Provider<'_>, target: u64, blocking: bool) -> Result
         let queue = p.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let irq_event = p.interrupts.as_ref().map(|registration| registration.interrupt_event());
         let mut io = RcsIo {
+            pci_id: p.memory.pci_id,
             ring: &mut p.memory.ring, context: &mut p.memory.context,
             fence: &p.memory.fence, hwsp: &p.memory.hwsp, ct: &mut p.memory.ct, queue, registers: &mut bus,
             interrupts: &mut p.irq_sources, route: p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,
@@ -1201,13 +1203,14 @@ fn stream_flush_and_drain(p: &mut Provider<'_>) -> i32 {
         if p.wake.is_none() {
             p.wake = Some(gt::RenderWake::acquire(&mut bus).map_err(Error::Wake)?);
             if memory.scheduled {
-                gt::apply_rcs_workarounds(&mut bus).map_err(Error::Wake)?;
+                gt::apply_rcs_workarounds_for(&mut bus, memory.pci_id).map_err(Error::Wake)?;
             }
         }
         p.wake_hold_until = p.host.now_ns().saturating_add(WAKE_HOLD_NS);
         let queue = memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
         let irq_event = p.interrupts.as_ref().map(|registration| registration.interrupt_event());
         let mut io = RcsIo {
+            pci_id: memory.pci_id,
             ring: &mut memory.ring, context: &mut memory.context,
             fence: &memory.fence, hwsp: &memory.hwsp, ct: &mut memory.ct, queue, registers: &mut bus,
             interrupts: &mut p.irq_sources, route: p.route.as_ref().ok_or(Error::Io(HostError::Denied))?,

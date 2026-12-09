@@ -40,10 +40,12 @@ impl Mtrrs {
         self.verify_ranges(ranges, true)
     }
     fn verify_ranges(&self, ranges: &[Range], framebuffer: bool) -> Result<(), Error> {
+        let default_type = self.default & 0xff;
         if !(32..=52).contains(&self.bits)
             || ranges.len() > 4096
             || !supports_ranges(self.cap)
-            || self.default != 0xc06
+            || (self.default & !0xff) != 0xc00
+            || !matches!(default_type, 0 | 6)
         {
             return Err(Error::Unsupported);
         }
@@ -135,7 +137,7 @@ impl Mtrrs {
                             matches |= 1u8 << t;
                         }
                     }
-                    types = if matches == 0 { 1 << 6 } else { matches };
+                    types = if matches == 0 { 1u8 << default_type } else { matches };
                 }
                 // With PAT=WB, only an all-WB MTRR match is effective WB.
                 // UC dominance, WB+WT=>WT, and undefined mixtures all fail.
@@ -217,6 +219,49 @@ mod tests {
         m.variable[1] = (0, 0);
         assert_eq!(m.verify(&[r(0x100000, 0x101000)]), Ok(()));
         assert!(matches!(m.verify(&[r(0x80000000, 0x80001000)]), Err(Error::NonWb { .. })));
+    }
+    #[test]
+    fn default_uc_with_explicit_wb_variable_mtrr_covers_ram_and_rejects_uncovered_uc() {
+        let mut m = observed();
+        m.bits = 46;
+        m.cap = 0x5d0a;
+        m.default = 0xc00;
+        m.fixed[2] = 0; // 0xa0000..0xc0000 UC hole
+        for slot in &mut m.fixed[3..] {
+            *slot = 0x0606060606060606;
+        }
+        m.variable = [(0, 0); 16];
+        m.variable[0] = (0x0000_0000_0000_0006, 0x0000_3fe0_0000_0800); // 0..128 GiB WB
+        m.variable[1] = (0x0000_0000_7c00_0000, 0x0000_3fff_fc00_0800); // 64 MiB UC hole
+        m.variable[2] = (0x0000_0000_8000_0000, 0x0000_3fff_8000_0800); // 2 GiB UC hole
+        m.variable[3] = (0x0000_0010_7f80_0000, 0x0000_3fff_ff80_0800); // 8 MiB UC hole
+        m.variable[4] = (0x0000_0080_0000_0001, 0x0000_3fff_ff00_0800); // 16 MiB WC PCIe window
+        assert_eq!(
+            m.verify(&[
+                r(0x1000, 0x9f000),
+                r(0x100000, 0x6e000000),
+                r(0x1_0840_0000, 0x10_7f80_0000),
+            ]),
+            Ok(())
+        );
+        // Uncovered region above 128 GiB resolves to default UC and is rejected for RAM.
+        assert!(matches!(
+            m.verify(&[r(0x20_0000_0000, 0x20_0000_1000)]),
+            Err(Error::NonWb { types: 1, .. })
+        ));
+        // UC holes inside 0..128 GiB are rejected for RAM.
+        assert!(matches!(
+            m.verify(&[r(0x10_7f80_0000, 0x10_7f80_1000)]),
+            Err(Error::NonWb { .. })
+        ));
+        // Device / framebuffer checks accept both WC PCIe window and default-UC MMIO.
+        assert_eq!(
+            m.verify_framebuffer(&[
+                r(0x80_0000_0000, 0x80_0100_0000),
+                r(0x80_7100_0000, 0x80_7120_0000),
+            ]),
+            Ok(())
+        );
     }
     #[test]
     fn malformed_and_unsupported_fail_closed() {

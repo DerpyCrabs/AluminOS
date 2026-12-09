@@ -1239,3 +1239,230 @@ fn plane_scaler_aspect_fit_and_rgbx_plane_ctl() {
     assert_eq!(bus.wells.regs[&0x68180], 0);
     assert_eq!(bus.wells.regs[&0x68174], 0);
 }
+
+#[test]
+fn display30_edp_a_cdclk_c10_train_and_oled_5nit_contract() {
+    struct EdpBus {
+        regs: std::collections::BTreeMap<u32, u32>,
+        dpcd: std::collections::BTreeMap<u32, u8>,
+        c10_writes: Vec<(u8, u16, u8)>,
+        link_m1_relatched_after_normal: bool,
+        blc_enabled_before_stream: bool,
+        now: u64,
+    }
+    impl intel_guc_upload::Bus for EdpBus {
+        type Fault = ();
+        fn read(&mut self, reg: u32) -> Result<u32, ()> {
+            if reg == 0x70040 && self.regs.get(&0x70008) == Some(&0xc000_0000) {
+                *self.regs.entry(0x70040).or_default() += 1;
+                *self.regs.entry(0x70048).or_default() += 8334;
+            }
+            Ok(*self.regs.get(&reg).unwrap_or(&0))
+        }
+        fn write(&mut self, reg: u32, value: u32) -> Result<(), ()> {
+            match reg {
+                0x46070 => {
+                    let mut next = value;
+                    if value & (1 << 31) != 0 {
+                        next |= 1 << 30;
+                    } else {
+                        next &= !(1 << 30);
+                    }
+                    if value & (1 << 23) != 0 {
+                        next |= 1 << 22;
+                    } else {
+                        next &= !(1 << 22);
+                    }
+                    self.regs.insert(reg, next);
+                }
+                0xc7204 => {
+                    if value & (1 << 2) != 0 && self.regs.get(&0x70008).copied().unwrap_or(0) & (1 << 30) == 0 {
+                        self.blc_enabled_before_stream = true;
+                    }
+                    self.regs.insert(reg, value);
+                    let status = if value & 1 != 0 { 0x8000_0008 } else { 0 };
+                    self.regs.insert(0xc7200, status);
+                }
+                0x16fa10 if value & (1 << 31) != 0 => {
+                    let word0 = self.regs.get(&0x16fa14).copied().unwrap_or(0).to_be_bytes();
+                    let cmd = word0[0] & 0xf0;
+                    let addr = ((u32::from(word0[0] & 0x0f)) << 16)
+                        | (u32::from(word0[1]) << 8)
+                        | u32::from(word0[2]);
+                    let count = usize::from(word0[3]) + 1;
+                    let mut reply = [0u8; 20];
+                    let reply_len = if cmd == 0x90 {
+                        reply[0] = 0;
+                        for i in 0..count {
+                            reply[1 + i] = *self.dpcd.get(&(addr + i as u32)).unwrap_or(&0);
+                        }
+                        1 + count
+                    } else if cmd == 0x80 {
+                        let mut payload = [0u8; 16];
+                        for w in 0..4 {
+                            let bytes = self.regs.get(&(0x16fa18 + w as u32 * 4)).copied().unwrap_or(0).to_be_bytes();
+                            payload[w * 4..w * 4 + 4].copy_from_slice(&bytes);
+                        }
+                        for i in 0..count {
+                            self.dpcd.insert(addr + i as u32, payload[i]);
+                        }
+                        reply[0] = 0;
+                        1
+                    } else {
+                        reply[0] = 0;
+                        1
+                    };
+                    for (i, chunk) in reply[..reply_len].chunks(4).enumerate() {
+                        let mut w = [0u8; 4];
+                        w[..chunk.len()].copy_from_slice(chunk);
+                        self.regs.insert(0x16fa14 + i as u32 * 4, u32::from_be_bytes(w));
+                    }
+                    self.regs.insert(0x16fa10, (1 << 30) | ((reply_len as u32) << 20) | (1 << 19));
+                }
+                0x64000 => {
+                    let mut next = value;
+                    if value & (1 << 29) != 0 { next |= 1 << 28; } else { next &= !(1 << 28); }
+                    self.regs.insert(reg, next);
+                    let base = self.regs.entry(0x16fa00).or_default();
+                    if value >> 31 == 1 { *base &= !(1 << 7); } else { *base |= 1 << 7; }
+                }
+                0x16fa04 => {
+                    self.regs.insert(reg, (value & !0x3300_0000) | ((value & 0xc000_0000) >> 2));
+                }
+                0x16fa60 => {
+                    self.regs.insert(reg, (value & !0x5500_0000) | ((value & 0xaa00_0000) >> 1));
+                }
+                0x16fa40 | 0x16fa44 => {
+                    self.regs.insert(reg, 0);
+                    if value & (1 << 31) != 0 {
+                        let lane = u8::from(reg == 0x16fa44);
+                        let cmd = (value >> 27) & 0xf;
+                        let addr = (value & 0xfff) as u16;
+                        let data = ((value >> 16) & 0xff) as u8;
+                        if cmd == 1 || cmd == 2 {
+                            self.c10_writes.push((lane, addr, data));
+                        }
+                        let reply = match cmd { 3 => 4, 2 => 5, 1 => 0, _ => 0 };
+                        self.regs.insert(reg + 8, (1 << 31) | (reply << 27));
+                    }
+                }
+                0x70008 => {
+                    let next = if value >> 31 != 0 { value | (1 << 30) } else { value & !(1 << 30) };
+                    self.regs.insert(reg, next);
+                }
+                0x60040 => {
+                    if self.regs.get(&0x60540).copied().unwrap_or(0) & ((1 << 31) | (7 << 8))
+                        == ((1 << 31) | (3 << 8))
+                    {
+                        self.link_m1_relatched_after_normal = true;
+                    }
+                    self.regs.insert(reg, value);
+                }
+                0x45234 => {
+                    self.regs.insert(reg, value & !(1 << 31));
+                }
+                0x45404 => {
+                    let req = (1 << 1) | (1 << 11);
+                    self.regs.insert(reg, (value & !(req >> 1)) | ((value & req) >> 1));
+                }
+                _ => {
+                    self.regs.insert(reg, value);
+                }
+            }
+            Ok(())
+        }
+        fn now_ns(&mut self) -> u64 { self.now += 1000; self.now }
+        fn relax(&mut self) {}
+        fn publish(&mut self) {}
+    }
+
+    let mut bus = EdpBus {
+        regs: [
+            (0x42000, (1 << 27) | (1 << 26) | (1 << 21)),
+            (0x51004, 2 << 29),
+            (0x46070, 0x13),
+            (0x16fa00, (1 << 24) | (1 << 7)),
+            (0xc7204, 0x70),
+        ].into(),
+        dpcd: [
+            (0x000, 0x14), (0x001, 0x1e), (0x002, 0xc4),
+            (0x202, 0x77), (0x203, 0x77), (0x204, 0x01),
+            (0x700, 0x06), (0x701, 0x9b), (0x702, 0x86), (0x703, 0xf4),
+        ].into(),
+        c10_writes: Vec::new(),
+        link_m1_relatched_after_normal: false,
+        blc_enabled_before_stream: false,
+        now: 0,
+    };
+
+    let pw = power::Power::acquire(&mut bus).unwrap();
+    let clock = power::CoreClock::acquire_for(&mut bus, &pw, true).unwrap();
+    assert_eq!(bus.regs[&0x46000], 1 << 25);
+    assert_eq!(bus.regs[&0x46070] & 0xff, 16);
+    // ThinkPad 2880x1800 @ 120Hz (709.633 MHz) crawls CDCLK PLL to ratio 19 (364.8 MHz).
+    clock.configure_idle_pipe(&mut bus, 709_633_000).unwrap();
+    assert_eq!(bus.regs[&0x46070] & 0xff, 19);
+    assert_eq!(bus.regs[&0x46008], 0x8f00_ffff);
+    assert_eq!(bus.regs[&0x46000], 1 << 25);
+
+    let port = dp_aux::Port::from_vbt_for(10, 0x40, false, true)
+        .unwrap()
+        .with_lane_reversal(true);
+    let mut conn = port.connect(&mut bus).unwrap().unwrap();
+    assert!(!bus.blc_enabled_before_stream);
+    assert_eq!(bus.regs[&0xc7204] & (1 << 2), 0);
+    // OLED luminance clamped to 5000 millinits (0x001388) immediately on connect.
+    assert_eq!([bus.dpcd[&0x734], bus.dpcd[&0x735], bus.dpcd[&0x736]], [0x88, 0x13, 0x00]);
+
+    let link = conn.link().unwrap();
+    let mode = Timing {
+        pixel_clock_hz: 709_633_000, width: 2880, height: 1800,
+        htotal: 3080, hsync_start: 2888, hsync_end: 2920,
+        vtotal: 1920, vsync_start: 1880, vsync_end: 1896,
+        hsync_positive: true, vsync_positive: false,
+    };
+    let dp_mode = timing::DpMode::new(mode, link).unwrap();
+    conn.train_stream(&mut bus, timing::Pipe::A, &dp_mode).unwrap();
+    assert_eq!(bus.regs[&0x46140], 1 << 28);
+    assert_eq!(bus.regs[&0x60400] & (0xf << 27), 1 << 27);
+    // Lane-reversed ThinkPad eDP-1: PORT_REVERSAL in both PORT_BUF_CTL1 and DDI_BUF_CTL,
+    // LANE1_PHY_CLOCK_SELECT + Lane 1 PLL/REFCLK in PORT_CLOCK_CTL, non-SSC C10 PLL.
+    assert_eq!(bus.regs[&0x16fa00] & ((1 << 16) | 14), (1 << 16) | 6);
+    assert_eq!(bus.regs[&0x16fa60] & 0xff00_8500, 0x0f00_8500);
+    assert_eq!(bus.regs[&0x64000] & ((1 << 31) | (1 << 29) | (1 << 28) | (1 << 16) | 14),
+        (1 << 31) | (1 << 29) | (1 << 28) | (1 << 16) | 6);
+    // Display 30 fixed-RR VRR timing generator programmed before stream start.
+    assert_eq!(bus.regs[&0x60434], 0x77f);
+    assert_eq!(bus.regs[&0x60424], 0x77f);
+    assert_eq!(bus.regs[&0x60438], 0x77f);
+    assert_eq!(bus.regs[&0x60078], 0x0018_0028);
+    assert_eq!(bus.regs[&0x60204], 0x0000_0028);
+    assert!(bus.c10_writes.iter().any(|&(l, a, v)| l == 0 && a == 0xc00 && v == 0x34));
+    assert!(bus.c10_writes.iter().any(|&(l, a, v)| l == 0 && a == 0xc04 && v == 0x00));
+    assert!(bus.c10_writes.iter().any(|&(l, a, v)| l == 0 && a == 0xc20 && v == 0x21));
+    assert!(!bus.blc_enabled_before_stream);
+
+    let period = conn.start_stream(&mut bus).unwrap();
+    assert_eq!(period, 8334);
+    assert!(bus.link_m1_relatched_after_normal);
+    assert_eq!(bus.regs[&0x45230], (200 << 16) | (1 << 12) | (1 << 4) | 1);
+    assert_eq!(bus.regs[&0x45234], (364 << 20) | (810 << 8) | 2);
+    assert_eq!(bus.dpcd[&0x107], 0x80);
+    assert!(!bus.blc_enabled_before_stream);
+    assert_eq!(bus.regs[&0x60a70], 1 << 31);
+    assert_eq!(bus.regs[&0x60420], (1 << 31) | (1 << 29) | 58);
+    assert_ne!(bus.regs[&0xc7204] & (1 << 2), 0);
+    // PIN-enable OLED (general_cap1=0x9b, bit 2 = 0) does not write DPCD 0x720.
+    assert_eq!(bus.dpcd.get(&0x720).copied().unwrap_or(0), 0);
+
+    conn.stop_transport(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x60420], 0);
+    assert_eq!(bus.regs[&0x60a70], 0);
+    assert_eq!(bus.regs[&0xc7204] & 0x5, 0);
+    assert_eq!(bus.regs[&0x64000] & ((1 << 31) | (1 << 29)), 0);
+    assert_eq!(bus.regs[&0x16fa60] & 0xff00_0100, 0);
+    conn.release(&mut bus).unwrap();
+    clock.restore(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x46070], 0x13);
+    pw.release(&mut bus).unwrap();
+}

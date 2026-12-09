@@ -40,7 +40,10 @@ static struct native_root output;
 static struct root_diagnostic diagnostic;
 static uacpi_status extract(uacpi_namespace_node *n) {
     struct roots_context ctx={&output,1,0,UACPI_STATUS_OK,&diagnostic};
-    root(&ctx,n,0); return ctx.status;
+    uacpi_iteration_decision decision = root(&ctx,n,0);
+    if (ctx.status == UACPI_STATUS_OK) assert(decision == UACPI_ITERATION_DECISION_NEXT_PEER);
+    else assert(decision == UACPI_ITERATION_DECISION_BREAK);
+    return ctx.status;
 }
 int main(void) {
     uacpi_namespace_node parent={.cca=1,.value=0};

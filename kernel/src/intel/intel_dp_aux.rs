@@ -13,7 +13,61 @@ const POWER: u32 = 1 << 19;
 pub enum Error<E> { Io(E), Unavailable, Busy, Size, Status(u32), Timeout }
 
 #[derive(Clone, Copy)]
-pub struct Port { index: u32, aux: u32, legacy: bool }
+pub struct Port { index: u32, aux: u32, legacy: bool, edp: bool, display30: bool, lane_reversal: bool }
+
+const PP_STATUS: u32 = 0xc7200;
+const PP_CONTROL: u32 = 0xc7204;
+const PP_ON: u32 = 1 << 31;
+const PP_SEQUENCE_MASK: u32 = 3 << 28;
+const PANEL_POWER_ON: u32 = 1 << 0;
+const PANEL_POWER_RESET: u32 = 1 << 1;
+const EDP_BLC_ENABLE: u32 = 1 << 2;
+
+impl Port {
+    const fn base(self) -> u32 {
+        if self.edp { 0x16fa00 } else { 0x16f200 + self.index * 0x200 }
+    }
+    const fn aux_ctl(self) -> u32 {
+        if self.edp { 0x16fa10 } else { 0x16f210 + self.aux * 0x200 }
+    }
+    const fn ddi_buf_ctl(self) -> u32 {
+        if self.edp { 0x64000 } else { 0x64300 + self.index * 0x100 }
+    }
+    const fn d2d_reg(self) -> u32 {
+        if self.display30 { self.ddi_buf_ctl() } else { self.base() }
+    }
+    const fn trans_clk_sel(self) -> u32 {
+        if self.edp { 1 << 28 } else { (6 + self.index) << 28 }
+    }
+    const fn trans_ddi_select(self) -> u32 {
+        if self.edp { 1 << 27 } else { (4 + self.index) << 27 }
+    }
+    const fn clock_ctl_clear_mask(self) -> u32 {
+        if self.display30 { 0x1f503 } else { 0xf503 }
+    }
+    const fn clock_ctl_disable_mask(self) -> u32 {
+        if self.display30 { 0x1f503 } else { 0xf503 }
+    }
+    const fn reversal_bit(self) -> u32 {
+        if self.lane_reversal { 1 << 16 } else { 0 }
+    }
+    const fn pclk_ref_req(self) -> u32 {
+        if self.lane_reversal { 1 << 25 } else { 1 << 29 }
+    }
+    const fn pclk_ref_ack(self) -> u32 {
+        if self.lane_reversal { 1 << 24 } else { 1 << 28 }
+    }
+    const fn pclk_pll_req(self) -> u32 {
+        if self.lane_reversal { 1 << 27 } else { 1 << 31 }
+    }
+    const fn pclk_pll_ack(self) -> u32 {
+        if self.lane_reversal { 1 << 26 } else { 1 << 30 }
+    }
+    pub const fn with_lane_reversal(mut self, lane_reversal: bool) -> Self {
+        self.lane_reversal = lane_reversal;
+        self
+    }
+}
 
 /// Ownership acquired for one physical DP connection. Keep this with the
 /// scanout until its planes and link have stopped, then release in reverse order.
@@ -21,6 +75,7 @@ pub struct Port { index: u32, aux: u32, legacy: bool }
 pub struct Connection {
     port: Port,
     pub caps: [u8; 16],
+    edp_link_rates: [u16; 8],
     max_lanes: u8,
     aux_power: bool,
     phy_owned: bool,
@@ -29,6 +84,7 @@ pub struct Connection {
     clock_owned: bool,
     stream_requested: bool,
     stream_running: bool,
+    vrr_guardband: Option<u32>,
     plane_armed: bool,
     scaler_active: bool,
     surface_format: Option<(super::intel_c10_bus::PlaneLayout,u32,bool,super::intel_c10_bus::PlaneSurface)>,
@@ -47,8 +103,8 @@ impl Connection {
 
     pub fn release<B: Bus>(&mut self, bus: &mut B) -> Result<(), Error<B::Fault>> {
         if self.clock_owned || self.power_requests != 0 { return Err(Error::Busy); }
-        let aux = 0x16f210 + self.port.aux * 0x200;
-        let port = 0x16f200 + self.port.index * 0x200;
+        let aux = self.port.aux_ctl();
+        let port = self.port.base();
         for (owned, reg, mask) in [
             (&mut self.aux_power, aux, POWER),
             (&mut self.phy_owned, port, 1 << 6),
@@ -67,10 +123,18 @@ impl Connection {
 }
 
 impl Port {
+    #[allow(dead_code, reason = "Shorthand exercised by host display tests")]
     pub fn from_vbt(dvo: u8, aux: u8, legacy: bool) -> Option<Self> {
+        Self::from_vbt_for(dvo, aux, legacy, false)
+    }
+
+    pub fn from_vbt_for(dvo: u8, aux: u8, legacy: bool, display30: bool) -> Option<Self> {
+        if display30 && dvo == 10 && aux == 0x40 {
+            return Some(Self { index: 4, aux: 4, legacy: false, edp: true, display30: true, lane_reversal: false });
+        }
         let index = match dvo { 13 => 0, 15 => 1, 17 => 2, 19 => 3, _ => return None };
         let aux = match aux { 0x60 => 0, 0x70 => 1, 0x80 => 2, 0x90 => 3, _ => return None };
-        Some(Self { index, aux, legacy })
+        Some(Self { index, aux, legacy, edp: false, display30, lane_reversal: false })
     }
 
     fn wait<B: Bus>(bus: &mut B, mut complete: impl FnMut(&mut B) -> Result<bool, Error<B::Fault>>, ns:u64)
@@ -84,6 +148,26 @@ impl Port {
         Err(Error::Timeout)
     }
 
+    fn delay_ns<B: Bus>(bus: &mut B, ns: u64) -> Result<(), Error<B::Fault>> {
+        let start = bus.now_ns();
+        let mut last = start;
+        let mut stagnant = 0u32;
+        while bus.now_ns().wrapping_sub(start) < ns {
+            bus.relax();
+            let now = bus.now_ns();
+            if now == last {
+                stagnant += 1;
+                if stagnant >= 1_000_000 {
+                    return Err(Error::Timeout);
+                }
+            } else {
+                last = now;
+                stagnant = 0;
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_sink<B: Bus, T>(self, bus: &mut B,
         operation: impl FnOnce(&mut B, &Connection) -> Result<T,Error<B::Fault>>)
         -> Result<Option<T>, Error<B::Fault>> {
@@ -94,6 +178,96 @@ impl Port {
     }
 
     pub fn connect<B: Bus>(self, bus: &mut B) -> Result<Option<Connection>, Error<B::Fault>> {
+        let mut connection = Connection {
+            port: self, caps: [0;16], edp_link_rates: [0;8], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, vrr_guardband: None, plane_armed: false, scaler_active: false, surface_format: None, transport: None,
+        };
+        let aux = self.aux_ctl();
+        if self.edp {
+            let pp_status = bus.read(PP_STATUS).map_err(Error::Io)?;
+            if pp_status == u32::MAX { return Err(Error::Unavailable); }
+            let just_powered = pp_status & PP_ON == 0;
+            if just_powered {
+                let pp_ctrl = bus.read(PP_CONTROL).map_err(Error::Io)?;
+                if pp_ctrl == u32::MAX { return Err(Error::Unavailable); }
+                // Power on panel VDD/reset while keeping backlight strictly OFF
+                // until link training and 5-nit OLED clamping succeed.
+                let next = (pp_ctrl & !EDP_BLC_ENABLE) | PANEL_POWER_ON | PANEL_POWER_RESET;
+                bus.write(PP_CONTROL, next).map_err(Error::Io)?;
+                Self::wait(bus, |bus| {
+                    let s = bus.read(PP_STATUS).map_err(Error::Io)?;
+                    if s == u32::MAX { return Err(Error::Unavailable); }
+                    Ok(s & PP_ON != 0 && s & PP_SEQUENCE_MASK == 0)
+                }, 1_000_000_000)?;
+                // OLED TCON needs T3 settle time after VDD rises before answering AUX.
+                Self::delay_ns(bus, 150_000_000)?;
+            }
+            connection.max_lanes = 4;
+            let result = (|| {
+                let ctl = bus.read(aux).map_err(Error::Io)?;
+                if ctl == u32::MAX || ctl & BUSY != 0 { return Err(Error::Unavailable); }
+                if ctl & POWER == 0 {
+                    bus.write(aux, ctl | POWER).map_err(Error::Io)?;
+                    connection.aux_power = true;
+                    Self::delay_ns(bus, 600_000)?;
+                }
+                let mut caps = [0;16];
+                let mut edp_rates = [0u16; 8];
+                use aluminos_display::displayport::{read_dpcd, ReadError};
+                for _ in 0..30 {
+                    match read_dpcd(0, &mut caps, |tx, rx| self.exchange(bus, tx, rx)) {
+                        Ok(()) => {
+                            // DP 1.4+: Extended Receiver Caps at 0x2200 supersede 0x0000
+                            // when DPCD[0x000E] bit 7 is set (required on eDP 1.4+ panels
+                            // whose base DPCD[0x0001] MAX_LINK_RATE is 0x00).
+                            if caps[0] >= 0x12 && caps[14] & 0x80 != 0 {
+                                let mut ext = [0u8; 16];
+                                for _ in 0..7 {
+                                    match read_dpcd(0x2200, &mut ext, |tx, rx| self.exchange(bus, tx, rx)) {
+                                        Ok(()) => {
+                                            if ext[0] >= caps[0] && ext[1] != 0 {
+                                                caps = ext;
+                                            }
+                                            break;
+                                        }
+                                        Err(ReadError::Defer) => {
+                                            Self::delay_ns(bus, 400_000)?;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            let mut raw_rates = [0u8; 16];
+                            if read_dpcd(0x10, &mut raw_rates, |tx, rx| self.exchange(bus, tx, rx)).is_ok() {
+                                for (dst, pair) in edp_rates.iter_mut().zip(raw_rates.chunks_exact(2)) {
+                                    *dst = u16::from_le_bytes([pair[0], pair[1]]);
+                                }
+                            }
+                            // Immediately clamp eDP OLED luminance to safe minimum (5 nits)
+                            // now that TCON AUX is live, before any backlight activation.
+                            self.clamp_oled_backlight(bus, false);
+                            return Ok(Some((caps, edp_rates)));
+                        }
+                        Err(ReadError::Defer) => {
+                            Self::delay_ns(bus, 400_000)?;
+                        }
+                        Err(ReadError::Transport(Error::Status(s))) if s & (TIMEOUT | RECEIVE_ERROR) != 0 => {
+                            Self::delay_ns(bus, 10_000_000)?;
+                        }
+                        Err(ReadError::Transport(e)) => return Err(e),
+                        Err(_) => return Err(Error::Unavailable),
+                    }
+                }
+                Err(Error::Timeout)
+            })();
+            return match result {
+                Ok(Some((caps, edp_rates))) => {
+                    connection.caps = caps;
+                    connection.edp_link_rates = edp_rates;
+                    Ok(Some(connection))
+                }
+                other => { connection.release(bus)?; other.map(|_| None) }
+            };
+        }
         if self.legacy {
             let ctl=bus.read(0xc4034).map_err(Error::Io)?;
             if ctl==u32::MAX {return Err(Error::Unavailable);}
@@ -120,13 +294,9 @@ impl Port {
         } else {
             return Ok(None);
         };
-        let port = 0x16f200 + self.index * 0x200;
-        let aux = 0x16f210 + self.aux * 0x200;
+        let port = self.base();
         let original = bus.read(port).map_err(Error::Io)?;
         if original == u32::MAX { return Err(Error::Unavailable); }
-        let mut connection = Connection {
-            port: self, caps: [0;16], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, plane_armed: false, scaler_active: false, surface_format: None, transport: None,
-        };
         let power_up = original & (1 << 5) == 0;
         if power_up {
             bus.write(port, original | (1 << 5)).map_err(Error::Io)?;
@@ -189,15 +359,42 @@ impl Port {
         }
     }
 
+    fn clamp_oled_backlight<B: Bus>(self, bus: &mut B, enable_display: bool) {
+        use aluminos_display::displayport::{
+            BacklightProtocol, DEFAULT_OLED_NITS, EdpBacklightCaps, read_dpcd, write_dpcd,
+            write_edp_luminance_millinits,
+        };
+        let mut raw = [0u8; 4];
+        if read_dpcd(0x700, &mut raw, |tx, rx| self.exchange(bus, tx, rx)).is_err() {
+            return;
+        }
+        let Some(caps) = EdpBacklightCaps::parse(raw) else { return; };
+        if caps.protocol() != Some(BacklightProtocol::LuminanceMillinits) {
+            return;
+        }
+        let target_millinits = DEFAULT_OLED_NITS.saturating_mul(1000);
+        let _ = write_edp_luminance_millinits(target_millinits, |tx, rx| self.exchange(bus, tx, rx));
+        // Only toggle DPCD 0x720 bit 0 when the panel advertises AUX enable cap;
+        // PIN-enable panels (e.g. ThinkPad OLED general_cap1=0x9b) enable via PP_CONTROL.
+        if enable_display && caps.general_cap1 & 0x04 != 0 {
+            let mut ctl = [0u8; 1];
+            if read_dpcd(0x720, &mut ctl, |tx, rx| self.exchange(bus, tx, rx)).is_ok() {
+                let _ = write_dpcd(0x720, &[ctl[0] | 0x01], |tx, rx| self.exchange(bus, tx, rx));
+            }
+        }
+    }
+
     /// E-DDC segment/offset writes followed by 16-byte I2C-over-AUX reads.
     /// Finish even an interrupted MOT sequence with an address-only STOP.
     pub fn edid_block<B: Bus>(self,bus:&mut B,block:u8)->Result<[u8;128], Error<B::Fault>> {
         if block >= 16 { return Err(Error::Size); }
-        if block >= 2 {
-            self.i2c(bus, &[0,0,0x30,0,block/2], &mut [])?;
-        }
         let mut bytes = [0;128];
         let result = (|| {
+            if block >= 2 {
+                // Keep MOT=1 across the E-DDC segment pointer write so the sink
+                // retains the segment through the subsequent offset write and reads.
+                self.i2c(bus, &[0x40,0,0x30,0,block/2], &mut [])?;
+            }
             self.i2c(bus, &[0x40,0,0x50,0,(block%2)*128], &mut [])?;
             for chunk in bytes.chunks_exact_mut(16) {
                 self.i2c(bus, &[0x50,0,0x50,15], chunk)?;
@@ -229,11 +426,11 @@ impl Port {
         Err(Error::Timeout)
     }
 
-    /// One AUX message with an already powered, owned DP-alt PHY.
+    /// One AUX message with an already powered, owned DP-alt or eDP PHY.
     pub fn exchange<B: Bus>(self, bus: &mut B, send: &[u8], recv: &mut [u8])
         -> Result<usize, Error<B::Fault>> {
         if !(1..=20).contains(&send.len()) || !(1..=20).contains(&recv.len()) { return Err(Error::Size); }
-        let ctl = 0x16f210 + self.aux * 0x200;
+        let ctl = self.aux_ctl();
         let before = bus.read(ctl).map_err(Error::Io)?;
         if before == u32::MAX || before & POWER == 0 { return Err(Error::Unavailable); }
         if before & BUSY != 0 { return Err(Error::Busy); }
@@ -315,7 +512,14 @@ impl<B: Bus> aluminos_display::displayport::TrainingPort for Training<'_, B> {
 
     fn configure(&mut self, rate: u8, lanes: u8, enhanced: bool) -> Result<(), Self::Error> {
         if lanes != 4 || self.connection.max_lanes < lanes { return Err(TrainFault::Configuration); }
-        self.write(0x107, &[0, 1])?; // Fixed timing, ANSI 8b/10b link coding.
+        let downspread = if self.connection.port.display30 && self.connection.port.edp { 0x80 } else { 0 };
+        self.write(0x107, &[downspread, 1])?; // VRR MSA ignore on Display 30 eDP, ANSI 8b/10b link coding.
+        if self.connection.port.edp {
+            let target_200khz = u16::from(rate).saturating_mul(1350);
+            if let Some(index) = self.connection.edp_link_rates.iter().position(|&r| r == target_200khz) {
+                self.write(0x115, &[index as u8])?;
+            }
+        }
         self.write(0x100, &[rate, lanes | (u8::from(enhanced) << 7)])
     }
 
@@ -334,9 +538,13 @@ impl<B: Bus> aluminos_display::displayport::TrainingPort for Training<'_, B> {
 
     fn levels(&mut self, swing: u8, emphasis: u8, lanes: u8) -> Result<(), Self::Error> {
         if lanes != 4 || self.connection.max_lanes < lanes { return Err(TrainFault::Configuration); }
-        let reg = 0x16f240 + self.connection.port.index * 0x200;
-        let mut bus = super::intel_c10_bus::MessageBus::new(self.bus, reg);
-        super::intel_c20::set_four_lane_levels(&mut bus, swing, emphasis).map_err(TrainFault::Phy)?;
+        let reg = self.connection.port.base() + 0x40;
+        let mut bus = super::intel_c10_bus::MessageBus::new_for(self.bus, reg, self.connection.port.display30);
+        if self.connection.port.edp {
+            super::intel_c10_bus::set_four_lane_c10_edp_levels(&mut bus, swing, emphasis).map_err(TrainFault::Phy)?;
+        } else {
+            super::intel_c20::set_four_lane_levels(&mut bus, swing, emphasis).map_err(TrainFault::Phy)?;
+        }
         let setting = swing | (emphasis << 3) | (u8::from(swing == 3 - emphasis) << 2)
             | (u8::from(emphasis == 3) << 5);
         self.write(0x103, &[setting; 4])
@@ -366,7 +574,7 @@ impl Connection {
 
     /// Set up a disabled transcoder after the port PLL locks. Enabling the
     /// stream is a separate commit after training and plane preparation.
-    pub fn prepare_stream<B: Bus>(&self, bus: &mut B, pipe: super::intel_display_timing::Pipe,
+    pub fn prepare_stream<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe,
         mode: &super::intel_display_timing::DpMode) -> Result<(), Error<B::Fault>> {
         let offset = pipe.offset();
         let link = self.link().ok_or(Error::Unavailable)?;
@@ -377,25 +585,43 @@ impl Connection {
             if value == u32::MAX { return Err(Error::Unavailable); }
             if value & active != 0 { return Err(Error::Busy); }
         }
-        let clock = bus.read(0x16f260 + self.port.index * 0x200).map_err(Error::Io)?;
-        if clock == u32::MAX || clock & (1 << 30) == 0 { return Err(Error::Unavailable); }
+        let clock = bus.read(self.port.base() + 0x60).map_err(Error::Io)?;
+        if clock == u32::MAX || clock & self.port.pclk_pll_ack() == 0 { return Err(Error::Unavailable); }
         // TC1..4 clock sources are PHY F..I, while the DDI function
-        // selector uses port TC1..4. They have distinct hardware encodings.
+        // selector uses port TC1..4. eDP DDI A uses PHY A (1<<28) and PORT A (1<<27).
         let clock_reg = match pipe {
             super::intel_display_timing::Pipe::A => 0x46140,
             super::intel_display_timing::Pipe::B => 0x46144,
         };
-        bus.write(clock_reg, (6 + self.port.index) << 28).map_err(Error::Io)?;
+        bus.write(clock_reg, self.port.trans_clk_sel()).map_err(Error::Io)?;
         for (reg,value) in mode.timings.registers(pipe) {
             bus.write(reg,value).map_err(Error::Io)?;
         }
         for (reg,value) in [0x60030,0x60034,0x60040,0x60044].into_iter().zip(expected) {
             bus.write(reg + offset,value).map_err(Error::Io)?;
         }
+        // Display 30 (Xe3LPD) always uses the VRR timing generator in fixed-RR mode
+        // (Linux intel_vrr_always_use_vrr_tg): program vmin=vmax=flipline=vtotal-1.
+        if self.port.display30 {
+            let vtotal_m1 = mode.mode.vtotal.saturating_sub(1);
+            let vsync_start = mode.mode.vtotal.saturating_sub(mode.mode.vsync_start);
+            let vsync_end = mode.mode.vtotal.saturating_sub(mode.mode.vsync_end);
+            let vblank = mode.mode.vtotal.saturating_sub(mode.mode.height);
+            let ctx_latency = u32::from(vblank > 2);
+            bus.write(0x6007c + offset, ctx_latency).map_err(Error::Io)?; // TRANS_SET_CONTEXT_LATENCY
+            bus.write(0x60434 + offset, vtotal_m1).map_err(Error::Io)?; // TRANS_VRR_VMIN
+            bus.write(0x60424 + offset, vtotal_m1).map_err(Error::Io)?; // TRANS_VRR_VMAX
+            bus.write(0x60438 + offset, vtotal_m1).map_err(Error::Io)?; // TRANS_VRR_FLIPLINE
+            bus.write(0x60078 + offset, (vsync_end << 16) | vsync_start).map_err(Error::Io)?; // TRANS_VRR_VSYNC
+            bus.write(0x60204 + offset, vsync_start).map_err(Error::Io)?; // EMP_AS_SDP_TL
+            self.vrr_guardband = Some(vblank.saturating_sub(ctx_latency).min(58));
+        } else {
+            self.vrr_guardband = None;
+        }
         // RGB, eight bits per component, synchronous stream clock.
         bus.write(0x60410 + offset, 0x21).map_err(Error::Io)?;
         let lanes = (self.caps[2] & 31).min(self.max_lanes);
-        let function = ((4 + self.port.index) << 27) | (2 << 24)
+        let function = self.port.trans_ddi_select() | (2 << 24)
             | (u32::from(mode.mode.hsync_positive) << 16)
             | (u32::from(mode.mode.vsync_positive) << 17)
             | (u32::from(lanes - 1) << 1);
@@ -403,7 +629,7 @@ impl Connection {
     }
 }
 
-/// C20 clock sequencing for an owned four-lane DP-alt port. After admission
+/// C10/C20 clock sequencing for an owned four-lane DP/eDP port. After admission
 /// the caller keeps the connection until stop_clock succeeds, including when
 /// programming fails between the reset and PLL acknowledgement.
 impl Connection {
@@ -413,43 +639,64 @@ impl Connection {
         let rate = self.caps[1];
         if self.max_lanes != 4 || self.caps[2] & 31 != 4 ||
             !matches!(rate, 0x06 | 0x0a | 0x14 | 0x1e) { return Err(E::Address); }
-        let base = 0x16f200 + self.port.index * 0x200;
-        let ddi = 0x64300 + self.port.index * 0x100;
+        let base = self.port.base();
+        let ddi = self.port.ddi_buf_ctl();
         poll_register(bus, ddi, 1 << 31, 0, 0)?;
-        poll_register(bus, base, 1 << 6, 1 << 6, 0)?;
+        if !self.port.edp {
+            poll_register(bus, base, 1 << 6, 1 << 6, 0)?;
+        }
         poll_register(bus, base + 0x60, 0xff000000, 0, 0)?;
         poll_register(bus, 0x46070, 3 << 30, 3 << 30, 0)?;
         self.clock_owned = true;
+        if self.port.display30 {
+            // Program Display 30 PMDEMAND with active CDCLK/DDI/PHY/Pipe/PLL counts
+            // before starting the port PLL (Linux intel_pmdemand.c).
+            let cdclk_ratio = bus.read(0x46070).map_err(E::Io)? & 0xff;
+            let cdclk_mhz = ((cdclk_ratio * 384) / 20).max(173);
+            let ddiclk_mhz = (u32::from(rate) * 27).min(0x7ff);
+            let params1 = (200u32 << 16) | (1u32 << 12) | (1u32 << 4) | 1u32;
+            let params2 = ((cdclk_mhz & 0x7ff) << 20) | ((ddiclk_mhz & 0x7ff) << 8) | 2u32;
+            let _ = poll_register(bus, 0x45234, 1 << 31, 0, 10_000_000);
+            bus.write(0x45230, params1).map_err(E::Io)?;
+            bus.write(0x45234, params2).map_err(E::Io)?;
+            bus.write(0x45234, params2 | (1 << 31)).map_err(E::Io)?;
+            let _ = poll_register(bus, 0x45234, 1 << 31, 0, 10_000_000);
+        }
         for lane in 0..2 {
             update_phy(bus, base + 0x58 + lane * 4, 0xffffff, 0xa000)?;
         }
-        update_phy(bus, base, 1 << 16, 0)?;
-        update_phy(bus, base + 0x60, 0xf503, 0x8400)?;
+        update_phy(bus, base, 1 << 16, self.port.reversal_bit())?;
+        let clock_sel = 0x8400 | if self.port.lane_reversal { 1 << 8 } else { 0 };
+        update_phy(bus, base + 0x60, self.port.clock_ctl_clear_mask(), clock_sel)?;
         poll_register(bus, base, 1 << 24, 1 << 24, 1_000_000)?;
         update_phy(bus, base + 4, 3 << 30, 3 << 30)?;
         poll_register(bus, base + 4, 3 << 28, 3 << 28, 1_000_000)?;
-        update_phy(bus, base + 0x60, 0x22000000, 0x20000000)?;
-        poll_register(bus, base + 0x60, 0x11000000, 0x10000000, 1_000_000)?;
+        update_phy(bus, base + 0x60, 0x22000000, self.port.pclk_ref_req())?;
+        poll_register(bus, base + 0x60, 0x11000000, self.port.pclk_ref_ack(), 1_000_000)?;
         set_lane_power(bus, base, 2)?;
         update_phy(bus, base + 4, 0xf0, 0x20)?;
         update_phy(bus, base + 8, 0xff0f, 0)?;
         update_phy(bus, base + 4, 3 << 30, 0)?;
         poll_register(bus, base + 4, 3 << 28, 0, 15_000_000)?;
         set_lane_power(bus, base, 2)?;
-        let mut sideband = MessageBus::new(bus, base + 0x40);
-        super::intel_c20::program_four_lane_dp(&mut sideband, rate).map_err(|err| match err {
-            super::intel_c20::Error::Rate => E::Address,
-            super::intel_c20::Error::Write(err) => err,
-        })?;
-        for lane in 0..2 {
-            for tx in [0x402, 0x602] {
-                let old = sideband.read(lane, tx)?;
-                sideband.write(lane, tx, old & !0x40, true)?;
+        let mut sideband = MessageBus::new_for(bus, base + 0x40, self.port.display30);
+        if self.port.edp {
+            super::intel_c10_bus::program_four_lane_c10_dp(&mut sideband, rate)?;
+        } else {
+            super::intel_c20::program_four_lane_dp(&mut sideband, rate).map_err(|err| match err {
+                super::intel_c20::Error::Rate => E::Address,
+                super::intel_c20::Error::Write(err) => err,
+            })?;
+            for lane in 0..2 {
+                for tx in [0x402, 0x602] {
+                    let old = sideband.read(lane, tx)?;
+                    sideband.write(lane, tx, old & !0x40, true)?;
+                }
             }
         }
         bus.write(ddi + 0x30, u32::from(rate) * 27_000).map_err(E::Io)?;
-        update_phy(bus, base + 0x60, 0x88000000, 0x80000000)?;
-        poll_register(bus, base + 0x60, 0x44000000, 0x40000000, 3_200_000)?;
+        update_phy(bus, base + 0x60, 0x88000000, self.port.pclk_pll_req())?;
+        poll_register(bus, base + 0x60, 0x44000000, self.port.pclk_pll_ack(), 3_200_000)?;
         Ok(())
     }
 
@@ -457,14 +704,16 @@ impl Connection {
         -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         use super::intel_c10_bus::poll_register;
         if !self.clock_owned { return Ok(()); }
-        let base = 0x16f200 + self.port.index * 0x200;
-        poll_register(bus, 0x64300 + self.port.index * 0x100, 1 << 31, 0, 0)?;
+        let base = self.port.base();
+        let ddi = self.port.ddi_buf_ctl();
+        poll_register(bus, ddi, 1 << 31, 0, 0)?;
         update_phy(bus, base + 4, 3 << 30, 0)?;
         poll_register(bus, base + 4, 3 << 28, 0, 15_000_000)?;
         set_lane_power(bus, base, 9)?;
         update_phy(bus, base + 0x60, 0xaa000000, 0)?;
+        bus.write(ddi + 0x30, 0).map_err(super::intel_c10_bus::Error::Io)?;
         poll_register(bus, base + 0x60, 0x55000000, 0, 3_200_000)?;
-        update_phy(bus, base + 0x60, 0xf403, 0)?;
+        update_phy(bus, base + 0x60, self.port.clock_ctl_disable_mask(), 0)?;
         self.clock_owned = false;
         Ok(())
     }
@@ -499,13 +748,17 @@ impl Connection {
         let link = self.link().ok_or(Port(TrainFault::Configuration))?;
         let ctl = 0x60540 + pipe.offset();
         let clock_select = 0x46140 + pipe.offset() / 0x400;
-        let base = 0x16f200 + self.port.index * 0x200;
-        let ddi = 0x64300 + self.port.index * 0x100;
+        let base = self.port.base();
+        let ddi = self.port.ddi_buf_ctl();
+        let d2d = self.port.d2d_reg();
         {
             // Type-C needs PG2 on either route; pipe B additionally needs PG7.
-            let wells:&[(u32,u32)]=match pipe {
-                super::intel_display_timing::Pipe::A=>&[(3,25)],
-                super::intel_display_timing::Pipe::B=>&[(3,25),(13,20)],
+            // eDP on Pipe A uses PW_1 + PW_A already owned by Power::acquire.
+            let wells: &[(u32, u32)] = match (self.port.edp, pipe) {
+                (true, super::intel_display_timing::Pipe::A) => &[],
+                (true, super::intel_display_timing::Pipe::B) => &[(13, 20)],
+                (false, super::intel_display_timing::Pipe::A) => &[(3, 25)],
+                (false, super::intel_display_timing::Pipe::B) => &[(3, 25), (13, 20)],
             };
             for &(request_bit, fuse_bit) in wells {
                 let mask = 1 << request_bit;
@@ -520,7 +773,7 @@ impl Connection {
             }
         }
         for (reg, mask) in [(clock_select, 0xf0000000), (ctl, 1 << 31),
-            (0x70008 + pipe.offset(), 3 << 30), (base, 3 << 28)] {
+            (0x70008 + pipe.offset(), 3 << 30), (d2d, 3 << 28)] {
             poll_register(bus, reg, mask, 0, 0).map_err(|e| Port(TrainFault::Phy(e)))?;
         }
         self.start_clock(bus).map_err(|e| Port(TrainFault::Phy(e)))?;
@@ -535,13 +788,21 @@ impl Connection {
         let enhanced = u32::from(caps[2] & 0x80 != 0);
         bus.write(ctl, (1 << 31) | (enhanced << 18)).map_err(|e| Port(TrainFault::Aux(Error::Io(e))))?;
         poll_register(bus, ctl, 1 << 31, 1 << 31, 0).map_err(|e| Port(TrainFault::Phy(e)))?;
-        update_phy(bus, base, 1 << 29, 1 << 29).map_err(|e| Port(TrainFault::Phy(e)))?;
-        poll_register(bus, base, 1 << 28, 1 << 28, 100_000).map_err(|e| Port(TrainFault::Phy(e)))?;
-        super::intel_c20::set_four_lane_levels(&mut MessageBus::new(bus, base + 0x40), 0, 0)
+        update_phy(bus, d2d, 1 << 29, 1 << 29).map_err(|e| Port(TrainFault::Phy(e)))?;
+        poll_register(bus, d2d, 1 << 28, 1 << 28, 100_000).map_err(|e| Port(TrainFault::Phy(e)))?;
+        let mut sideband = MessageBus::new_for(bus, base + 0x40, self.port.display30);
+        if self.port.edp {
+            super::intel_c10_bus::set_four_lane_c10_edp_levels(&mut sideband, 0, 0)
+                .map_err(|e| Port(TrainFault::Phy(e)))?;
+        } else {
+            super::intel_c20::set_four_lane_levels(&mut sideband, 0, 0)
+                .map_err(|e| Port(TrainFault::Phy(e)))?;
+        }
+        let reversal = self.port.reversal_bit();
+        update_phy(bus, base, (3 << 18) | (1 << 16) | (1 << 11) | 14, 6 | reversal)
             .map_err(|e| Port(TrainFault::Phy(e)))?;
-        update_phy(bus, base, (3 << 18) | (1 << 16) | (1 << 11) | 14, 6)
+        update_phy(bus, ddi, (1 << 31) | (3 << 18) | (1 << 16) | 14, (1 << 31) | 6 | reversal)
             .map_err(|e| Port(TrainFault::Phy(e)))?;
-        update_phy(bus, ddi, (1 << 31) | 14, (1 << 31) | 6).map_err(|e| Port(TrainFault::Phy(e)))?;
         poll_register(bus, base, 1 << 7, 0, 10_000_000).map_err(|e| Port(TrainFault::Phy(e)))?;
         link.train(&mut Training { bus, connection:self, pipe }, &caps)
     }
@@ -554,9 +815,11 @@ impl Connection {
         let offset = pipe.offset();
         poll_register(bus, 0x60540 + offset, (1 << 31) | (7 << 8), (1 << 31) | (3 << 8), 0)?;
         poll_register(bus, 0x70008 + offset, 3 << 30, 0, 0)?;
-        bus.write(0x70030 + offset, 0).map_err(E::Io)?;
+        bus.write(0x70030 + offset, if self.port.display30 { (1 << 23) | (1 << 8) } else { 0 }).map_err(E::Io)?;
         super::intel_c10_bus::configure_pipe_chicken(bus, pipe)?;
-        super::intel_c10_bus::write_pipe_misc2_bubble(bus, pipe, false)?;
+        if !self.port.display30 {
+            super::intel_c10_bus::write_pipe_misc2_bubble(bus, pipe, false)?;
+        }
         // Explicitly clear background color, cursor (with CUR_BASE arming + DDB),
         // overlay planes 2..5 (with PLANE_SURF arming + DDB), both pipe scalers
         // (with PS_WIN_SZ arming), and Plane 1 auxiliary/upper watermark slots
@@ -595,9 +858,22 @@ impl Connection {
         ] {
             bus.write(reg, 0).map_err(E::Io)?;
         }
+        if self.port.display30 {
+            // Re-latch M/N and timings after DP_TP_CTL reaches NORMAL (matching Linux
+            // hsw_configure_cpu_transcoder order after link training).
+            for reg in [0x60030, 0x60034, 0x60040, 0x60044, 0x60000, 0x60004, 0x60008, 0x6000c, 0x60010, 0x60014, 0x6001c, 0x6007c, 0x60434, 0x60424, 0x60438, 0x60078, 0x60204, 0x60410] {
+                let v = bus.read(reg + offset).map_err(E::Io)?;
+                bus.write(reg + offset, v).map_err(E::Io)?;
+            }
+        }
         update_phy(bus, 0x604e0 + offset, 1 << 4, 1 << 15)?;
         self.stream_requested = true;
         update_phy(bus, 0x60400 + offset, 0, 1 << 31)?;
+        if let Some(guardband) = self.vrr_guardband {
+            bus.write(0x60a70 + offset, 1 << 31).map_err(E::Io)?; // TRANS_PUSH_EN
+            bus.write(0x60420 + offset, (1 << 31) | (1 << 29) | (guardband & 0xffff))
+                .map_err(E::Io)?; // VRR_CTL_VRR_ENABLE | VRR_CTL_FLIP_LINE_EN | guardband
+        }
         update_phy(bus, 0x70008 + offset, 0, 1 << 31)?;
         poll_register(bus, 0x70008 + offset, 3 << 30, 3 << 30, 50_000_000)?;
         let frame_reg = 0x70040 + offset;
@@ -607,6 +883,12 @@ impl Connection {
         poll_register(bus, frame_reg, 1, frame & 1, 75_000_000)?;
         let second = poll_register(bus, 0x70048 + offset, 0, 0, 0)?;
         self.stream_running = true;
+        if self.port.edp {
+            // Re-enforce 5-nit OLED floor and turn on panel backlight only once
+            // the trained eDP stream is actively framing.
+            self.port.clamp_oled_backlight(bus, true);
+            update_phy(bus, PP_CONTROL, 0, EDP_BLC_ENABLE)?;
+        }
         Ok(second.wrapping_sub(first))
     }
 
@@ -690,7 +972,9 @@ impl Connection {
                 if wm!=0 && blocks<allocation {(1<<31)|blocks} else {0}
             };
             update_phy(bus, 0x7003c + offset, 0x01ffdfef, 0x0103ca48)?;
-            update_phy(bus, 0x7026c + offset, 0, 1 << 19)?;
+            if !self.port.display30 {
+                update_phy(bus, 0x7026c + offset, 0, 1 << 19)?;
+            }
             let ddb_start = pipe.index() * 2048;
             let ddb_cfg = ((ddb_start + allocation - 1) << 16) | ddb_start;
             for (register,value) in [(0x45270 + offset / 0x400,mode.timings.line_time().ok_or(E::Address)?),
@@ -752,6 +1036,11 @@ impl Connection {
             poll_register(bus, 0x70180 + pipe.offset(), 1 << 31, 0, 0)?;
             update_phy(bus, 0x70008 + pipe.offset(), 1 << 31, 0)?;
             poll_register(bus, 0x70008 + pipe.offset(), 3 << 30, 0, 75_000_000)?;
+            if self.vrr_guardband.is_some() {
+                bus.write(0x60420 + pipe.offset(), 0).map_err(super::intel_c10_bus::Error::Io)?;
+                let _ = poll_register(bus, 0x6042c + pipe.offset(), 1 << 27, 0, 50_000_000);
+                bus.write(0x60a70 + pipe.offset(), 0).map_err(super::intel_c10_bus::Error::Io)?;
+            }
             update_phy(bus, 0x60400 + pipe.offset(), 1 << 31, 0)?;
             self.stream_requested = false;
             self.stream_running = false;
@@ -776,20 +1065,28 @@ impl Connection {
     pub fn stop_transport<B: Bus>(&mut self, bus: &mut B)
         -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         use super::intel_c10_bus::poll_register;
+        if self.port.edp {
+            let _ = update_phy(bus, PP_CONTROL, EDP_BLC_ENABLE, 0);
+        }
         if let Some(pipe) = self.transport {
-            let base = 0x16f200 + self.port.index * 0x200;
-            let ddi = 0x64300 + self.port.index * 0x100;
+            let base = self.port.base();
+            let ddi = self.port.ddi_buf_ctl();
+            let d2d = self.port.d2d_reg();
             self.stop_stream(bus,pipe)?;
             poll_register(bus, 0x70008 + pipe.offset(), 3 << 30, 0, 0)?;
             update_phy(bus, ddi, 1 << 31, 0)?;
             poll_register(bus, base, 1 << 7, 1 << 7, 10_000_000)?;
             update_phy(bus, 0x60540 + pipe.offset(), 1 << 31, 0)?;
-            update_phy(bus, base, 1 << 29, 0)?;
-            poll_register(bus, base, 1 << 28, 0, 1_000_000)?;
+            update_phy(bus, d2d, 1 << 29, 0)?;
+            poll_register(bus, d2d, 1 << 28, 0, 1_000_000)?;
             update_phy(bus, 0x46140 + pipe.offset() / 0x400, 0xf0000000, 0)?;
             self.transport = None;
         }
         self.stop_clock(bus)?;
+        if self.port.edp {
+            let _ = update_phy(bus, PP_CONTROL, PANEL_POWER_ON | EDP_BLC_ENABLE, 0);
+            let _ = poll_register(bus, PP_STATUS, PP_ON, 0, 600_000_000);
+        }
         for mask in [1 << 13, 1 << 3] {
             if self.power_requests & mask != 0 {
                 update_phy(bus, 0x45404, mask, 0)?;

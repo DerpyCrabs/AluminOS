@@ -171,6 +171,174 @@ pub fn write_dpcd<E>(
     }
 }
 
+/// VESA eDP 1.4b/1.5 DPCD backlight & OLED luminance control registers.
+pub const DPCD_EDP_CAP_BASE: u32 = 0x700;
+pub const DPCD_EDP_DISPLAY_CONTROL: u32 = 0x720;
+pub const DPCD_EDP_BACKLIGHT_MODE_SET: u32 = 0x721;
+pub const DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB: u32 = 0x722;
+pub const DPCD_EDP_PANEL_TARGET_LUMINANCE: u32 = 0x734;
+
+/// Bit 2 of DPCD 0x703 (`EDP_GENERAL_CAP_2`): VESA panel luminance control in millinits.
+pub const DP_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE: u8 = 1 << 2;
+/// DPCD 0x721 bits `[1:0] = 0b10` (`DPCD` brightness control mode).
+pub const DP_EDP_BACKLIGHT_CONTROL_MODE_DPCD: u8 = 0x02;
+/// DPCD 0x721 bit 7: enable VESA panel target luminance control (millinits at 0x734..0x736).
+pub const DP_EDP_PANEL_LUMINANCE_CONTROL_ENABLE: u8 = 1 << 7;
+
+/// Minimum safe anti-burn-in OLED luminance (5 nits = 5000 millinits).
+pub const OLED_MIN_NITS: u32 = 5;
+/// Maximum OLED luminance (matches ThinkPad X1 Carbon Gen 14 panel max 496 nits).
+pub const OLED_MAX_NITS: u32 = 496;
+/// Default boot OLED luminance: minimum 5 nits to prevent static-image burn-in.
+pub const DEFAULT_OLED_NITS: u32 = OLED_MIN_NITS;
+/// Perceptually spaced brightness steps in nits for interactive +/- adjustment.
+pub const OLED_STEPS_NITS: &[u32] = &[5, 15, 30, 60, 100, 160, 240, 350, 496];
+
+/// Parsed eDP DPCD 0x700..0x703 backlight capability block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdpBacklightCaps {
+    pub rev: u8,
+    pub general_cap1: u8,
+    pub adjust_cap: u8,
+    pub general_cap2: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BacklightProtocol {
+    /// VESA eDP 1.4b+/1.5 luminance control in millinits at DPCD 0x734..0x736.
+    LuminanceMillinits,
+    /// VESA 16-bit DPCD AUX brightness at 0x722..0x723 (big-endian).
+    AuxPwm16,
+    /// VESA 8-bit DPCD AUX brightness at 0x722.
+    AuxPwm8,
+}
+
+impl EdpBacklightCaps {
+    pub fn parse(bytes: [u8; 4]) -> Option<Self> {
+        if bytes[0] == 0 || bytes[0] == 0xff {
+            return None;
+        }
+        Some(Self {
+            rev: bytes[0],
+            general_cap1: bytes[1],
+            adjust_cap: bytes[2],
+            general_cap2: bytes[3],
+        })
+    }
+
+    pub fn supports_luminance_control(self) -> bool {
+        self.general_cap2 & DP_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE != 0
+    }
+
+    pub fn supports_aux_brightness(self) -> bool {
+        (self.general_cap1 & 0x01) != 0 && (self.adjust_cap & 0x02) != 0
+    }
+
+    pub fn is_16bit(self) -> bool {
+        (self.adjust_cap & 0x04) != 0
+    }
+
+    pub fn protocol(self) -> Option<BacklightProtocol> {
+        if self.supports_luminance_control() {
+            Some(BacklightProtocol::LuminanceMillinits)
+        } else if self.supports_aux_brightness() {
+            if self.is_16bit() {
+                Some(BacklightProtocol::AuxPwm16)
+            } else {
+                Some(BacklightProtocol::AuxPwm8)
+            }
+        } else {
+            None
+        }
+    }
+}
+
+pub fn clamp_oled_millinits(millinits: u32) -> u32 {
+    millinits.clamp(OLED_MIN_NITS * 1000, OLED_MAX_NITS * 1000)
+}
+
+pub fn step_oled_nits(current_nits: u32, up: bool) -> u32 {
+    if up {
+        OLED_STEPS_NITS
+            .iter()
+            .copied()
+            .find(|&step| step > current_nits)
+            .unwrap_or(OLED_MAX_NITS)
+    } else {
+        OLED_STEPS_NITS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&step| step < current_nits)
+            .unwrap_or(OLED_MIN_NITS)
+    }
+}
+
+pub fn read_edp_backlight_caps<E>(
+    exchange: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, E>,
+) -> Result<Option<EdpBacklightCaps>, ReadError<E>> {
+    let mut buf = [0u8; 4];
+    read_dpcd(DPCD_EDP_CAP_BASE, &mut buf, exchange)?;
+    Ok(EdpBacklightCaps::parse(buf))
+}
+
+pub fn read_edp_luminance_millinits<E>(
+    exchange: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, E>,
+) -> Result<u32, ReadError<E>> {
+    let mut buf = [0u8; 3];
+    read_dpcd(DPCD_EDP_PANEL_TARGET_LUMINANCE, &mut buf, exchange)?;
+    Ok(u32::from_le_bytes([buf[0], buf[1], buf[2], 0]))
+}
+
+/// Enable VESA DPCD panel luminance control (0x721 = DPCD | LUMINANCE_ENABLE),
+/// program clamped 24-bit little-endian millinits to 0x734..0x736, and read back
+/// the panel's committed luminance value.
+pub fn write_edp_luminance_millinits<E>(
+    millinits: u32,
+    mut exchange: impl FnMut(&[u8], &mut [u8]) -> Result<usize, E>,
+) -> Result<u32, ReadError<E>> {
+    let target = clamp_oled_millinits(millinits);
+    let mut mode = [0u8; 1];
+    read_dpcd(DPCD_EDP_BACKLIGHT_MODE_SET, &mut mode, &mut exchange)?;
+    let desired_mode =
+        (mode[0] & !0x03) | DP_EDP_BACKLIGHT_CONTROL_MODE_DPCD | DP_EDP_PANEL_LUMINANCE_CONTROL_ENABLE;
+    if mode[0] != desired_mode {
+        write_dpcd(DPCD_EDP_BACKLIGHT_MODE_SET, &[desired_mode], &mut exchange)?;
+    }
+    let le = target.to_le_bytes();
+    write_dpcd(DPCD_EDP_PANEL_TARGET_LUMINANCE, &le[..3], &mut exchange)?;
+    read_edp_luminance_millinits(&mut exchange)
+}
+
+/// Program VESA DPCD AUX PWM brightness (0x721 DPCD mode + 0x722..0x723) for
+/// non-luminance eDP panels.
+pub fn write_edp_aux_brightness<E>(
+    protocol: BacklightProtocol,
+    level_u16: u16,
+    mut exchange: impl FnMut(&[u8], &mut [u8]) -> Result<usize, E>,
+) -> Result<(), ReadError<E>> {
+    let mut mode = [0u8; 1];
+    read_dpcd(DPCD_EDP_BACKLIGHT_MODE_SET, &mut mode, &mut exchange)?;
+    let desired_mode = (mode[0] & !0x03) | DP_EDP_BACKLIGHT_CONTROL_MODE_DPCD;
+    if mode[0] != desired_mode {
+        write_dpcd(DPCD_EDP_BACKLIGHT_MODE_SET, &[desired_mode], &mut exchange)?;
+    }
+    match protocol {
+        BacklightProtocol::LuminanceMillinits => {
+            let range = (OLED_MAX_NITS - OLED_MIN_NITS) * 1000;
+            let millinits = OLED_MIN_NITS * 1000 + ((u64::from(level_u16) * u64::from(range)) / 65535) as u32;
+            let _ = write_edp_luminance_millinits(millinits, exchange)?;
+            Ok(())
+        }
+        BacklightProtocol::AuxPwm16 => {
+            write_dpcd(DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, &level_u16.to_be_bytes(), exchange)
+        }
+        BacklightProtocol::AuxPwm8 => {
+            write_dpcd(DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB, &[(level_u16 >> 8) as u8], exchange)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
@@ -251,5 +419,58 @@ mod tests {
         assert!(!link.channel_equalized([0x77, 0x37, 1]));
         assert!(!link.channel_equalized([0x77, 0x77, 0]));
         assert!(Link::from_dpcd(0x14, 3).is_none());
+    }
+
+    #[test]
+    fn edp_oled_luminance_protocol_matches_thinkpad_dpcd_and_clamps_to_5_nits() {
+        // Live ThinkPad X1 Carbon Gen 14 OLED panel DPCD 0x700..0x703.
+        let caps = EdpBacklightCaps::parse([0x06, 0x9b, 0x86, 0xf4]).unwrap();
+        assert!(caps.supports_luminance_control());
+        assert!(caps.supports_aux_brightness());
+        assert!(caps.is_16bit());
+        assert_eq!(caps.protocol(), Some(BacklightProtocol::LuminanceMillinits));
+
+        // Simulate DPCD register file 0x700..0x740 with panel starting at 250 nits
+        // and luminance control initially disabled.
+        let dpcd = core::cell::RefCell::new({
+            let mut buf = [0u8; 0x40];
+            buf[0..4].copy_from_slice(&[0x06, 0x9b, 0x86, 0xf4]);
+            buf[0x21] = 0x00;
+            buf[0x34..0x37].copy_from_slice(&250_000u32.to_le_bytes()[..3]);
+            buf
+        });
+
+        let mut exchange = |tx: &[u8], rx: &mut [u8]| -> Result<usize, ()> {
+            let cmd = tx[0] & 0xf0;
+            let addr = ((u32::from(tx[0] & 0x0f)) << 16) | (u32::from(tx[1]) << 8) | u32::from(tx[2]);
+            let count = usize::from(tx[3]) + 1;
+            let off = (addr - 0x700) as usize;
+            let mut reg = dpcd.borrow_mut();
+            if cmd == 0x90 {
+                rx[0] = 0;
+                rx[1..1 + count].copy_from_slice(&reg[off..off + count]);
+                Ok(1 + count)
+            } else if cmd == 0x80 {
+                reg[off..off + count].copy_from_slice(&tx[4..4 + count]);
+                rx[0] = 0;
+                Ok(1)
+            } else {
+                Err(())
+            }
+        };
+
+        assert_eq!(read_edp_luminance_millinits(&mut exchange), Ok(250_000));
+        // Request below minimum clamps safely to 5000 millinits (5 nits = 0x001388).
+        assert_eq!(write_edp_luminance_millinits(1000, &mut exchange), Ok(5_000));
+        assert_eq!(dpcd.borrow()[0x21], 0x82);
+        assert_eq!(&dpcd.borrow()[0x34..0x37], &[0x88, 0x13, 0x00]);
+        // Request above maximum clamps safely to 496000 millinits (496 nits).
+        assert_eq!(write_edp_luminance_millinits(999_000, &mut exchange), Ok(496_000));
+
+        // Interactive brightness stepping stays bounded in 5..=496 nits.
+        assert_eq!(step_oled_nits(5, false), 5);
+        assert_eq!(step_oled_nits(5, true), 15);
+        assert_eq!(step_oled_nits(15, false), 5);
+        assert_eq!(step_oled_nits(496, true), 496);
     }
 }

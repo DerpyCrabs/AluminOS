@@ -265,13 +265,25 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
     if usb_ethernet and (config["graphics"] != "nvidia" or application != "browser"):
         raise ValueError("physical USB Ethernet requires the passthrough browser runner")
     import intel_gpu_fixture
-    if intel_gpu_fixture.enabled() and (config['graphics']!='nvidia' or application not in ('browser','vkquake','intel-offscreen')):
-        raise ValueError('Intel physical qualification requires the NVIDIA browser system runner')
+    if intel_gpu_fixture.enabled() and (config['arch']!='x86_64' or application not in ('browser','vkquake','intel-offscreen')):
+        raise ValueError('Intel physical qualification requires an x86_64 runner')
     if application=='intel-offscreen' and not intel_gpu_fixture.enabled():
         raise ValueError('Intel offscreen requires an admitted Intel GPU')
     if (gpu or config['graphics']) == 'virtio':
         if usb_ethernet: raise ValueError('USB Ethernet passthrough requires the physical-device runner')
         verify_fresh_published_image(ROOT, config['name'])
+        if os.environ.get('ALUMINOS_VFIO_WIFI', '0') == '1' and os.geteuid() != 0:
+            env_args = ['ALUMINOS_VFIO_WIFI=1']
+            for key in ('ALUMINOS_WIFI_PROFILE', 'ALUMINOS_DIAGNOSTIC'):
+                if os.environ.get(key):
+                    env_args.append(f'{key}={os.environ[key]}')
+            cmd = ['sudo', '-n', 'env', *env_args, sys.executable, __file__, 'run',
+                   '--machine', config['name'], '--application', application, '--gpu', 'virtio',
+                   '--timeout', str(timeout)]
+            if journal_peer:
+                cmd += ['--journal-peer', journal_peer]
+            subprocess.run(cmd, check=True)
+            return
         from system_vm import run as run_virtual
         return run_virtual(ROOT, config, application, timeout, journal_peer, usb_image=usb_image, stress_seed=stress_seed)
     verify_fresh_published_image(ROOT, config['name'])
@@ -293,6 +305,8 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
     command.insert(3,'ALUMINOS_NVME='+os.environ.get('ALUMINOS_NVME','0'))
     if diagnostic is not None: command.insert(3, 'ALUMINOS_DIAGNOSTIC='+diagnostic)
     command.insert(4,'ALUMINOS_INTEL_GPU='+os.environ.get('ALUMINOS_INTEL_GPU','0'))
+    if os.environ.get('ALUMINOS_VFIO_LPSS_I2C', '0') == '1':
+        command.insert(5, 'ALUMINOS_VFIO_LPSS_I2C=1')
     if os.environ.get('ALUMINOS_QEMU_PINNING'): command += ['--pinning', os.environ['ALUMINOS_QEMU_PINNING']]
     if os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1': command.append('--ext4-read-diagnostic')
     if application == 'vkquake':

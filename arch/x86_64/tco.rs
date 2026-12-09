@@ -10,6 +10,11 @@ use super::faults::{TERMINAL_FAULT, TRIAL_RESET};
 pub(crate) fn arm_early_reset(port: u16, value: u8) {
     if port != 0 {
         TRIAL_RESET.store((u32::from(port) << 8) | u32::from(value), Ordering::Release);
+        #[cfg(not(test))]
+        super::faults::REPORT_TICKS.store(
+            super::time::counter_frequency().unwrap_or(3_000_000_000).saturating_mul(15),
+            Ordering::Release,
+        );
     }
 }
 

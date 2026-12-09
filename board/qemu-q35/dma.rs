@@ -104,7 +104,10 @@ mod native {
                 let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
                 if !super::ui_emulated_endpoint(address.bus,id) {
                     let class = device.config_read(8,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)? >> 8;
-                    if class != 0x0c0330 { return Err(Error::Platform); }
+                    let sub = device.config_read(0x2c,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
+                    let wifi = aluminos_iwlwifi::supports((class >> 16) as u8, (class >> 8) as u8,
+                        id as u16, (id >> 16) as u16, Some((sub as u16, (sub >> 16) as u16)));
+                    if class != 0x0c0330 && !wifi { return Err(Error::Platform); }
                 }
             }
             if self.vfio_a2000 && !super::vfio_endpoint(address.device(),address.function(),
@@ -150,5 +153,5 @@ pub(crate) fn vfio_endpoint(device:u8,function:u8,id:u32)->bool {
 
 /// Separate sealed Intel proof cannot admit the A2000 or an emulated endpoint.
 pub(crate) fn intel_endpoint(bus:u8,device:u8,function:u8,id:u32)->bool {
-    bus==0 && device<32 && function==0 && id==0x7d518086
+    bus==0 && device<32 && function==0 && matches!(id, 0x7d518086 | 0xb0808086)
 }

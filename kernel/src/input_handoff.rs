@@ -64,7 +64,6 @@ fn window(c: &mut impl Configuration, f: &Function, kind: DeviceKind) -> Result<
         || f.revision == 0
         || f.header_type != 0
         || f.bar_count != 6
-        || f.command & 2 == 0
         || c.read(0, false)? != (u32::from(device_id(kind)) << 16 | 0x1af4)
         || c.read(4, true)? != f.command as u32
         || c.read(6, true)? & 0x10 == 0

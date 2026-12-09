@@ -236,6 +236,10 @@ impl<'c, 'h> File<'c, 'h> {
             _ => Ok(self.opened_metadata.inode),
         }
     }
+    /// Materialize an arbitrary virtual inode on this handle's channel.
+    pub(crate) fn materialize_virtual_inode(&self, vino: u32) -> Result<u32, Error> {
+        self.channel.materialize_virtual_inode(self.thread, vino)
+    }
     /// Snapshot from the authorized open, never a replacement for fresh stat.
     pub(crate) fn opened_metadata(&self)->Metadata { self.opened_metadata }
     pub(crate) fn traversed_symlink(&self) -> bool { self.traversed_symlink }

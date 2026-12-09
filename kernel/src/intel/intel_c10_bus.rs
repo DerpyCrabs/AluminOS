@@ -690,9 +690,12 @@ impl<'a, B: Bus> Phy<'a, B> {
 }
 
 /// CX0 sideband registers share a transaction protocol on C10 and C20.
-pub(crate) struct MessageBus<'a,B> { bus:&'a mut B, control:u32 }
+pub(crate) struct MessageBus<'a,B> { bus:&'a mut B, control:u32, reset_after:bool }
 impl<'a,B:Bus> MessageBus<'a,B> {
-    pub(crate) fn new(bus:&'a mut B, control:u32) -> Self { Self { bus,control } }
+    pub(crate) fn new(bus:&'a mut B, control:u32) -> Self { Self { bus, control, reset_after: true } }
+    pub(crate) fn new_for(bus:&'a mut B, control:u32, display30:bool) -> Self {
+        Self { bus, control, reset_after: !display30 }
+    }
     fn mmio(&mut self, reg:u32) -> Result<u32,Error<B::Fault>> {
         let value=self.bus.read(reg).map_err(Error::Io)?;
         if value==u32::MAX { return Err(Error::Unavailable(reg)); }
@@ -738,9 +741,11 @@ impl<'a,B:Bus> MessageBus<'a,B> {
             }
             Ok((response >> 16) as u8)
         })();
-        // MTL requires the message-bus settling workaround after success as
-        // well as recovery after errors. A failed reset must not publish data.
-        self.reset(lane)?;
+        // MTL/LNL (Display < 30) require the message-bus settling workaround
+        // after success; Display 30+ only needs reset on transaction error.
+        if self.reset_after || result.is_err() {
+            self.reset(lane)?;
+        }
         result
     }
 
@@ -753,6 +758,89 @@ impl<'a,B:Bus> MessageBus<'a,B> {
         self.transaction(lane, address, Some((value, committed))).map(|_| ())
     }
 
+    pub fn update_byte(&mut self, lane: u8, address: u16, mask: u8, bits: u8, committed: bool)
+        -> Result<(), Error<B::Fault>> {
+        let old = self.read(lane, address)?;
+        self.write(lane, address, (old & !mask) | bits, committed)
+    }
+}
+
+/// Program a C10 PHY for four-lane 8b/10b DisplayPort (eDP/DP) using Intel's
+/// MIT-licensed `mtl_c10_dp_{rbr,hbr1,hbr2,hbr3}` PLL images and enable all
+/// four lane transmitters.
+pub(crate) fn program_four_lane_c10_dp<B: Bus>(
+    bus: &mut MessageBus<'_, B>,
+    rate: u8,
+) -> Result<(), Error<B::Fault>> {
+    // From Linux intel_cx0_phy.c (MIT, Copyright Intel Corporation):
+    // tx=0x10, cmn=0x21 for all four standard DP 1.4 link rates.
+    // Non-SSC mode clears pll[4..=8] (C10_PLL_SSC_REG_START_IDX..+5) per
+    // intel_c10pll_update_pll() to match PORT_CLOCK_CTL SSC=0.
+    let pll: [u8; 20] = match rate {
+        0x06 => [0xb4, 0, 0x30, 0x1, 0, 0, 0, 0, 0, 1, 0, 0, 0xc0, 0, 0, 2, 0x84, 0x4f, 0xe5, 0x23],
+        0x0a => [0xf4, 0, 0xf8, 0x0, 0, 0, 0, 0, 0, 1, 0, 0, 0xa0, 0, 0, 1, 0x84, 0x4f, 0xe5, 0x23],
+        0x14 => [0xf4, 0, 0xf8, 0x0, 0, 0, 0, 0, 0, 1, 0, 0, 0xa0, 0, 0, 0, 0x84, 0x4f, 0xe5, 0x23],
+        0x1e => [0x34, 0, 0x84, 0x1, 0, 0, 0, 0, 0, 1, 0, 0, 0xf0, 0, 0, 0, 0x84, 0x0f, 0xe5, 0x23],
+        _ => return Err(Error::Address),
+    };
+    for lane in 0..2 {
+        bus.update_byte(lane, 0xc70, 0, 4, true)?;
+    }
+    for (index, byte) in pll.iter().enumerate() {
+        bus.write(0, 0xc00 + index as u16, *byte, index % 4 == 0)?;
+    }
+    bus.write(0, 0xc20, 0x21, true)?;
+    bus.write(0, 0xc30, 0x10, true)?;
+    for lane in 0..2 {
+        bus.update_byte(lane, 0xd02, 3, 0, true)?;
+    }
+    // Commit PLL configuration on master lane 0 (MASTER_LANE | UPDATE_CFG).
+    bus.update_byte(0, 0xc70, 0, 3, true)?;
+    // Enable all four transmitters (clear CONTROL2_DISABLE_SINGLE_TX = 0x40).
+    for lane in 0..2 {
+        bus.update_byte(lane, 0xc70, 0, 4, true)?;
+        for tx in [0x402, 0x602] {
+            bus.update_byte(lane, tx, 0x40, 0, true)?;
+        }
+        bus.update_byte(lane, 0xc70, 0, 1, true)?;
+    }
+    Ok(())
+}
+
+/// Apply Intel's `_mtl_c10_trans_dp14` eDP voltage swing and pre-emphasis levels
+/// (`C10_CMN3_TXVBOOST=4`, `C10_TX1_TERMCTL=2`) to all four lanes of a C10 PHY.
+pub(crate) fn set_four_lane_c10_edp_levels<B: Bus>(
+    bus: &mut MessageBus<'_, B>,
+    swing: u8,
+    emphasis: u8,
+) -> Result<(), Error<B::Fault>> {
+    let (vswing, post_cursor) = match (swing, emphasis) {
+        (0, 0) => (26, 0),
+        (0, 1) => (33, 6),
+        (0, 2) => (38, 11),
+        (0, 3) => (43, 19),
+        (1, 0) => (39, 0),
+        (1, 1) => (45, 7),
+        (1, 2) => (46, 13),
+        (2, 0) => (46, 0),
+        (2, 1) => (55, 7),
+        (3, 0) => (62, 0),
+        _ => return Err(Error::Address),
+    };
+    for lane in 0..2 {
+        bus.update_byte(lane, 0xc70, 0, 4, true)?;
+        bus.update_byte(lane, 0xc23, 0xe0, 4 << 5, false)?;
+        bus.update_byte(lane, 0xc31, 0xe0, 2 << 5, true)?;
+        for tx in 0..2 {
+            let base = 0xd80 + u16::from(lane ^ tx) * 16;
+            for (offset, level) in [(0, 0u8), (1, vswing), (2, post_cursor)] {
+                bus.update_byte(lane, base + offset, 63, level, true)?;
+            }
+        }
+        bus.update_byte(lane, 0xd71, 0, 5, true)?;
+        bus.update_byte(lane, 0xc70, 0, 1, true)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn poll_register<B: Bus>(bus: &mut B, register: u32, mask: u32, expected: u32, timeout: u64) -> Result<u32, Error<B::Fault>> {

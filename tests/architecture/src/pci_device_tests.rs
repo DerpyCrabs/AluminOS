@@ -859,3 +859,39 @@ fn flr_handoff_clears_only_inherited_interrupt_enables() {
     c.ignore_write = true;
     assert!(clear_reset_interrupts(&mut c).is_err());
 }
+
+#[test]
+fn lpss_i2c_wake_d0_and_reset_quiesce_contract() {
+    let mut cfg = MsixConfig::new();
+    cfg.put(6, 0x10); // Capabilities List present
+    cfg.bytes[0x34] = 0x80;
+    cfg.put(0x80, 0x0001); // PCI PM cap ID = 0x01, next = 0
+    cfg.put(0x84, 0x000b); // D3hot (bits 1:0 = 3) + NoSoftRst (bit 3)
+    let mut ns = 0u64;
+    wake_pm_d0(&mut cfg, || { ns += 1_000_000; Ok(ns) }).unwrap();
+    assert_eq!(cfg.read(0x84, true).unwrap(), 0x0008); // D0, NoSoftRst preserved
+
+    struct LpssMmio {
+        resets: u32,
+        comp_type: u32,
+        writes: Vec<(usize, u32)>,
+    }
+    impl Configuration for LpssMmio {
+        fn read8(&mut self, _: usize) -> Result<u8> { Ok(0) }
+        fn read(&mut self, o: usize, _: bool) -> Result<u32> {
+            Ok(match o { 0x204 => self.resets, 0xfc => self.comp_type, _ => 0 })
+        }
+        fn write(&mut self, o: usize, _: bool, v: u32) -> Result<()> {
+            self.writes.push((o, v));
+            if o == 0x204 { self.resets = v; }
+            Ok(())
+        }
+    }
+    let mut mmio = LpssMmio { resets: 0, comp_type: 0x4457_0140, writes: vec![] };
+    let mut t = 0u64;
+    reset_lpss_i2c(&mut mmio, || { t += 100_000; Ok(t) }).unwrap();
+    assert_eq!(mmio.writes, [(0x204, 0), (0x204, 7), (0x6c, 0), (0x30, 0)]);
+
+    let mut bad = LpssMmio { resets: 0, comp_type: 0xdead_beef, writes: vec![] };
+    assert_eq!(reset_lpss_i2c(&mut bad, || { t += 100_000; Ok(t) }), Err(HostError::Unsupported));
+}

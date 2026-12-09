@@ -931,9 +931,17 @@ impl State {
     }
     fn output_layout(&self)->OutputLayout {
         let live=|window|self.window_registry.live().find(|(_,_,w,_,_)|*w==window).map(|(_,v,_,_,_)|v.0);
+        let mut controls: Vec<(u64, aluminos_scene::Rect)> = Vec::new();
+        for (target, rect) in self.desktop.input_controls().iter().copied().chain(self.desktop.focused_decoration_controls()) {
+            if let Some(existing) = controls.iter_mut().find(|(id, _)| *id == target) {
+                existing.1 = rect;
+            } else {
+                controls.push((target, rect));
+            }
+        }
         OutputLayout {
             windows:self.desktop.input_window_ids().filter_map(|w|Some((live(w)?,self.desktop.input_bounds(w)?))).collect(),
-            popups:self.desktop.visible_popups().collect(),controls:self.desktop.input_controls().iter().copied().chain(self.desktop.focused_decoration_controls()).collect(),
+            popups:self.desktop.visible_popups().collect(),controls,
             focused:self.desktop.input_focused().and_then(live).unwrap_or(0),
             extent:(self.output_info().width(),self.output_info().height()),
         }

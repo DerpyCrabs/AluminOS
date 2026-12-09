@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     if(count!=1) {fprintf(stderr,"expected exactly one hardware GPU, got %u\n",count);return 1;}
     VkPhysicalDevice physical;CHECK(vkEnumeratePhysicalDevices(instance,&count,&physical));
     VkPhysicalDeviceProperties props;vkGetPhysicalDeviceProperties(physical,&props);
-    if(props.vendorID!=0x8086 || props.deviceID!=0x7d51 || props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 1;
+    if(props.vendorID!=0x8086 || (props.deviceID!=0x7d51 && props.deviceID!=0xb080) || props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 1;
     printf("IGD DEVICE vendor=%04x device=%04x type=%u name=%s\n",props.vendorID,props.deviceID,props.deviceType,props.deviceName);
     vkGetPhysicalDeviceQueueFamilyProperties(physical,&count,NULL);
     VkQueueFamilyProperties *families=calloc(count,sizeof(*families));if(!families)return 1;

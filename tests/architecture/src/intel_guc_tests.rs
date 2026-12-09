@@ -86,7 +86,8 @@ fn vcs0_restore_uses_video_registers_and_its_own_ring() {
 #[test]
 fn rcs_registration_has_single_engine_no_multi_lrc_queue(){
     assert_eq!(lrc::registration(1,0x0700011d),Ok([1,1,0,1,0,0,0,0,0,0x0700011d,0]));
-    for (id,addr) in [(65535,0x0700011d),(u32::MAX,0x0700011d),(1,0x11d),(1,0x07000119),(1,0x0700011f)]{
+    assert_eq!(lrc::registration(1,0x07000119),Ok([1,1,0,1,0,0,0,0,0,0x07000119,0]));
+    for (id,addr) in [(65535,0x0700011d),(u32::MAX,0x0700011d),(1,0x11d),(1,0x07000118),(1,0x0700011f)]{
         assert!(lrc::registration(id,addr).is_err());
     }
 }
@@ -2318,4 +2319,61 @@ fn ppgtt_maps_and_unmaps_2m_hugepages_and_splits_on_partial_unmap() {
     tree.map_incremental(&mut arena, dma, reused, &mut dirty).unwrap();
     assert_eq!(tree.page_counts(), (1, 0));
     assert_eq!(word(&arena, pd * 512 + (((gpu + two_m) >> 21) & 511) as usize), (phys + two_m) | 0x8b);
+}
+
+#[test]
+fn panther_lake_pat_mocs_workarounds_and_lrc_contract() {
+    #[derive(Default)]
+    struct PtlBus { writes: Vec<(u32, u32)>, now: u64 }
+    impl upload::Bus for PtlBus {
+        type Fault = ();
+        fn read(&mut self, r: u32) -> Result<u32, ()> { Ok(if r == 0xfd0 { 1 } else { 0 }) }
+        fn write(&mut self, r: u32, v: u32) -> Result<(), ()> { self.writes.push((r, v)); Ok(()) }
+        fn publish(&mut self) {}
+        fn now_ns(&mut self) -> u64 { self.now += 1000; self.now }
+        fn relax(&mut self) {}
+    }
+    let mut bus = PtlBus::default();
+    gt::setup_pat_for(&mut bus, 0xb080).unwrap();
+    assert!(bus.writes.contains(&(0x4800, 0x0c)));
+    assert!(bus.writes.contains(&(0x4804, 0x3c)));
+    assert!(bus.writes.contains(&(0x480c, 0x0e)));
+    assert!(bus.writes.contains(&(0x4810, 0x0f)));
+    assert!(bus.writes.contains(&(0x4820, 0x3e))); // XE2_PAT_PTA
+    assert!(bus.writes.contains(&(0x47fc, 0x03))); // XE2_PAT_ATS
+
+    bus.writes.clear();
+    gt::setup_mocs_for(&mut bus, 0xb080).unwrap();
+    assert!(bus.writes.contains(&(0x4000, 0x0c)));
+    assert!(bus.writes.contains(&(0x4004, 0x10c)));
+    assert!(bus.writes.contains(&(0x400c, 0x13c)));
+    assert!(bus.writes.contains(&(0x4010, 0x100)));
+    assert!(!bus.writes.iter().any(|&(r, _)| (0xb020..0xb040).contains(&r)));
+
+    bus.writes.clear();
+    gt::apply_rcs_workarounds_for(&mut bus, 0xb080).unwrap();
+    assert!(bus.writes.contains(&(0x24d0, 0x6210)));
+    assert!(bus.writes.contains(&(0x24d4, 0x62a8)));
+    assert!(bus.writes.contains(&(0x6208, 0x0020_0020)));
+    assert!(bus.writes.contains(&(0x7300, 0x1020_1020)));
+    assert!(bus.writes.contains(&(0x731c, 0x2000_2000)));
+    assert!(bus.writes.contains(&(0xe194, 0x0040_0040)));
+    assert!(bus.writes.contains(&(0xe4c4, 0x0040_0040)));
+    assert!(bus.writes.contains(&(0xe5f4, 0x1000_1000)));
+    // Must never issue hardcoded unicast (0, 0) steering reads on Xe3.
+    assert!(!bus.writes.contains(&(0xfd4, 0)));
+
+    let mut rcs_image = vec![0u8; lrc::BYTES];
+    let lrca = lrc::initialize(&mut rcs_image, lrc::GGTT, lrc::RING_GGTT, lrc::RING_BYTES, 0x20000, 30, 0).unwrap();
+    assert_eq!(lrca, lrc::GGTT as u32 | 0x119);
+    // Xe3 group 2 carries 0x23ac and 0x2108, and still retains the predication helper.
+    let reg_at = |buf: &[u8], dword: usize| u32::from_le_bytes(buf[4096 + dword * 4..4096 + dword * 4 + 4].try_into().unwrap());
+    assert_eq!(reg_at(&rcs_image, 0x24), 0x23ac);
+    assert_eq!(reg_at(&rcs_image, 0x26), 0x2108);
+    let helper_first = u32::from_le_bytes(rcs_image[lrc::INDIRECT + 2048..lrc::INDIRECT + 2052].try_into().unwrap());
+    assert_ne!(helper_first, 0);
+
+    let mut vcs_image = vec![0u8; lrc::VCS_BYTES];
+    let vcs_lrca = lrc::initialize_vcs0_for(&mut vcs_image, 0x0720_0000, 0x0730_0000, 0x20000, true).unwrap();
+    assert_eq!(vcs_lrca, 0x0720_0000 | 0x119);
 }

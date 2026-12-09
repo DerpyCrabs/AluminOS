@@ -69,7 +69,12 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
     let deadline=host.now_ns().saturating_add(5_000_000_000);
     loop{
         progress()?;
-        if let Some(session)=mount.poll().map_err(|_|"ext4 mount")?{
+        let polled = mount.poll().map_err(|error| {
+            let message = alloc::format!("AluminOS: ext4 mount failed {error:?}\n");
+            for byte in message.bytes() { crate::boot_console::put(byte); }
+            "ext4 mount"
+        })?;
+        if let Some(session)=polled{
             let mut writable=session.into_writable().map_err(|_|"ext4 writable mount")?;
             writable.enable_compound_transactions();
             writable.enable_metadata_readahead();

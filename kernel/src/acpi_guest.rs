@@ -156,14 +156,16 @@ unsafe fn install_host(
             AddressSpace::SystemMemory=>excluded_devices.push(span(serial.base,4096)?.pages().map_err(Error::Native)?),
         }
     }
-    if let Some(display)=display {
-        let p=display.page_mapping().physical_range();
-        excluded_devices.push(span(p.start().get(),p.end().get()-p.start().get())?);
-    }
+    let boot_framebuffer = if let Some(display) = display {
+        let p = display.page_mapping().physical_range();
+        Some(span(p.start().get(), p.end().get() - p.start().get())?)
+    } else {
+        None
+    };
     let config=Config {entries,image,
         aperture:VirtRange::new(VirtAddr::new(0x60000000),0x10000000).map_err(|_|Error::Resources)?,
         mmio:Box::leak(mmio.into_boxed_slice()),ports:Box::leak(ports.into_boxed_slice()),
-        excluded_devices:Box::leak(excluded_devices.into_boxed_slice()),
+        excluded_devices:Box::leak(excluded_devices.into_boxed_slice()),boot_framebuffer,
         excluded_ports:Box::leak(excluded_ports.into_boxed_slice()),shared_firmware:shared};
     // SAFETY: the caller transfers these permanent same-CPU owners. Config is
     // derived exclusively from validated ACPI and actual retained device claims;
@@ -252,7 +254,12 @@ pub unsafe fn start(
             } else {
                 let wiring = crate::intel_memory::firmware_connectors(host, address);
                 writeln!(console, "AluminOS: Intel firmware connector wiring={wiring:?}").ok();
-                Some(wiring)
+                match wiring {
+                    Ok(connectors) => Some(Ok(connectors)),
+                    Err(err) => launch.intel_wiring.as_ref()
+                        .map(|w| Ok(w.iter().flatten().copied().collect()))
+                        .or(Some(Err(err))),
+                }
             }
         } else { None };
         if let Some(seconds) = launch.watchdog_seconds {
@@ -260,7 +267,7 @@ pub unsafe fn start(
         }
         crate::remote_control::inventory(inventory.functions());
         for (index, function) in inventory.functions().iter().enumerate() {
-            if aluminos_iwlwifi::supports(function.class, function.subclass, function.vendor_id, function.device_id, function.subsystem) {
+            if let Some(wifi_kind) = aluminos_iwlwifi::device_kind(function.class, function.subclass, function.vendor_id, function.device_id, function.subsystem) {
                 let Some(root) = roots.iter().find(|r| r.segment() == function.address.segment
                     && r.base_bus() == function.address.bus) else { continue };
                 let mut stage = crate::pci_device::ClaimStage::Inventory;
@@ -275,8 +282,11 @@ pub unsafe fn start(
                 let mut csr = device.bar_window(0, 0, 0x4000).map_err(Error::Native)?;
                 let revision = csr.read32(0x028).map_err(Error::Native)?;
                 let radio = csr.read32(0x09c).map_err(Error::Native)?;
-                writeln!(console, "AluminOS: AX211 CSR revision={revision:#010x} radio={radio:#010x}").ok();
-                let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/iwlwifi-bz-b0-gf-a0-100.ucode"));
+                writeln!(console, "AluminOS: AX211 CSR kind={wifi_kind:?} revision={revision:#010x} radio={radio:#010x}").ok();
+                let bytes: &[u8] = match wifi_kind {
+                    aluminos_iwlwifi::DeviceKind::Ax211Bz => include_bytes!(concat!(env!("OUT_DIR"), "/iwlwifi-bz-b0-gf-a0-100.ucode")),
+                    aluminos_iwlwifi::DeviceKind::Be211Sc => include_bytes!(concat!(env!("OUT_DIR"), "/iwlwifi-sc-a0-wh-b0-101.ucode")),
+                };
                 let firmware = aluminos_iwlwifi::firmware::Firmware::parse(bytes).map_err(Error::WifiFirmware)?;
                 drop(csr);
                 let mut backend = match crate::virtio_device::prepare(host, device, frames, interpreter, launch) {
@@ -337,14 +347,16 @@ pub unsafe fn start(
                                     let _ = wifi.command(host, 2, 1, &[0x0a, 0, 0, 0, 0xe0, 0x2e, 0, 0]); // SOC_CONFIGURATION_CMD
                                     let mut lari = [0u8; 48];
                                     lari[0] = 1;
-                                    let _ = wifi.command(host, 12, 8, &lari); // LARI_CONFIG_CHANGE (48B)
+                                    if firmware.command_version(12, 8).is_some() {
+                                        let _ = wifi.command(host, 12, 8, &lari); // LARI_CONFIG_CHANGE (48B)
+                                    }
                                     // Match Linux num_rxqs == 1: all 1536 4 KiB RX buffers live on Q0 (no RFH Q1 / RSS split).
                                     let _ = wifi.command(host, 4, 4, &[0u8; 20]); // TEMP_REPORTING_THRESHOLDS_CMD
                                     let _ = wifi.command(host, 1, 0x77, &[0u8; 4]); // POWER_TABLE_CMD = CAM (no PS)
                                     let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"ZZ", 16));
                                     let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"RU", 5));
                                     let configured = antenna
-                                        .and_then(|_| if firmware.command_version(1, 8) == Some(4)
+                                        .and_then(|_| if matches!(firmware.command_version(1, 8), Some(4..=6))
                                             && firmware.command_version(5, 8).is_some_and(|v| v >= 3)
                                         {
                                             Ok(())
@@ -420,6 +432,9 @@ pub unsafe fn start(
                 count+=1;
             }
             use aluminos_input::InputSource;
+            let xhci_count = inventory.functions().iter()
+                .filter(|f| f.class == 0x0c && f.subclass == 3 && f.programming_interface == 0x30)
+                .count();
             for (index,function) in inventory.functions().iter().enumerate() {
                 if function.class!=0x0c || function.subclass!=3 || function.programming_interface!=0x30 {continue;}
                 let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
@@ -435,14 +450,30 @@ pub unsafe fn start(
                 }
                 writeln!(console,"AluminOS: USB PCI command={:#x} bars={:x?}",function.command,function.bars).ok();
                 let usb_proof=launch.usb_handoff().ok_or(Error::Native(HostError::Denied))?;
-                let device=crate::pci_device::claim_xhci(host,root,&inventory,index,&usb_proof,&mut stage)
-                    .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
-                let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
+                let device = match crate::pci_device::claim_xhci(host,root,&inventory,index,&usb_proof,&mut stage) {
+                    Ok(device) => device,
+                    Err(source) if xhci_count > 1 => {
+                        writeln!(console,"AluminOS: xHCI claim skipped at {:?} stage={stage:?} err={source:?}",function.address).ok();
+                        continue;
+                    }
+                    Err(source) => return Err(Error::Device(crate::device_smoke::Error::Claim{stage,source})),
+                };
+                let backend = match crate::virtio_device::prepare(host,device,frames,interpreter,launch) {
+                    Ok(backend) => backend,
+                    Err(error) if xhci_count > 1 => {
+                        writeln!(console,"AluminOS: xHCI DMA skipped at {:?}: {error:?}",function.address).ok();
+                        continue;
+                    }
+                    Err(error) => return Err(Error::Input(error)),
+                };
                 let has_msix = function.capabilities().iter().any(|c| matches!(c.kind, aluminos_pci::CapabilityKind::Msix(_)));
                 let usb=match crate::usb_device::initialize(host,backend,has_msix) {
                     Ok(usb)=>usb,
                     Err(error)=>{
                         writeln!(console,"AluminOS: xHCI initialization failed at {:?}: {error:?}",function.address).ok();
+                        if xhci_count > 1 {
+                            continue;
+                        }
                         if let (Some(peer),Some(radio))=(launch.journal_peer,evidence.wifi.as_mut()) {
                             radio.finish_boot_scan(host,console,launch);
                             if matches!(crate::wifi_network::early_journal(host,radio,peer,launch.journal_key.as_ref()),Ok(true)) {
@@ -462,9 +493,46 @@ pub unsafe fn start(
             }
             if !has_virtio_input {
                 if let Some(ps2) = crate::ps2_device::NativePs2::probe(host) {
-                    writeln!(console, "AluminOS: PS/2 ready controller=i8042 keyboard=true").ok();
+                    let (st, before, after, ack) = ps2.probe_summary();
+                    writeln!(console, "AluminOS: PS/2 ready controller=i8042 keyboard=true status={st:#04x} ctr={before:?}->{after:?} f4-ack={ack:?}").ok();
                     devices.push(crate::input_device::NativeInput::Ps2(ps2));
                     count += 1;
+                }
+            }
+            for (index, function) in inventory.functions().iter().enumerate() {
+                if !crate::lpss_i2c_device::is_supported_pci(function.vendor_id, function.device_id)
+                    || (function.class, function.subclass) != (0x0c, 0x80)
+                {
+                    continue;
+                }
+                let Some(root) = roots.iter().find(|r| {
+                    r.segment() == function.address.segment && r.base_bus() == function.address.bus
+                }) else {
+                    continue;
+                };
+                let mut stage = crate::pci_device::ClaimStage::Inventory;
+                let device = match crate::pci_device::claim_lpss_i2c(host, root, &inventory, index, &mut stage) {
+                    Ok(device) => device,
+                    Err(error) => {
+                        writeln!(console, "AluminOS: LPSS I2C claim skipped id={:04x}:{:04x} stage={stage:?} err={error:?}",
+                            function.vendor_id, function.device_id).ok();
+                        continue;
+                    }
+                };
+                match crate::lpss_i2c_device::NativeI2cHid::probe(host, device) {
+                    Ok(pad) => {
+                        let d = pad.descriptor();
+                        let (feat04, feat0b) = pad.feature_summary();
+                        writeln!(console,
+                            "AluminOS: I2C-HID ready controller=lpss-dw pci={:04x}:{:04x} id={:04x}:{:04x} max-input={} ptp={} feat04={feat04:?} feat0b={feat0b:?}",
+                            function.vendor_id, function.device_id, d.vendor_id, d.product_id, d.max_input_length, pad.ptp_enabled()).ok();
+                        devices.push(crate::input_device::NativeInput::I2cHid(Box::new(pad)));
+                        count += 1;
+                    }
+                    Err(error) => {
+                        writeln!(console, "AluminOS: LPSS I2C no touchpad pci={:04x}:{:04x} err={error:?}",
+                            function.vendor_id, function.device_id).ok();
+                    }
                 }
             }
             evidence.inputs=Some(devices);
@@ -585,12 +653,28 @@ pub unsafe fn start(
             // this affine handle for the upcoming GT/GuC owner; DMA stays off.
             let device=Box::leak(Box::new(device));
             let address = device.address();
-            writeln!(console,"AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf={:02x}:{:02x}.{} bar0-bytes={bytes} command={}",address.bus,address.device(),address.function(),command&7).ok();
+            let pci_id = (device.config_read(0, aluminos_acpi::host::Width::U32).map_err(Error::Native)? >> 16) as u16;
+            writeln!(console,"AluminOS: Intel PCI ownership=flr id=8086:{pci_id:04x} bdf={:02x}:{:02x}.{} bar0-bytes={bytes} command={}",address.bus,address.device(),address.function(),command&7).ok();
             let qualify_render = launch.application() == crate::application::Application::IntelOffscreen;
             match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Render,device,host) {
                 Ok(snapshot) if qualify_render=>{writeln!(console,"AluminOS: Intel GT forcewake=verified released=1 registers={snapshot:?}").ok();}
                 Ok(_)=>{}
                 Err(error)=>{writeln!(console,"AluminOS: Intel GT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+            }
+            // Immediately enforce safe 5-nit OLED minimum brightness over eDP DDI A AUX
+            // right after Render GT BAR0 window initialization so static screens never risk burn-in.
+            match crate::intel_backlight::apply_default_on_device(device, host) {
+                Ok(info) => {
+                    writeln!(
+                        console,
+                        "AluminOS: Intel eDP backlight protocol={:?} prev_millinits={:?} applied_millinits={}",
+                        info.protocol, info.previous_millinits, info.applied_millinits
+                    ).ok();
+                }
+                Err(crate::intel_backlight::Error::UnsupportedPanel) => {}
+                Err(error) => {
+                    writeln!(console, "AluminOS: Intel eDP backlight skipped={error:?}").ok();
+                }
             }
             match crate::intel_gt::inspect_owned(crate::intel_gt::Tile::Media,device,host) {
                 Ok(snapshot) if qualify_render=>{writeln!(console,"AluminOS: Intel media GT registers={snapshot:?}").ok();}
@@ -602,12 +686,13 @@ pub unsafe fn start(
                     writeln!(console,"AluminOS: Intel GGTT initialized table-bytes={} address-bytes={} readback=verified bme=admitted",
                         memory.geometry.table_bytes(),memory.geometry.address_bytes()).ok();
                     writeln!(console,"AluminOS: Intel GGTT pending-reads={}",memory.ggtt_pending_reads).ok();
-                    writeln!(console,"AluminOS: Intel GuC backing version=70.53.0 firmware-bytes={} signature-bytes={} ggtt=02000000,02100000 upload=not-started",
+                    let guc_ver = crate::intel_guc_firmware::version_label(memory.pci_id);
+                    writeln!(console,"AluminOS: Intel GuC backing version={guc_ver} firmware-bytes={} signature-bytes={} ggtt=02000000,02100000 upload=not-started",
                         memory.firmware.len(),memory.signature.len()).ok();
                     writeln!(console,"AluminOS: Intel GuC discovery ads-bytes={} log-bytes={} params=verified engines=1 upload=not-started",
                         memory.ads.len(),memory.log.len()).ok();
                     match crate::intel_memory::boot(&memory,device,host){
-                        Ok(status)=>{writeln!(console,"AluminOS: Intel GuC firmware=ready version=70.53.0 status={status:#x} submissions=0").ok();}
+                        Ok(status)=>{writeln!(console,"AluminOS: Intel GuC firmware=ready version={guc_ver} status={status:#x} submissions=0").ok();}
                         Err(error)=>{writeln!(console,"AluminOS: Intel GuC boot failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
                     }
                     match crate::intel_memory::boot_media(&mut memory,device,host,qualify_render) {

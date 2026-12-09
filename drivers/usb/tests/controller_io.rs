@@ -33,13 +33,13 @@ struct Camera {
 struct Model {
     camera: Option<Camera>,
     regs:Vec<u32>,memory:Vec<u8>,commands:u64,control:u64,event:usize,cycle:bool,
-    mixed:bool,composite:bool,composite_reverse:bool,hid_rings:[u64;32],fault:Fault,leds:Vec<u8>,requests:Vec<([u8;8],Vec<Trb>)>,now:Cell<u64>,doorbells:usize,tablet:bool,wacom:bool,storage:bool,network:Option<bool>,network_second:Option<Vec<u8>>,audio:bool,audio_ring:u64,audio_cycle:bool,audio_batches:Vec<usize>,audio_packets:Vec<Vec<u8>>,uas:bool,uas_rings:[u64;32],uas_streams:[[u64;17];32],stream_resets:Vec<(u8,u16)>,super_speed:bool,bulk_rings:[u64;2],bulk_code:u8,bulk_residual:u32,bulk_tag:u32,block_bytes:u32,bulk_writes:Vec<Vec<u8>>,resets:Vec<(u8,u8)>,cdb:Vec<u8>,lun:usize,disk_data:Vec<u8>,unplug_bulk:bool,unplug_at:Option<(u8,usize)>,fail_bulk_at:Option<(u8,usize,u8)>,fail_command:Option<u8>,disabled:usize,last_bulk:u64,stop_at_next:bool,late_bulk:bool,
+    mixed:bool,composite:bool,composite_reverse:bool,hid_rings:[u64;32],fault:Fault,leds:Vec<u8>,requests:Vec<([u8;8],Vec<Trb>)>,now:Cell<u64>,doorbells:usize,tablet:bool,wacom:bool,storage:bool,network:Option<bool>,network_second:Option<Vec<u8>>,custom_config:Option<Vec<u8>>,audio:bool,audio_ring:u64,audio_cycle:bool,audio_batches:Vec<usize>,audio_packets:Vec<Vec<u8>>,uas:bool,uas_rings:[u64;32],uas_streams:[[u64;17];32],stream_resets:Vec<(u8,u16)>,super_speed:bool,bulk_rings:[u64;2],bulk_code:u8,bulk_residual:u32,bulk_tag:u32,block_bytes:u32,bulk_writes:Vec<Vec<u8>>,resets:Vec<(u8,u8)>,cdb:Vec<u8>,lun:usize,disk_data:Vec<u8>,unplug_bulk:bool,unplug_at:Option<(u8,usize)>,fail_bulk_at:Option<(u8,usize,u8)>,fail_command:Option<u8>,disabled:usize,last_bulk:u64,stop_at_next:bool,late_bulk:bool,
 }
 impl Model {
     fn new()->Self {
         let mut regs=vec![0;0x4000/4];
         for (o,v) in [(0,0x0100_0040),(4,0x0100_0008),(0x10,1),(0x14,0x2000),(0x18,0x1000),(0x44,1),(0x48,1),(0x440,(1<<10)|3)] {regs[o/4]=v;}
-        Self {camera:None,regs,memory:vec![0;MEMORY_BYTES],commands:BASE+0x1000,control:BASE+0xf000,event:0,cycle:true,mixed:false,composite:false,composite_reverse:false,hid_rings:[0;32],fault:Fault::None,leds:Vec::new(),requests:Vec::new(),now:Cell::new(0),doorbells:0,tablet:false,wacom:false,storage:false,network:None,network_second:None,audio:false,audio_ring:0,audio_cycle:true,audio_batches:vec![],audio_packets:vec![],uas:false,uas_rings:[0;32],uas_streams:[[0;17];32],stream_resets:Vec::new(),super_speed:false,bulk_rings:[0;2],bulk_code:1,bulk_residual:0,bulk_tag:0,block_bytes:512,bulk_writes:Vec::new(),resets:Vec::new(),cdb:Vec::new(),lun:0,disk_data:vec![0;3*128*512],unplug_bulk:false,unplug_at:None,fail_bulk_at:None,fail_command:None,disabled:0,last_bulk:0,stop_at_next:false,late_bulk:false}
+        Self {camera:None,regs,memory:vec![0;MEMORY_BYTES],commands:BASE+0x1000,control:BASE+0xf000,event:0,cycle:true,mixed:false,composite:false,composite_reverse:false,hid_rings:[0;32],fault:Fault::None,leds:Vec::new(),requests:Vec::new(),now:Cell::new(0),doorbells:0,tablet:false,wacom:false,storage:false,network:None,network_second:None,custom_config:None,audio:false,audio_ring:0,audio_cycle:true,audio_batches:vec![],audio_packets:vec![],uas:false,uas_rings:[0;32],uas_streams:[[0;17];32],stream_resets:Vec::new(),super_speed:false,bulk_rings:[0;2],bulk_code:1,bulk_residual:0,bulk_tag:0,block_bytes:512,bulk_writes:Vec::new(),resets:Vec::new(),cdb:Vec::new(),lun:0,disk_data:vec![0;3*128*512],unplug_bulk:false,unplug_at:None,fail_bulk_at:None,fail_command:None,disabled:0,last_bulk:0,stop_at_next:false,late_bulk:false}
     }
     fn trb(&self,address:u64)->Trb {
         let o=(address-BASE) as usize;
@@ -197,6 +197,7 @@ impl Model {
                     let length=(config.len() as u16).to_le_bytes();config[2..4].copy_from_slice(&length);
                 }
                 if let Some(cdc)=self.network {config=ethernet_config::config(cdc);}
+                if let Some(custom)=&self.custom_config {config=custom.clone();}
                 if self.network.is_some() && self.storage {
                     config.extend([9,4,0,0,2,8,6,0x50,0,7,5,0x81,2,64,0,0,7,5,2,2,64,0,0]);
                     config[4]+=1;let n=(config.len() as u16).to_le_bytes();config[2..4].copy_from_slice(&n);
@@ -2090,5 +2091,29 @@ fn stale_camera_handle_cannot_consume_or_stop_replacement_stream() {
     assert_eq!(controller.stop_capture(old), Err(Error::Disconnected));
     assert!(controller.bus_mut().camera.as_ref().unwrap().streaming);
     controller.stop_capture(replacement).unwrap();
+    controller.shutdown().unwrap();
+}
+
+#[test]
+fn non_ethernet_cdc_mbim_modem_is_retained_without_failing_controller() {
+    // Composite cellular modem (e.g., Quectel EM05-CN): vendor-specific + CDC-MBIM (2, 0x0e, 0) + CDC-Data (10, 0, 0).
+    let mut cfg = vec![
+        9, 2, 0, 0, 3, 1, 0, 0x80, 50,
+        // If 0: Vendor-specific
+        9, 4, 0, 0, 0, 0xff, 0, 0, 0,
+        // If 1: CDC-MBIM Communications (class 2, subclass 0x0e, protocol 0)
+        9, 4, 1, 0, 1, 2, 0x0e, 0, 0,
+        7, 5, 0x82, 3, 16, 0, 9,
+        // If 2: CDC-Data (class 10, subclass 0, protocol 0)
+        9, 4, 2, 0, 0, 10, 0, 0, 0,
+    ];
+    let len = (cfg.len() as u16).to_le_bytes();
+    cfg[2..4].copy_from_slice(&len);
+    let mut model = Model::new();
+    model.custom_config = Some(cfg);
+    let mut controller = Controller::initialize(model).unwrap();
+    assert_eq!(controller.counts(), (1, 0));
+    assert!(controller.ethernet_devices().is_empty());
+    controller.poll(256, &mut Sink).unwrap();
     controller.shutdown().unwrap();
 }

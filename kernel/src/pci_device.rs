@@ -11,7 +11,7 @@ pub enum ClaimStage {
     ConfigConflict { start:u64, owner_start:u64, owner_end:u64, device:bool },
     TranslationEnabled { offset: usize, capability: u16, control: u32 },
     ResetReadback { id:u32, command:u32 }, ResetTranslation, RestoreBars, Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
-    UsbWindow, UsbReset, NvmeWindow, NvmeReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
+    UsbWindow, UsbReset, NvmeWindow, NvmeReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, LpssReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
 
@@ -406,6 +406,179 @@ pub(crate) fn reset_hda(mmio:&mut impl Configuration, mut now:impl FnMut()->Resu
     Err(HostError::Timeout)
 }
 
+/// Wake a PCI function from D3hot into D0 via its Power Management capability.
+pub(crate) fn wake_pm_d0(c: &mut impl Configuration, mut now: impl FnMut() -> Result<u64>) -> Result<()> {
+    if c.read(6, true)? & 0x10 == 0 {
+        return Ok(());
+    }
+    let mut next = usize::from(c.read8(0x34)?);
+    let mut seen = [false; 256];
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] {
+            return Err(HostError::Invalid);
+        }
+        seen[next] = true;
+        let header = c.read(next, false)?;
+        if header & 0xff == 0x01 {
+            let pmcsr = c.read(next + 4, true)?;
+            if pmcsr & 3 != 0 {
+                c.write(next + 4, true, pmcsr & !3)?;
+                let _ = c.read(next + 4, true)?;
+                let start = now()?;
+                while now()?.saturating_sub(start) < 10_000_000 {
+                    if c.read(next + 4, true)? & 3 == 0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            return Ok(());
+        }
+        next = ((header >> 8) & 0xff) as usize;
+    }
+    Ok(())
+}
+
+/// Intel LPSS DesignWare I2C controller reset & DMA/interrupt quiesce in BAR0.
+pub(crate) fn reset_lpss_i2c(
+    mmio: &mut impl Configuration,
+    mut now: impl FnMut() -> Result<u64>,
+) -> Result<()> {
+    // Release LPSS host controller & IDMA resets (`LPSS_RESETS` = BAR0 + 0x204).
+    mmio.write(0x204, false, 0)?;
+    let _ = mmio.read(0x204, false)?;
+    let start = now()?;
+    while now()?.saturating_sub(start) < 200_000 {
+        core::hint::spin_loop();
+    }
+    mmio.write(0x204, false, 0x7)?;
+    let resets = mmio.read(0x204, false)?;
+    if resets == u32::MAX || resets & 0x7 != 0x7 {
+        return Err(HostError::Unsupported);
+    }
+    if mmio.read(0xfc, false)? != 0x4457_0140 {
+        return Err(HostError::Unsupported);
+    }
+    // Disable DesignWare I2C core and mask all interrupts before sizing/claim completes.
+    mmio.write(0x6c, false, 0)?;
+    mmio.write(0x30, false, 0)?;
+    let _ = mmio.read(0x40, false)?;
+    Ok(())
+}
+
+/// Select an aligned, collision-free 64-bit MMIO BAR base inside a root
+/// bridge's `_CRS` memory windows for a firmware-unassigned LPSS controller.
+pub(crate) fn select_unassigned_mmio_bar(
+    windows: &[Window],
+    occupied_bases: &[u64],
+    bytes: u64,
+    mut conflicts: impl FnMut(u64, u64) -> bool,
+) -> Option<u64> {
+    if bytes < 4096 || !bytes.is_power_of_two() {
+        return None;
+    }
+    const HEADROOM: u64 = 0x4000_0000; // 1 GiB clear of firmware-assigned BAR bases
+    const ALIGN_BASE: u64 = 0x0010_0000; // 1 MiB start alignment
+    const HAW_CAP: u64 = 1u64 << 42;
+    for w in windows {
+        if w.kind != ResourceKind::Memory
+            || w.translation != 0
+            || w.bus_start < 0x1_0000_0000
+            || w.length < bytes
+        {
+            continue;
+        }
+        let win_end = w.bus_start.checked_add(w.length)?;
+        let cap_end = if w.bus_start < HAW_CAP {
+            win_end.min(HAW_CAP)
+        } else {
+            win_end
+        };
+        if cap_end.saturating_sub(w.bus_start) < bytes {
+            continue;
+        }
+        let highest = occupied_bases
+            .iter()
+            .copied()
+            .filter(|&b| b >= w.bus_start && b < cap_end)
+            .max();
+        let preferred = match highest {
+            Some(max_base) => {
+                let raw = max_base.saturating_add(HEADROOM);
+                let aligned = raw.saturating_add(ALIGN_BASE - 1) & !(ALIGN_BASE - 1);
+                if aligned.checked_add(bytes).is_some_and(|e| e <= cap_end) {
+                    aligned
+                } else {
+                    (w.bus_start.saturating_add(bytes - 1)) & !(bytes - 1)
+                }
+            }
+            None => (w.bus_start.saturating_add(bytes - 1)) & !(bytes - 1),
+        };
+        for step in 0..256u64 {
+            let Some(candidate) = preferred.checked_add(step * bytes) else {
+                break;
+            };
+            let Some(end) = candidate.checked_add(bytes) else {
+                break;
+            };
+            if end > cap_end {
+                break;
+            }
+            if occupied_bases.iter().any(|&b| b >= candidate && b < end) {
+                continue;
+            }
+            if !conflicts(candidate, bytes) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Program an unassigned 64-bit non-prefetchable MMIO BAR0 while PCI decode is
+/// off, after verifying the hardware BAR mask matches `expected_bytes`.
+pub(crate) fn assign_unassigned_bar0(
+    c: &mut impl Configuration,
+    bus: u64,
+    expected_bytes: u64,
+) -> Result<()> {
+    if bus == 0
+        || expected_bytes < 4096
+        || !expected_bytes.is_power_of_two()
+        || bus & (expected_bytes - 1) != 0
+        || bus.checked_add(expected_bytes).is_none()
+    {
+        return Err(HostError::Invalid);
+    }
+    if c.read(4, true)? & 7 != 0 {
+        return Err(HostError::Denied);
+    }
+    let orig_low = c.read(16, false)?;
+    let orig_high = c.read(20, false)?;
+    if orig_low & 15 != 4 || (orig_low & !15) != 0 || orig_high != 0 {
+        return Err(HostError::Denied);
+    }
+    c.write(16, false, u32::MAX)?;
+    c.write(20, false, u32::MAX)?;
+    let mask_low = c.read(16, false)?;
+    let mask_high = c.read(20, false)?;
+    if mask_low & 15 != 4 {
+        let _ = checked_write(c, 16, false, orig_low);
+        let _ = checked_write(c, 20, false, orig_high);
+        return Err(HostError::Invalid);
+    }
+    let mask = u64::from(mask_low & !15) | (u64::from(mask_high) << 32);
+    let bytes = (!mask).checked_add(1).ok_or(HostError::Invalid)?;
+    if bytes != expected_bytes {
+        let _ = checked_write(c, 16, false, orig_low);
+        let _ = checked_write(c, 20, false, orig_high);
+        return Err(HostError::Denied);
+    }
+    checked_write(c, 16, false, (bus as u32 & !15) | 4)?;
+    checked_write(c, 20, false, (bus >> 32) as u32)?;
+    Ok(())
+}
+
 /// Firmware-idle endpoint admission for devices whose functional reset is MMIO.
 /// Never clears BME to manufacture an idle proof. Reset engines before enabling DMA.
 pub(crate) fn idle_pcie_function(c: &mut impl Configuration) -> Result<()> {
@@ -591,7 +764,7 @@ pub use native::{Bar, Device, claim_diagnosed};
 #[cfg(not(test))]
 pub(crate) use native::{ProtocolReset, WcBar, RetainedBar};
 #[cfg(not(test))]
-pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme,claim_hda};
+pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme,claim_hda,claim_lpss_i2c};
 #[cfg(not(test))]
 pub(crate) use native::claim_intel_gpu;
 #[cfg(not(test))]
@@ -604,7 +777,7 @@ mod native {
     use core::marker::PhantomData;
     /// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum ProtocolReset { Xhci, Nvme, Hda, PcieFlr }
+    pub(crate) enum ProtocolReset { Xhci, Nvme, Hda, LpssI2c, PcieFlr }
 
     /// Affine bootstrap-thread capability; dropping it never returns the function
     /// to firmware. No public constructor, numeric token, pointer or Clone.
@@ -647,6 +820,12 @@ mod native {
         if !inventory.belongs_to(host) {return Err(HostError::Denied);}
         let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
         let id=host.claim_hda_function(root,function,stage)?;
+        Ok(Device{host,id,root:*root,address:function.address,parent_address:None,_cpu:PhantomData})
+    }
+    pub(crate) fn claim_lpss_i2c<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,stage:&mut ClaimStage)->Result<Device<'h>> {
+        if !inventory.belongs_to(host) {return Err(HostError::Denied);}
+        let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
+        let id=host.claim_lpss_i2c_function(root,function,inventory.functions(),stage)?;
         Ok(Device{host,id,root:*root,address:function.address,parent_address:None,_cpu:PhantomData})
     }
     pub(crate) fn claim_nvme<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,parent:Option<&aluminos_pci::Function>,stage:&mut ClaimStage)->Result<Device<'h>> {
@@ -938,4 +1117,67 @@ pub(crate) fn active_translation(c: &mut impl Configuration) -> Result<Option<Ac
         if offset==0 {return Ok(None);}
     }
     Err(HostError::Unsupported)
+}
+
+#[cfg(test)]
+mod lpss_bar_tests {
+    use super::*;
+
+    struct FakeConfig {
+        command: u16,
+        bar0: u32,
+        bar1: u32,
+        mask0: u32,
+        mask1: u32,
+    }
+    impl Configuration for FakeConfig {
+        fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+            match (offset, short) {
+                (4, true) => Ok(u32::from(self.command)),
+                (16, false) => Ok(self.bar0),
+                (20, false) => Ok(self.bar1),
+                _ => Err(HostError::Invalid),
+            }
+        }
+        fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+            match (offset, short) {
+                (16, false) => {
+                    self.bar0 = if value == u32::MAX { self.mask0 } else { (value & self.mask0) | 4 };
+                    Ok(())
+                }
+                (20, false) => {
+                    self.bar1 = if value == u32::MAX { self.mask1 } else { value & self.mask1 };
+                    Ok(())
+                }
+                _ => Err(HostError::Invalid),
+            }
+        }
+    }
+
+    #[test]
+    fn select_unassigned_mmio_bar_avoids_firmware_bars_and_conflicts() {
+        let windows = [
+            Window { kind: ResourceKind::Memory, bus_start: 0x8080_0000, length: 0x5f80_0000, translation: 0 },
+            Window { kind: ResourceKind::Memory, bus_start: 0x80_0000_0000, length: 0x380_0000_0000, translation: 0 },
+        ];
+        let occupied = [0x80_0000_0000, 0x80_7000_0000, 0x80_7137_7000];
+        let first = select_unassigned_mmio_bar(&windows, &occupied, 4096, |_, _| false).unwrap();
+        assert!(first >= 0x80_b100_0000 && first < (1u64 << 42));
+        assert_eq!(first & 0xfff, 0);
+        let second = select_unassigned_mmio_bar(&windows, &occupied, 4096, |addr, _| addr == first).unwrap();
+        assert_eq!(second, first + 4096);
+    }
+
+    #[test]
+    fn assign_unassigned_bar0_programs_64bit_4k_bar_only_when_idle() {
+        let mut cfg = FakeConfig { command: 0, bar0: 4, bar1: 0, mask0: 0xffff_f004, mask1: 0xffff_ffff };
+        assign_unassigned_bar0(&mut cfg, 0x80_b200_3000, 4096).unwrap();
+        assert_eq!(cfg.bar0, 0xb200_3004);
+        assert_eq!(cfg.bar1, 0x80);
+        // Reject when decode is enabled or BAR is already assigned.
+        cfg.command = 2;
+        assert_eq!(assign_unassigned_bar0(&mut cfg, 0x80_b200_4000, 4096), Err(HostError::Denied));
+        cfg.command = 0;
+        assert_eq!(assign_unassigned_bar0(&mut cfg, 0x80_b200_4000, 4096), Err(HostError::Denied));
+    }
 }

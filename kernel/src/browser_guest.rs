@@ -1070,6 +1070,8 @@ pub unsafe fn run(
     gpu:Option<crate::browser_gpu::Device>,
     audio:Option<crate::native_virtio_audio::Device>,
     smp_prepared:arch::smp::Prepared,
+    journal_peer:Option<aluminos_network::Endpoint>,
+    journal_key:Option<[u8;32]>,
 ) -> ! {
     assert!(INITIAL_URL.get().is_none(),"browser URL already installed");
     INITIAL_URL.call_once(||alloc::string::String::from(start_url));
@@ -1102,7 +1104,16 @@ pub unsafe fn run(
         drop(setup_mask);
         // SAFETY: fresh permanent Host/MP owners; no task yet and no mask or
         // mapping mutation spans the actual AP root/scheduler admission join.
-        unsafe {crate::smp_runtime::start(smp_prepared,host,crate::browser_smp::hooks())}
+        match unsafe {crate::smp_runtime::start(smp_prepared,host,crate::browser_smp::hooks())} {
+            Ok(running) => running,
+            Err(error) => {
+                crate::application_runtime::log_line(format_args!("AluminOS: SMP start failed: {error}"));
+                if let (Some(peer), Some(radio)) = (journal_peer, wifi.as_mut()) {
+                    let _ = crate::wifi_network::early_journal(host, radio, peer, journal_key.as_ref());
+                }
+                fatal()
+            }
+        }
     };
     if crate::browser_diagnostics::BrowserProfile::WorkerPanic.selected() || crate::browser_diagnostics::BrowserProfile::owner_probe() {
         let mut report = Ok(());

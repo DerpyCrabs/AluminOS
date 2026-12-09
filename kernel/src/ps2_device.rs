@@ -11,18 +11,70 @@ use aluminos_input::{
 const PS2_DATA_PORT: u64 = 0x60;
 const PS2_STATUS_PORT: u64 = 0x64;
 const STATUS_OBF: u8 = 1 << 0;
+const STATUS_IBF: u8 = 1 << 1;
 const STATUS_AUXB: u8 = 1 << 5;
+const CMD_READ_CTR: u8 = 0x20;
+const CMD_WRITE_CTR: u8 = 0x60;
+const CMD_DISABLE_AUX: u8 = 0xA7;
+const CMD_DISABLE_KBD: u8 = 0xAD;
+const CMD_ENABLE_KBD: u8 = 0xAE;
+const KBD_CMD_ENABLE_SCAN: u8 = 0xF4;
+const CTR_KBDINT: u8 = 1 << 0;
+const CTR_AUXINT: u8 = 1 << 1;
+const CTR_KBDDIS: u8 = 1 << 4;
+const CTR_AUXDIS: u8 = 1 << 5;
+const CTR_XLATE: u8 = 1 << 6;
 
 pub struct NativePs2 {
     host: &'static BootstrapHost,
     data: IoRange,
     status: IoRange,
     decoder: Set1Decoder,
+    initial_status: u8,
+    ctr_before: Option<u8>,
+    ctr_after: Option<u8>,
+    scan_ack: Option<u8>,
+}
+
+fn wait_ibf_clear(host: &BootstrapHost, status: &IoRange, timeout_ns: u64) -> bool {
+    let start = host.now_ns();
+    while host.now_ns().wrapping_sub(start) < timeout_ns {
+        let Ok(st) = host.io_read(status, 0, Width::U8) else { return false; };
+        if (st as u8 & STATUS_IBF) == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+fn wait_obf_set(host: &BootstrapHost, status: &IoRange, timeout_ns: u64) -> Option<u8> {
+    let start = host.now_ns();
+    while host.now_ns().wrapping_sub(start) < timeout_ns {
+        let Ok(st) = host.io_read(status, 0, Width::U8) else { return None; };
+        let b = st as u8;
+        if b != 0xff && (b & STATUS_OBF) != 0 {
+            return Some(b);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+fn drain_output(host: &BootstrapHost, status: &IoRange, data: &IoRange) {
+    for _ in 0..64 {
+        let Ok(st) = host.io_read(status, 0, Width::U8) else { break; };
+        if st as u8 == 0xff || (st as u8 & STATUS_OBF) == 0 {
+            break;
+        }
+        let _ = host.io_read(data, 0, Width::U8);
+    }
 }
 
 impl NativePs2 {
-    /// Probe an ACPI-advertised `i8042` keyboard controller without issuing
-    /// destructive controller resets that could disturb laptop EC firmware.
+    /// Probe and activate an ACPI-advertised `i8042` keyboard controller without
+    /// issuing destructive controller resets (`0xAA`/`0xFF`) that could disturb
+    /// laptop EC firmware.
     pub fn probe(host: &'static BootstrapHost) -> Option<Self> {
         let data = host.io_map(PS2_DATA_PORT, 1).ok()?;
         let status = match host.io_map(PS2_STATUS_PORT, 1) {
@@ -45,20 +97,69 @@ impl NativePs2 {
             host.io_unmap(data);
             return None;
         }
-        // Drain any stale pre-boot scancodes from the output buffer.
-        for _ in 0..64 {
-            let Ok(st) = host.io_read(&status, 0, Width::U8) else { break };
-            if (st as u8 & STATUS_OBF) == 0 {
-                break;
-            }
-            let _ = host.io_read(&data, 0, Width::U8);
+        drain_output(host, &status, &data);
+
+        // Temporarily pause both ports while updating the controller command byte
+        // so stale scancodes/AUX bytes do not race our CTR readback.
+        if wait_ibf_clear(host, &status, 20_000_000) {
+            let _ = host.io_write(&status, 0, Width::U8, u32::from(CMD_DISABLE_KBD));
         }
+        if wait_ibf_clear(host, &status, 20_000_000) {
+            let _ = host.io_write(&status, 0, Width::U8, u32::from(CMD_DISABLE_AUX));
+        }
+        drain_output(host, &status, &data);
+
+        let mut ctr_before = None;
+        let mut ctr_after = None;
+        if wait_ibf_clear(host, &status, 20_000_000)
+            && host.io_write(&status, 0, Width::U8, u32::from(CMD_READ_CTR)).is_ok()
+            && wait_obf_set(host, &status, 20_000_000).is_some()
+            && let Ok(raw) = host.io_read(&data, 0, Width::U8)
+        {
+            let before = raw as u8;
+            // Enable KBD clock (clear KBDDIS), disable AUX clock (set AUXDIS),
+            // enable Set-2->Set-1 translation (set XLATE), and keep legacy IRQs
+            // masked for clean polling.
+            let after = (before & !(CTR_KBDINT | CTR_AUXINT | CTR_KBDDIS)) | CTR_AUXDIS | CTR_XLATE;
+            ctr_before = Some(before);
+            if wait_ibf_clear(host, &status, 20_000_000)
+                && host.io_write(&status, 0, Width::U8, u32::from(CMD_WRITE_CTR)).is_ok()
+                && wait_ibf_clear(host, &status, 20_000_000)
+                && host.io_write(&data, 0, Width::U8, u32::from(after)).is_ok()
+            {
+                ctr_after = Some(after);
+            }
+        }
+
+        // Re-enable the primary keyboard port and tell the keyboard to scan.
+        if wait_ibf_clear(host, &status, 20_000_000) {
+            let _ = host.io_write(&status, 0, Width::U8, u32::from(CMD_ENABLE_KBD));
+        }
+        drain_output(host, &status, &data);
+        let mut scan_ack = None;
+        if wait_ibf_clear(host, &status, 20_000_000)
+            && host.io_write(&data, 0, Width::U8, u32::from(KBD_CMD_ENABLE_SCAN)).is_ok()
+            && wait_obf_set(host, &status, 50_000_000).is_some()
+            && let Ok(ack) = host.io_read(&data, 0, Width::U8)
+        {
+            scan_ack = Some(ack as u8);
+        }
+        drain_output(host, &status, &data);
+
         Some(Self {
             host,
             data,
             status,
             decoder: Set1Decoder::new(),
+            initial_status: initial,
+            ctr_before,
+            ctr_after,
+            scan_ack,
         })
+    }
+
+    pub(crate) fn probe_summary(&self) -> (u8, Option<u8>, Option<u8>, Option<u8>) {
+        (self.initial_status, self.ctr_before, self.ctr_after, self.scan_ack)
     }
 
     pub(crate) fn prepare_wait(&mut self) -> bool {
@@ -106,6 +207,7 @@ impl InputSource for NativePs2 {
                 continue;
             }
             if let Some(event) = self.decoder.feed(byte) {
+                crate::intel_backlight::observe_event(event);
                 events[emitted] = event;
                 emitted += 1;
             }

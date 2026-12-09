@@ -120,11 +120,16 @@ impl WifiBoot {
         let wfpm = self.peripheral(0xd03030)?;
         self.write(0x444, 0x03d03030)?;
         self.write(0x44c, wfpm | (1 << 31))?;
-        let chip = self.peripheral(0xa200b0)?;
-        if matches!(chip, u32::MAX | 0xbad0f1f2) { return Err(Error::Backend); }
-        let step = ((chip >> 24) & 0xf) as u16;
-        let step = if chip & 0xfff == 0x930 && step == 0 { 1 } else { step };
-        let revision = self.csr(0x28)? as u16 | step;
+        let hw_rev = self.csr(0x28)? as u16;
+        let revision = if ((hw_rev >> 4) & 0xfff) == 0x46 {
+            let chip = self.peripheral(0xa200b0)?;
+            if matches!(chip, u32::MAX | 0xbad0f1f2) { return Err(Error::Backend); }
+            let step = ((chip >> 24) & 0xf) as u16;
+            let step = if chip & 0xfff == 0x930 && step == 0 { 1 } else { step };
+            hw_rev | step
+        } else {
+            hw_rev
+        };
         // The scratch block is CPU-owned until ROM_START.
         unsafe { self.memory.write_u16(aluminos_iwlwifi::context::SCRATCH_MAC_ID, revision) }
             .map_err(|_| Error::Backend)?;

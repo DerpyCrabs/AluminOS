@@ -239,6 +239,10 @@ fn modern_header_odd_frame_bounded_poll_and_tx_backpressure() {
     assert_eq!(d.poll(0, &mut sink).unwrap(), 0);
     assert_eq!(d.poll(1, &mut sink).unwrap(), 1);
     assert_eq!(sink.0[0].as_ref().bytes(), &bytes);
+    // VirtIO 1.2 §5.1.6.4.1: without MRG_RXBUF, num_buffers == 0 is valid.
+    receive(&mut m.borrow_mut(), 1, &bytes, 0);
+    assert_eq!(d.poll(1, &mut sink).unwrap(), 1);
+    assert_eq!(sink.0[1].as_ref().bytes(), &bytes);
     m.borrow_mut().complete(1, 0, 0);
     assert_eq!(d.poll(1, &mut sink).unwrap(), 1);
     d.transmit(f).unwrap();

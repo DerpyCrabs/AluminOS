@@ -30,7 +30,7 @@ def adapt_private(text):
     text = replace_once(text, 'return &table->map[idx].state;', 'return &anv_state_entry(table, idx)->state;')
     text = remove_span(text, '#define anv_genX(devinfo, thing)', '/* Gen-specific function declarations */')
     text = replace_once(text, '/* Gen-specific function declarations */',
-                        '#define anv_genX(devinfo, thing) ({ assert((devinfo)->verx10 == 125); &gfx125_##thing; })\n\n/* Gen-specific function declarations */')
+                        '#define anv_genX(devinfo, thing) ({ assert((devinfo)->verx10 == 125 || (devinfo)->verx10 == 300); (devinfo)->verx10 == 300 ? &gfx30_##thing : &gfx125_##thing; })\n\n/* Gen-specific function declarations */')
     return text
 
 
@@ -429,14 +429,21 @@ def run(work, sdk, env):
              'rule archive', '  command = rm -f $out.tmp && ' + shlex.quote(str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar')) + ' rcs $out.tmp $in && mv $out.tmp $out']
     objects = []
     for path in sources:
-        obj = out / (path.stem + '.o')
-        command = nvk_command(entry, obj, path, includes)
         if path.name.startswith('genX_'):
-            command += ['-DGFX_VERx10=125']
-        command += ['-DANV_SUPPORT_RT=0', '-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]
-        ninja += ['build ' + ninja_path(obj) + ': cc ' + ninja_path(path),
-                  '  command = ' + shlex.join(command).replace('$', '$$')]
-        objects.append(obj)
+            for ver, suffix in ((125, ''), (300, '_gfx30')):
+                obj = out / (path.stem + suffix + '.o')
+                command = nvk_command(entry, obj, path, includes)
+                command += [f'-DGFX_VERx10={ver}', '-DANV_SUPPORT_RT=0', '-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]
+                ninja += ['build ' + ninja_path(obj) + ': cc ' + ninja_path(path),
+                          '  command = ' + shlex.join(command).replace('$', '$$')]
+                objects.append(obj)
+        else:
+            obj = out / (path.stem + '.o')
+            command = nvk_command(entry, obj, path, includes)
+            command += ['-DANV_SUPPORT_RT=0', '-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]
+            ninja += ['build ' + ninja_path(obj) + ': cc ' + ninja_path(path),
+                      '  command = ' + shlex.join(command).replace('$', '$$')]
+            objects.append(obj)
     archive = out / 'libanv_native_frontend.a'
     ninja += ['build ' + ninja_path(archive) + ': archive ' + ' '.join(ninja_path(p) for p in objects)]
     write_changed(out / 'build.ninja', ('\n'.join(ninja) + '\n').encode())

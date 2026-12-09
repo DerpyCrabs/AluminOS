@@ -1135,6 +1135,8 @@ VkResult aluminos_anv_session_restore_queue(struct aluminos_anv_session *session
    struct anv_device *device = anv_device_from_handle(session->device);
    for (unsigned i = 0; i < device->queue_count; i++)
       if (device->queues[i].family->engine_class == INTEL_ENGINE_CLASS_RENDER)
-         return gfx125_aluminos_restore_render_queue(&device->queues[i]);
+         return device->info->verx10 == 300
+            ? gfx30_aluminos_restore_render_queue(&device->queues[i])
+            : gfx125_aluminos_restore_render_queue(&device->queues[i]);
    return VK_ERROR_INITIALIZATION_FAILED;
 }

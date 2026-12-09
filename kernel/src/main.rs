@@ -162,6 +162,7 @@ mod worker_panic;
 mod device_smoke;
 mod input_device;
 mod ps2_device;
+mod lpss_i2c_device;
 mod usb_device;
 mod nvme_block;
 mod nvme_device;
@@ -712,14 +713,16 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         } {
             Ok(result) => result,
             Err(error) => {
-                writeln!(console, "AluminOS: ACPI runtime failure={error:?}").ok();
-                let mut firmware_log = [0u8; 4096];
-                let used = aluminos_acpi::diagnostic_log(&mut firmware_log);
-                writeln!(console, "AluminOS: ACPI diagnostic begin").ok();
-                if let Ok(log) = core::str::from_utf8(&firmware_log[..used]) {
-                    console.write_str(log).ok();
+                if matches!(error, acpi_guest::Error::Start(..) | acpi_guest::Error::Roots(..) | acpi_guest::Error::Firmware(..)) {
+                    let mut firmware_log = [0u8; 4096];
+                    let used = aluminos_acpi::diagnostic_log(&mut firmware_log);
+                    writeln!(console, "AluminOS: ACPI diagnostic begin").ok();
+                    if let Ok(log) = core::str::from_utf8(&firmware_log[..used]) {
+                        console.write_str(log).ok();
+                    }
+                    writeln!(console, "AluminOS: ACPI diagnostic end").ok();
                 }
-                writeln!(console, "AluminOS: ACPI diagnostic end").ok();
+                writeln!(console, "AluminOS: ACPI runtime failure={error:?}").ok();
                 writeln!(console, "AluminOS: TEST FAIL").ok();
                 console.drain().ok();
                 board::exit(false, summary.psci);
@@ -870,7 +873,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console,"AluminOS: SMP BEGIN cpus={cpus}").expect("console");
             // SAFETY: authentic retained Host/MP owners before any AP release;
             // only safe native probe hooks, no browser or foreign state.
-            let running=unsafe{smp_runtime::start(smp_prepared,host,hooks)};
+            let running=unsafe{smp_runtime::start(smp_prepared,host,hooks)}.unwrap_or_else(|_|component_runtime::fatal("native SMP runtime failure"));
             writeln!(console,"AluminOS: SMP ONLINE cpus={cpus} mask={:#x}",smp_runtime::ready_mask()).expect("console");
             if deadlines { deadline_probe::run(running,host,frames,console,summary.psci) }
             smp_runtime_probe::run(running,host,frames,console,summary.psci)
@@ -1085,7 +1088,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     physical_pages, display,
                     gpu,
                     namespace.audio.take(),
-                    smp_prepared) }
+                    smp_prepared,
+                    proof.journal_peer,
+                    proof.journal_key) }
             }
 
         }

@@ -64,8 +64,8 @@ if [[ -n "$usb_ethernet" && ( "$action" != run || "$usb_ethernet" != hub && "$us
     echo "--usb-ethernet requires run and optionally a physical USB port" >&2; exit 2
 fi
 if [[ -n "$gpu_selection" ]]; then
-    if [[ ( "$action" != run && "$action" != quake-linux ) || "$machine" != mind || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel && ( "$gpu_selection" != virtio || "$action" != run ) ) ]]; then
-        echo '--gpu requires run or quake-linux on --machine mind and a supported GPU (nvidia, intel, or virtio for run)' >&2; exit 2
+    if [[ ( "$action" != run && "$action" != quake-linux ) || ( "$machine" != mind && "$machine" != thinkpad ) || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel && ( "$gpu_selection" != virtio || "$action" != run ) ) ]]; then
+        echo '--gpu requires run or quake-linux on --machine mind/thinkpad and a supported GPU (nvidia, intel, or virtio for run)' >&2; exit 2
     fi
     if [[ "$gpu_selection" == intel ]]; then export ALUMINOS_INTEL_GPU=1; else export ALUMINOS_INTEL_GPU=0; fi
 fi
@@ -87,8 +87,8 @@ elif [[ -n "$machine" ]]; then
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
 case "$action" in intel-gpu-hold|intel-gpu-release|intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|intel-qemu-build|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check|deploy-physical) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
-if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare || "$action" == intel-gpu-hold || "$action" == intel-gpu-release ) && ( "$machine" != mind || -n "$image_case" ) ]]; then
-    echo 'Intel hardware qualification requires --machine mind without --case' >&2; exit 2
+if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare || "$action" == intel-gpu-hold || "$action" == intel-gpu-release ) && ( ( "$machine" != mind && "$machine" != thinkpad ) || -n "$image_case" ) ]]; then
+    echo 'Intel hardware qualification requires --machine mind or thinkpad without --case' >&2; exit 2
 fi
 if [[ "$action" == usb-fixture-* && ( -z "$machine" || -n "$image_case" ) ]]; then
     echo 'usb-fixture-prepare requires --machine without --case' >&2; exit 2
@@ -111,8 +111,8 @@ fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
-    else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
+    elif [[ "$target" == x86_64 && ( "$runner_override" == mind || "$runner_override" == thinkpad ) ]]; then :
+    else echo 'ARM runners are spark-1/2/3; x86 execution uses mind or thinkpad' >&2; exit 2
     fi
 fi
 case "$image_case" in ""|boot-console|boot-network|boot-reboot|boot-recovery|boot-watchdog|intel-offscreen|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
@@ -152,7 +152,7 @@ fi
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
 
 if [[ "$intel_host_only" == true ]]; then
-    [[ "$action" == intel-gpu-check && "$machine" == mind ]] || { echo '--host-only requires intel-gpu-check --machine mind' >&2; exit 2; }
+    [[ "$action" == intel-gpu-check && ( "$machine" == mind || "$machine" == thinkpad ) ]] || { echo '--host-only requires intel-gpu-check --machine mind or thinkpad' >&2; exit 2; }
     action=intel-gpu-host-check
 fi
 
@@ -231,7 +231,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_VFIO_LPSS_I2C ALUMINOS_VFIO_WIFI ALUMINOS_WIFI_PROFILE ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument

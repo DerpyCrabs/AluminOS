@@ -866,6 +866,7 @@ pub(crate) mod native {
         pub aperture: VirtRange,
         pub mmio: &'static [Span],
         pub excluded_devices: &'static [Span],
+        pub boot_framebuffer: Option<Span>,
         pub ports: &'static [Span],
         pub excluded_ports: &'static [Span],
     }
@@ -1819,11 +1820,39 @@ pub(crate) mod native {
             core::iter::once(image)
                 .chain(self.retained.iter().flatten().copied())
                 .chain(self.config.excluded_devices.iter().copied())
+                .chain(self.config.boot_framebuffer.into_iter())
                 .chain(
                     self.config
                         .entries
                         .iter()
                         .filter(|e| e.type_ != limine::memmap::MEMMAP_RESERVED)
+                        .map(|e| Span::new(e.base, e.length).expect("validated boot entry")),
+                )
+        }
+        /// Exclusions for a physical GPU's own non-BAR0 VRAM/framebuffer
+        /// aperture after `boot_console::release_screen()`. Still excludes
+        /// kernel image, retained RAM/MMIO, LAPIC/IOAPIC/SPCR, and every
+        /// non-framebuffer memory map entry.
+        fn exclusions_allowing_framebuffer(&self) -> impl Iterator<Item = Span> + '_ {
+            let image = Span::new(
+                self.config.image.physical,
+                self.config.image.virtual_end - self.config.image.virtual_start,
+            )
+            .expect("validated image");
+            core::iter::once(image)
+                .chain(self.retained.iter().flatten().copied())
+                .chain(self.config.excluded_devices.iter().copied())
+                .chain(
+                    self.config
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            !matches!(
+                                e.type_,
+                                limine::memmap::MEMMAP_RESERVED
+                                    | limine::memmap::MEMMAP_FRAMEBUFFER
+                            )
+                        })
                         .map(|e| Span::new(e.base, e.length).expect("validated boot entry")),
                 )
         }
@@ -2158,7 +2187,7 @@ pub(crate) mod native {
         ) -> Result<FunctionToken> {
             let reset = aluminos_iwlwifi::supports(f.class, f.subclass, f.vendor_id, f.device_id, f.subsystem)
                 .then_some(crate::pci_device::ProtocolReset::PcieFlr);
-            self.claim_function_inner(root, f, handoff, None, None, reset, stage)
+            self.claim_function_inner(root, f, handoff, None, None, reset, &[], stage)
         }
 
         pub(crate) fn claim_nvidia_function(&self, root: &aluminos_acpi::pci::PciRoot,
@@ -2174,7 +2203,7 @@ pub(crate) mod native {
                 || parent.bridge.is_none_or(|b| b.primary != 0 || b.secondary != 1 || b.subordinate != 1) {
                 return Err(HostError::Denied);
             }
-            self.claim_function_inner(root, f, None, Some(parent), None, None, stage)
+            self.claim_function_inner(root, f, None, Some(parent), None, None, &[], stage)
         }
 
         pub(crate) fn claim_nvidia_audio(&self, root: &aluminos_acpi::pci::PciRoot,
@@ -2189,28 +2218,51 @@ pub(crate) mod native {
                 || parent.bridge.is_none_or(|b| b.primary != 0 || b.secondary != 1 || b.subordinate != 1) {
                 return Err(HostError::Denied);
             }
-            self.claim_function_inner(root, f, None, Some(parent), Some(gpu), None, stage)
+            self.claim_function_inner(root, f, None, Some(parent), Some(gpu), None, &[], stage)
         }
         pub(crate) fn claim_xhci_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, _proof: &crate::boot_launch::VerifiedUsbHandoff, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             if f.class!=0x0c || f.subclass!=3 || f.programming_interface!=0x30 {
                 return Err(HostError::Unsupported);
             }
-            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Xhci),stage)
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Xhci),&[],stage)
         }
         pub(crate) fn claim_hda_function(&self, root:&aluminos_acpi::pci::PciRoot,
             f:&aluminos_pci::Function, stage:&mut crate::pci_device::ClaimStage)->Result<FunctionToken> {
             if (f.class,f.subclass,f.programming_interface)!=(4,3,0) || f.address.bus!=root.base_bus() {
                 return Err(HostError::Unsupported);
             }
-            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Hda),stage)
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Hda),&[],stage)
+        }
+        pub(crate) fn claim_lpss_i2c_function(&self, root:&aluminos_acpi::pci::PciRoot,
+            f:&aluminos_pci::Function, inventory:&[aluminos_pci::Function], stage:&mut crate::pci_device::ClaimStage)->Result<FunctionToken> {
+            if !crate::lpss_i2c_device::is_supported_pci(f.vendor_id, f.device_id)
+                || (f.class,f.subclass)!=(0x0c,0x80) || f.address.bus!=root.base_bus() {
+                return Err(HostError::Unsupported);
+            }
+            let mut occupied_bars = alloc::vec::Vec::new();
+            for other in inventory {
+                if other.address.segment != root.segment() { continue; }
+                let mut i = 0usize;
+                while i + 1 < other.bar_count as usize && i + 1 < other.bars.len() {
+                    let low = other.bars[i];
+                    if low & 1 == 0 && low & 6 == 4 {
+                        let base = u64::from(low & !15) | (u64::from(other.bars[i + 1]) << 32);
+                        if base != 0 { occupied_bars.push(base); }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::LpssI2c),&occupied_bars,stage)
         }
         pub(crate) fn claim_nvme_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, parent:Option<&aluminos_pci::Function>, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             if f.class != 1 || f.subclass != 8 || f.programming_interface != 2 {
                 return Err(HostError::Unsupported);
             }
-            self.claim_function_inner(root,f,None,parent,None,Some(crate::pci_device::ProtocolReset::Nvme),stage)
+            self.claim_function_inner(root,f,None,parent,None,Some(crate::pci_device::ProtocolReset::Nvme),&[],stage)
         }
         pub(crate) fn claim_intel_gpu_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, _proof: &crate::boot_launch::VerifiedIntelGpu,
@@ -2218,11 +2270,12 @@ pub(crate) mod native {
             if !crate::intel_gpu::supported(f) || root.segment()!=0 || root.base_bus()!=0 {
                 return Err(HostError::Denied);
             }
-            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::PcieFlr),stage)
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::PcieFlr),&[],stage)
         }
         fn claim_function_inner(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
             parent: Option<&aluminos_pci::Function>, sibling: Option<&FunctionToken>, protocol_reset: Option<crate::pci_device::ProtocolReset>,
+            inventory_bars: &[u64],
             stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             self.with(|s| {
                 use crate::pci_device::{ClaimStage, Configuration, size_bars, translate};
@@ -2348,6 +2401,36 @@ pub(crate) mod native {
                     s.leases.remove(lease)?;
                     return Err(e);
                 }
+                let lpss_assigned_bar0 = if protocol_reset == Some(crate::pci_device::ProtocolReset::LpssI2c)
+                    && (f.bars[0] & 15 == 4)
+                    && (u64::from(f.bars[0] & !15) | (u64::from(f.bars[1]) << 32)) == 0
+                {
+                    *stage = ClaimStage::LpssReset;
+                    let windows: alloc::vec::Vec<_> = root.windows().collect();
+                    let assigned = if f.command & 7 == 0 {
+                        crate::pci_device::select_unassigned_mmio_bar(
+                            &windows,
+                            inventory_bars,
+                            4096,
+                            |addr, bytes| {
+                                let Ok(cand) = Span::new(addr, bytes) else { return true; };
+                                s.claimed(cand)
+                                    || s.ecam.iter().flatten().any(|e| e.overlaps(cand))
+                                    || s.exclusions().any(|e| e.overlaps(cand))
+                                    || s.leases.iter().any(|(_, l)| l.physical.overlaps(cand))
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    let Some(assigned) = assigned else {
+                        s.leases.remove(lease)?;
+                        return Err(HostError::Denied);
+                    };
+                    Some(assigned)
+                } else {
+                    None
+                };
                 // From the first config mutation onward ownership is permanent,
                 // even if sizing, restoration, authorization or mapping fails.
                 *stage = ClaimStage::QuarantineWindows;
@@ -2394,18 +2477,29 @@ pub(crate) mod native {
                         *stage=ClaimStage::RestoreBars;
                         crate::pci_device::restore_reset_bars(&mut c,&f.bars)?;
                     }
-                    if let Some(kind @ (crate::pci_device::ProtocolReset::Xhci | crate::pci_device::ProtocolReset::Nvme | crate::pci_device::ProtocolReset::Hda)) = protocol_reset {
+                    if let Some(kind @ (crate::pci_device::ProtocolReset::Xhci | crate::pci_device::ProtocolReset::Nvme | crate::pci_device::ProtocolReset::Hda | crate::pci_device::ProtocolReset::LpssI2c)) = protocol_reset {
                         // Both protocols have their reset registers in BAR0's
                         // first page. Stop firmware DMA before resource sizing;
                         // quarantine unresolved root windows on any failure.
                         *stage=match kind {crate::pci_device::ProtocolReset::Xhci=>ClaimStage::UsbWindow,
                             crate::pci_device::ProtocolReset::Nvme=>ClaimStage::NvmeWindow,
                             crate::pci_device::ProtocolReset::Hda=>ClaimStage::SoundReset,
+                            crate::pci_device::ProtocolReset::LpssI2c=>ClaimStage::LpssReset,
                             crate::pci_device::ProtocolReset::PcieFlr=>return Err(HostError::Invalid)};
-                        let bus=match f.bars[0]&15 {
-                            4=>u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32),
-                            0 if kind==crate::pci_device::ProtocolReset::Hda=>u64::from(f.bars[0]),
-                            _=>return Err(HostError::Denied),
+                        if kind == crate::pci_device::ProtocolReset::LpssI2c {
+                            crate::pci_device::wake_pm_d0(&mut c, || s.runtime.now_ns().map_err(runtime_error))?;
+                            if let Some(assigned) = lpss_assigned_bar0 {
+                                crate::pci_device::assign_unassigned_bar0(&mut c, assigned, 4096)?;
+                            }
+                        }
+                        let bus = if let Some(assigned) = lpss_assigned_bar0 {
+                            assigned
+                        } else {
+                            match f.bars[0]&15 {
+                                4=>u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32),
+                                0 if matches!(kind, crate::pci_device::ProtocolReset::Hda | crate::pci_device::ProtocolReset::LpssI2c)=>u64::from(f.bars[0]),
+                                _=>return Err(HostError::Denied),
+                            }
                         };
                         let reset_bar=crate::pci_device::SizedBar {bus,bytes:4096};
                         if let Some(parent)=parent_config.as_mut() { crate::pci_device::bridge_covers(parent,reset_bar,false)?; }
@@ -2428,6 +2522,9 @@ pub(crate) mod native {
                             }
                             crate::pci_device::ProtocolReset::Hda=>{
                                 crate::pci_device::reset_hda(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
+                            }
+                            crate::pci_device::ProtocolReset::LpssI2c=>{
+                                crate::pci_device::reset_lpss_i2c(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
                             }
                             crate::pci_device::ProtocolReset::Nvme=>{
                                 *stage=ClaimStage::NvmeReset;
@@ -2518,9 +2615,16 @@ pub(crate) mod native {
                             window.length,
                         )?;
                         *stage = ClaimStage::BarExclusions;
+                        let physical_gpu = (parent.is_some() && protocol_reset.is_none())
+                            || protocol_reset == Some(crate::pci_device::ProtocolReset::PcieFlr);
+                        let excluded = if physical_gpu && f.class == 3 && i != 0 {
+                            s.exclusions_allowing_framebuffer().any(|e| e.overlaps(pages))
+                        } else {
+                            s.exclusions().any(|e| e.overlaps(pages))
+                        };
                         if !allowed.contains(pages)
                             || s.ecam.iter().flatten().any(|e| e.overlaps(pages))
-                            || s.exclusions().any(|e| e.overlaps(pages))
+                            || excluded
                             || s.claimed_except(physical, Some(id))
                             || s.devices
                                 .get(id)?

@@ -3,6 +3,7 @@
 //! Native input boundary. No device protocol numbers, evdev ABI or text composition.
 
 pub mod ps2;
+pub mod i2c_hid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -40,7 +41,18 @@ pub enum Key {
     Wake,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaKey { VolumeUp, VolumeDown, Mute, NextTrack, PreviousTrack, FastForward, PlayPause, Stop }
+pub enum MediaKey {
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    NextTrack,
+    PreviousTrack,
+    FastForward,
+    PlayPause,
+    Stop,
+    BrightnessUp,
+    BrightnessDown,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyState {

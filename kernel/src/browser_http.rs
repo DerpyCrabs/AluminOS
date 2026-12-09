@@ -525,11 +525,15 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
             thread.yield_now(); continue;
         }
         ready_polls = 0;
-        let deadline = if result.blocked || worker.quiescent() { due.filter(|_| background) }
+        let mut deadline = if result.blocked || worker.quiescent() { due.filter(|_| background) }
             else {
                 let cap = now.checked_add(10_000_000).expect("HTTP deadline");
                 Some(due.filter(|at| *at > now).map_or(cap, |at| at.min(cap)))
             };
+        if crate::arch::idle_deadline(now, None).is_some() {
+            let fault_poll = now.saturating_add(200_000_000);
+            deadline = Some(deadline.map_or(fault_poll, |at| at.min(fault_poll)));
+        }
         match worker.prepare_wait(background || (!result.blocked && !worker.quiescent())) {
             Ok(true) => { thread.yield_now(); continue; }
             Ok(false) => (),

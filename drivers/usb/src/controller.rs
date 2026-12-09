@@ -420,8 +420,11 @@ impl<B:Bus> Controller<B> {
         let config=self.configuration(slot,0)?;
         let parsed=crate::configuration::Configuration::parse(&config)?;
         use crate::ethernet::{Interface, Mode, Selection};
+        let is_ethernet = |i: &crate::configuration::Interface<'_>| {
+            i.alternate == 0 && matches!((i.class, i.subclass, i.protocol), (2, 6, 0) | (2, 2, 255))
+        };
         let selection = self.network_selection;
-        let first_mode = parsed.interfaces.iter().find(|i| i.alternate == 0 && i.class == 2)
+        let first_mode = parsed.interfaces.iter().find(|i| is_ethernet(i))
             .map(|i| Interface::parse(&parsed, i.number)).transpose()?.map(|i| i.mode);
         // Some adapters expose a vendor-specific first configuration and ECM later.
         if !first_mode.is_some_and(|mode| selection.accepts(mode)
@@ -429,7 +432,7 @@ impl<B:Bus> Controller<B> {
             for index in 1..device[17] {
                 let bytes = self.configuration(slot, index)?;
                 let alternate = crate::configuration::Configuration::parse(&bytes)?;
-                for control in alternate.interfaces.iter().filter(|i| i.alternate == 0 && i.class == 2) {
+                for control in alternate.interfaces.iter().filter(|i| is_ethernet(i)) {
                     let candidate = Interface::parse(&alternate, control.number)?;
                     if selection.accepts(candidate.mode)
                         && (selection != Selection::Auto || matches!(candidate.mode, Mode::Cdc { .. })) {
@@ -450,7 +453,9 @@ impl<B:Bus> Controller<B> {
             let modes=crate::video::modes(stream)?;
             if !modes.is_empty(){video.push((stream.number,modes));}
         }
-        let bulk:Vec<_>=parsed.interfaces.iter().filter(|i|i.alternate==0 && matches!(i.class,2|8)).collect();
+        let bulk:Vec<_>=parsed.interfaces.iter().filter(|i| {
+            i.alternate == 0 && (i.class == 8 || matches!((i.class, i.subclass, i.protocol), (2, 6, 0) | (2, 2, 255)))
+        }).collect();
         let audio:Vec<_>=parsed.interfaces.iter().filter(|i|i.alternate==0 && (i.class,i.subclass)==(1,1)).collect();
         // Audio retains one owner; bulk functions each own separate rings and DMA.
         if audio.len()>1 {return Err(Error::Unsupported);}

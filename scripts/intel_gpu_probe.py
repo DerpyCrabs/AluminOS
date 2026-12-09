@@ -20,6 +20,18 @@ DEVICE='0000:00:02.0'
 PCI=Path('/sys/bus/pci/devices')/DEVICE
 VBT=Path('/sys/kernel/debug/dri')/DEVICE/'i915_vbt'
 HOLD=Path('/run/aluminos-intel-hold.json')
+BACKLIGHT=Path('/sys/class/backlight/intel_backlight/brightness')
+SUPPORTED_IGDS = {
+    '0x7d51': ('i915', 'gdm.service', bytes.fromhex('8680517d')),
+    '0xb080': ('xe', 'sddm.service', bytes.fromhex('868080b0')),
+}
+
+def host_igd_profile():
+    dev_id = (PCI/'device').read_text().strip()
+    if dev_id not in SUPPORTED_IGDS:
+        raise ValueError(f'unsupported Intel GPU PCI ID: {dev_id}')
+    host_driver, dm_service, config_id = SUPPORTED_IGDS[dev_id]
+    return dev_id, host_driver, dm_service, config_id
 
 def held_directory():
     if not HOLD.exists():return None
@@ -42,7 +54,7 @@ def write_json(path,value):
     temporary=path.with_suffix('.pending');temporary.write_text(json.dumps(value,indent=2)+'\n');temporary.replace(path)
 
 def validate_serial(serial,guest=True):
-    devices=re.findall(r'^IGD DEVICE vendor=8086 device=7d51 type=1 name=(.+)$',serial,re.M)
+    devices=re.findall(r'^IGD DEVICE vendor=8086 device=(?:7d51|b080) type=1 name=(.+)$',serial,re.M)
     if len(devices)!=1:raise ValueError('missing unique physical Intel Vulkan device')
     expected=[f'IGD FILL cycle={i} bytes=1048576 pattern={p} verified=1' for i,p in enumerate(('12345678','a5c39e17','deadbeef'))]
     markers=expected+['IGD GPU PASS operations=3 bytes=3145728']
@@ -68,8 +80,9 @@ def prepare_probe(directory):
     return probe
 
 def probe_host(directory):
-    if driver() != 'i915':
-        raise ValueError('host Vulkan qualification requires i915 ownership')
+    _, host_driver, _, _ = host_igd_profile()
+    if driver() != host_driver:
+        raise ValueError(f'host Vulkan qualification requires {host_driver} ownership')
     probe = directory/'gpu-probe'
     with (directory/'host-gpu.log').open('w') as output:
         run(probe, env=dict(os.environ,VK_DRIVER_FILES='/usr/share/vulkan/icd.d/intel_icd.json'),
@@ -186,9 +199,10 @@ def validate_dma(state):
 def check_live_identity(device):
     # sysfs vendor/device attributes survive a failed FLR. Read the actual
     # configuration header before granting a new VM ownership.
+    _, _, _, expected_id = host_igd_profile()
     with (device/'config').open('rb', buffering=0) as config:
         identity = config.read(4)
-    if identity != bytes.fromhex('8680517d'):
+    if identity != expected_id:
         raise ValueError(f'Intel PCI configuration unavailable or mismatched: {identity.hex()}')
 
 def inspect(*, releasing=False):
@@ -196,12 +210,15 @@ def inspect(*, releasing=False):
     if held and json.loads((held/'host-before.json').read_text()).get('release_pending'):
         raise ValueError('Intel release pending; retry explicit release before launching a VM')
     group=PCI/'iommu_group'
+    dev_id, host_driver, dm_service, _ = host_igd_profile()
     if not releasing:check_live_identity(PCI)
-    state=dict(device=DEVICE,vendor=(PCI/'vendor').read_text().strip(),id=(PCI/'device').read_text().strip(),
+    backlight = int(BACKLIGHT.read_text().strip()) if BACKLIGHT.is_file() else None
+    state=dict(device=DEVICE,vendor=(PCI/'vendor').read_text().strip(),id=dev_id,
+               host_driver=host_driver,dm_service=dm_service,backlight=backlight,
                group=str(group.resolve()),members=sorted(p.name for p in (group/'devices').iterdir()),driver=driver(),
-               reset=(PCI/'reset_method').read_text().split(),override=(PCI/'driver_override').read_text().strip(),gdm=active('gdm.service'))
-    expected='vfio-pci' if held else 'i915'
-    if state['vendor']!='0x8086' or state['id']!='0x7d51' or state['members']!=[DEVICE] or 'flr' not in state['reset'] or state['driver']!=expected:
+               reset=(PCI/'reset_method').read_text().split(),override=(PCI/'driver_override').read_text().strip(),gdm=active(dm_service))
+    expected='vfio-pci' if held else host_driver
+    if state['vendor']!='0x8086' or state['id'] not in SUPPORTED_IGDS or state['members']!=[DEVICE] or 'flr' not in state['reset'] or state['driver']!=expected:
         raise ValueError('unexpected host IGD ownership/isolation: '+str(state))
     if (PCI/'sriov_numvfs').read_text().strip()!='0':raise ValueError('active virtual functions')
     if state['override'] not in (('vfio-pci',) if held else ('','(null)')):raise ValueError('existing driver override')
@@ -217,8 +234,11 @@ def inspect(*, releasing=False):
     else:
         config=gzip.decompress(Path('/proc/config.gz').read_bytes()).decode()
         noiommu='disabled' if '# CONFIG_VFIO_NOIOMMU is not set' in config.splitlines() else 'unknown'
+    unsafe_irq = Path('/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts')
+    if not unsafe_irq.exists():
+        run('modprobe', 'vfio_iommu_type1')
     state['dma']=dict(default_domain=(group/'type').read_text().strip(),noiommu=noiommu,
-        unsafe_interrupts=Path('/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts').read_text().strip(),
+        unsafe_interrupts=unsafe_irq.read_text().strip(),
         iommu=str((PCI/'iommu').resolve(strict=True)))
     validate_dma(state['dma'])
     return state
@@ -228,6 +248,8 @@ def recover(directory):
     with (directory/'recovery.lock').open('w') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         state=json.loads((directory/'host-before.json').read_text())
+        host_driver=state.get('host_driver','i915')
+        dm_service=state.get('dm_service','gdm.service')
         pidfile=directory/'qemu-owner.json'
         if pidfile.exists():
             owner=json.loads(pidfile.read_text());stat=Path(f'/proc/{owner["pid"]}/stat')
@@ -246,13 +268,23 @@ def recover(directory):
         if driver()=='vfio-pci':syswrite(PCI/'driver/unbind',DEVICE)
         syswrite(PCI/'driver_override','\n')
         if driver() is None:syswrite(Path('/sys/bus/pci/drivers_probe'),DEVICE)
-        if driver()!='i915':raise RuntimeError('failed to restore host i915')
+        if driver()!=host_driver:raise RuntimeError(f'failed to restore host {host_driver}')
+        if state.get('backlight') is not None and BACKLIGHT.is_file():
+            try:
+                syswrite(BACKLIGHT, str(state['backlight']))
+            except Exception:
+                pass
         # Restore the host session even when the subsequent health check fails.
         if state['gdm']:
-            run('systemctl','start','gdm.service',timeout=30)
-            if not active('gdm.service'):raise RuntimeError('host display manager did not recover')
+            run('systemctl','start',dm_service,timeout=30)
+            if not active(dm_service):raise RuntimeError('host display manager did not recover')
+            if state.get('backlight') is not None and BACKLIGHT.is_file():
+                try:
+                    syswrite(BACKLIGHT, str(state['backlight']))
+                except Exception:
+                    pass
         host_gpu=probe_host(directory)
-        write_json(directory/'host-restored.json',dict(driver=driver(),gdm=active('gdm.service'),gpu=host_gpu,success=True))
+        write_json(directory/'host-restored.json',dict(driver=driver(),gdm=active(dm_service),gpu=host_gpu,success=True))
 
 @contextmanager
 def assigned(directory, maximum_seconds):
@@ -277,7 +309,7 @@ def assigned(directory, maximum_seconds):
     outcome=dict(success=False)
     try:
         if not state.get('retain_vfio'):
-            if state['gdm']:run('systemctl','stop','gdm.service',timeout=30)
+            if state['gdm']:run('systemctl','stop',state.get('dm_service','gdm.service'),timeout=30)
             run('modprobe','vfio-pci')
             syswrite(PCI/'driver_override','vfio-pci')
             syswrite(PCI/'driver/unbind',DEVICE)

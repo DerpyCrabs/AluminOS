@@ -19,9 +19,15 @@ pub fn inspect(bytes:&[u8])->Result<Summary,Error>{
         if count==0{return Err(Error::Length);}
         let end=count.checked_mul(4).and_then(|n|at.checked_add(8)?.checked_add(n))
             .filter(|end|*end<=bytes.len()).ok_or(Error::Truncated)?;
-        if key<=3 {
+        let slot = match key {
+            1 => Some(0),
+            2 | 70 => Some(1), // MAX_DUAL_SUBSLICES_SUPPORTED (Xe1) or MAX_XECORES (Xe3)
+            3 | 71 => Some(2), // MAX_NUM_EU_PER_DSS (Xe1) or MAX_EUS_PER_XECORE (Xe3)
+            _ => None,
+        };
+        if let Some(idx) = slot {
             if count!=1 || word(at+8)==0{return Err(Error::Length);}
-            if capacity[key as usize-1].replace(word(at+8)).is_some(){return Err(Error::Duplicate);}
+            if capacity[idx].replace(word(at+8)).is_some(){return Err(Error::Duplicate);}
         }
         at=end;entries+=1;
     }

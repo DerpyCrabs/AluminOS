@@ -281,7 +281,7 @@ pub(crate) unsafe fn run(
     let running={
         drop(setup);
         // SAFETY: authenticated MP/Host owners; no foreign tasks or mask yet.
-        unsafe{crate::smp_runtime::start(smp_prepared,host,application_hooks())}
+        unsafe{crate::smp_runtime::start(smp_prepared,host,application_hooks())}.unwrap_or_else(|_|crate::component_runtime::fatal("native SMP runtime failure"))
     };
     let setup=Mask::new(host);
     let scheduler=require(crate::smp_runtime::homes().current());

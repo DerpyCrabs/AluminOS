@@ -6,6 +6,7 @@ pub struct Connector {
     pub ddc_pin: u8,
     pub aux_channel: u8,
     pub legacy_tc: bool,
+    pub lane_reversal: bool,
 }
 
 fn word(data: &[u8], offset: usize) -> Option<usize> {
@@ -44,6 +45,7 @@ pub fn connectors(vbt: &[u8]) -> Option<impl Iterator<Item = Connector> + '_> {
                 (device_type != 0).then_some(Connector {
                     device_type, dvo_port: c[16], ddc_pin: c[19], aux_channel: c[25],
                     legacy_tc: c.get(33).is_some_and(|flags| version >= 195 && flags & (if version >= 209 {3} else {1}) == 0),
+                    lane_reversal: c[23] & 0x02 != 0,
                 })
             }));
         }
@@ -91,5 +93,44 @@ mod tests {
         assert_eq!(raw_vbt_range(u64::MAX - 8192, &region), None);
         region[0x3bb] = 0;
         assert_eq!(raw_vbt_range(4096, &region), None);
+    }
+
+    #[test]
+    fn connectors_parses_lane_reversal_from_child_flags_1() {
+        let mut vbt = [0u8; 160];
+        let vbt_len = vbt.len() as u16;
+        vbt[..4].copy_from_slice(b"$VBT");
+        vbt[22..24].copy_from_slice(&48u16.to_le_bytes()); // header size
+        vbt[24..26].copy_from_slice(&vbt_len.to_le_bytes()); // vbt size
+        vbt[28..32].copy_from_slice(&48u32.to_le_bytes()); // bdb offset
+        let bdb = &mut vbt[48..];
+        let bdb_len = bdb.len() as u16;
+        bdb[..16].copy_from_slice(b"BIOS_DATA_BLOCK ");
+        bdb[16..18].copy_from_slice(&266u16.to_le_bytes()); // bdb version
+        bdb[18..20].copy_from_slice(&24u16.to_le_bytes()); // bdb header size
+        bdb[20..22].copy_from_slice(&bdb_len.to_le_bytes()); // bdb size
+        // Block 2 (General Definitions) with two 36-byte children (5 + 2*36 = 77 bytes).
+        let blk = &mut bdb[24..];
+        blk[0] = 2;
+        blk[1..3].copy_from_slice(&77u16.to_le_bytes());
+        blk[3 + 4] = 36;
+        // Child 0: ThinkPad eDP-1 with lane_reversal bit (byte 23 = 0xc2).
+        let c0 = &mut blk[3 + 5..3 + 5 + 36];
+        c0[2..4].copy_from_slice(&0x1806u16.to_le_bytes());
+        c0[16] = 10;
+        c0[23] = 0xc2;
+        c0[25] = 0x40;
+        // Child 1: TC1 without lane reversal (byte 23 = 0xc0).
+        let c1 = &mut blk[3 + 5 + 36..3 + 5 + 72];
+        c1[2..4].copy_from_slice(&0x68c6u16.to_le_bytes());
+        c1[16] = 13;
+        c1[23] = 0xc0;
+        c1[25] = 0x60;
+        c1[33] = 0x03;
+
+        let list: alloc::vec::Vec<_> = connectors(&vbt).unwrap().collect();
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].dvo_port, list[0].aux_channel, list[0].lane_reversal), (10, 0x40, true));
+        assert_eq!((list[1].dvo_port, list[1].aux_channel, list[1].lane_reversal, list[1].legacy_tc), (13, 0x60, false, false));
     }
 }

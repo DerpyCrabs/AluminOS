@@ -307,7 +307,19 @@ impl SecondaryBoot {
             || current.efer != self.state.efer || current.pat != self.state.pat
             || current.mtrrs != self.state.mtrrs || current.features != self.state.features
             || current.extended_features != self.state.extended_features
-            || current.vendor != self.state.vendor { return Err(Error::ChangedState); }
+            || current.vendor != self.state.vendor
+        {
+            crate::boot_console::try_journal_line(format_args!(
+                "AluminOS: AP transition mismatch cr0={:#x}/{:#x} cr4={:#x}/{:#x} efer={:#x}/{:#x} pat={:#x}/{:#x} mtrr_eq={} feat={:#x}/{:#x}",
+                current.cr0, self.state.cr0,
+                current.cr4, self.state.cr4,
+                current.efer, self.state.efer,
+                current.pat, self.state.pat,
+                current.mtrrs == self.state.mtrrs,
+                current.features, self.state.features,
+            ));
+            return Err(Error::ChangedState);
+        }
         // SAFETY: retained owned root; both mappings cover all live resources.
         // PGE/PCIDE are rejected, so MOV CR3 flushes all admitted translations.
         // Copy only the explicitly checked FP bits, never cache/MSR configuration.

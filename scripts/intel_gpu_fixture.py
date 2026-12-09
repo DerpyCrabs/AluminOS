@@ -8,7 +8,9 @@ import time
 import intel_gpu_probe as ownership
 
 _active = None
-QEMU = ownership.ROOT/'target/intel-qemu/build/qemu-system-x86_64'
+_lpss_device = None
+_BUNDLED_QEMU = ownership.ROOT/'target/intel-qemu/build/qemu-system-x86_64'
+QEMU = _BUNDLED_QEMU if _BUNDLED_QEMU.is_file() else Path('/usr/bin/qemu-system-x86_64')
 
 
 def preflight():
@@ -20,25 +22,82 @@ def enabled():
     if value not in ('0','1'):raise ValueError('ALUMINOS_INTEL_GPU must be 0 or 1')
     return value=='1'
 
+def lpss_i2c_enabled():
+    value = os.environ.get('ALUMINOS_VFIO_LPSS_I2C', '0')
+    if value not in ('0', '1'):
+        raise ValueError('ALUMINOS_VFIO_LPSS_I2C must be 0 or 1')
+    return value == '1'
+
+def _discover_lpss_touchpad_bdf():
+    for dev in sorted(Path('/sys/bus/pci/devices').iterdir()):
+        try:
+            vendor = int((dev / 'vendor').read_text().strip(), 16)
+            device = int((dev / 'device').read_text().strip(), 16)
+        except Exception:
+            continue
+        if vendor == 0x8086 and device == 0xe451:
+            return dev.name
+    return None
+
+@contextmanager
+def _assign_lpss_group(target_bdf):
+    group_dir = Path('/sys/bus/pci/devices') / target_bdf / 'iommu_group/devices'
+    if not group_dir.is_dir():
+        raise RuntimeError(f'missing IOMMU group for LPSS device {target_bdf}')
+    members = sorted(p.name for p in group_dir.iterdir())
+    ownership.run('modprobe', 'vfio-pci')
+    try:
+        for bdf in members:
+            dev = Path('/sys/bus/pci/devices') / bdf
+            ownership.syswrite(dev / 'driver_override', 'vfio-pci')
+            if (dev / 'driver').exists():
+                ownership.syswrite(dev / 'driver/unbind', bdf)
+            ownership.syswrite(Path('/sys/bus/pci/drivers_probe'), bdf)
+        yield target_bdf
+    finally:
+        for bdf in members:
+            dev = Path('/sys/bus/pci/devices') / bdf
+            try:
+                if (dev / 'driver').exists() and (dev / 'driver').resolve().name == 'vfio-pci':
+                    ownership.syswrite(dev / 'driver/unbind', bdf)
+                ownership.syswrite(dev / 'driver_override', '\n')
+                if not (dev / 'driver').exists():
+                    ownership.syswrite(Path('/sys/bus/pci/drivers_probe'), bdf)
+            except Exception:
+                pass
+
 @contextmanager
 def assignment(out, seconds):
     """Called inside the normal runner's exclusive VFIO lock, before any VM."""
-    global _active
+    global _active, _lpss_device
     if not enabled():
         yield
         return
     if _active is not None:raise RuntimeError('nested Intel assignment')
     preflight()
     directory=out/'intel';directory.mkdir()
+    lpss_bdf = _discover_lpss_touchpad_bdf() if lpss_i2c_enabled() else None
     with ownership.assigned(directory,seconds):
         _active=directory
-        try:yield
+        try:
+            if lpss_bdf is not None:
+                with _assign_lpss_group(lpss_bdf) as dev:
+                    _lpss_device = dev
+                    try:
+                        yield
+                    finally:
+                        _lpss_device = None
+            else:
+                yield
         finally:_active=None
 
 def arguments():
     if not enabled():return []
     if _active is None:raise RuntimeError('Intel arguments require active ownership')
-    return ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=on,rombar=0,ats=off']
+    args = ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=on,rombar=0,ats=off']
+    if _lpss_device is not None:
+        args += ['-device', f'vfio-pci,host={_lpss_device},bus=pcie.0,addr=0x9,rombar=0']
+    return args
 
 WIRING_MODULE = '    module_path: boot():/intel.vbt\n    module_string: aluminos-intel-vbt-v1\n'
 
@@ -71,15 +130,20 @@ def reaped(process):
 
 def verify(serial, *, qualification=True):
     if not enabled():return dict(enabled=False)
-    matches=re.findall(r'^AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06\.0 bar0-bytes=(\d+) command=(\d+)$',serial,re.M)
-    if matches!=[('16777216','0')]:raise ValueError('missing unique Intel PCI claim with DMA/decode disabled')
+    matches=re.findall(r'^AluminOS: Intel PCI ownership=flr id=8086:(7d51|b080) bdf=00:06\.0 bar0-bytes=(\d+) command=(\d+)$',serial,re.M)
+    if len(matches)!=1 or matches[0][1:]!=('16777216','0'):raise ValueError('missing unique Intel PCI claim with DMA/decode disabled')
+    pci_id = matches[0][0]
+    is_ptl = pci_id == 'b080'
+    guc_ver = '70.83.0' if is_ptl else '70.53.0'
+    expected_fw = '372736' if is_ptl else '323584'
+    expected_ads = '9461760' if is_ptl else '8417280'
     ggtt=re.findall(r'^AluminOS: Intel GGTT initialized table-bytes=(\d+) address-bytes=(\d+) readback=verified bme=admitted$',serial,re.M)
     if ggtt!=[('8388608','4294967296')]:raise ValueError('missing unique verified Intel GGTT initialization')
-    backing=re.findall(r'^AluminOS: Intel GuC backing version=70.53.0 firmware-bytes=(\d+) signature-bytes=(\d+) ggtt=02000000,02100000 upload=not-started$',serial,re.M)
-    if backing!=[('323584','4096')]:raise ValueError('missing unique pinned GuC backing')
+    backing=re.findall(rf'^AluminOS: Intel GuC backing version={re.escape(guc_ver)} firmware-bytes=(\d+) signature-bytes=(\d+) ggtt=02000000,02100000 upload=not-started$',serial,re.M)
+    if backing!=[(expected_fw,'4096')]:raise ValueError('missing unique pinned GuC backing')
     discovery=re.findall(r'^AluminOS: Intel GuC discovery ads-bytes=(\d+) log-bytes=(\d+) params=verified engines=1 upload=not-started$',serial,re.M)
-    if discovery!=[('8417280','16384')]:raise ValueError('missing unique GuC discovery buffers')
-    ready=re.findall(r'^AluminOS: Intel GuC firmware=ready version=70.53.0 status=(0x[0-9a-f]+) submissions=0$',serial,re.M)
+    if discovery!=[(expected_ads,'16384')]:raise ValueError('missing unique GuC discovery buffers')
+    ready=re.findall(rf'^AluminOS: Intel GuC firmware=ready version={re.escape(guc_ver)} status=(0x[0-9a-f]+) submissions=0$',serial,re.M)
     if len(ready)!=1:raise ValueError('missing unique GuC READY status')
     status=int(ready[0],16)
     if status>0xffffffff or status&1 or (status>>8)&255!=0xf0 or status>>30!=2:
@@ -93,7 +157,7 @@ def verify(serial, *, qualification=True):
             raise ValueError('diagnostic render workload on ordinary desktop')
         return dict(enabled=True, guc_ready=True, rcs_registered=True, rcs_retired=True)
     config=verify_hwconfig(serial)
-    verify_topology(serial,config[3],config[4])
+    verify_topology(serial,config[3],config[4],is_ptl=is_ptl)
     reply=re.findall(r'^AluminOS: Intel GuC CTB response=Reply \{ fence: (\d+), kind: Failure, data: (\d+), words: 2, next_head: (\d+) \} gpu-commands=0$',serial,re.M)
     if len(reply)!=1:raise ValueError('missing unique fenced CTB rejection')
     fence,error,head=map(int,reply[0])
@@ -140,16 +204,17 @@ def verify(serial, *, qualification=True):
         raise ValueError('invalid retirement event CTB position')
     return dict(enabled=True,pci_claim=True,ggtt_readback=True,firmware_backing=True,guc_ready=True,hwconfig_readback=True,topology_readback=True,ctb_registered=True,ctb_exchange=True,rcs_registered=True,gpu_commands=True,rcs_irq=True,rcs_retired=True,rcs_batches=3,rcs_tlb=2,rcs_remaps=2,rcs_stream=40,rcs_wraps=1,anv_provider=True)
 
-def verify_topology(serial,max_dss,max_eus):
+def verify_topology(serial,max_dss,max_eus,*,is_ptl=False):
     rows=re.findall(r'^AluminOS: Intel topology=Topology \{ raw: Raw \{ gmd: (\d+), geometry: (\d+), compute: (\d+), eu: (\d+) \}, arch: (\d+), release: (\d+), step: (\d+), geometry_dss: (\d+), compute_dss: (\d+), eu_mask: (\d+), total_eus: (\d+) \}$',serial,re.M)
     if len(rows)!=1:raise ValueError('missing unique Intel topology')
     gmd,geometry,compute,eu,*observed=map(int,rows[0])
     if any(n>=0xffffffff for n in (gmd,geometry,compute,eu)) or not geometry or not compute or not eu&255:
         raise ValueError('invalid topology fuse read')
-    mask=sum(3<<(2*bit) for bit in range(8) if eu&(1<<bit))
+    mask=(eu&255) if is_ptl else sum(3<<(2*bit) for bit in range(8) if eu&(1<<bit))
     count=(geometry|compute).bit_count()
     expected=[gmd>>22,(gmd>>14)&255,gmd&63,geometry.bit_count(),compute.bit_count(),mask,count*mask.bit_count()]
-    if expected!=observed or expected[0]!=12 or count>max_dss or mask.bit_count()>max_eus:
+    expected_arch = 30 if is_ptl else 12
+    if expected!=observed or expected[0]!=expected_arch or count>max_dss or mask.bit_count()>max_eus:
         raise ValueError('Intel topology disagrees with raw fuses or capacities')
 
 def verify_hwconfig(serial):
@@ -165,9 +230,10 @@ def verify_hwconfig(serial):
         if len(words)-at<2:raise ValueError('truncated hardware configuration header')
         key,length=words[at:at+2];at+=2
         if not key or not length or at+length>len(words):raise ValueError('invalid hardware configuration entry')
-        if key in (1,2,3):
-            if key in capacity or length!=1 or not words[at]:raise ValueError('ambiguous hardware capacity')
-            capacity[key]=words[at]
+        slot = {1: 1, 2: 2, 70: 2, 3: 3, 71: 3}.get(key)
+        if slot is not None:
+            if slot in capacity or length!=1 or not words[at]:raise ValueError('ambiguous hardware capacity')
+            capacity[slot]=words[at]
         entries+=1;at+=length
     observed=(expected[0],entries,capacity.get(1),capacity.get(2),capacity.get(3))
     if observed!=expected:raise ValueError('hardware configuration summary disagrees with raw bytes')

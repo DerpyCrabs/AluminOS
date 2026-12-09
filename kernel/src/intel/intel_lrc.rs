@@ -23,7 +23,7 @@ pub fn vcs_registration(id:u32,lrca:u32)->Result<[u32;11],Error>{
     engine_registration(id, lrca, 1)
 }
 fn engine_registration(id:u32,lrca:u32,class:u32)->Result<[u32;11],Error>{
-    if id>=65535 || lrca&4095!=0x11d || lrca&!4095==0{return Err(Error::Identity);}
+    if id>=65535 || !matches!(lrca&4095, 0x119 | 0x11d) || lrca&!4095==0{return Err(Error::Identity);}
     Ok([1,id,class,1,0,0,0,0,0,lrca,0])
 }
 fn span(base:u64,bytes:usize)->Result<core::ops::Range<u64>,Error>{
@@ -35,17 +35,22 @@ fn span(base:u64,bytes:usize)->Result<core::ops::Range<u64>,Error>{
 /// an owned DMA PML4 address. Ring starts empty; no hardware command is issued.
 pub fn initialize(image:&mut[u8],ggtt:u64,ring:u64,ring_bytes:usize,pml4:u64,
     arch:u16,release:u8)->Result<u32,Error>{
-    if arch!=12 || release!=74{return Err(Error::Identity);}
+    if !matches!((arch, release), (12, 74) | (30, 0)) { return Err(Error::Identity); }
     if image.len()!=BYTES{return Err(Error::Size);}
-    initialize_registers(image, ggtt, ring, ring_bytes, pml4, false)
+    initialize_registers(image, ggtt, ring, ring_bytes, pml4, false, arch == 30)
 }
 
+#[cfg(test)]
 pub fn initialize_vcs0(image: &mut [u8], ggtt: u64, ring: u64, pml4: u64) -> Result<u32, Error> {
-    if image.len() != VCS_BYTES { return Err(Error::Size); }
-    initialize_registers(image, ggtt, ring, RING_BYTES, pml4, true)
+    initialize_vcs0_for(image, ggtt, ring, pml4, false)
 }
 
-fn initialize_page1(regs: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize, pml4: u64, vcs: bool) {
+pub fn initialize_vcs0_for(image: &mut [u8], ggtt: u64, ring: u64, pml4: u64, xe3: bool) -> Result<u32, Error> {
+    if image.len() != VCS_BYTES { return Err(Error::Size); }
+    initialize_registers(image, ggtt, ring, RING_BYTES, pml4, true, xe3)
+}
+
+fn initialize_page1(regs: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize, pml4: u64, vcs: bool, xe3: bool) {
     let put=|regs:&mut[u8],at:usize,value:u32|regs[at*4..at*4+4].copy_from_slice(&value.to_le_bytes());
     let engine_base = if vcs { 0x1c0000 } else { 0x2000 };
     let mut group=|at:usize,posted:bool,offsets:&[u32]|{
@@ -54,7 +59,12 @@ fn initialize_page1(regs: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize, pm
     };
     group(1,true,&[0x244,0x034,0x030,0x038,0x03c,0x168,0x140,0x110,
         0x1c0,0x1c4,0x1c8,0x180,0x2b4,0x120,0x124]);
-    group(0x21,true,&[0x3a8,0x28c,0x288,0x284,0x280,0x27c,0x278,0x274,0x270]);
+    if xe3 {
+        // Xe3 (Panther Lake) LRC group 2 uses 0x3ac and 0x108 in place of 0x28c/0x288.
+        group(0x21,true,&[0x3a8,0x3ac,0x108,0x284,0x280,0x27c,0x278,0x274,0x270]);
+    } else {
+        group(0x21,true,&[0x3a8,0x28c,0x288,0x284,0x280,0x27c,0x278,0x274,0x270]);
+    }
     if !vcs {
     group(0x36,true,&[0x5a8,0x5ac]);
     group(0x41,false,&[0x0c8]);
@@ -66,7 +76,7 @@ fn initialize_page1(regs: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize, pm
     put(regs,0x31,(pml4>>32) as u32);
     put(regs,0x33,pml4 as u32);
     put(regs,0x71,1<<24); // masked clear STOP_RING
-    if !vcs {
+    if !vcs && !xe3 {
         let indirect=ggtt as u32+INDIRECT as u32;
         put(regs,0x13,(ggtt as u32+PER_CONTEXT as u32)|5); // force + valid
         put(regs,0x15,indirect|2); // two 64-byte cache lines
@@ -75,16 +85,17 @@ fn initialize_page1(regs: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize, pm
 }
 
 fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usize,
-    pml4: u64, vcs: bool) -> Result<u32, Error> {
+    pml4: u64, vcs: bool, xe3: bool) -> Result<u32, Error> {
     if ring_bytes<4096 || ring_bytes>512*4096 || ring_bytes%4096!=0{return Err(Error::Ring);}
     let context=span(ggtt,image.len())?;let commands=span(ring,ring_bytes)?;
     if context.start<commands.end && commands.start<context.end{return Err(Error::Overlap);}
     if pml4==0 || pml4%4096!=0 || pml4>=1<<40{return Err(Error::Address);}
     image.fill(0);
-    initialize_page1(&mut image[4096..8192], ggtt, ring, ring_bytes, pml4, vcs);
-    if vcs { return Ok(ggtt as u32 | 0x11d); }
+    initialize_page1(&mut image[4096..8192], ggtt, ring, ring_bytes, pml4, vcs, xe3);
+    if vcs { return Ok(ggtt as u32 | if xe3 { 0x119 } else { 0x11d }); }
     let put=|regs:&mut[u8],at:usize,value:u32|regs[at*4..at*4+4].copy_from_slice(&value.to_le_bytes());
     let indirect=ggtt as u32+INDIRECT as u32;
+    if !xe3 {
     // IP 12.74 RCS: timestamp restore, command-buffer control, scratch GPR
     // restore, then AUX invalidation (this platform has no flat CCS).
     // DG2-only and 12.70/12.71 early-stepping watermarks do not apply.
@@ -123,6 +134,7 @@ fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usiz
     for (i, value) in per_ctx.into_iter().enumerate() {
         put(&mut image[PER_CONTEXT..], i, value);
     }
+    }
     // Retained predication-disable helper, used by future request batches.
     // It sits outside the indirect batch extent and cannot run accidentally.
     let predicate=indirect+4096-8;
@@ -130,13 +142,14 @@ fn initialize_registers(image: &mut [u8], ggtt: u64, ring: u64, ring_bytes: usiz
     let helper=[store,predicate,0,0,(0x0a<<23)|(1<<15),0x01<<23,
         store,predicate,0,1,0x0a<<23];
     for (i,value) in helper.into_iter().enumerate(){put(&mut image[INDIRECT+2048..PER_CONTEXT],i,value);}
-    // 48-bit PPGTT, privileged, valid, force restore. Priority is chosen by
-    // the eventual registration owner; no GuC ID is embedded in this LRCA.
-    Ok(ggtt as u32|(3<<3)|(1<<8)|1|4)
+    // 48-bit PPGTT, privileged, valid. Xe3 uses 0x119 (no FORCE_RESTORE bit 2);
+    // MTL/ARL uses 0x11d. Priority is chosen by the registration owner.
+    Ok(ggtt as u32 | if xe3 { 0x119 } else { 0x11d })
 }
 
 /// Build a clean initial hardware LRC state (pages 1..14) for a fresh client
 /// sharing the same ring/PML4, preserving the live ring HEAD and TAIL.
+#[cfg(test)]
 pub fn reset_client_state(
     state: &mut [u8],
     ggtt: u64,
@@ -146,6 +159,19 @@ pub fn reset_client_state(
     live_head: u32,
     live_tail: u32,
 ) -> Result<(), Error> {
+    reset_client_state_for(state, ggtt, ring, ring_bytes, pml4, live_head, live_tail, false)
+}
+
+pub fn reset_client_state_for(
+    state: &mut [u8],
+    ggtt: u64,
+    ring: u64,
+    ring_bytes: usize,
+    pml4: u64,
+    live_head: u32,
+    live_tail: u32,
+    xe3: bool,
+) -> Result<(), Error> {
     if state.len() != CLIENT_STATE_BYTES { return Err(Error::Size); }
     if ring_bytes < 4096 || ring_bytes > 512 * 4096 || ring_bytes % 4096 != 0 { return Err(Error::Ring); }
     let context = span(ggtt, BYTES)?;
@@ -153,7 +179,7 @@ pub fn reset_client_state(
     if context.start < commands.end && commands.start < context.end { return Err(Error::Overlap); }
     if pml4 == 0 || pml4 % 4096 != 0 || pml4 >= 1 << 40 { return Err(Error::Address); }
     state.fill(0);
-    initialize_page1(&mut state[..4096], ggtt, ring, ring_bytes, pml4, false);
+    initialize_page1(&mut state[..4096], ggtt, ring, ring_bytes, pml4, false, xe3);
     state[5 * 4..6 * 4].copy_from_slice(&live_head.to_le_bytes());
     state[7 * 4..8 * 4].copy_from_slice(&live_tail.to_le_bytes());
     Ok(())

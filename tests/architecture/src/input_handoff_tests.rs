@@ -65,6 +65,17 @@ fn input_handoff_idle_bme_on_resets_without_command_or_bar_mutation() {
     assert_eq!(c.writes,[(0x54,1,4),(0x58,4,20),(0x5c,4,1),(0x60,1,0)]);
 }
 #[test]
+fn input_handoff_unconnected_zero_command_resets_via_pci_cfg() {
+    use aluminos_virtio::pci::DeviceKind;
+    let mut c=Config::new();
+    c.put(0, 4, 0x1041_1af4);
+    c.put(4, 2, 0);
+    let f=c.inventory();
+    handoff::reset_for(&mut c, &f, DeviceKind::Network).unwrap();
+    assert_eq!(c.get(4,2), 0);
+    assert_eq!(c.writes,[(0x54,1,4),(0x58,4,20),(0x5c,4,1),(0x60,1,0)]);
+}
+#[test]
 fn input_handoff_nonzero_initial_status_is_not_reset() {
     let mut c=Config::new(); let f=c.inventory(); c.status=4;
     assert_eq!(handoff::reset(&mut c,&f),Err(HostError::Denied));

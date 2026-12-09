@@ -99,13 +99,36 @@ fn with_wake_domain<B: Bus, T>(bus: &mut B, request: u32, ack: u32,
 /// arbitrates with firmware agents too; reads acquire, writing one releases.
 /// PAT[2] is uncached, PAT[3] is WB with one-way coherency. GGTT has only two
 /// PAT bits and cannot select PAT[4] (two-way coherency).
+#[cfg(test)]
 pub fn setup_pat<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>> {
-    with_multicast(bus, program_pat)
+    setup_pat_for(bus, 0x7d51)
+}
+
+pub fn setup_pat_for<B:Bus>(bus:&mut B, pci_id: u16)->Result<(),Error<B::Fault>> {
+    with_multicast(bus, |bus| program_pat_for(bus, pci_id))
 }
 
 // Xe-LPM+ exposes the same five policies through ordinary tile-local MMIO.
 // On the render GT the caller must select multicast steering first.
+#[cfg(test)]
 pub fn program_pat<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>> {
+    program_pat_for(bus, 0x7d51)
+}
+
+pub fn program_pat_for<B:Bus>(bus:&mut B, pci_id: u16)->Result<(),Error<B::Fault>> {
+    if pci_id == 0xb080 {
+        // Xe3 PAT encoding matching live Panther Lake (8086:b080) silicon,
+        // mapped onto AluminOS PAT slots 0..=4:
+        //   PAT[0]=0x0c (WB non-coh), PAT[1]=0x3c (UC/WC), PAT[2]=0x3c (UC),
+        //   PAT[3]=0x0e (WB 1-way coh), PAT[4]=0x0f (WB 2-way coh).
+        for (index, value) in [0x0cu32, 0x3c, 0x3c, 0x0e, 0x0f].into_iter().enumerate() {
+            bus.write(0x4800 + index as u32 * 4, value).map_err(Error::Io)?;
+        }
+        bus.write(0x4820, 0x3e).map_err(Error::Io)?; // XE2_PAT_PTA: L3 UC, L4 UC, 1-way coh
+        bus.write(0x47fc, 0x03).map_err(Error::Io)?; // XE2_PAT_ATS
+        bus.publish();
+        return Ok(());
+    }
     for (index,value) in [0,4,12,2,3].into_iter().enumerate() {
         bus.write(0x4800+index as u32*4,value).map_err(Error::Io)?;
     }
@@ -116,7 +139,29 @@ pub fn program_pat<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>> {
 /// MTL/ARL global MOCS and paired L3 controls. Matches the IP 12.70..12.74
 /// hardware table: unused indices 10..13 use cached entry 1. MOCS index 9 is
 /// uncached; it is independent of the PTE's PAT index. Caller holds forcewake.
+#[cfg(test)]
 pub fn setup_mocs<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
+    setup_mocs_for(bus, 0x7d51)
+}
+
+pub fn setup_mocs_for<B:Bus>(bus:&mut B, pci_id: u16)->Result<(),Error<B::Fault>>{
+    if pci_id == 0xb080 {
+        // Xe3 global MOCS matching live Panther Lake silicon (no L3CC table on Xe2/Xe3):
+        //   [0]=0x0c (obey PAT), [1]=0x10c (L3 WB/L4 UC), [2]=0x130 (L3 UC/L4 WB),
+        //   [3]=0x13c (UC), [4..15]=0x100 (L3 WB/L4 WB).
+        return with_multicast(bus, |bus| {
+            for (index, value) in [
+                0x0cu32, 0x10c, 0x130, 0x13c,
+                0x100, 0x100, 0x100, 0x100,
+                0x100, 0x100, 0x100, 0x100,
+                0x100, 0x100, 0x100, 0x100,
+            ].into_iter().enumerate() {
+                bus.write(0x4000 + index as u32 * 4, value).map_err(Error::Io)?;
+            }
+            bus.publish();
+            Ok(())
+        });
+    }
     with_multicast(bus,|bus|{
         for (index,value) in [0,0x100,0x100,0x10c,0x100,0x10c,0x100,0x10c,
             0x100,0x10c,0x100,0x100,0x100,0x100,0x104,0x100].into_iter().enumerate(){
@@ -142,7 +187,46 @@ pub fn start_rcs<B:Bus>(bus:&mut B,hwsp:u64)->Result<(),Error<B::Fault>>{
 /// `xelpg_gt_workarounds_init`, `engine_fake_wa_init`,
 /// `general_render_compute_wa_init`, and `xelpg_ctx_workarounds_init`.
 /// Caller holds forcewake.
+#[cfg(test)]
 pub fn apply_rcs_workarounds<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
+    apply_rcs_workarounds_for(bus, 0x7d51)
+}
+
+pub fn apply_rcs_workarounds_for<B:Bus>(bus:&mut B, pci_id: u16)->Result<(),Error<B::Fault>>{
+    if pci_id == 0xb080 {
+        // Xe3 (IP 30.00, Panther Lake) RCS0 non-MCR engine settings, user-space
+        // register whitelist (FF_MODE=0x6210, VFL_SCRATCH_PAD=0x62a8, ...), and
+        // masked MCR chicken workarounds matching live `gt0/register-save-restore`.
+        for (reg, val) in [
+            (0x209c, 0x1000_0000), // RING_MI_MODE: clear nested BB enable
+            (0x2050, 0x1000_1000),
+            (0x20c4, 0x3fff_0306), // RING_CMD_CCTL: default CS MOCS = UC index 3
+            (0x20d4, 0x0080_0080),
+            (0x229c, 0x0008_0008),
+            (0x24d0, 0x0000_6210),
+            (0x24d4, 0x0000_62a8),
+            (0x24d8, 0x5000_dafc),
+            (0x24dc, 0x5000_db01),
+            (0x24e0, 0x4000_db1c),
+        ] {
+            bus.write(reg, val).map_err(Error::Io)?;
+        }
+        return with_multicast(bus, |bus| {
+            // Masked MCR writes broadcast to all instances without unicast reads.
+            for (reg, val) in [
+                (0x6208, 0x0020_0020), // CHICKEN_RASTER_2
+                (0x7300, 0x1020_1020), // COMMON_SLICE_CHICKEN4
+                (0x731c, 0x2000_2000), // SLICE_COMMON_ECO_CHICKEN1
+                (0xe194, 0x0040_0040), // HALF_SLICE_CHICKEN7
+                (0xe4c4, 0x0040_0040),
+                (0xe5f4, 0x1000_1000),
+            ] {
+                bus.write(reg, val).map_err(Error::Io)?;
+            }
+            bus.publish();
+            Ok(())
+        });
+    }
     bus.write(0x209c, 0x1000_0000).map_err(Error::Io)?;
     // RING_CMD_CCTL(0x2000): default CS read/write MOCS = UC index 9.
     bus.write(0x20c4, 0x3fff_0912).map_err(Error::Io)?;
@@ -209,17 +293,24 @@ pub fn read_mcr_unicast<B:Bus, const N: usize>(bus: &mut B, regs: [u32; N]) -> R
 }
 
 /// Caller holds GT1 forcewake. VDBOX0 has its own wake domain for engine MMIO.
+#[cfg(test)]
 pub fn start_vcs0<B:Bus>(bus: &mut B, hwsp: u64) -> Result<(), Error<B::Fault>> {
+    start_vcs0_for(bus, hwsp, 0x7d51)
+}
+
+pub fn start_vcs0_for<B:Bus>(bus: &mut B, hwsp: u64, pci_id: u16) -> Result<(), Error<B::Fault>> {
     bus.write(0xc71c, 0x800000ff).map_err(Error::Io)?;
     with_vcs_wake(bus, |bus| {
-        // Xe-LPM+ VDBOX0 workarounds from i915 xelpmp_gt_workarounds_init.
-        for (register, bits) in [
-            (0x1c3f1c, 1 << 3), // Wa_16021867713: keep MFX pipeline clocked
-            (0xcf34, 1 << 3),   // Wa_14018575942: bypass VDBOX first-level TLB
-            (0x8718, 1 << 23),  // Wa_22016670082: strict read-after-read ordering
-        ] {
-            let current = bus.read(register).map_err(Error::Io)?;
-            bus.write(register, current | bits).map_err(Error::Io)?;
+        if pci_id != 0xb080 {
+            // Xe-LPM+ VDBOX0 workarounds from i915 xelpmp_gt_workarounds_init.
+            for (register, bits) in [
+                (0x1c3f1c, 1 << 3), // Wa_16021867713: keep MFX pipeline clocked
+                (0xcf34, 1 << 3),   // Wa_14018575942: bypass VDBOX first-level TLB
+                (0x8718, 1 << 23),  // Wa_22016670082: strict read-after-read ordering
+            ] {
+                let current = bus.read(register).map_err(Error::Io)?;
+                bus.write(register, current | bits).map_err(Error::Io)?;
+            }
         }
         start_engine(bus, 0x1c0000, hwsp)
     })

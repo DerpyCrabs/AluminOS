@@ -59,6 +59,7 @@ pub struct Dbuf {
     demand: u32,
     mbus: u32,
     allocation: u32,
+    display30: bool,
 }
 
 impl Power {
@@ -137,16 +138,24 @@ impl Power {
     /// MTL can join both DBUF banks for one pipe, or address each 2048-block
     /// bank independently. Change topology only while all pipes are idle.
     pub fn stage_dbuf<B: Bus>(&self, bus: &mut B, dual_pipe: bool) -> Result<Dbuf, Error<B::Fault>> {
+        self.stage_dbuf_for(bus, dual_pipe, false)
+    }
+
+    pub fn stage_dbuf_for<B: Bus>(&self, bus: &mut B, dual_pipe: bool, display30: bool) -> Result<Dbuf, Error<B::Fault>> {
         for pipe in 0..4 {
             if read(bus, 0x70008 + pipe * 0x1000)? & 0xc0000000 != 0 { return Err(Error::Active); }
         }
         let mut saved = Dbuf { slices: [0;4], demand: read(bus, 0x45230)? & 0x30,
-            mbus: read(bus, 0x4438c)?, allocation: read(bus, 0x7027c)? };
+            mbus: read(bus, 0x4438c)?, allocation: read(bus, 0x7027c)?, display30 };
         for (slot, register) in saved.slices.iter_mut().zip(DBUF_SLICES) {
             *slot = read(bus, register)?;
             if !matches!(*slot >> 30, 0 | 3) { return Err(Error::Active); }
         }
-        set_dbuf_demand(bus, 0x30)?; // four slices saturate the two-bit count
+        // Display 30 (Xe3LPD) removed active-DBUF tracking from PMDEMAND; bits 7:4
+        // of 0x45230 are XE3_PMDEMAND_PIPES_MASK, not DBUFS.
+        if !display30 {
+            set_dbuf_demand(bus, 0x30)?; // four slices saturate the two-bit count
+        }
         for register in DBUF_SLICES {
             update(bus, register, 0xf80000, (8 << 19) | (1 << 31))?;
             wait(bus, register, 0xc0000000, 0xc0000000)?;
@@ -170,7 +179,11 @@ impl Power {
             bus.write(register, value).map_err(Error::Io)?;
             wait(bus, register, 0xc0000000, value & 0xc0000000)?;
         }
-        set_dbuf_demand(bus, saved.demand)
+        if saved.display30 {
+            Ok(())
+        } else {
+            set_dbuf_demand(bus, saved.demand)
+        }
     }
 
     /// Only valid after all dependent producers and scanout are retired.
@@ -211,7 +224,7 @@ pub fn with_core_clock<B: Bus, T>(bus: &mut B, power: &Power,
     Ok((locked,result))
 }
 
-pub struct CoreClock { original:u32, control:u32, squash:u32, locked:u32 }
+pub struct CoreClock { original:u32, control:u32, squash:u32, locked:u32, display30:bool }
 
 impl CoreClock {
     /// Unscaled RGB on display 14 consumes at most two pixels per CDCLK.
@@ -221,11 +234,53 @@ impl CoreClock {
             .into_iter().find(|(khz,_)| hz <= khz * 2000)
     }
 
+    /// Xe3LPD (Display 30, 38.4 MHz reference) operating points from
+    /// Linux `xe3lpd_cdclk_table` (ratio, cdclk kHz, squash register value).
+    pub fn xe3lpd_point_for_pixel_clock(hz: u32) -> Option<(u32, u32, u32)> {
+        [
+            (16, 172_800, 0x8f00ad5a),
+            (16, 192_000, 0x8f00b6b6),
+            (16, 307_200, 0x8f00ffff),
+            (19, 364_800, 0x8f00ffff),
+            (25, 480_000, 0x8f00ffff),
+            (36, 691_200, 0x8f00ffff),
+        ]
+        .into_iter()
+        .find(|(_, khz, _)| hz <= khz * 2000)
+    }
+
     pub fn configure_idle_pipe<B:Bus>(&self,bus:&mut B,hz:u32)->Result<(),Error<B::Fault>> {
-        let (khz,waveform)=Self::waveform_for_pixel_clock(hz).ok_or(Error::Clock)?;
         for pipe in 0..4 {
             if read(bus,0x70008+pipe*0x1000)? & 0xc0000000 != 0 {return Err(Error::Active);}
         }
+        if self.display30 {
+            const PLL: u32 = 0x46070;
+            const CONTROL: u32 = 0x46000;
+            const SQUASH: u32 = 0x46008;
+            const ENABLE: u32 = 1 << 31;
+            const LOCK: u32 = 1 << 30;
+            const FREQ_REQ: u32 = 1 << 23;
+            const FREQ_ACK: u32 = 1 << 22;
+            const MDCLK_PLL: u32 = 1 << 25;
+            let (ratio, _khz, waveform) = Self::xe3lpd_point_for_pixel_clock(hz).ok_or(Error::Clock)?;
+            let current_ratio = read(bus, PLL)? & 0xff;
+            if current_ratio != ratio {
+                // Never crawl and squash simultaneously: unsquash to full 16/16 first.
+                bus.write(SQUASH, 0x8f00ffff).map_err(Error::Io)?;
+                wait(bus, SQUASH, u32::MAX, 0x8f00ffff)?;
+                bus.write(PLL, ENABLE | ratio).map_err(Error::Io)?;
+                bus.write(PLL, ENABLE | FREQ_REQ | ratio).map_err(Error::Io)?;
+                wait(bus, PLL, LOCK | FREQ_ACK, LOCK | FREQ_ACK)?;
+                bus.write(PLL, ENABLE | ratio).map_err(Error::Io)?;
+                wait(bus, PLL, ENABLE | LOCK | 0xff, ENABLE | LOCK | ratio)?;
+            }
+            bus.write(SQUASH, waveform).map_err(Error::Io)?;
+            bus.write(CONTROL, MDCLK_PLL).map_err(Error::Io)?;
+            wait(bus, SQUASH, u32::MAX, waveform)?;
+            wait(bus, CONTROL, MDCLK_PLL, MDCLK_PLL)?;
+            return Ok(());
+        }
+        let (khz,waveform)=Self::waveform_for_pixel_clock(hz).ok_or(Error::Clock)?;
         let decimal=(khz-1000+250)/500;
         bus.write(0x46008,waveform).map_err(Error::Io)?;
         update(bus,0x46000,0x7ff,decimal)?;
@@ -234,12 +289,17 @@ impl CoreClock {
         Ok(())
     }
 
-    pub fn acquire<B:Bus>(bus:&mut B, _power:&Power)->Result<Self,Error<B::Fault>> {
+    pub fn acquire<B:Bus>(bus:&mut B, power:&Power)->Result<Self,Error<B::Fault>> {
+        Self::acquire_for(bus, power, false)
+    }
+
+    pub fn acquire_for<B:Bus>(bus:&mut B, _power:&Power, display30: bool)->Result<Self,Error<B::Fault>> {
         const PLL: u32 = 0x46070;
         const CONTROL: u32 = 0x46000;
         const SQUASH: u32 = 0x46008;
         const ENABLE: u32 = 1 << 31;
         const LOCK: u32 = 1 << 30;
+        const MDCLK_PLL: u32 = 1 << 25;
         let original = read(bus, PLL)?;
         let control = read(bus, CONTROL)?;
         let squash = read(bus, SQUASH)?;
@@ -258,15 +318,20 @@ impl CoreClock {
             bus.write(PLL, ENABLE | 16).map_err(Error::Io)?;
             let locked = wait(bus, PLL, ENABLE | LOCK | 0xff, ENABLE | LOCK | 16)?;
             bus.write(SQUASH, 0x8f00ad5a).map_err(Error::Io)?;
-            bus.write(CONTROL, 0x380158).map_err(Error::Io)?;
-            wait(bus, CONTROL, u32::MAX, 0x380158)?;
+            if display30 {
+                bus.write(CONTROL, MDCLK_PLL).map_err(Error::Io)?;
+                wait(bus, CONTROL, MDCLK_PLL, MDCLK_PLL)?;
+            } else {
+                bus.write(CONTROL, 0x380158).map_err(Error::Io)?;
+                wait(bus, CONTROL, u32::MAX, 0x380158)?;
+            }
             wait(bus, SQUASH, u32::MAX, 0x8f00ad5a)?;
             Ok(locked)
         })();
         match enabled {
-            Ok(locked)=>Ok(Self{original,control,squash,locked}),
+            Ok(locked)=>Ok(Self{original,control,squash,locked,display30}),
             Err(error)=>{
-                Self{original,control,squash,locked:0}.restore(bus)?;
+                Self{original,control,squash,locked:0,display30}.restore(bus)?;
                 Err(error)
             }
         }
@@ -278,8 +343,13 @@ impl CoreClock {
         const SQUASH: u32 = 0x46008;
         const ENABLE: u32 = 1 << 31;
         const LOCK: u32 = 1 << 30;
-        let Self{original,control,squash,..}=self;
+        let Self{original,control,squash,display30,..}=self;
         if read(bus, 0x641e0)? & 0xff000000 != 0 { return Err(Error::Active); }
+        if display30 {
+            // Wa_13012396614: select CD2XCLK as MDCLK source before disabling CDCLK PLL.
+            bus.write(CONTROL, 0).map_err(Error::Io)?;
+            wait(bus, CONTROL, 1 << 25, 0)?;
+        }
         bus.write(SQUASH, 0).map_err(Error::Io)?;
         update(bus, PLL, ENABLE, 0)?;
         wait(bus, PLL, ENABLE | LOCK, 0)?;

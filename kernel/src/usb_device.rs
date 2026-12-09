@@ -629,6 +629,8 @@ impl InputSource for NativeUsb {
                         MediaKey::VolumeUp => Adjustment::Louder,
                         MediaKey::VolumeDown => Adjustment::Quieter,
                         MediaKey::Mute => Adjustment::ToggleMute,
+                        MediaKey::BrightnessUp => { crate::intel_backlight::request_step(true); continue; }
+                        MediaKey::BrightnessDown => { crate::intel_backlight::request_step(false); continue; }
                         _ => continue,
                     };
                     crate::audio_session::OUTPUT_VOLUME.adjust(change);

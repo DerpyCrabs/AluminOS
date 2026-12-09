@@ -47,7 +47,7 @@ const _:()={
 };
 struct Seat{keys:crate::shutdown_chord::Keys,shutdown:bool,desktop:Option<aluminos_desktop::Desktop>}
 impl InputSink for Seat{
-    fn batch(&mut self,events:&[Event]){if let Some(desktop)=&mut self.desktop {desktop.batch(events);}for event in events{self.shutdown|=self.keys.observe(*event);}}
+    fn batch(&mut self,events:&[Event]){if let Some(desktop)=&mut self.desktop {desktop.batch(events);}for event in events{crate::intel_backlight::observe_event(*event);self.shutdown|=self.keys.observe(*event);}}
 }
 fn check(status:i32,stage:&str){if status!=0{
     crate::application_runtime::output(alloc::format!("AluminOS: Intel C owner stage={stage} status={status}\n").as_bytes());
@@ -418,14 +418,18 @@ impl BrowserRenderer {
         let now = self.graphics.gpu.host.now_ns();
         let want_power = crate::intel_memory::power_sample_pending();
         let want_idle_release = crate::intel_memory::owner::idle_power_due(now);
+        let want_backlight = crate::intel_backlight::has_pending();
         let want_crc = CRC_REQUEST.load(core::sync::atomic::Ordering::Acquire) && {
             if now >= self.next_crc_poll { self.next_crc_poll = now + 4_000_000; true } else { false }
         };
-        if !want_power && !want_idle_release && !want_crc { return; }
+        if !want_power && !want_idle_release && !want_backlight && !want_crc { return; }
         let status = unsafe { crate::intel_memory::owner::on_home(self.graphics.dispatch(), |context| {
             if want_idle_release {
                 let p = &mut *context.cast::<Provider<'_>>();
                 let _ = p.release_idle_power(now, false);
+            }
+            if want_backlight {
+                crate::intel_backlight::service_pending(self.graphics.gpu.device, self.graphics.gpu.host);
             }
             if want_power { self.graphics.gpu.service_power_sample(); }
             if want_crc {

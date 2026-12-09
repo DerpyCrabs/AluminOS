@@ -74,7 +74,7 @@ pub(crate) fn intel_media_present() -> bool {
             let id: u32;
             core::arch::asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") 0x80000000u32 | (slot << 11), options(nomem, nostack, preserves_flags));
             core::arch::asm!("in eax, dx", in("dx") 0xcfcu16, out("eax") id, options(nomem, nostack, preserves_flags));
-            id == 0x7d518086
+            matches!(id, 0x7d518086 | 0xb0808086)
         });
         core::arch::asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") saved, options(nomem, nostack, preserves_flags));
         found
@@ -94,8 +94,8 @@ pub(crate) fn start_trial_watchdog(host: &crate::acpi_host::BootstrapHost, fadt:
     crate::arch::faults::REPORT_TICKS.store(crate::arch::time::counter_frequency().unwrap_or(0).saturating_mul(6),core::sync::atomic::Ordering::Release);
     crate::arch::tco::start_lease(host.now_ns(), seconds, reset_port, reset_value);
     let arm = || -> Result<(), Error> {
-        // Arrow Lake-H exposes the v6 TCO on the SMBus PCI function.
-        let f = functions.iter().find(|f| (f.vendor_id, f.device_id) == (0x8086, 0x7722))
+        // Arrow Lake-H (0x7722) and Panther Lake (0xe422) expose the v6 TCO on the SMBus PCI function.
+        let f = functions.iter().find(|f| matches!((f.vendor_id, f.device_id), (0x8086, 0x7722) | (0x8086, 0xe422)))
             .ok_or(Error::MissingDevice)?;
         let a = f.address;
         let device = host.pci_open(PciAddress::new(a.segment,a.bus,a.device(),a.function()).map_err(Error::Native)?)

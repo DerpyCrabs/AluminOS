@@ -7641,6 +7641,10 @@ fn sys_getdents64(proc_ref: &LinuxProcess, num: i32, dirp: u64, count: usize) ->
             .file
             .0
             .opened_inode()
+            .filter(|&ino| {
+                !crate::file_cache::is_virtual_inode(ino)
+                    && !crate::vfs_cache::has_virtual_children(crate::file_cache::ROOT_MOUNT, ino)
+            })
             .and_then(|ino| crate::vfs_cache::get_dir(crate::file_cache::ROOT_MOUNT, ino));
         if let Some(arc) = cached {
             *snap_guard = Some(RegularDirSnap::Cached(arc));

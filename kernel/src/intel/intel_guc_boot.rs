@@ -92,10 +92,14 @@ pub fn parameters(ads:u64,ads_size:usize,log:u64,id:u16,revision:u8)->Result<[u3
     let a=span(ads,ads_size)?;let l=span(log,LOG_BYTES)?;
     if ads_size<PRIVATE{return Err(Error::Size);}
     if a.start<l.end && l.start<a.end{return Err(Error::Overlap);}
-    if id!=0x7d51 || revision!=3{return Err(Error::Identity);}
+    let wa_flags = match (id, revision) {
+        (0x7d51, 3) => (1 << 16) | (1 << 22), // ARL/MTL RCS-CCS switchout, RC6 TSC check
+        (0xb080, 4) => 1 << 11,               // PTL B0 verified GuC WA flags
+        _ => return Err(Error::Identity),
+    };
     let mut words=[0;14];
     words[0]=log as u32|3; // valid, half-full notification
-    words[1]=(1<<16)|(1<<22); // ARL/MTL RCS-CCS switchout, RC6 TSC check
+    words[1]=wa_flags;
     words[4]=((ads>>12)<<1) as u32;
     words[5]=((id as u32)<<16)|revision as u32;
     Ok(words)

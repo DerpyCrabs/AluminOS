@@ -52,7 +52,7 @@ fn runner_allowed(host: &str) -> bool {
     ["spark-13c3", "spark-a862", "spark-acb5"].contains(&host)
 }
 fn host_runner_allowed(host: &str, _action: &str, _target: &str) -> bool {
-    runner_allowed(host) || host == "lunarempire"
+    runner_allowed(host) || matches!(host, "lunarempire" | "thinkpad")
 }
 fn enforce_runner(action: &str, target: &str, _case: Option<ImageCase>) -> Result<()> {
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
@@ -2302,7 +2302,7 @@ mod x86_smp_config_tests {
 mod runner_regression {
     #[test]
     fn configured_hosts_do_not_discriminate_by_target_abi() {
-        for host in ["lunarempire", "spark-13c3", "spark-a862", "spark-acb5"] {
+        for host in ["lunarempire", "thinkpad", "spark-13c3", "spark-a862", "spark-acb5"] {
             for arch in ["x86_64", "aarch64"] {
                 for action in ["build", "run", "host-test", "arch-check"] {
                     assert!(super::host_runner_allowed(host, action, arch));

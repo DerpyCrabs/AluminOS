@@ -215,7 +215,10 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             } else {
                 flags_gso == 0
             };
-            if !flags_ok || buffers != 1 {
+            // VirtIO 1.2 §5.1.6.4.1: when VIRTIO_NET_F_MRG_RXBUF is not
+            // negotiated, devices set num_buffers to 0 (QEMU 10+/11+) or 1
+            // (older QEMU). Any value >= 2 is a multi-buffer protocol error.
+            if !flags_ok || !matches!(buffers, 0 | 1) {
                 return Err(Error::Queue);
             }
             let len = c.len as usize - HEADER_LEN;

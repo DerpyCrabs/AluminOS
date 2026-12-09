@@ -7,6 +7,13 @@ unsafe extern "C" {
     fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
 }
+/// Maximum supported ext4 block-group count (65536 * 128 MiB = 8 TiB at 4 KiB blocks).
+pub(crate) const MAX_GROUPS: u64 = 65536;
+
+pub(crate) fn group_count_supported(groups: u64) -> bool {
+    (1..=MAX_GROUPS).contains(&groups)
+}
+
 /// Checked group-system metadata ranges for the supported disk-feature subset.
 /// Journal inode extents must be added by mount admission before publishing a
 /// volume. This does not replace inode ownership or bitmap allocation checks.
@@ -122,7 +129,7 @@ impl<D:BlockDevice> InspectLayout<D> {
             let mut out=[0;3];
             // SAFETY: exact owned input and exclusive fixed output, no retention.
             status(unsafe {aluminos_ext4_layout(data.as_ptr().cast(),1024,self.capacity,out.as_mut_ptr())})?;
-            if out[1]==0 || out[1]>4096 {return Err(Error::Unsupported);}
+            if !group_count_supported(out[1]) {return Err(Error::Unsupported);}
             self.blocks=out[0];self.groups=out[1] as u32;self.journal=u32::try_from(out[2]).map_err(|_|Error::Corrupt)?;
             self.ranges.try_reserve_exact(self.groups as usize*4).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             self.inode_tables.try_reserve_exact(self.groups as usize).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
@@ -165,5 +172,13 @@ mod tests {
         assert!(snapshot.permits_data(200,20));assert!(!extended.permits_data(200,20));
         assert!(!snapshot.permits_data(5,1));assert!(!extended.permits_data(5,1));
         drop(extended);assert!(!snapshot.permits_data(110,1));
+    }
+    #[test]
+    fn group_count_bound_admits_large_nvme_partitions_up_to_8tib() {
+        assert!(!group_count_supported(0));
+        assert!(group_count_supported(4096));
+        assert!(group_count_supported(5528));
+        assert!(group_count_supported(MAX_GROUPS));
+        assert!(!group_count_supported(MAX_GROUPS + 1));
     }
 }

@@ -970,102 +970,126 @@ impl<'c,'h> Mount<'c,'h>{
     ) -> native::Result<Metadata> {
         let mount_id = self.channel.mount_id();
         if self.channel.is_open_for(self.thread) {
-            let fast = {
-                let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-                if let Some(hit) = crate::vfs_cache::fast_stat_lookup(
-                    mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
-                ) {
-                    Some(match hit {
-                        crate::vfs_cache::FastStatHit::Positive(stat) => Ok(stat),
-                        crate::vfs_cache::FastStatHit::NotFound => Err(Error::Missing),
-                    })
-                } else {
-                    let wb_seq = crate::vfs_cache::writeback_seq();
-                    let (outcome, proof) = crate::vfs_cache::resolve_path_metadata_with_proof(
-                        mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
-                    );
-                    match outcome {
-                        crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
-                            let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
-                            let is_reg = (stat.mode & 0xf000) == 0x8000;
-                            let valid = if is_reg {
-                                let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
-                                let fc_shard = fc_key.shard_index();
-                                let fc_seq = crate::file_cache::shard_seq(fc_shard);
-                                let ov = crate::file_cache::stat_overlay(fc_key);
-                                let ok = if crate::file_cache::is_virtual_inode(stat.inode) {
-                                    stat.size = ov.logical_size.unwrap_or(0);
-                                    crate::vfs_cache::writeback_seq() == wb_seq
-                                } else if ov.pending {
-                                    if let Some(sz) = ov.logical_size {
-                                        stat.size = sz;
-                                        crate::vfs_cache::writeback_seq() == wb_seq
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    ov.generation == hit.file_cache_gen
-                                        && crate::vfs_cache::writeback_seq() == wb_seq
-                                };
-                                if ok {
-                                    if let Some(p) = proof {
-                                        crate::vfs_cache::fast_stat_insert_positive(
-                                            mount_id,
-                                            start_inode,
-                                            path,
-                                            absolute,
-                                            follow,
-                                            self.uid,
-                                            self.gid,
-                                            p,
-                                            fc_shard,
-                                            fc_seq,
-                                            wb_seq,
-                                            stat,
-                                        );
-                                    }
-                                }
-                                ok
-                            } else {
-                                if let Some(p) = proof {
-                                    if (stat.mode & 0xf000) == 0x4000 {
-                                        crate::vfs_cache::fast_stat_insert_positive(
-                                            mount_id,
-                                            start_inode,
-                                            path,
-                                            absolute,
-                                            follow,
-                                            self.uid,
-                                            self.gid,
-                                            p,
-                                            usize::MAX,
-                                            0,
-                                            wb_seq,
-                                            stat,
-                                        );
-                                    }
-                                }
-                                true
-                            };
-                            valid.then_some(Ok(stat))
-                        }
-                        crate::vfs_cache::ResolveOutcome::NotFound => {
-                            if let Some(p) = proof {
-                                crate::vfs_cache::fast_stat_insert_negative(
-                                    mount_id, start_inode, path, absolute, follow, self.uid, self.gid, p,
-                                );
-                            }
-                            Some(Err(Error::Missing))
-                        }
-                        crate::vfs_cache::ResolveOutcome::NotDirectory => Some(Err(Error::NotDirectory)),
-                        crate::vfs_cache::ResolveOutcome::Denied => Some(Err(Error::Denied)),
-                        crate::vfs_cache::ResolveOutcome::Hit(_) | crate::vfs_cache::ResolveOutcome::Miss => None,
-                    }
+            for _virt_retry in 0..2u8 {
+                enum FastOutcome {
+                    Ready(native::Result<aluminos_ext4::Metadata>),
+                    MaterializeVirtual(u32),
+                    Miss,
                 }
-            };
-            if let Some(outcome) = fast {
-                let stat = outcome?;
-                return metadata(stat, self.storage, self.grants(stat));
+                let fast = {
+                    let _mask = crate::ext4_channel::Mask::new(self.channel.host());
+                    if let Some(hit) = crate::vfs_cache::fast_stat_lookup(
+                        mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
+                    ) {
+                        FastOutcome::Ready(match hit {
+                            crate::vfs_cache::FastStatHit::Positive(stat) => Ok(stat),
+                            crate::vfs_cache::FastStatHit::NotFound => Err(Error::Missing),
+                        })
+                    } else {
+                        let wb_seq = crate::vfs_cache::writeback_seq();
+                        let (outcome, proof) = crate::vfs_cache::resolve_path_metadata_with_proof(
+                            mount_id, start_inode, path, absolute, follow, self.uid, self.gid,
+                        );
+                        match outcome {
+                            crate::vfs_cache::ResolveOutcome::Hit(hit) if hit.stat_valid => {
+                                let mut stat = crate::vfs_cache::from_cached_metadata(hit.meta);
+                                if crate::file_cache::is_virtual_inode(stat.inode) {
+                                    // Materialize before exposing st_ino so subsequent fsync/writeback
+                                    // never mutates a file's inode identity (POSIX / SQLite DBMOVED).
+                                    FastOutcome::MaterializeVirtual(stat.inode)
+                                } else {
+                                    let is_reg = (stat.mode & 0xf000) == 0x8000;
+                                    let valid = if is_reg {
+                                        let fc_key = crate::file_cache::InodeKey::new(mount_id, stat.inode);
+                                        let fc_shard = fc_key.shard_index();
+                                        let fc_seq = crate::file_cache::shard_seq(fc_shard);
+                                        let ov = crate::file_cache::stat_overlay(fc_key);
+                                        let ok = if ov.pending {
+                                            if let Some(sz) = ov.logical_size {
+                                                stat.size = sz;
+                                                crate::vfs_cache::writeback_seq() == wb_seq
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            ov.generation == hit.file_cache_gen
+                                                && crate::vfs_cache::writeback_seq() == wb_seq
+                                        };
+                                        if ok {
+                                            if let Some(p) = proof {
+                                                crate::vfs_cache::fast_stat_insert_positive(
+                                                    mount_id,
+                                                    start_inode,
+                                                    path,
+                                                    absolute,
+                                                    follow,
+                                                    self.uid,
+                                                    self.gid,
+                                                    p,
+                                                    fc_shard,
+                                                    fc_seq,
+                                                    wb_seq,
+                                                    stat,
+                                                );
+                                            }
+                                        }
+                                        ok
+                                    } else {
+                                        if let Some(p) = proof {
+                                            if (stat.mode & 0xf000) == 0x4000 {
+                                                crate::vfs_cache::fast_stat_insert_positive(
+                                                    mount_id,
+                                                    start_inode,
+                                                    path,
+                                                    absolute,
+                                                    follow,
+                                                    self.uid,
+                                                    self.gid,
+                                                    p,
+                                                    usize::MAX,
+                                                    0,
+                                                    wb_seq,
+                                                    stat,
+                                                );
+                                            }
+                                        }
+                                        true
+                                    };
+                                    if valid {
+                                        FastOutcome::Ready(Ok(stat))
+                                    } else {
+                                        FastOutcome::Miss
+                                    }
+                                }
+                            }
+                            crate::vfs_cache::ResolveOutcome::NotFound => {
+                                if let Some(p) = proof {
+                                    crate::vfs_cache::fast_stat_insert_negative(
+                                        mount_id, start_inode, path, absolute, follow, self.uid, self.gid, p,
+                                    );
+                                }
+                                FastOutcome::Ready(Err(Error::Missing))
+                            }
+                            crate::vfs_cache::ResolveOutcome::NotDirectory => FastOutcome::Ready(Err(Error::NotDirectory)),
+                            crate::vfs_cache::ResolveOutcome::Denied => FastOutcome::Ready(Err(Error::Denied)),
+                            crate::vfs_cache::ResolveOutcome::Hit(_) | crate::vfs_cache::ResolveOutcome::Miss => FastOutcome::Miss,
+                        }
+                    }
+                };
+                match fast {
+                    FastOutcome::Ready(outcome) => {
+                        let stat = outcome?;
+                        return metadata(stat, self.storage, self.grants(stat));
+                    }
+                    FastOutcome::MaterializeVirtual(vino) => {
+                        match self.channel.materialize_virtual_inode(self.thread, vino) {
+                            Ok(_) => continue,
+                            Err(aluminos_ext4::Error::NotFound) => break,
+                            Err(e) => return Err(error(e)),
+                        }
+                    }
+                    FastOutcome::Miss => break,
+                }
             }
             if crate::vfs_cache::has_pending_namespace() {
                 let parent_cached = {
@@ -1240,13 +1264,31 @@ impl<'c,'h> Mount<'c,'h>{
             return Ok(alloc::vec::Vec::new());
         }
         let mount_id = self.channel.mount_id();
+        let mut resolved_inodes = alloc::vec::Vec::new();
+        let inode_slice: &[u32] = if inodes.iter().any(|&i| crate::file_cache::is_virtual_inode(i)) {
+            resolved_inodes.try_reserve(inodes.len()).map_err(|_| Error::Io)?;
+            for &ino in inodes {
+                if crate::file_cache::is_virtual_inode(ino) {
+                    match self.channel.materialize_virtual_inode(self.thread, ino) {
+                        Ok(real) => resolved_inodes.push(real),
+                        Err(aluminos_ext4::Error::NotFound) => {}
+                        Err(e) => return Err(error(e)),
+                    }
+                } else {
+                    resolved_inodes.push(ino);
+                }
+            }
+            &resolved_inodes
+        } else {
+            inodes
+        };
         let mut out = alloc::vec::Vec::new();
         let mut missed = alloc::vec::Vec::new();
         {
             let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-            out.try_reserve(inodes.len()).map_err(|_| Error::Io)?;
+            out.try_reserve(inode_slice.len()).map_err(|_| Error::Io)?;
             let wb_seq = crate::vfs_cache::writeback_seq();
-            for &ino in inodes {
+            for &ino in inode_slice {
                 if ino == 0 {
                     continue;
                 }
@@ -2253,9 +2295,22 @@ impl<'c, 'h> File<'c, 'h> {
     }
     fn lock_identity(&self)->native::Result<aluminos_filesystem::locks::File>{
         if self.kind!=FileKind::Regular{return Err(Error::Unsupported)}
+        let ino = self.live_inode();
+        let ino = if crate::file_cache::is_virtual_inode(ino) {
+            match self.inner.materialize_if_virtual() {
+                Ok(real_ino) => {
+                    self.inode.set(real_ino);
+                    real_ino
+                }
+                Err(aluminos_ext4::Error::NotFound) => ino,
+                Err(e) => return Err(error(e)),
+            }
+        } else {
+            ino
+        };
         // Channel identity already selects the volume. Logical st_dev labels
         // must not split locks if two components assign different labels.
-        Ok(aluminos_filesystem::locks::File{storage:0,object:u64::from(self.live_inode())})
+        Ok(aluminos_filesystem::locks::File{storage:0,object:u64::from(ino)})
     }
     pub fn query_lock(&self,owner:native::ComponentId,start:u64,length:u64,kind:native::FileLockKind)->native::Result<Option<native::FileLock>>{
         use aluminos_filesystem::locks::{Range,Kind};
@@ -2374,6 +2429,17 @@ impl<'c, 'h> File<'c, 'h> {
         if n>output.len(){return Err(Error::NameTooLong)}Ok(n)
     }
     pub fn metadata(&self) -> native::Result<Metadata> {
+        let initial_live = self.live_inode();
+        if crate::file_cache::is_virtual_inode(initial_live) {
+            match self.inner.materialize_if_virtual() {
+                Ok(real_ino) => self.inode.set(real_ino),
+                Err(aluminos_ext4::Error::NotFound) => {
+                    // Open handle to an already-unlinked virtual file: unreachable
+                    // by path, so its virtual inode number stays invariant until close.
+                }
+                Err(e) => return Err(error(e)),
+            }
+        }
         if !self.access.writable() && !crate::file_cache::is_virtual_inode(self.initial_inode) {
             if let Some((ns_gen, ic_epoch, wb_seq, fc_seq)) = self.opened_epochs {
                 let fc_ok = self.kind != FileKind::Regular
@@ -2460,7 +2526,29 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
         if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }
-        let live_ino = self.live_inode();
+        let mut live_ino = self.live_inode();
+        if crate::file_cache::is_virtual_inode(live_ino) {
+            match self.inner.materialize_if_virtual() {
+                Ok(real_ino) => {
+                    self.inode.set(real_ino);
+                    live_ino = real_ino;
+                }
+                Err(aluminos_ext4::Error::NotFound) => {}
+                Err(e) => return Err(error(e)),
+            }
+        }
+        if crate::vfs_cache::has_pending_namespace() {
+            let virtual_children = {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::vfs_cache::list_virtual_children(self.mount_id, live_ino)
+            };
+            for child in virtual_children {
+                match self.inner.materialize_virtual_inode(child.inode) {
+                    Ok(_) | Err(aluminos_ext4::Error::NotFound) => {}
+                    Err(e) => return Err(error(e)),
+                }
+            }
+        }
         {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
             if let Some(entries) = crate::vfs_cache::get_dir(self.mount_id, live_ino) {

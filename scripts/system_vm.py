@@ -278,6 +278,45 @@ def validate_shutdown(serial):
         raise ValueError('guest failed during shutdown: '+failure)
 
 
+@contextmanager
+def assign_wifi_device():
+    pci = Path('/sys/bus/pci/devices')
+    target = None
+    for dev in sorted(pci.iterdir()):
+        try:
+            vendor = int((dev / 'vendor').read_text().strip(), 16)
+            device = int((dev / 'device').read_text().strip(), 16)
+        except Exception:
+            continue
+        if vendor == 0x8086 and device in (0x7740, 0xe440):
+            target = dev
+            break
+    if target is None:
+        raise RuntimeError('No supported Intel CNVi Wi-Fi device (8086:7740 or 8086:e440) found')
+    members = sorted(p.name for p in (target / 'iommu_group/devices').iterdir())
+    if members != [target.name]:
+        raise RuntimeError(f'Wi-Fi IOMMU group is not isolated: {members}')
+    subprocess.run(['modprobe', 'vfio-pci'], check=True)
+    bdf = target.name
+    try:
+        (target / 'driver_override').write_text('vfio-pci')
+        if (target / 'driver').exists():
+            (target / 'driver/unbind').write_text(bdf)
+        Path('/sys/bus/pci/drivers_probe').write_text(bdf)
+        if not (target / 'driver').exists() or (target / 'driver').resolve().name != 'vfio-pci':
+            raise RuntimeError(f'Failed to bind {bdf} to vfio-pci')
+        yield bdf
+    finally:
+        try:
+            if (target / 'driver').exists() and (target / 'driver').resolve().name == 'vfio-pci':
+                (target / 'driver/unbind').write_text(bdf)
+            (target / 'driver_override').write_text('\n')
+            if not (target / 'driver').exists():
+                Path('/sys/bus/pci/drivers_probe').write_text(bdf)
+        except Exception:
+            pass
+
+
 def run(root, config, application, timeout, journal_peer=None, physical_hub=False, boot_media=None, usb_image=False, stress_seed=None, workload=None):
     v = vfio_helpers(root)
     diagnostic = v.diagnostic_request()
@@ -358,6 +397,14 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     cfg.write('    module_path: boot():/trial-watchdog\n    module_string: aluminos-trial-watchdog-v1\n')
             usb_input.stage_network_selection(esp)
             nvme_fixture.stage_request(esp)
+            wifi_profile = os.environ.get('ALUMINOS_WIFI_PROFILE')
+            if wifi_profile:
+                profile_path = Path(wifi_profile)
+                if not profile_path.is_file():
+                    raise ValueError(f'missing Wi-Fi profile: {profile_path}')
+                shutil.copyfile(profile_path, esp/'wifi-profile')
+                with (esp/'limine.conf').open('a') as cfg:
+                    cfg.write('    module_path: boot():/wifi-profile\n    module_string: aluminos-wifi-profile-v1\n')
             volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
             media_backend = None
             if os.environ.get('ALUMINOS_DESKTOP_MEDIA_FIXTURE') == '1':
@@ -457,6 +504,10 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             if boot_media:
                 start = args.index('user,id=net0')-1
                 del args[start:start+4]
+            if os.environ.get('ALUMINOS_VFIO_WIFI', '0') == '1':
+                wifi_bdf = assignment.enter_context(assign_wifi_device())
+                outcome['wifi_bdf'] = wifi_bdf
+                args += ['-device', f'vfio-pci,host={wifi_bdf},rombar=0']
             args = v.uart_arguments(args, directory) + ['-vga', 'none']
         (directory/'command.json').write_text(json.dumps(args, indent=2)+'\n')
         env = dict(os.environ, LD_LIBRARY_PATH=str(inputs['slirp'].parent))
@@ -738,6 +789,20 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     raise ValueError('The HTTPS tracker must be reached before the blocking rule and suppressed after it')
                 outcome['derpbird_content_blocking'] = {'control_received': True, 'filtered_request_received': False}
             usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)
+            if os.environ.get('ALUMINOS_VFIO_WIFI', '0') == '1' and os.environ.get('ALUMINOS_WIFI_PROFILE'):
+                wifi_deadline = min(deadline, time.monotonic() + 25.0)
+                while time.monotonic() < wifi_deadline:
+                    wtext = progress()
+                    if 'secondary network IPv4 lease Some(' in wtext:
+                        break
+                    time.sleep(0.2)
+                wtext = progress()
+                outcome['wifi_associated'] = 'Wi-Fi associated aid=' in wtext
+                outcome['wifi_ipv4_lease'] = 'secondary network IPv4 lease Some(' in wtext
+                if not outcome['wifi_associated']:
+                    raise RuntimeError('Physical Wi-Fi did not associate')
+                if not outcome['wifi_ipv4_lease']:
+                    raise RuntimeError('Physical Wi-Fi did not acquire an IPv4 DHCP lease')
             if verify_control:
                 def request(command):
                     return query_peer((address, int(port)), key, command)
@@ -796,6 +861,10 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                         for key in group]})
                 text = await_stage(lambda text: 'system-shutdown completed' in text)
             validate_shutdown(text)
+            if os.environ.get('ALUMINOS_VFIO_WIFI', '0') == '1':
+                if 'AluminOS: Wi-Fi shutdown master-disabled=true reset=Ok(())' not in text:
+                    raise RuntimeError('Physical Wi-Fi shutdown was not verified')
+                outcome['wifi_shutdown'] = True
             v.validate_diagnostic(text, v.diagnostic_request(), directory/'https')
             if usb_input.enabled() and not usb_input.controllers_stopped(text):
                 raise RuntimeError("USB controller shutdown was not verified")
@@ -839,16 +908,16 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
     except Exception as error:
         outcome['error'] = str(error)
         crash_summary = {}
-        if proc is not None and proc.poll() is None:
-            crash_summary = _capture_timeout_crash_evidence(root, config, directory, qmp, qmp_path)
-            if crash_summary.get('first_fatal'):
-                print(f"QMP FIRST_FATAL:\n{crash_summary['first_fatal']}", file=sys.stderr, flush=True)
-            if crash_summary.get('symbolized_lines'):
-                print("QMP CRASH BACKTRACE:\n" + '\n'.join(crash_summary['symbolized_lines'][:16]), file=sys.stderr, flush=True)
         if qmp is not None:
             try:
                 with (directory/'qmp.jsonl').open('a') as diagnostic_log:
                     qmp.log = diagnostic_log
+                    if proc is not None and proc.poll() is None:
+                        crash_summary = _capture_timeout_crash_evidence(root, config, directory, qmp, qmp_path)
+                        if crash_summary.get('first_fatal'):
+                            print(f"QMP FIRST_FATAL:\n{crash_summary['first_fatal']}", file=sys.stderr, flush=True)
+                        if crash_summary.get('symbolized_lines'):
+                            print("QMP CRASH BACKTRACE:\n" + '\n'.join(crash_summary['symbolized_lines'][:16]), file=sys.stderr, flush=True)
                     devices = qmp.call('x-query-virtio')
                     state = {'devices':devices, 'status':qmp.call('query-status'),
                              'details':[qmp.call('x-query-virtio-status', {'path':device['path']}) for device in devices]}
@@ -859,6 +928,12 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     (directory/'virtio-state.json').write_text(json.dumps(state, indent=2)+'\n')
             except Exception as diagnostic_error:
                 (directory/'virtio-state-error.txt').write_text(str(diagnostic_error)+'\n')
+        elif proc is not None and proc.poll() is None:
+            crash_summary = _capture_timeout_crash_evidence(root, config, directory, None, qmp_path)
+            if crash_summary.get('first_fatal'):
+                print(f"QMP FIRST_FATAL:\n{crash_summary['first_fatal']}", file=sys.stderr, flush=True)
+            if crash_summary.get('symbolized_lines'):
+                print("QMP CRASH BACKTRACE:\n" + '\n'.join(crash_summary['symbolized_lines'][:16]), file=sys.stderr, flush=True)
         failure_payload = {'error':str(error),'qemu_returncode':None if proc is None else proc.poll()}
         if crash_summary:
             failure_payload['crash_evidence'] = crash_summary
@@ -874,3 +949,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         assignment.close()
         nvme_fixture.close(directory)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2)+'\n')
+        wifi_staged = directory/'esp/wifi-profile'
+        if wifi_staged.exists():
+            wifi_staged.unlink()
+        if os.geteuid() == 0:
+            subprocess.run(['chmod', '-R', 'a+rX', str(directory)], check=False)

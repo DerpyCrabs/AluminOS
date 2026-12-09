@@ -106,7 +106,7 @@ aluminos_anv_enumerate(struct vk_instance *base)
 {
    struct anv_instance *instance = container_of(base, struct anv_instance, vk);
    if (!instance->native_owner || instance->native_info.kmd_type != INTEL_KMD_TYPE_ALUMINOS ||
-       instance->native_info.verx10 != 125)
+       (instance->native_info.verx10 != 125 && instance->native_info.verx10 != 300))
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    struct anv_physical_device *device = vk_zalloc(&base->alloc, sizeof(*device), 8,
                                                  VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -141,13 +141,13 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->has_scratch_page = true;
    device->alloc_aux_tt_mem = device->info.has_aux_map;
    device->has_cooperative_matrix = device->info.has_systolic;
-   device->has_compression_control = true;
+   device->has_compression_control = device->info.ver < 20;
    device->expose_compression_control =
       device->has_compression_control && device->drirc.features.compression_control_enabled;
    device->indirect_descriptors = !intel_has_extended_bindless(&device->info) ||
                                   device->drirc.debug.force_indirect_descriptors;
-   /* PER_CTX_BB sets COMMON_SLICE_CHICKEN3[13] on every context restore. */
-   device->rt_change_needs_flush = false;
+   /* PER_CTX_BB sets COMMON_SLICE_CHICKEN3[13] on every context restore (ARL). */
+   device->rt_change_needs_flush = device->info.ver >= 20;
    device->always_flush_cache = device->drirc.debug.always_flush_cache;
    device->info.no_jay = device->drirc.perf.disable_jay;
    device->has_astc_ldr = isl_format_supports_sampling(&device->info, ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16);
@@ -307,8 +307,13 @@ aluminos_anv_enumerate(struct vk_instance *base)
    /* Expose Vulkan 1.3 for native applications, DXVK, and VKD3D-Proton. */
    get_properties(device, &device->vk.properties);
    device->vk.properties.apiVersion = VK_API_VERSION_1_3;
-   gfx125_init_physical_device_state(device);
-   gfx125_init_instructions(device);
+   if (device->info.verx10 == 300) {
+      gfx30_init_physical_device_state(device);
+      gfx30_init_instructions(device);
+   } else {
+      gfx125_init_physical_device_state(device);
+      gfx125_init_instructions(device);
+   }
 #ifdef ALUMINOS_ANV_NATIVE_H
    fprintf(stderr, "AluminOS: ANV device info has_aux_map=%d alloc_aux_tt=%d has_flat_ccs=%d compression_ctrl=%d\n",
            (int)device->info.has_aux_map, (int)device->alloc_aux_tt_mem,

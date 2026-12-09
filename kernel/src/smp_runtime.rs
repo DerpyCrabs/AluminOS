@@ -174,21 +174,21 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
 /// # Safety
 /// Authentic unreleased MP/Host owners, only CPU0 foreground, no mask, foreign
 /// task, mutable device borrow or concurrent mapping mutation during AP join.
-pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapHost,hooks:Hooks)->arch::smp::Running {
+pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapHost,hooks:Hooks)->Result<arch::smp::Running, &'static str> {
     let cpus=prepared.cpu_count();
     crate::HEAP.enable_cpu_slabs(cpus);
-    let domain=require(WaitDomain::new(2048,cpus,Arc::new(Wake)));
+    let domain=WaitDomain::new(2048,cpus,Arc::new(Wake)).map_err(|_|"wait domain")?;
     // SAFETY: fixed architecture CPU identity, counter-only IRQs never call
     // Homes; every scheduler remains pinned and only its home dereferences it.
-    let homes=require(unsafe{Homes::new(domain.clone(),256,arch::runtime::current_cpu_index)});
+    let homes=unsafe{Homes::new(domain.clone(),256,arch::runtime::current_cpu_index)}.map_err(|_|"homes")?;
     let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Once::new()}));
     assert!(STATE.compare_exchange(ptr::null_mut(),s,Ordering::Release,Ordering::Relaxed).is_ok());
     (hooks.log)(format_args!("AluminOS: SMP BEGIN cpus={cpus}"));
     // SAFETY: same permanent Host/roots; CPU0 retains Runtime, APs use shared
     // services and own scheduler. All roots acknowledge before application work.
-    let running=require(unsafe{prepared.start_host(host,home)});
+    let running=unsafe{prepared.start_host(host,home)}?;
     if crate::smp_host_probe::enabled() {
-        require(crate::smp_host_probe::primary(host, &running));
+        crate::smp_host_probe::primary(host, &running)?;
     }
     // Install CPU0's scheduler AFTER start_host has admitted CPU0's XSAVE/FP
     // configuration, so preemption::install compares uniform XSAVE state across all CPUs.
@@ -196,7 +196,7 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
     state().primary.call_once(|| running.primary_counter());
     let start=host.now_ns();
     while READY.load(Ordering::Acquire)!=online_mask() {
-        if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
+        if host.now_ns().saturating_sub(start)>5_000_000_000{return Err("native SMP join timeout");}
         core::hint::spin_loop();
     }
     // Publish discovered hybrid CPU topology (P/E/LP-E capacities, ITMT favored
@@ -212,7 +212,7 @@ pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapH
         "AluminOS: SMP ONLINE cpus={cpus} mask={:#x} hybrid={hybrid} max_cap={max_cap}",
         ready_mask()
     ));
-    running
+    Ok(running)
 }
 pub(crate) fn ready_mask()->u64 {READY.load(Ordering::Acquire)}
 fn online_mask()->u64 {u64::MAX >> (64 - homes().cpu_count())}

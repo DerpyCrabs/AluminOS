@@ -24,10 +24,17 @@ from qemu_affinity import normalize_scheduler, verify_scheduler
 
 from machine_config import NVIDIA_GPU as GPU, NVIDIA_AUDIO as AUDIO
 PCI = Path('/sys/bus/pci/devices')
-BROWSER_CODE = Path('/home/crab/Projects/AluminOS-mind/target/qemu-bundle/firmware/CODE.fd')
-BROWSER_QEMU = BROWSER_CODE.parents[1]/'bin/qemu-system-x86_64'
-BROWSER_SLIRP = BROWSER_CODE.parents[1]/'lib/libslirp.so.0'
-BROWSER_ROMS = BROWSER_CODE.parents[1]/'roms'
+_MIND_QEMU_BUNDLE = Path('/home/crab/Projects/AluminOS-mind/target/qemu-bundle')
+if (_MIND_QEMU_BUNDLE/'bin/qemu-system-x86_64').is_file():
+    BROWSER_CODE = _MIND_QEMU_BUNDLE/'firmware/CODE.fd'
+    BROWSER_QEMU = _MIND_QEMU_BUNDLE/'bin/qemu-system-x86_64'
+    BROWSER_SLIRP = _MIND_QEMU_BUNDLE/'lib/libslirp.so.0'
+    BROWSER_ROMS = _MIND_QEMU_BUNDLE/'roms'
+else:
+    BROWSER_CODE = Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd')
+    BROWSER_QEMU = Path('/usr/bin/qemu-system-x86_64')
+    BROWSER_SLIRP = Path('/usr/lib/libslirp.so.0')
+    BROWSER_ROMS = Path('/usr/share/qemu')
 
 
 BROWSER_ENGINE_LINE = re.compile(

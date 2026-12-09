@@ -10,12 +10,36 @@ use core::ops::Range;
 pub const CSS_BYTES: usize = 128;
 pub const VERSION: u32 = 0x0046_3500;
 pub const SUBMISSION_VERSION: u32 = 0x0001_1a00;
+pub const PTL_VERSION: u32 = 0x0046_5300;
+pub const PTL_SUBMISSION_VERSION: u32 = 0x0001_2e00;
 
-/// The ordinary kernel build authenticates this exact input and retains its
-/// Intel redistribution license beside it. GPU selection never changes bytes.
+/// The ordinary kernel build authenticates these exact inputs and retains their
+/// Intel redistribution license beside them. GPU selection never changes bytes.
 #[cfg(not(test))]
 pub fn pinned() -> &'static [u8] {
     include_bytes!(concat!(env!("OUT_DIR"),"/mtl-guc-70.53.0.bin"))
+}
+
+#[cfg(not(test))]
+pub fn pinned_ptl() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"),"/ptl-guc-70.83.0.bin"))
+}
+
+#[cfg(not(test))]
+pub fn pinned_for_device(pci_id: u16) -> &'static [u8] {
+    if pci_id == 0xb080 {
+        pinned_ptl()
+    } else {
+        pinned()
+    }
+}
+
+pub fn version_label(pci_id: u16) -> &'static str {
+    if pci_id == 0xb080 {
+        "70.83.0"
+    } else {
+        "70.53.0"
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,7 +62,9 @@ pub fn inspect(bytes: &[u8]) -> Result<Image, Error> {
     if word(0) != 6 || word(2) != 0x10000 || word(4) != 0x8086 {
         return Err(Error::Header);
     }
-    if word(16) != VERSION || word(17) != SUBMISSION_VERSION { return Err(Error::Version); }
+    let valid_version = (word(16) == VERSION && word(17) == SUBMISSION_VERSION)
+        || (word(16) == PTL_VERSION && word(17) == PTL_SUBMISSION_VERSION);
+    if !valid_version { return Err(Error::Version); }
     // This firmware uses a 3072-bit signature. Do not silently accept another
     // authentication protocol just because its ranges fit the file.
     if word(7) != 96 || word(8) != 96 || word(9) != 1 { return Err(Error::Header); }

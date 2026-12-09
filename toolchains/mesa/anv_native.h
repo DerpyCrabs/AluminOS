@@ -31,6 +31,7 @@ bool aluminos_anv_render_qualification(VkDevice, VkQueue,
 struct aluminos_anv_session;
 struct anv_queue;
 VkResult gfx125_aluminos_restore_render_queue(struct anv_queue *);
+VkResult gfx30_aluminos_restore_render_queue(struct anv_queue *);
 VkResult aluminos_anv_session_restore_queue(struct aluminos_anv_session *);
 VkResult aluminos_anv_probe_window_import(struct aluminos_anv_session *, struct aluminos_anv_session *,
                                      aluminos_anv_import_read_fn);

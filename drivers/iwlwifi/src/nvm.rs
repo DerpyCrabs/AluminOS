@@ -67,6 +67,12 @@ mod tests {
         let high = radio.add_phy(36, true).unwrap();
         assert_eq!((high[8], high[12], high[16]), (36, 0, 1));
         assert_eq!(radio.add_phy(36, false).unwrap()[16], 0);
+        // PHY_CONTEXT_CMD v4..=v6 (including BE211 SC-101 v6) share the 32-byte layout
+        // with zeroed sbb/puncture/dsp_cfg tail bytes (20..32).
+        let wide160 = radio.add_phy_wide(36, 3, 3, false).unwrap();
+        assert_eq!(wide160.len(), 32);
+        assert_eq!((wide160[4], wide160[8], wide160[12], wide160[13], wide160[14], wide160[16]), (1, 36, 0, 3, 3, 0));
+        assert_eq!(&wide160[20..32], &[0u8; 12]);
     }
 
     #[test]

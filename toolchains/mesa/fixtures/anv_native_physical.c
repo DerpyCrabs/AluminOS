@@ -197,6 +197,8 @@ static void get_properties(const struct anv_physical_device *d, struct vk_proper
 { assert(d->compiler && layouts); p->apiVersion = 999; properties++; }
 static void gfx125_init_physical_device_state(struct anv_physical_device *d) { (void)d; generations++; }
 static void gfx125_init_instructions(struct anv_physical_device *d) { (void)d; generations++; }
+static void gfx30_init_physical_device_state(struct anv_physical_device *d) { (void)d; generations++; }
+static void gfx30_init_instructions(struct anv_physical_device *d) { (void)d; generations++; }
 #define VKAPI_ATTR
 #define VKAPI_CALL
 enum { VK_INCOMPLETE = 5, VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR = 1 };

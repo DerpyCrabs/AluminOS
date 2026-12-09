@@ -4,6 +4,7 @@ pub(crate) mod intel_gpu;
 pub(crate) mod intel_gt;
 pub(crate) mod intel_gmbus;
 pub(crate) mod intel_dp_aux;
+pub(crate) mod intel_backlight;
 pub(crate) mod intel_display_timing;
 pub(crate) mod intel_display_power;
 pub(crate) mod intel_c10_bus;

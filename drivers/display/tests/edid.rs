@@ -163,3 +163,46 @@ fn dp_detailed_modes_preserve_distinct_refresh_rates_at_native_resolution() {
     rates.sort_unstable();
     assert_eq!(rates, [59_996, 75_000, 119_998, 129_885]);
 }
+
+#[test]
+fn displayid_2_0_type_vii_parses_2880x1800_120hz_and_60hz() {
+    let mut raw = vec![0u8; 384];
+    raw[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+    raw[18] = 1;
+    raw[19] = 4;
+    raw[20] = 0xb5;
+    raw[126] = 2;
+    raw[127] = 0u8.wrapping_sub(raw[..127].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+
+    let make_did_block = |timing: [u8; 20]| -> [u8; 128] {
+        let mut blk = [0u8; 128];
+        blk[0] = 0x70;
+        blk[1] = 0x20; // DisplayID 2.0
+        blk[2] = 23;   // payload length (3-byte header + 20-byte Type VII descriptor)
+        blk[5] = 0x22; // Type VII Detailed Timing
+        blk[6] = 0x00;
+        blk[7] = 20;
+        blk[8..28].copy_from_slice(&timing);
+        blk[28] = 0u8.wrapping_sub(blk[1..28].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+        blk[127] = 0u8.wrapping_sub(blk[..127].iter().fold(0u8, |s, b| s.wrapping_add(*b)));
+        blk
+    };
+    // Real ThinkPad ATNA40HQ09-0 2880x1800 @ 120Hz (preferred) and 60Hz Type VII descriptors.
+    raw[128..256].copy_from_slice(&make_did_block([
+        0x00, 0xd4, 0x0a, 0x85, 0x3f, 0x0b, 0xc7, 0x00, 0x07, 0x00,
+        0x1f, 0x00, 0x07, 0x07, 0x77, 0x00, 0x4f, 0x00, 0x0f, 0x00,
+    ]));
+    raw[256..384].copy_from_slice(&make_did_block([
+        0x00, 0xd4, 0x0a, 0x05, 0x3f, 0x0b, 0xc7, 0x00, 0x07, 0x00,
+        0x1f, 0x00, 0x07, 0x07, 0xf7, 0x07, 0xcf, 0x07, 0x0f, 0x00,
+    ]));
+
+    let edid = Edid::parse(&raw).unwrap();
+    let pref = edid.preferred.expect("DisplayID preferred 120Hz mode");
+    assert_eq!((pref.width, pref.height, pref.pixel_clock_hz), (2880, 1800, 709_633_000));
+    assert_eq!((pref.htotal, pref.vtotal), (3080, 1920));
+    assert_eq!(pref.refresh_millihz(), Some(120_000));
+    assert_eq!(edid.detailed.len(), 2);
+    assert_eq!(edid.detailed[1].vtotal, 3840);
+    assert_eq!(edid.detailed[1].refresh_millihz(), Some(60_000));
+}

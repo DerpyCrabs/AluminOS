@@ -319,7 +319,7 @@ static uacpi_iteration_decision root(void *user, uacpi_namespace_node *node, uin
     CHECK(resources(node, "_CRS", r->crs, &r->crs_count));
     CHECK(namespace_dma(ctx, node, r));
     ctx->count++;
-    return UACPI_ITERATION_DECISION_CONTINUE;
+    return UACPI_ITERATION_DECISION_NEXT_PEER;
 stop:
     return UACPI_ITERATION_DECISION_BREAK;
 #undef CHECK

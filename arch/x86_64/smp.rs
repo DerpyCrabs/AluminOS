@@ -714,11 +714,17 @@ unsafe extern "C" fn x86_smp_main(info: &limine::mp::MpInfo) -> ! {
     // storage in both roots. No CPU mutates the shared root during admission.
     let result = unsafe { super::faults::install_cpu(cpu) }
         .map_err(|_| "AP fault install")
-        .and_then(|faults| unsafe { boot.roots.enter(&faults).map_err(|_| "AP root admission") })
+        .and_then(|faults| unsafe {
+            boot.roots.enter(&faults).map_err(|e| {
+                crate::boot_console::try_journal_line(format_args!("AluminOS: AP cpu={cpu} root-enter={e:?}"));
+                "AP root admission"
+            })
+        })
         .and_then(|()| unsafe { local_start(cpu, boot) });
-    if result.is_err() {
+    if let Err(err) = result {
+        crate::boot_console::try_journal_line(format_args!("AluminOS: AP cpu={cpu} failed={err}"));
         CPUS[cpu].failed.store(1, Ordering::Release);
-        park_after_failure();
+        super::halt()
     }
     if let Some(host) = boot.host {
         while !native::work_started() {

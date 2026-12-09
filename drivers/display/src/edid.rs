@@ -67,6 +67,10 @@ impl Edid {
             }
         }
         for block in bytes[128..].chunks_exact(128) {
+            if block[0] == 0x70 {
+                parse_displayid(block, &mut result)?;
+                continue;
+            }
             if block[0]!=2 {continue;}
             result.audio.cta_header(block[1],block[3]);
             let start=usize::from(block[2]);
@@ -104,6 +108,86 @@ impl Edid {
         }
         Ok(result)
     }
+}
+
+/// Parse DisplayID 1.x/2.x extension block (tag 0x70) for progressive
+/// Type I (0x03) and Type VII (0x22) detailed timing descriptors.
+fn parse_displayid(block: &[u8], out: &mut Edid) -> Result<(), Error> {
+    let version = block[1] >> 4;
+    if version != 1 && version != 2 {
+        return Ok(());
+    }
+    let payload_len = usize::from(block[2]);
+    let end = 5 + payload_len;
+    if end > 126 {
+        return Err(Error::Extension);
+    }
+    if block[1..=end].iter().fold(0u8, |s, b| s.wrapping_add(*b)) != 0 {
+        return Err(Error::Checksum);
+    }
+    let mut pos = 5;
+    while pos + 3 <= end {
+        let tag = block[pos];
+        let dlen = usize::from(block[pos + 2]);
+        let next = pos + 3 + dlen;
+        if tag == 0 && dlen == 0 {
+            break;
+        }
+        if next > end {
+            return Err(Error::Extension);
+        }
+        let clock_unit_hz: Option<u32> = match tag {
+            0x03 => Some(10_000),
+            0x22 => Some(1_000),
+            _ => None,
+        };
+        if let Some(unit) = clock_unit_hz {
+            for d in block[pos + 3..next].chunks_exact(20) {
+                let flags = d[3];
+                if flags & 0x10 != 0 {
+                    continue; // interlaced unsupported
+                }
+                let raw_clock = u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16);
+                let Some(pixel_clock_hz) = raw_clock.checked_add(1).and_then(|v| v.checked_mul(unit)) else {
+                    continue;
+                };
+                let width = (u32::from(d[4]) | (u32::from(d[5]) << 8)) + 1;
+                let hblank = (u32::from(d[6]) | (u32::from(d[7]) << 8)) + 1;
+                let hfp = (u32::from(d[8]) | (u32::from(d[9] & 0x7f) << 8)) + 1;
+                let hsync_positive = d[9] & 0x80 != 0;
+                let hsw = (u32::from(d[10]) | (u32::from(d[11]) << 8)) + 1;
+                let height = (u32::from(d[12]) | (u32::from(d[13]) << 8)) + 1;
+                let vblank = (u32::from(d[14]) | (u32::from(d[15]) << 8)) + 1;
+                let vfp = (u32::from(d[16]) | (u32::from(d[17] & 0x7f) << 8)) + 1;
+                let vsync_positive = d[17] & 0x80 != 0;
+                let vsw = (u32::from(d[18]) | (u32::from(d[19]) << 8)) + 1;
+                if hfp + hsw > hblank || vfp + vsw > vblank {
+                    return Err(Error::Timing);
+                }
+                let mode = Timing {
+                    pixel_clock_hz,
+                    width,
+                    height,
+                    htotal: width + hblank,
+                    vtotal: height + vblank,
+                    hsync_start: width + hfp,
+                    hsync_end: width + hfp + hsw,
+                    vsync_start: height + vfp,
+                    vsync_end: height + vfp + vsw,
+                    hsync_positive,
+                    vsync_positive,
+                };
+                if flags & 0x80 != 0 && out.preferred.is_none() {
+                    out.preferred = Some(mode);
+                }
+                if !out.detailed.contains(&mode) {
+                    out.detailed.push(mode);
+                }
+            }
+        }
+        pos = next;
+    }
+    Ok(())
 }
 
 /// Progressive CTA VICs; wire timing facts from MIT NVIDIA R615 nvt_edidext_861.c.
