@@ -17,7 +17,7 @@ pub struct Controller {
     layout_generation: u64,
     last_layout: Option<Arc<super::viewport::WindowLayout>>,
     pub window: BrowserWindow,
-    pub viewport: super::viewport::Viewport,
+    pub viewport: super::viewport::CssViewport,
     revision: u64,
     proxy: Value,
     address_suggestions: Value,
@@ -76,8 +76,8 @@ impl Controller {
         }
     }
 
-    pub fn publish_layout(&mut self, width: u32, height: u32, host: &mut impl BrowserHost) {
-        let layout = super::viewport::WindowLayout::from_window(&self.window, &self.viewport, width, height);
+    pub fn publish_layout(&mut self, width: u32, height: u32, scale_millis: u32, host: &mut impl BrowserHost) {
+        let layout = super::viewport::WindowLayout::from_window(&self.window, &self.viewport, width, height, scale_millis);
         if self.last_layout.as_deref() == Some(&layout) {
             return;
         }
@@ -388,7 +388,7 @@ impl Controller {
                     return Ok(Value::Null);
                 }
                 if kind == "shell.viewport" {
-                    self.viewport = super::viewport::Viewport::decode(command)?;
+                    self.viewport = super::viewport::CssViewport::decode(command)?;
                     return Ok(Value::Null);
                 }
                 let active = self.window.selected().tabs().active();
@@ -607,9 +607,9 @@ mod tests {
         }
         let mut controller = Controller::new(false);
         let mut host = Host::default();
-        controller.publish_layout(800, 600, &mut host);
-        controller.publish_layout(800, 600, &mut host);
-        controller.publish_layout(640, 480, &mut host);
+        controller.publish_layout(800, 600, 1000, &mut host);
+        controller.publish_layout(800, 600, 1000, &mut host);
+        controller.publish_layout(640, 480, 1000, &mut host);
         assert_eq!(host.0.as_slice(), &[(1, (800, 600)), (2, (640, 480))]);
     }
 
@@ -675,6 +675,7 @@ mod tests {
             &controller.viewport,
             800,
             600,
+            1000,
         );
         assert_eq!(layout.documents[0].url, "https://initial.test/");
         command(

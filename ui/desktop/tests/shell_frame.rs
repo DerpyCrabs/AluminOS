@@ -178,7 +178,7 @@ fn output_reflow_waits_for_each_body_and_preserves_preferred_geometry() {
     let frame=desktop.capture_shell_frame().unwrap();
     desktop.publish_shell_frame(frame,image(800,600,[40,50,60,255])).unwrap();
     let requested=registry.reflow_output(&mut desktop,500,400).unwrap()[0].1;
-    assert_eq!(requested,Rect{x:0,y:0,width:500,height:360});
+    assert_eq!(requested,Rect{x:0,y:0,width:500,height:368});
     assert_eq!(desktop.bounds(window),Some(original));
     // A fresh shell frame at the smaller output still carries the old complete
     // window. It cannot join new decorations to the old unresized body.

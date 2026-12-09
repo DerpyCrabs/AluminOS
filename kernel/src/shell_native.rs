@@ -558,6 +558,7 @@ pub unsafe extern "C" fn aluminos_shell_workspace_batch_v1(version: u32, expecte
             }
             2 => DesktopCommand::ShowDesktop { output },
             3 => DesktopCommand::Transfer { group: aluminos_desktop::groups::GroupId(raw.group), output, slot },
+            6 => DesktopCommand::UiScale { percent: u32::try_from(raw.group).unwrap_or(100) },
             _ => return false,
         });
     }
@@ -643,7 +644,8 @@ pub fn tick() {
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u32)->u32 {
  let owner=shell_owner();owner.assert_owner();
- let Some((_,body_height))=crate::browser_input::view_content_size(width,height) else{return 0;};
+ let title_height = owner.state(|s| s.desktop.title_height());
+ let Some((_,body_height))=crate::browser_input::view_content_size_with_title(width,height,title_height) else{return 0;};
  let resize=owner.state(|s|{
   let requested=aluminos_scene::Rect{x,y,width,height};
   s.request_shell_bounds(id,requested,|bytes|owner.ensure_heap(bytes))
@@ -839,8 +841,11 @@ pub unsafe extern "C" fn aluminos_shell_new_browser_v1(source: u64, path: Launch
  let (Ok(path), Ok(media)) = (unsafe { (path.copy(), media.copy()) }) else { return Window::default() };
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{
-  let o=aluminos_desktop::shell::active_output(&s.desktop);let width=o.width.saturating_sub(96).min(800);let height=o.height.saturating_sub(120).min(560);
-  let Ok(bounds)=aluminos_desktop::shell::fit_on_output(aluminos_scene::Rect{x:o.x.saturating_add(48),y:o.y.saturating_add(72),width,height},o) else{return Window::default();};
+  let o=aluminos_desktop::shell::active_output(&s.desktop);
+  let scale = s.desktop.ui_scale_percent();
+  let width=o.width.saturating_sub(96).min(800 * scale / 100);
+  let height=o.height.saturating_sub(120).min(560 * scale / 100);
+  let Ok(bounds)=aluminos_desktop::shell::fit_on_output_for(aluminos_scene::Rect{x:o.x.saturating_add(48),y:o.y.saturating_add(72),width,height},o,s.desktop.panel_height(),s.desktop.title_height()) else{return Window::default();};
   let Ok(id)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Browser,bounds,aluminos_scene::Color::rgba(255,255,255,255)) else{return Window::default();};
   let window=s.window_registry.window(id).expect("new window");s.desktop.set_resizable(window,true).expect("new window resize");
   let app = if path.is_some() { "media" } else { "derpbird.desktop" };
@@ -959,7 +964,7 @@ pub extern "C" fn aluminos_shell_popup_v1(parent:u64,x:i32,y:i32,width:u32,heigh
         else if s.desktop.popup_bounds(parent).is_some() {(PopupParent::Surface(parent),y)}
         else if let Some(w)=s.decoration_views.get(&parent) {(PopupParent::Window(*w),y)}
         else if let Some((_,_,w,_,_))=s.window_registry.live().find(|(_,v,_,_,closing)|v.0==parent && !closing) {
-            let Some(y)=y.checked_add(36) else{return 0;};(PopupParent::Window(w),y)
+            let Some(y)=y.checked_add(s.desktop.title_height() as i32) else{return 0;};(PopupParent::Window(w),y)
         } else {return 0;};
         if let PopupParent::Window(w)=parent {if s.desktop.focused()!=Some(w) && s.desktop.focus_window(w).is_err() {return 0;}}
         let Ok(view)=s.window_registry.allocate_surface_view() else{return 0;};

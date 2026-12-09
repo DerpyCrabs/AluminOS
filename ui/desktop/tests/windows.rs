@@ -118,3 +118,29 @@ fn body_click_does_not_drag_and_window_removal_clears_focus() {
     assert_eq!(d.focused(), None);
     assert_eq!(d.position(a), None);
 }
+#[test]
+fn ui_scale_scales_title_panel_and_body_bounds() {
+    use aluminos_desktop::DesktopCommand;
+    let mut d = Desktop::new(2880, 1800).unwrap();
+    assert_eq!(d.title_height(), 36);
+    assert_eq!(d.panel_height(), 32);
+    let mut rev = 0;
+    d.apply_batch(1, &mut rev, 0, &[DesktopCommand::UiScale { percent: 200 }])
+        .unwrap();
+    assert_eq!(rev, 1);
+    assert_eq!(d.ui_scale_percent(), 200);
+    assert_eq!(d.title_height(), 72);
+    assert_eq!(d.panel_height(), 64);
+    let area = d
+        .work_area(Rect { x: 0, y: 0, width: 2880, height: 1800 })
+        .unwrap();
+    assert_eq!(area.height, 1736);
+    let win = d
+        .add_window(
+            Rect { x: 48, y: 72, width: 1600, height: 1120 },
+            Color::rgba(255, 255, 255, 255),
+        )
+        .unwrap();
+    let body = d.content_bounds(win).unwrap();
+    assert_eq!(body, Rect { x: 48, y: 144, width: 1600, height: 1048 });
+}

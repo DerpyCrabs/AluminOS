@@ -324,7 +324,7 @@ def exercise_drag_cancel(qmp, capture, directory, deadline, progress):
         move(width-1, height//2)
     finally:
         button(False)
-    gap, panel = 8, 40
+    gap, panel = 8, 32
     right_start = (width-gap)//2 + gap
     expected = (view, right_start, gap, width-gap-right_start, height-panel-2*gap)
     snapped, _, _ = observe('snapped-right', lambda r: r[0] > restored[0] and r[1:] == expected)

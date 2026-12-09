@@ -173,8 +173,15 @@ impl Supervisor {
         let submission = self.input.front()?;
         if submission.needs_decision { return None; }
         match &submission.work.destination {
-            Destination::Resolve { server_name, port, dns_server, .. }
-            | Destination::ResolvePlain { server_name, port, dns_server, .. } => Some((server_name.clone(), *port, *dns_server)),
+            Destination::Resolve { server_name, port, dns_server, .. } => Some((server_name.clone(), *port, *dns_server)),
+            Destination::ResolvePlain { server_name, port, dns_server, .. } => {
+                // Numeric IPv4 endpoints connect directly without DNS lookup.
+                if server_name.trim_end_matches('.').parse::<core::net::Ipv4Addr>().is_ok() {
+                    None
+                } else {
+                    Some((server_name.clone(), *port, *dns_server))
+                }
+            }
             Destination::HttpProxy { proxy_host, proxy_port, dns_server, .. } => {
                 // Reachability probes must follow the configured proxy. Numeric
                 // proxy endpoints need no DNS lookup.

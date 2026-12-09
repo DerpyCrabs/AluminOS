@@ -80,7 +80,7 @@ fn shell_drag_can_cancel_or_snap_to_the_pointer_output() {
     motion(&mut desktop, 510, 100);
     desktop.snap_drag_at_release().unwrap();
     press(&mut desktop, false);
-    assert_eq!(desktop.bounds(window), Some(Rect { x: 260, y: 8, width: 244, height: 328 }));
+    assert_eq!(desktop.bounds(window), Some(Rect { x: 260, y: 8, width: 244, height: 336 }));
 }
 
 #[test]

@@ -21,6 +21,8 @@ INPUTS = {
         '7794f0b6abe5fcd9c6f47035dafe2199f30a6e7d230bd5a53fbf8005a60e5911'),
     'ptl-guc-70.83.0.bin': (PTL_BASE + 'xe/ptl_guc_70.bin', 369472,
         'b16050e2e2cab6de907f4bbfbb3b96481786e429486a77b7c38d9d54fab2d6af'),
+    'xe3lpd-dmc-2.36.bin': ('i915/xe3lpd_dmc.bin', 95624,
+        'be1d24f6262aef0a4b8a69e739d2025df2ba7e924a1697b20f5ab59a7977fc71'),
     'LICENSE.i915': ('LICENSES/LICENSE.i915', 2080,
         '8542aeabf2761935122d693561e16766ce1bcc2b0d003204f9040b7d6d929f2e'),
 }

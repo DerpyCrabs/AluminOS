@@ -10,6 +10,8 @@ mod gmbus;
 #[path = "../../../kernel/src/intel/intel_display_power.rs"]
 mod intel_display_power;
 use intel_display_power as power;
+#[path = "../../../kernel/src/intel/intel_dmc.rs"]
+mod intel_dmc;
 #[path = "../../../kernel/src/intel/intel_c10_bus.rs"]
 mod intel_c10_bus;
 use intel_c10_bus as c10;
@@ -1189,6 +1191,50 @@ fn psr2_selective_update_aligns_scanlines_and_preserves_clean_and_full() {
 }
 
 #[test]
+fn panther_lake_lp_watermarks_enable_all_six_levels() {
+    // ThinkPad X1 Carbon Gen 14 2880x1800@120Hz EDID timing and live MEM_LATENCY registers.
+    let mode = aluminos_display::edid::Timing {
+        width: 2880,
+        height: 1800,
+        htotal: 3080,
+        hsync_start: 2888,
+        hsync_end: 2920,
+        vtotal: 1920,
+        vsync_start: 1880,
+        vsync_end: 1896,
+        pixel_clock_hz: 709_633_000,
+        hsync_positive: true,
+        vsync_positive: false,
+    };
+    let timings = timing::Timings::new(mode).unwrap();
+    let dp_mode = timing::DpMode {
+        mode,
+        timings,
+        pitch: 2880 * 4,
+        bytes: 2880 * 1800 * 4,
+        stream_m_n: [0; 4],
+    };
+    let wm = dp_aux::compute_lp_watermarks(
+        0x0062_0000, // LP0=0 (+6=6us), LP1=98us (+6=104us)
+        0x0087_0073, // LP2=115us (+6=121us), LP3=135us (+6=141us)
+        0x0087_0087, // LP4=135us (+6=141us), LP5=135us (+6=141us)
+        0x0000_000c, // SAGV block_time=12us
+        &dp_mode,
+        c10::PlaneLayout::Tile4,
+        2003,
+    )
+    .expect("Panther Lake WM0..WM5 must fit within 2003-block DDB");
+    for level in 0..6 {
+        assert_ne!(wm.levels[level] >> 31, 0, "WM{level} must be enabled");
+        if level > 0 {
+            assert!((wm.levels[level] & 0x1fff) >= (wm.levels[level - 1] & 0x1fff));
+        }
+    }
+    assert_ne!(wm.sagv >> 31, 0);
+    assert_ne!(wm.trans >> 31, 0);
+}
+
+#[test]
 fn plane_scaler_aspect_fit_and_rgbx_plane_ctl() {
     use c10::{
         PlaneLayout, ScalerPlan, ScalerRect, aspect_fit, configure_pipe_chicken, scaler_phase,
@@ -1346,6 +1392,10 @@ fn display30_edp_a_cdclk_c10_train_and_oled_5nit_contract() {
                         self.regs.insert(reg + 8, (1 << 31) | (reply << 27));
                     }
                 }
+                0x7019c => {
+                    self.regs.insert(reg, value);
+                    self.regs.insert(0x701ac, value);
+                }
                 0x70008 => {
                     let next = if value >> 31 != 0 { value | (1 << 30) } else { value & !(1 << 30) };
                     self.regs.insert(reg, next);
@@ -1386,6 +1436,7 @@ fn display30_edp_a_cdclk_c10_train_and_oled_5nit_contract() {
         ].into(),
         dpcd: [
             (0x000, 0x14), (0x001, 0x1e), (0x002, 0xc4),
+            (0x0b0, 0x07), (0x0b1, 0x20),
             (0x202, 0x77), (0x203, 0x77), (0x204, 0x01),
             (0x700, 0x06), (0x701, 0x9b), (0x702, 0x86), (0x703, 0xf4),
         ].into(),
@@ -1440,6 +1491,17 @@ fn display30_edp_a_cdclk_c10_train_and_oled_5nit_contract() {
     assert!(bus.c10_writes.iter().any(|&(l, a, v)| l == 0 && a == 0xc00 && v == 0x34));
     assert!(bus.c10_writes.iter().any(|&(l, a, v)| l == 0 && a == 0xc04 && v == 0x00));
     assert!(bus.c10_writes.iter().any(|&(l, a, v)| l == 0 && a == 0xc20 && v == 0x21));
+    // BSpec step 6.k: AUX-less ALPM MAC LFPS transmission enabled on all 4 C10 transmitters.
+    for lane in 0..2u8 {
+        for addr in [0x800u16, 0xa00u16] {
+            assert!(
+                bus.c10_writes.iter().any(|&(l, a, v)| l == lane && a == addr && (v & 0x02) != 0),
+                "missing CONTROL0_MAC_TRANSMIT_LFPS write on lane {lane} reg {addr:#x}"
+            );
+        }
+    }
+    assert_eq!(bus.regs[&0x16fa2c], 0x80f0_0069);
+    assert_eq!(bus.regs[&0x16fa30], 0x0313_1313);
     assert!(!bus.blc_enabled_before_stream);
 
     let period = conn.start_stream(&mut bus).unwrap();
@@ -1455,7 +1517,42 @@ fn display30_edp_a_cdclk_c10_train_and_oled_5nit_contract() {
     // PIN-enable OLED (general_cap1=0x9b, bit 2 = 0) does not write DPCD 0x720.
     assert_eq!(bus.dpcd.get(&0x720).copied().unwrap_or(0), 0);
 
+    // Display 30 Panel Replay SU + Early Transport enables on first flip and
+    // programs PLANE_SEL_FETCH, PSR2_MAN_TRK_CTL, PIPE_SRCSZ_ERLY_TPT, and
+    // TRANS_PUSH_SEND | LNL_TRANS_PUSH_PSR_PR_EN on every subsequent flip.
+    bus.regs.insert(0x45780, 0x0062_0000);
+    bus.regs.insert(0x45784, 0x0087_0073);
+    bus.regs.insert(0x45788, 0x0087_0087);
+    bus.regs.insert(0x4578c, 0x0000_0001);
+    conn.arm_linear(&mut bus, &dp_mode, 0x0800_0000).unwrap();
+    assert_eq!(bus.dpcd[&0x116], 0x07);
+    assert_eq!([bus.dpcd[&0x1b0], bus.dpcd[&0x1b1], bus.dpcd[&0x1b2]], [0xfb, 0x02, 0x00]);
+    assert_eq!(bus.regs[&0x60800], 0x0000_0001);
+    assert_eq!(bus.regs[&0x60860], 0x0400_0000);
+    assert_eq!(bus.regs[&0x60900], 0x0800_0000);
+    assert_eq!(bus.regs[&0x60910], 0x8000_0707);
+    assert_eq!(bus.regs[&0x60948], 0x0000_0011);
+    assert_eq!(bus.regs[&0x60950], 0xc004_0011);
+    assert_eq!(bus.regs[&0x60954], 0x0000_0003);
+    assert_eq!(bus.regs[&0x70890], 0x8000_0000);
+    assert_eq!(bus.regs[&0x70898], 0x0707_0b3f);
+    assert_eq!(bus.regs[&0x70074], 0x0b3f_0707);
+    assert_eq!(bus.regs[&0x600a0], 0x4000_0000);
+    assert_eq!(bus.regs[&0x60a70], 0xc001_0000);
+    // Clear TRANS_PUSH_SEND as hardware does after frame transmission, then arm frame 2.
+    bus.regs.insert(0x60a70, 0x8001_0000);
+    conn.arm_linear(&mut bus, &dp_mode, 0x0940_0000).unwrap();
+    assert_eq!(bus.regs[&0x7019c], 0x0940_0000);
+    assert_eq!(bus.regs[&0x60910], 0x8000_0707);
+    assert_eq!(bus.regs[&0x60a70], 0xc001_0000);
+
     conn.stop_transport(&mut bus).unwrap();
+    assert_eq!(bus.regs[&0x600a0], 0);
+    assert_eq!(bus.regs[&0x70890], 0);
+    assert_eq!(bus.regs[&0x60910], 0);
+    assert_eq!(bus.regs[&0x60954], 0);
+    assert_eq!(bus.dpcd[&0x1b0], 0);
+    assert_eq!(bus.dpcd[&0x116], 0);
     assert_eq!(bus.regs[&0x60420], 0);
     assert_eq!(bus.regs[&0x60a70], 0);
     assert_eq!(bus.regs[&0xc7204] & 0x5, 0);
@@ -1465,4 +1562,153 @@ fn display30_edp_a_cdclk_c10_train_and_oled_5nit_contract() {
     clock.restore(&mut bus).unwrap();
     assert_eq!(bus.regs[&0x46070], 0x13);
     pw.release(&mut bus).unwrap();
+}
+
+#[test]
+fn panther_lake_pkg_c_latency_matches_linux_value() {
+    // ThinkPad X1 Carbon Gen 14 fused latencies: LP0=0, LP1=98, LP2=115, LP3..5=135 us.
+    // WaWmMemoryReadLatency adds +6 us -> max 141 us, +4 us = 145 us (0x91).
+    assert_eq!(dp_aux::pkg_c_latency(0x0062_0000, 0x0087_0073, 0x0087_0087), 0x91);
+    assert_eq!(dp_aux::pkg_c_latency(0x0010_0004, 0, 0), 20);
+}
+
+#[test]
+fn xe3lpd_dmc_parses_loads_and_toggles_dc6_wakelock() {
+    use std::collections::BTreeMap;
+    // Build a minimal valid CSS (128 B) + Package v2 (400 B) + Main & Pipe A v3 sections.
+    let mut img = vec![0u8; 128 + 400];
+    img[128] = 100; // 100 dwords = 400 bytes
+    img[129] = 2; // package header v2
+    img[128 + 12..128 + 16].copy_from_slice(&2u32.to_le_bytes());
+    let main_off_dwords = 0u32;
+    let pipe_a_off_dwords = (256u32 + 8) / 4;
+    // Entry 0: Main DMC (id=0, '**')
+    let e0 = 128 + 16;
+    img[e0 + 1] = 0;
+    img[e0 + 2] = b'*';
+    img[e0 + 3] = b'*';
+    img[e0 + 4..e0 + 8].copy_from_slice(&main_off_dwords.to_le_bytes());
+    // Entry 1: Pipe A DMC (id=1, '**')
+    let e1 = e0 + 12;
+    img[e1 + 1] = 1;
+    img[e1 + 2] = b'*';
+    img[e1 + 3] = b'*';
+    img[e1 + 4..e1 + 8].copy_from_slice(&pipe_a_off_dwords.to_le_bytes());
+
+    let push_section = |buf: &mut Vec<u8>, start: u32, pairs: &[(u32, u32)], words: &[u32]| {
+        let mut hdr = [0u8; 256];
+        hdr[0..4].copy_from_slice(b">>@@");
+        hdr[4] = 64; // header_len in dwords (256 bytes)
+        hdr[5] = 3; // header_ver = 3
+        hdr[12..16].copy_from_slice(&(words.len() as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&start.to_le_bytes());
+        hdr[92..96].copy_from_slice(&(pairs.len() as u32).to_le_bytes());
+        for (i, &(a, v)) in pairs.iter().enumerate() {
+            hdr[96 + i * 4..100 + i * 4].copy_from_slice(&a.to_le_bytes());
+            hdr[176 + i * 4..180 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&hdr);
+        for &w in words {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+    };
+    push_section(
+        &mut img,
+        0x80000,
+        &[(0x8f074, 0x0008_6fc0), (0x8f034, 0xc003_b400)],
+        &[0x1122_3344, 0x5566_7788],
+    );
+    push_section(
+        &mut img,
+        0x90000,
+        &[(0x5f074, 0x0009_7fc0), (0x5f03c, 0xc003_2b00), (0x5f00c, 0x0824_0708)],
+        &[0xaabb_ccdd],
+    );
+
+    assert!(intel_dmc::parse_section(&img[..100], 0).is_none());
+    let main = intel_dmc::parse_section(&img, intel_dmc::DMC_ID_MAIN).unwrap();
+    assert_eq!(main.start_mmioaddr, 0x80000);
+    assert_eq!(main.payload.len(), 8);
+    let pipe_a = intel_dmc::parse_section(&img, intel_dmc::DMC_ID_PIPE_A).unwrap();
+    assert_eq!(pipe_a.start_mmioaddr, 0x90000);
+    assert_eq!(pipe_a.payload.len(), 4);
+
+    struct DmcBus {
+        regs: BTreeMap<u32, u32>,
+        now: u64,
+    }
+    impl intel_guc_upload::Bus for DmcBus {
+        type Fault = ();
+        fn read(&mut self, reg: u32) -> Result<u32, ()> {
+            Ok(self.regs.get(&reg).copied().unwrap_or(0))
+        }
+        fn write(&mut self, reg: u32, val: u32) -> Result<(), ()> {
+            if reg == intel_dmc::DMC_WAKELOCK1_CTL {
+                let ack = if (val & intel_dmc::DMC_WAKELOCK_CTL_REQ) != 0 {
+                    intel_dmc::DMC_WAKELOCK_CTL_ACK
+                } else {
+                    0
+                };
+                self.regs.insert(reg, val | ack);
+            } else {
+                self.regs.insert(reg, val);
+            }
+            Ok(())
+        }
+        fn now_ns(&mut self) -> u64 {
+            self.now += 1000;
+            self.now
+        }
+        fn relax(&mut self) {}
+        fn publish(&mut self) {}
+    }
+
+    let mut bus = DmcBus {
+        regs: [(intel_dmc::DMC_WAKELOCK_CFG, 1)].into(),
+        now: 0,
+    };
+    assert!(intel_dmc::load_xe3lpd(&mut bus, &img).unwrap());
+    assert_eq!(bus.regs[&0x80000], 0x1122_3344);
+    assert_eq!(bus.regs[&0x80004], 0x5566_7788);
+    assert_eq!(bus.regs[&0x8f034], 0xc003_b400);
+    assert_eq!(bus.regs[&0x90000], 0xaabb_ccdd);
+    assert_eq!(bus.regs[&0x5f074], 0x0009_7fc0);
+    assert_eq!(bus.regs[&0x5f00c], 0x0824_0708);
+    // Unused Pipe A event handlers disabled with FALSE event, matching Linux.
+    assert_eq!(bus.regs[&0x5f03c], 0x8003_0100);
+    assert_eq!(bus.regs[&intel_dmc::PIPEDMC_CONTROL], 1);
+    assert_eq!(bus.regs[&intel_dmc::DMC_WAKELOCK_CFG], (1 << 31) | 1);
+    assert_eq!(
+        bus.regs[&intel_dmc::DMC_WAKELOCK1_CTL],
+        intel_dmc::DMC_WAKELOCK_CTL_REQ | intel_dmc::DMC_WAKELOCK_CTL_ACK
+    );
+
+    assert!(intel_dmc::enable_dc6(&mut bus).unwrap());
+    assert_eq!(bus.regs[&intel_dmc::DC_STATE_EN], intel_dmc::DC_STATE_EN_UPTO_DC6);
+    assert_eq!(bus.regs[&intel_dmc::DMC_WAKELOCK1_CTL], 0);
+
+    // Non-display30 path never touches wakelock.
+    intel_dmc::with_wakelock(&mut bus, false, |b| {
+        assert_eq!(b.regs[&intel_dmc::DMC_WAKELOCK1_CTL], 0);
+    });
+    // Display 30 path acquires wakelock during closure and releases afterward.
+    intel_dmc::with_wakelock(&mut bus, true, |b| {
+        assert_eq!(
+            b.regs[&intel_dmc::DMC_WAKELOCK1_CTL],
+            intel_dmc::DMC_WAKELOCK_CTL_REQ | intel_dmc::DMC_WAKELOCK_CTL_ACK
+        );
+    });
+    assert_eq!(bus.regs[&intel_dmc::DMC_WAKELOCK1_CTL], 0);
+
+    intel_dmc::suspend_dc6(&mut bus).unwrap();
+    assert_eq!(bus.regs[&intel_dmc::DC_STATE_EN], 0);
+    assert_ne!(
+        bus.regs[&intel_dmc::DMC_WAKELOCK1_CTL] & intel_dmc::DMC_WAKELOCK_CTL_REQ,
+        0
+    );
+
+    intel_dmc::shutdown(&mut bus).unwrap();
+    assert_eq!(bus.regs[&intel_dmc::PIPEDMC_CONTROL], 0);
+    assert_eq!(bus.regs[&intel_dmc::DMC_WAKELOCK1_CTL], 0);
+    assert_eq!(bus.regs[&intel_dmc::DMC_WAKELOCK_CFG], 1);
 }

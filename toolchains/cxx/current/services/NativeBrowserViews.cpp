@@ -62,7 +62,7 @@ ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelS
 ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixelSize size, URL::URL const& url, RefPtr<NativeFrameCapture> capture, bool displayed, RefPtr<NativeStorageProfile> storage)
 {
     VERIFY(m_owner.is_current_thread());
-    if (url.scheme() != "https"sv || url.serialized_host().is_empty()) return Error::from_errno(EINVAL);
+    if (!url.scheme().is_one_of("https"sv, "http"sv) || url.serialized_host().is_empty()) return Error::from_errno(EINVAL);
     if (capture && !displayed) return Error::from_errno(EINVAL);
     if (capture && (capture->view != id || size != Web::DevicePixelSize(capture->width,capture->height)))
         return Error::from_errno(EINVAL);

@@ -7,6 +7,7 @@ pub(crate) mod intel_dp_aux;
 pub(crate) mod intel_backlight;
 pub(crate) mod intel_display_timing;
 pub(crate) mod intel_display_power;
+pub(crate) mod intel_dmc;
 pub(crate) mod intel_c10_bus;
 pub(crate) mod intel_c20;
 pub(crate) mod intel_irq;

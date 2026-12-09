@@ -21,6 +21,12 @@ struct Route final : AtomicRefCounted<Route> {
     u64 id;
     Atomic<bool> cancelled { false };
     RefPtr<Hooks> callbacks; // Client owner only; cleared before retirement.
+    bool client_paused { false };
+    bool drain_scheduled { false };
+    Vector<ByteBuffer> buffered_bodies;
+    size_t buffered_head { 0 };
+    bool has_buffered_finish { false };
+    Optional<Requests::NetworkError> buffered_finish;
 };
 constexpr size_t socket_window = 32 * MiB;
 struct SocketHooks final : RefCounted<SocketHooks> {
@@ -138,11 +144,56 @@ struct Source final : AtomicRefCounted<Source> {
         auto& entry = it->value;
         entry.operation->pause(entry.paused || entry.queued >= window_bytes - decoded_batch);
     }
+    void release_queued(u64 id, size_t size)
+    {
+        post([id, size](Source& source) {
+            auto it = source.entries.find(id);
+            if (it == source.entries.end()) return;
+            VERIFY(it->value.queued >= size);
+            it->value.queued -= size;
+            source.update(id);
+        });
+    }
+    void schedule_drain(NonnullRefPtr<Route> route)
+    {
+        if (exchange(route->drain_scheduled, true)) return;
+        Core::deferred_invoke([self = NonnullRefPtr(*this), route = move(route)] {
+            route->drain_scheduled = false;
+            while (!route->cancelled.load() && route->callbacks && !route->client_paused
+                && route->buffered_head < route->buffered_bodies.size()) {
+                auto bytes = move(route->buffered_bodies[route->buffered_head++]);
+                if (route->buffered_head == route->buffered_bodies.size()) {
+                    route->buffered_bodies.clear();
+                    route->buffered_head = 0;
+                }
+                auto size = bytes.size();
+                auto callbacks = route->callbacks;
+                callbacks->callbacks.body(bytes);
+                self->release_queued(route->id, size);
+            }
+            if (!route->cancelled.load() && route->callbacks && !route->client_paused
+                && route->buffered_head == route->buffered_bodies.size()
+                && exchange(route->has_buffered_finish, false)) {
+                auto callbacks = route->callbacks;
+                callbacks->callbacks.finish(route->buffered_finish);
+            }
+        });
+    }
     void finish(u64 id, Optional<Requests::NetworkError> error)
     {
         auto it = entries.find(id);
         if (it == entries.end() || exchange(it->value.terminal, true)) return;
-        deliver(it->value.route, [error](auto& callbacks) { callbacks.finish(error); });
+        auto route = it->value.route;
+        if (auto loop = client->take()) loop->deferred_invoke([route = move(route), error] {
+            if (route->cancelled.load() || !route->callbacks) return;
+            if (route->client_paused || route->buffered_head < route->buffered_bodies.size()) {
+                route->has_buffered_finish = true;
+                route->buffered_finish = error;
+                return;
+            }
+            auto callbacks = route->callbacks;
+            callbacks->callbacks.finish(error);
+        });
     }
     void body(u64 id, ReadonlyBytes bytes)
     {
@@ -159,16 +210,19 @@ struct Source final : AtomicRefCounted<Source> {
         if (copy.is_error()) { finish(id, Requests::NetworkError::Unknown); entry.operation->cancel(); return; }
         entry.queued += bytes.size();
         update(id);
-        deliver(entry.route, [self = NonnullRefPtr(*this), id, bytes = copy.release_value()](auto& callbacks) {
+        auto route = entry.route;
+        if (auto loop = client->take()) loop->deferred_invoke([self = NonnullRefPtr(*this), route = move(route), bytes = copy.release_value()]() mutable {
+            if (route->cancelled.load() || !route->callbacks) return;
+            if (route->client_paused || route->buffered_head < route->buffered_bodies.size()) {
+                // Keep Source::Entry::queued held until actual delivery so client
+                // buffering remains strictly bounded by window_bytes (256 KiB).
+                route->buffered_bodies.append(move(bytes));
+                return;
+            }
             auto size = bytes.size();
-            callbacks.body(bytes);
-            self->post([id, size](Source& source) {
-                auto it = source.entries.find(id);
-                if (it == source.entries.end()) return;
-                VERIFY(it->value.queued >= size);
-                it->value.queued -= size;
-                source.update(id);
-            });
+            auto callbacks = route->callbacks;
+            callbacks->callbacks.body(bytes);
+            self->release_queued(route->id, size);
         });
     }
     void start(NonnullRefPtr<Route> route, NativeHttpRequest request)
@@ -215,6 +269,9 @@ public:
         if (!route.has_value()) return;
         route.value()->cancelled.store(true);
         route.value()->callbacks = nullptr;
+        route.value()->buffered_bodies.clear();
+        route.value()->buffered_head = 0;
+        route.value()->has_buffered_finish = false;
         source->post([id](Source& value) { value.entries.remove(id); });
     }
     void cancel_socket(u64 id)
@@ -293,13 +350,18 @@ public:
     void pause(bool paused) override
     {
         VERIFY(m_state->owner.is_current_thread());
-        if (!m_state->routes.contains(m_id)) return;
+        auto it = m_state->routes.find(m_id);
+        if (it == m_state->routes.end()) return;
+        auto route = it->value;
+        route->client_paused = paused;
         m_state->source->post([id = m_id, paused](Source& source) {
-            auto it = source.entries.find(id);
-            if (it == source.entries.end()) return;
-            it->value.paused = paused;
+            auto entry = source.entries.find(id);
+            if (entry == source.entries.end()) return;
+            entry->value.paused = paused;
             source.update(id);
         });
+        if (!paused && (route->buffered_head < route->buffered_bodies.size() || route->has_buffered_finish))
+            m_state->source->schedule_drain(move(route));
     }
 private:
     NonnullRefPtr<OwnerHttpState> m_state;
@@ -337,7 +399,7 @@ ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> OwnerHttpBackend::connect_webso
 bool OwnerHttpBackend::supports_protocol(StringView protocol) const
 {
     VERIFY(m_state->owner.is_current_thread());
-    return protocol == "https"sv;
+    return protocol.is_one_of("https"sv, "http"sv);
 }
 ErrorOr<NonnullOwnPtr<NativeHttpOperation>> OwnerHttpBackend::start(NativeHttpRequest const& request, NativeHttpCallbacks callbacks)
 {

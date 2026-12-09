@@ -11,13 +11,17 @@ pub(crate) fn valid_fixture(route: &Route) -> bool {
 pub(crate) fn destination(origin: ParsedOrigin, fixture: &Route) -> (Destination, bool) {
     // Only the exact fixture authorities select the boot-authenticated port map
     // and private root. Public names retain their own TLS name and Host header.
-    if matches!(origin.server_name.as_str(), "aluminos.test" | "derpbird-pane.test")
+    if origin.secure
+        && matches!(origin.server_name.as_str(), "aluminos.test" | "derpbird-pane.test")
         && origin.authority == origin.server_name.as_bytes()
     {
         (Destination::Resolved(Route { server_name: origin.server_name,
             authority: origin.authority, endpoint: fixture.endpoint }), true)
-    } else {
+    } else if origin.secure {
         (Destination::Resolve { server_name: origin.server_name, authority: origin.authority,
+            port: origin.port, dns_server: [10, 0, 2, 3] }, false)
+    } else {
+        (Destination::ResolvePlain { server_name: origin.server_name, authority: origin.authority,
             port: origin.port, dns_server: [10, 0, 2, 3] }, false)
     }
 }

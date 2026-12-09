@@ -489,7 +489,7 @@ uint32_t current_browser_probe()
             VERIFY(view.attach_native_bindings(bindings).is_error());
             VERIFY(AluminOS::NativeWebUI::attach(view, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             {
-                VERIFY(views.open_url(42,{96,64},URL::Parser::basic_parse("http://example.invalid/second-native"sv).value()).is_error());
+                VERIFY(views.open_url(42,{96,64},URL::Parser::basic_parse("ftp://example.invalid/second-native"sv).value()).is_error());
                 VERIFY(!views.find(42));
                 auto& second = *MUST(views.open_url(42,{96,64},URL::Parser::basic_parse("https://example.invalid/second-native"sv).value()));
                 VERIFY(second.page().id() != view.page().id());

@@ -56,6 +56,7 @@ pub fn request(
         server_name: host.into(),
         authority: authority.as_bytes().into(),
         port,
+        secure,
     };
     let (credentials, headers) = headers.into_iter().partition::<Vec<_>, _>(|h| {
         h.name.eq_ignore_ascii_case(b"cookie") || h.name.eq_ignore_ascii_case(b"authorization")

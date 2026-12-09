@@ -627,8 +627,12 @@ pub fn view_key_event(key:Key,state:KeyState,system:u32)->(u32,u32,u32,u32,u32) 
  (u32::from(state!=KeyState::Released),browser_key(key),browser_modifiers(system),scalar,u32::from(state==KeyState::Repeat))
 }
 /// Native browser views require a nonempty viewport below the shell title.
+#[allow(dead_code, reason = "Default 100%-scale shorthand exercised by host tests")]
 pub fn view_content_size(width:u32,outer_height:u32)->Option<(u32,u32)> {
- let height=outer_height.checked_sub(36)?;
+ view_content_size_with_title(width, outer_height, 36)
+}
+pub fn view_content_size_with_title(width:u32,outer_height:u32,title_height:u32)->Option<(u32,u32)> {
+ let height=outer_height.checked_sub(title_height)?;
  if width==0 || height==0 || width>i32::MAX as u32 || outer_height>i32::MAX as u32 {return None;}
  Some((width,height))
 }

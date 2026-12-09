@@ -168,7 +168,7 @@ impl State {
     {
         let (_, view, window, _, _) = self.window_registry.live().find(|(app, _, _, _, closing)| app.0 == id && !closing)?;
         let bounds = self.desktop.maximize_bounds(window, maximize).ok()?;
-        let (width, height) = crate::browser_input::view_content_size(bounds.width, bounds.height)?;
+        let (width, height) = crate::browser_input::view_content_size_with_title(bounds.width, bounds.height, self.desktop.title_height())?;
         if self.sdl_windows.native_id(window).is_some() {
             self.desktop.set_maximized(window, maximize).ok()?;
             self.shell_revision = self.shell_revision.checked_add(1)?;
@@ -186,14 +186,15 @@ impl State {
     pub fn request_fullscreen(&mut self,view:u64,enabled:bool,mut admit:impl FnMut(usize)->Result<(),()>)->Option<(WindowId,u64,u32,u32)> {
         let (_,_,window,_,_)=self.window_registry.live().find(|(_,v,_,_,closing)|v.0==view && !closing)?;
         let bounds=self.desktop.fullscreen_bounds(window,enabled)?;
+        let title_height=self.desktop.title_height();
         let pending=self.configures.get(&view).is_some_and(|c|c.pending);
-        if !pending && self.desktop.is_fullscreen(window)==enabled {return Some((window,0,bounds.width,bounds.height-if enabled{0}else{36}));}
+        if !pending && self.desktop.is_fullscreen(window)==enabled {return Some((window,0,bounds.width,bounds.height-if enabled{0}else{title_height}));}
         let generation=self.next_configure.checked_add(1)?;
         if !pending {self.snapshot_content(window,&mut admit).ok()?;}
         let applied=self.applied_configure(view);
         self.configures.insert(view,Configure{generation,applied,bounds,pending:true,reflow:false,maximize:None,fullscreen:Some(enabled)});
         self.next_configure=generation;
-        Some((window,generation,bounds.width,bounds.height-if enabled{0}else{36}))
+        Some((window,generation,bounds.width,bounds.height-if enabled{0}else{title_height}))
     }
     pub fn configure_applied(&mut self,view:u64,generation:u64) {
         if let Some(configure)=self.configures.get_mut(&view) {configure.applied=generation;}
@@ -224,7 +225,7 @@ impl State {
     }
     pub(crate) fn initial_viewport(&self)->Result<(u32,u32),()> {
         let bounds=self.desktop.bounds(self.window).ok_or(())?;
-        Ok((bounds.width,bounds.height.checked_sub(36).filter(|height|*height!=0).ok_or(())?))
+        Ok((bounds.width,bounds.height.checked_sub(self.desktop.title_height()).filter(|height|*height!=0).ok_or(())?))
     }
     pub fn new(i: Inputs) -> Result<Self,()> {
         let logical_output=i.display.info();
@@ -308,7 +309,7 @@ impl State {
             aluminos_scene::Rect{x:output.x.saturating_add(32),y:output.y.saturating_add(72),width:output.width.saturating_sub(64),height:output.height.saturating_sub(128)},output).map_err(|_|())?;
         self.desktop.set_bounds(self.window,b).map_err(|_|())?;self.desktop.focus_window(self.window).map_err(|_|())?;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
-        Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-36})
+        Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-self.desktop.title_height()})
     }
     /// Consume hardware output changes on the engine owner before input routing.
     /// Foreign viewport negotiation is queued by the caller after this borrow.
@@ -348,8 +349,13 @@ impl State {
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         self.shell_viewport_revision=self.shell_viewport_revision.checked_add(1).ok_or(())?;
         if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
-        let bounds=self.desktop.bounds(self.window).ok_or(())?;
-        crate::browser_guest::native_failure(format_args!("output-mode width={} height={} viewport={}x{}",info.width(),info.height(),bounds.width,bounds.height-36));
+        let title_height = self.desktop.title_height();
+        let bounds = self.desktop.bounds(self.window);
+        if let Some(bounds) = bounds {
+            crate::browser_guest::native_failure(format_args!("output-mode width={} height={} viewport={}x{}",info.width(),info.height(),bounds.width,bounds.height-title_height));
+        } else {
+            crate::browser_guest::native_failure(format_args!("output-mode width={} height={} viewport=none",info.width(),info.height()));
+        }
         self.render();
         let commands=if self.shell_view.is_some() {
             viewports.into_iter().map(|(window,bounds)| {
@@ -359,9 +365,12 @@ impl State {
                     self.configures.insert(view.0,Configure{generation:self.next_configure,applied:0,bounds,pending:true,reflow:true,maximize:None,fullscreen:None});
                     self.next_configure
                 };
-                crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-36}
+                crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-title_height}
             }).collect()
-        } else {alloc::vec![crate::browser_input::Command::Resize{width:bounds.width,height:bounds.height-36}]};
+        } else {
+            let bounds = bounds.ok_or(())?;
+            alloc::vec![crate::browser_input::Command::Resize{width:bounds.width,height:bounds.height-title_height}]
+        };
         Ok(Some(commands))
     }
     pub fn advance_workspace_hover(&mut self, now: u64, seat: &mut crate::browser_input::Seat,
@@ -397,7 +406,7 @@ impl State {
                 let generation=self.next_configure;
                 let applied=self.applied_configure(view.0);
                 self.configures.insert(view.0,Configure{generation,applied,bounds,pending:true,reflow:false,maximize:None,fullscreen:None});
-                let command=crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-36};
+                let command=crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-self.desktop.title_height()};
                 if pending.len()>1 && matches!(pending.back(),Some(crate::browser_input::Command::ViewResize{window:w,..}) if *w==window) {
                     *pending.back_mut().unwrap()=command;
                 } else {pending.push_back(command);}
@@ -580,6 +589,7 @@ impl State {
             Ok(r) => r,
             Err(e) => return e as u32,
         };
+        let secure = origin.secure;
         let (destination, fixture) = match proxy {
             Some((proxy_host, proxy_port)) => (Destination::HttpProxy {
                 server_name: origin.server_name, authority: origin.authority, port: origin.port,
@@ -587,8 +597,8 @@ impl State {
             }, false),
             None => crate::browser_route::destination(origin, &self.route),
         };
-        let roots = if fixture { &self.roots } else { &self.public_roots };
-        let result = self.begin(destination, request, roots.clone(), now, streamed, policy);
+        let roots = if !secure { Vec::new() } else if fixture { self.roots.clone() } else { self.public_roots.clone() };
+        let result = self.begin(destination, request, roots, now, streamed, policy);
         match result {
             Ok(native) => {
                 self.mapping
@@ -652,9 +662,10 @@ impl State {
     pub fn surface_layout(&self, view:u64, width: u32, height: u32) -> Option<crate::native_surfaces::Layout> {
         if self.shell_view.is_some() {return None;}
         let bounds = self.desktop.bounds(self.window_for_view(view)?)?;
-        if bounds.x < 0 || bounds.y < 0 || width < bounds.width || height < bounds.height.checked_sub(36)? { return None; }
+        let title_height = self.desktop.title_height();
+        if bounds.x < 0 || bounds.y < 0 || width < bounds.width || height < bounds.height.checked_sub(title_height)? { return None; }
         let x = bounds.x as u32;
-        let y = (bounds.y as u32).checked_add(36)?;
+        let y = (bounds.y as u32).checked_add(title_height)?;
         let info = self.output_info();
         if x.checked_add(bounds.width)? > info.width() || (bounds.y as u32).checked_add(bounds.height)? > info.height() { return None; }
         Some(crate::native_surfaces::Layout { width: info.width().max(x.checked_add(width)?),
@@ -1029,7 +1040,7 @@ impl State {
             if let Some(configure)=self.configures.get_mut(&view) {
                 if generation!=configure.generation {return Ok(false);}
                 let fullscreen=configure.fullscreen.unwrap_or(false);
-                if viewport!=(configure.bounds.width,configure.bounds.height-if fullscreen{0}else{36}) {return Ok(false);}
+                if viewport!=(configure.bounds.width,configure.bounds.height-if fullscreen{0}else{self.desktop.title_height()}) {return Ok(false);}
                 if configure.pending {
                     let app=self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view)).ok_or(())?;
                     if let Some(enabled)=configure.fullscreen {
@@ -1078,7 +1089,7 @@ impl State {
             Some((view, header.clone()))
         } else { None };
         if let Some(request) = self.configures.get(&parent).filter(|c| c.pending) {
-            let inset = if request.fullscreen == Some(true) { 0 } else { 36 };
+            let inset = if request.fullscreen == Some(true) { 0 } else { self.desktop.title_height() };
             if configure != request.generation || extent != (request.bounds.width, request.bounds.height - inset) {
                 return Ok(false);
             }
@@ -1122,7 +1133,7 @@ impl State {
     fn stage_document(&mut self, view: u64, capture: &crate::browser_owner::shell_frames::Capture,
         image: DocumentSurface) -> Result<bool, ()> {
         let Some((request, bounds)) = self.header_target(view) else { return Ok(false); };
-        if capture.configure != request || capture.viewport != (bounds.width, bounds.height - 36) {
+        if capture.configure != request || capture.viewport != (bounds.width, bounds.height - self.desktop.title_height()) {
             return Ok(false);
         }
         self.staged_documents.insert(view, StagedDocument { generation: request, extent: capture.viewport, surface: image });

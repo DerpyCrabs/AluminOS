@@ -140,25 +140,67 @@ pub struct ParsedOrigin {
     pub server_name: String,
     pub authority: Vec<u8>,
     pub port: u16,
+    pub secure: bool,
 }
-/// Parse HTTPS DNS origins without selecting a transport endpoint.
+/// Parse HTTP/HTTPS origins without selecting a transport endpoint.
 pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error> {
     if !url.iter().all(|b| (33..=126).contains(b) && *b != b'\\') {
         return Err(Error::Unsupported);
     }
-    let rest = url.strip_prefix(b"https://").ok_or(Error::Unsupported)?;
+    let (secure, rest) = if let Some(rest) = url.strip_prefix(b"https://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix(b"http://") {
+        (false, rest)
+    } else {
+        return Err(Error::Unsupported);
+    };
     let end = rest
         .iter()
         .position(|b| matches!(b, b'/' | b'?' | b'#'))
         .unwrap_or(rest.len());
     let authority = &rest[..end];
     let authority_text=core::str::from_utf8(authority).map_err(|_|Error::Unsupported)?;
-    let parsed=aluminos_http::origin::HttpsOrigin::parse_authority(authority_text).map_err(|error|match error{
-        aluminos_http::origin::Error::Capacity=>Error::Other,
-        _=>Error::Unsupported,
-    })?;
     let explicit_port=authority.contains(&b':');
-    let (server_name,port)=parsed.into_parts();
+    let (server_name,port)=if secure {
+        let parsed=aluminos_http::origin::HttpsOrigin::parse_authority(authority_text).map_err(|error|match error{
+            aluminos_http::origin::Error::Capacity=>Error::Other,
+            _=>Error::Unsupported,
+        })?;
+        parsed.into_parts()
+    } else {
+        if authority_text.is_empty() || authority_text.bytes().any(|b| !(33..=126).contains(&b) || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@')) {
+            return Err(Error::Unsupported);
+        }
+        let mut parts = authority_text.split(':');
+        let host = parts.next().ok_or(Error::Unsupported)?;
+        let port_text = parts.next();
+        if parts.next().is_some() || host.is_empty() || host.len() > 253 {
+            return Err(Error::Unsupported);
+        }
+        let port = match port_text {
+            None => 80,
+            Some(text) => {
+                if text.is_empty() { return Err(Error::Unsupported); }
+                let port = text.bytes().try_fold(0u16, |n, b| {
+                    if b.is_ascii_digit() { n.checked_mul(10)?.checked_add(u16::from(b - b'0')) } else { None }
+                }).ok_or(Error::Unsupported)?;
+                if port == 0 { return Err(Error::Unsupported); }
+                port
+            }
+        };
+        let name = if host.parse::<core::net::Ipv4Addr>().is_ok() {
+            let mut owned = String::new();
+            owned.try_reserve(host.len()).map_err(|_| Error::Other)?;
+            owned.push_str(host);
+            owned
+        } else {
+            aluminos_http::origin::HttpsOrigin::parse_authority(host).map_err(|error| match error {
+                aluminos_http::origin::Error::Capacity => Error::Other,
+                _ => Error::Unsupported,
+            })?.into_parts().0
+        };
+        (name, port)
+    };
     let mut canonical_authority = String::new();
     canonical_authority.try_reserve(server_name.len() + 6).map_err(|_| Error::Other)?;
     canonical_authority.push_str(&server_name);
@@ -178,6 +220,7 @@ pub fn origin_request_path(url: &[u8]) -> Result<(ParsedOrigin, Vec<u8>), Error>
             server_name,
             authority: canonical_authority.into_bytes(),
             port,
+            secure,
         },
         path,
     ))
@@ -221,6 +264,7 @@ pub unsafe fn copy_request(r: &Request) -> Result<aluminos_http::client::Request
                     server_name: "aluminos.test".into(),
                     authority: b"aluminos.test".to_vec(),
                     port: 443,
+                    secure: true,
                 },
                 path,
             ))

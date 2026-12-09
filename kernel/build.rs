@@ -173,7 +173,7 @@ fn intel_firmware() {
         .arg("--cache").arg(&cache).arg("--output").arg(&output)
         .status().expect("prepare pinned Intel GuC firmware");
     assert!(status.success(),"Intel GuC firmware preparation failed");
-    for name in ["mtl-guc-70.53.0.bin","ptl-guc-70.83.0.bin","LICENSE.i915","iwlwifi-bz-b0-gf-a0-100.ucode","iwlwifi-bz-b0-gf-a0.pnvm","iwlwifi-sc-a0-wh-b0-101.ucode","LICENCE.iwlwifi_firmware"] {
+    for name in ["mtl-guc-70.53.0.bin","ptl-guc-70.83.0.bin","xe3lpd-dmc-2.36.bin","LICENSE.i915","iwlwifi-bz-b0-gf-a0-100.ucode","iwlwifi-bz-b0-gf-a0.pnvm","iwlwifi-sc-a0-wh-b0-101.ucode","LICENCE.iwlwifi_firmware"] {
         println!("cargo:rerun-if-changed={}",cache.join(name).display());
         println!("cargo:rerun-if-changed={}",output.join(name).display());
     }

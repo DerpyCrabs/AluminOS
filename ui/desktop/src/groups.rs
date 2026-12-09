@@ -249,8 +249,8 @@ impl crate::Desktop {
         if maximize == restore.is_some() { return Ok(current); }
         let output = self.outputs.outputs()[self.outputs.for_rect(current)];
         match restore {
-            Some(original) => crate::shell::fit_on_output(original, output),
-            None => crate::shell::work_area(output),
+            Some(original) => crate::shell::fit_on_output_for(original, output, self.panel_height(), self.title_height()),
+            None => self.work_area(output),
         }
     }
 

@@ -25,7 +25,7 @@ public:
     // Runs on the network/OS owner. The returned completion is retained by the
     // operation, including after its view has closed; it must not pump or call JS.
     void set_observer(Function<Observation(u64 page, u64 request, URL::URL const&)> observer) { m_observer = move(observer); }
-    bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
+    bool supports_protocol(StringView protocol) const override { return protocol.is_one_of("https"sv, "http"sv); }
     ErrorOr<NonnullOwnPtr<NativeHttpOperation>> start(NativeHttpRequest const&, NativeHttpCallbacks) override;
     ErrorOr<NonnullOwnPtr<NativeWebSocketOperation>> connect_websocket(NativeWebSocketRequest const&, NativeWebSocketCallbacks) override;
     static void destination(u64, AluminosBrowserBytes const*, size_t, uint8_t const*, size_t);

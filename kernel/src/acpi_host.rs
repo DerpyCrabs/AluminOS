@@ -2772,6 +2772,17 @@ pub(crate) mod native {
                 result
             })
         }
+        pub(crate) fn device_suspend_d3hot(&self, token: &FunctionToken) -> Result<bool> {
+            let id = token.0;
+            self.with(|s| {
+                let mut c = s.device_config(id)?;
+                let suspended = crate::pci_device::suspend_pm_d3hot(&mut c)?;
+                if suspended {
+                    s.devices.get_mut(id)?.memory_enabled = false;
+                }
+                Ok(suspended)
+            })
+        }
         pub(crate) fn device_enable_msi(&self,token:&FunctionToken)->Result<crate::pci_device::MsiRoute> {
             if crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
             self.with(|s| {

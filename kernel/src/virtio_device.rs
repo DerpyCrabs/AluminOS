@@ -140,6 +140,9 @@ mod native {
         msix: Option<crate::pci_device::MsixLayout>,
     }
     impl Backend {
+        pub(crate) fn device(&self) -> &'static Device<'static> {
+            self.device
+        }
         pub(crate) fn service_source(&self) -> Result<crate::arch::irq_boot::ServiceSource, Error> {
             crate::arch::irq_boot::service_source(self.domain).map_err(|_|Error::Backend)
         }

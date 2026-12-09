@@ -52,8 +52,10 @@ pub(crate) fn cached_power() -> Option<aluminos_native_services::PowerReading> {
 
 pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_services::PowerReading> {
     let cached = POWER.with(|value| *value)?;
-    let requested = POWER_REFRESH_REQUESTED.load(core::sync::atomic::Ordering::Acquire);
-    let min_interval_ns = if requested { 500_000_000 } else { 5_000_000_000 };
+    // ThinkPad ACPI EC reads (_BST/_TMP/_PSR) take tens of synchronous I/O port
+    // cycles on CPU 0; cap refreshes to 5 s (matching Linux acpi_battery cache)
+    // so telemetry or battery UI polling cannot pull P-core CPU 0 out of PC10.
+    let min_interval_ns = 5_000_000_000;
     if crate::arch::runtime::current_cpu_index() != Some(0)
         || crate::arch::runtime::host_mask_depth() != 0
         || !crate::arch::interrupt::is_foreground_context()
@@ -389,6 +391,8 @@ pub unsafe fn start(
                                         aluminos_iwlwifi::station::device_power_cmd()
                                     };
                                     let _ = wifi.command(host, 1, 0x77, &pwr_cmd); // POWER_TABLE_CMD
+                                    let ltr_res = wifi.command(host, 1, 0xee, &aluminos_iwlwifi::station::ltr_config_cmd()); // LTR_CONFIG
+                                    writeln!(console, "AluminOS: AX211 LTR_CONFIG={ltr_res:?}").ok();
                                     let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"ZZ", 16));
                                     let _ = wifi.command(host, 1, 0xc8, &aluminos_iwlwifi::station::mcc_update_cmd(*b"RU", 5));
                                     let configured = antenna
@@ -519,10 +523,24 @@ pub unsafe fn start(
                         return Err(Error::Usb(error));
                     }
                 };
+                let mut usb_device_count = 0usize;
                 for (route,vendor,product) in usb.devices() {
+                    usb_device_count += 1;
                     writeln!(console,"AluminOS: USB device root-port={} route={:#x} id={vendor:04x}:{product:04x}",route.root_port(),route.string()).ok();
                 }
                 let caps=usb.capabilities();
+                if xhci_count > 1
+                    && usb_device_count == 0
+                    && !caps.keyboard
+                    && !caps.relative_pointer
+                    && !caps.absolute_pointer
+                    && (function.command & 0x6) == 0
+                {
+                    let d3 = usb.shutdown_and_suspend_d3hot().unwrap_or(false);
+                    writeln!(console,"AluminOS: USB empty secondary xhci {:02x}:{:02x}.{} suspended d3={d3}",
+                        function.address.bus, function.address.device(), function.address.function()).ok();
+                    continue;
+                }
                 writeln!(console,"AluminOS: USB ready controller=xhci keyboard={} relative={} absolute={}",caps.keyboard,caps.relative_pointer,caps.absolute_pointer).ok();
                 devices.push(crate::input_device::NativeInput::Usb(Box::new(usb)));
                 count+=1;
@@ -565,8 +583,7 @@ pub unsafe fn start(
                         devices.push(crate::input_device::NativeInput::I2cHid(Box::new(pad)));
                         count += 1;
                     }
-                    Err(error) => {
-                        let d3 = crate::pci_device::suspend_unclaimed_d3hot(host, function.address).unwrap_or(false);
+                    Err((error, d3)) => {
                         writeln!(console, "AluminOS: LPSS I2C no touchpad pci={:04x}:{:04x} err={error:?} d3={d3}",
                             function.vendor_id, function.device_id).ok();
                     }

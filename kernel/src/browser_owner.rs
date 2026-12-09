@@ -743,6 +743,28 @@ impl BrowserOwner {
             Ok(())
         })
     }
+    pub(crate) fn close_primary_browser_for_desktop(&self) {
+        self.assert_owner();
+        let changed = self.state(|s| {
+            let Some(app) = s.window_registry.app_for_view(aluminos_desktop::shell::ViewId(1)) else {
+                return None;
+            };
+            let Ok(token) = s.window_registry.begin_close(app) else { return None; };
+            let previous_focus = s.desktop.focused();
+            if !s.window_registry.finish_close(&mut s.desktop, token, true).ok()? {
+                return None;
+            }
+            s.browser_frames.remove(&1);
+            s.retire_configures();
+            s.shell_revision = s.shell_revision.checked_add(1).expect("shell revision");
+            let focus = s.desktop.focused();
+            Some((previous_focus != focus).then_some(focus))
+        });
+        if let Some(changed_focus) = changed {
+            if let Some(focus) = changed_focus { self.workspace_focus(focus); }
+            self.composition_changed();
+        }
+    }
     pub(crate) fn refresh_choices(&self,index:usize)->&[u32] {
         self.output_timing.get(index).map_or(&[],|(_,_,rates)|rates.as_slice())
     }
@@ -1377,9 +1399,10 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
             let gpu_active = owner.gpu.is_some()
                 && owner.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
             let last_active = LAST_COMPOSITOR_ACTIVITY_NS.load(Ordering::Relaxed);
-            let quiescent = last_active != 0 && now.saturating_sub(last_active) >= 2_000_000_000;
+            let quiescent = last_active == 0 || now.saturating_sub(last_active) >= 2_000_000_000;
             let input_idle = !has_pending_input
                 && !gpu_active
+                && !crate::browser_gpu::screenshot_pending()
                 && !crate::desktop_window::has_pending_updates()
                 && (all_irq || {
                     let _mask = owner.irq_mask();
@@ -1394,7 +1417,7 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
                 // Polled input (PS/2 / I2C-HID) backs off when untouched for >= 2s
                 // and snaps immediately back to 4 ms on the first event.
                 match profile {
-                    crate::system_power::PROFILE_POWER_SAVER => 50_000_000,
+                    crate::system_power::PROFILE_POWER_SAVER => 64_000_000,
                     crate::system_power::PROFILE_PERFORMANCE => 16_000_000,
                     _ => 32_000_000,
                 }

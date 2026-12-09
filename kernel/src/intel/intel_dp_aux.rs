@@ -87,6 +87,7 @@ pub struct Connection {
     vrr_guardband: Option<u32>,
     plane_armed: bool,
     scaler_active: bool,
+    panel_replay_active: bool,
     surface_format: Option<(super::intel_c10_bus::PlaneLayout,u32,bool,super::intel_c10_bus::PlaneSurface)>,
     transport: Option<super::intel_display_timing::Pipe>,
 }
@@ -179,7 +180,7 @@ impl Port {
 
     pub fn connect<B: Bus>(self, bus: &mut B) -> Result<Option<Connection>, Error<B::Fault>> {
         let mut connection = Connection {
-            port: self, caps: [0;16], edp_link_rates: [0;8], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, vrr_guardband: None, plane_armed: false, scaler_active: false, surface_format: None, transport: None,
+            port: self, caps: [0;16], edp_link_rates: [0;8], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, vrr_guardband: None, plane_armed: false, scaler_active: false, panel_replay_active: false, surface_format: None, transport: None,
         };
         let aux = self.aux_ctl();
         if self.edp {
@@ -804,6 +805,22 @@ impl Connection {
         update_phy(bus, ddi, (1 << 31) | (3 << 18) | (1 << 16) | 14, (1 << 31) | 6 | reversal)
             .map_err(|e| Port(TrainFault::Phy(e)))?;
         poll_register(bus, base, 1 << 7, 0, 10_000_000).map_err(|e| Port(TrainFault::Phy(e)))?;
+        if self.port.display30 && self.port.edp && pipe.index() == 0 {
+            let mut pr_cap = [0u8; 2];
+            if aluminos_display::displayport::read_dpcd(0x00b0, &mut pr_cap, |tx, rx| self.port.exchange(bus, tx, rx)).is_ok()
+                && (pr_cap[0] & 0x05) == 0x05
+            {
+                // BSpec step 6.k: configure PORT_ALPM_CTL/LFPS and enable C10 PHY
+                // MAC LFPS transmission before link training so AUX-less ALPM wake
+                // pulses actually reach the eDP sink after Panel Replay SLEEP.
+                bus.write(base + 0x2c, 0x80f0_0069).map_err(|e| Port(TrainFault::Aux(Error::Io(e))))?;
+                bus.write(base + 0x30, 0x0313_1313).map_err(|e| Port(TrainFault::Aux(Error::Io(e))))?;
+                let mut sideband = MessageBus::new_for(bus, base + 0x40, true);
+                super::intel_c10_bus::enable_c10_mac_transmit_lfps(&mut sideband)
+                    .map_err(|e| Port(TrainFault::Phy(e)))?;
+                let _ = aluminos_display::displayport::write_dpcd(0x01b0, &[0x01], |tx, rx| self.port.exchange(bus, tx, rx));
+            }
+        }
         link.train(&mut Training { bus, connection:self, pipe }, &caps)
     }
 
@@ -927,7 +944,7 @@ impl Connection {
         damage: &aluminos_scene::DamageRegion)
         -> Result<(),super::intel_c10_bus::Error<B::Fault>> {
         let _psr2_su = Psr2SelectiveUpdate::from_damage(*damage, mode.mode.width, mode.mode.height);
-        use super::intel_c10_bus::{Error as E, PlaneLayout, ScalerPlan, aspect_fit, poll_register, write_plane_scaler};
+        use super::intel_c10_bus::{Error as E, ScalerPlan, aspect_fit, poll_register, write_plane_scaler};
         let pipe=self.transport.filter(|_|self.stream_running).ok_or(E::Active)?;
         let offset=pipe.offset();
         if address == 0 || address & 4095 != 0 { return Err(E::Address); }
@@ -939,85 +956,250 @@ impl Connection {
             ScalerPlan::Native => None,
             ScalerPlan::Scaled(rect) => Some(rect),
         };
-        if !self.plane_armed {
-            poll_register(bus, 0x4438c, 1 << 31, 0, 0)?; // independent DBUF banks
-            poll_register(bus, 0x70180 + offset, 1 << 31, 0, 0)?;
-        }
-        let same_layout=self.surface_format.is_some_and(|(old,stride,_,old_surface)|old==layout && stride==pitch && old_surface==surface);
-        // Display 14 forbids async page flips while a plane scaler is bound.
-        let asynchronous=immediate && same_layout && scaled.is_none();
-        let (control,stride)=layout.registers_with_order(pitch,asynchronous,surface.rgbx).ok_or(E::Address)?;
-        if !same_layout {
-            let size = ((surface.height - 1) << 16) | (surface.width - 1);
-            let latency=bus.read(0x45780).map_err(E::Io)? & 0x1fff;
-            // WaWmMemoryReadLatency: display 14 firmware can omit the
-            // six-microsecond read latency from the level-zero response.
-            let latency=if latency==0 {6} else {latency};
-            let block_time=bus.read(0x4578c).map_err(E::Io)? & 0x1fff;
-            let allocation=2003;
-            let watermark_for=|delay|match layout {
-                PlaneLayout::Linear=>mode.timings.linear_watermark(delay,allocation),
-                PlaneLayout::Tile4=>mode.timings.tile4_watermark(delay,allocation),
-            };
-            let watermark=watermark_for(latency).ok_or(E::Address)?;
-            let sagv=if block_time==0 {0} else {
-                watermark_for(latency+block_time).ok_or(E::Address)?
-            };
-            // Linear transition threshold uses WM0's blocks plus the MTL
-            // minimum (4) and transition allocation (10), without line count.
-            let transition=|wm:u32| {
-                let selected=(wm & 0x1fff).saturating_sub(1);
-                let tile_min=if layout==PlaneLayout::Tile4 {2*((mode.mode.width*16).div_ceil(512)+1)} else {0};
-                let blocks=selected.max(tile_min)+15;
-                if wm!=0 && blocks<allocation {(1<<31)|blocks} else {0}
-            };
-            update_phy(bus, 0x7003c + offset, 0x01ffdfef, 0x0103ca48)?;
-            if !self.port.display30 {
-                update_phy(bus, 0x7026c + offset, 0, 1 << 19)?;
+        let display30 = self.port.display30;
+        super::intel_dmc::acquire_wakelock(bus, display30).map_err(E::Io)?;
+        let result = (|| -> Result<(), E<B::Fault>> {
+            let mbus_joined = (bus.read(0x4438c).map_err(E::Io)? & (1 << 31)) != 0;
+            if mbus_joined && pipe.index() != 0 {
+                return Err(E::Active);
             }
-            let ddb_start = pipe.index() * 2048;
-            let ddb_cfg = ((ddb_start + allocation - 1) << 16) | ddb_start;
-            for (register,value) in [(0x45270 + offset / 0x400,mode.timings.line_time().ok_or(E::Address)?),
-                (0x7027c + offset,ddb_cfg),(0x70258 + offset,sagv),(0x7025c + offset,transition(sagv)),
-                (0x70268 + offset,transition(watermark)),(0x70240 + offset,watermark),(0x701cc + offset,1 << 13),
-                (0x70188 + offset,stride),(0x7018c + offset,0),(0x70190 + offset,size),(0x701a4 + offset,0)] {
-                bus.write(register,value).map_err(E::Io)?;
+            if !self.plane_armed {
+                poll_register(bus, 0x70180 + offset, 1 << 31, 0, 0)?;
             }
-            if scaled.is_some() || self.scaler_active {
-                write_plane_scaler(
-                    bus,
-                    pipe,
-                    scaled.map(|_| (surface.width, surface.height)),
-                    scaled,
-                )?;
-                self.scaler_active = scaled.is_some();
+            let same_layout=self.surface_format.is_some_and(|(old,stride,_,old_surface)|old==layout && stride==pitch && old_surface==surface);
+            // Display 14 forbids async page flips while a plane scaler is bound.
+            let asynchronous=immediate && same_layout && scaled.is_none();
+            let (control,stride)=layout.registers_with_order(pitch,asynchronous,surface.rgbx).ok_or(E::Address)?;
+            if !same_layout {
+                let size = ((surface.height - 1) << 16) | (surface.width - 1);
+                let lp0_lp1 = bus.read(0x45780).map_err(E::Io)?;
+                let lp2_lp3 = bus.read(0x45784).ok().filter(|&v| v != u32::MAX).unwrap_or(0);
+                let lp4_lp5 = bus.read(0x45788).ok().filter(|&v| v != u32::MAX).unwrap_or(0);
+                let block_time = bus.read(0x4578c).map_err(E::Io)? & 0x1fff;
+                let allocation = if mbus_joined { 3986 } else { 2003 };
+                let wm = compute_lp_watermarks(
+                    lp0_lp1,
+                    lp2_lp3,
+                    lp4_lp5,
+                    block_time,
+                    mode,
+                    layout,
+                    allocation,
+                )
+                .ok_or(E::Address)?;
+                let dbox = if mbus_joined { 0x0103ca4c } else { 0x0103ca48 };
+                update_phy(bus, 0x7003c + offset, 0x01ffdfef, dbox)?;
+                if !self.port.display30 {
+                    update_phy(bus, 0x7026c + offset, 0, 1 << 19)?;
+                }
+                let ddb_start = if mbus_joined { 0 } else { pipe.index() * 2048 };
+                let ddb_cfg = ((ddb_start + allocation - 1) << 16) | ddb_start;
+                for (register, value) in [
+                    (0x45270 + offset / 0x400, mode.timings.line_time().ok_or(E::Address)?),
+                    (0x7027c + offset, ddb_cfg),
+                    (0x70244 + offset, wm.levels[1]),
+                    (0x70248 + offset, wm.levels[2]),
+                    (0x7024c + offset, wm.levels[3]),
+                    (0x70250 + offset, wm.levels[4]),
+                    (0x70254 + offset, wm.levels[5]),
+                    (0x70258 + offset, wm.sagv),
+                    (0x7025c + offset, wm.sagv_trans),
+                    (0x70268 + offset, wm.trans),
+                    (0x70240 + offset, wm.levels[0]),
+                    (0x701cc + offset, 1 << 13),
+                    (0x70188 + offset, stride),
+                    (0x7018c + offset, 0),
+                    (0x70190 + offset, size),
+                    (0x701a4 + offset, 0),
+                ] {
+                    bus.write(register, value).map_err(E::Io)?;
+                }
+                if self.port.display30 {
+                    bus.write(0x46460, pkg_c_latency(lp0_lp1, lp2_lp3, lp4_lp5)).map_err(E::Io)?;
+                }
+                if scaled.is_some() || self.scaler_active {
+                    write_plane_scaler(
+                        bus,
+                        pipe,
+                        scaled.map(|_| (surface.width, surface.height)),
+                        scaled,
+                    )?;
+                    self.scaler_active = scaled.is_some();
+                }
             }
+            if asynchronous || self.surface_format!=Some((layout,pitch,asynchronous,surface)) {
+                bus.write(0x70180 + offset,control).map_err(E::Io)?;
+            }
+            if self.panel_replay_active {
+                // Program Display 30 Panel Replay Selective Update + Early Transport
+                // full-screen update registers (matching Linux xe/i915 Xe3LPD) before
+                // arming PLANE_SURF and pulsing TRANS_PUSH_SEND.
+                let w = mode.mode.width;
+                let h = mode.mode.height;
+                bus.write(0x70890 + offset, 0x8000_0000).map_err(E::Io)?; // PLANE_SEL_FETCH_CTL
+                bus.write(0x70894 + offset, 0).map_err(E::Io)?; // PLANE_SEL_FETCH_POS
+                bus.write(0x70898 + offset, ((h - 1) << 16) | (w - 1)).map_err(E::Io)?; // PLANE_SEL_FETCH_SIZE
+                bus.write(0x7089c + offset, 0).map_err(E::Io)?; // PLANE_SEL_FETCH_OFF
+                bus.write(0x60910 + offset, 0x8000_0000 | ((h - 1) & 0x1fff)).map_err(E::Io)?; // PSR2_MAN_TRK_CTL
+                bus.write(0x70074 + offset, ((w - 1) << 16) | (h - 1)).map_err(E::Io)?; // PIPE_SRCSZ_ERLY_TPT
+            }
+            self.plane_armed=true;
+            bus.write(0x7019c + offset,address).map_err(E::Io)?;
+            self.surface_format=Some((layout,pitch,asynchronous,surface));
+            if !self.panel_replay_active {
+                self.try_enable_panel_replay(bus, pipe, mode);
+            }
+            if self.panel_replay_active || self.vrr_guardband.is_some() {
+                // On Display 20/30 (HAS_PSR_TRANS_PUSH_FRAME_CHANGE), TRANS_PUSH_SEND with
+                // LNL_TRANS_PUSH_PSR_PR_EN triggers both the VRR push and the Panel Replay
+                // Frame Change event so the sink receives every updated frame instead of
+                // remaining frozen in Panel Replay SLEEP.
+                let push_en = if self.vrr_guardband.is_some() { 1 << 31 } else { 0 };
+                let pr_en = if self.panel_replay_active { 1 << 16 } else { 0 };
+                bus.write(0x60a70 + offset, push_en | (1 << 30) | pr_en).map_err(E::Io)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = super::intel_dmc::release_wakelock(bus, display30);
         }
-        if asynchronous || self.surface_format!=Some((layout,pitch,asynchronous,surface)) {
-            bus.write(0x70180 + offset,control).map_err(E::Io)?;
-        }
-        self.plane_armed=true;
-        bus.write(0x7019c + offset,address).map_err(E::Io)?;
-        self.surface_format=Some((layout,pitch,asynchronous,surface));
-        Ok(())
+        result
     }
+
+    /// Enable eDP Panel Replay Selective Update (Early Transport) with AUX-less ALPM
+    /// on Display 30 (Xe3LPD), matching Linux xe/i915 register programming verbatim.
+    /// Every flip updates `PLANE_SEL_FETCH_*`, `PSR2_MAN_TRK_CTL`, `PIPE_SRCSZ_ERLY_TPT`,
+    /// `PLANE_SURF`, and pulses `TRANS_PUSH_SEND | LNL_TRANS_PUSH_PSR_PR_EN` so Panel
+    /// Replay exits SLEEP, transmits the updated frame, and re-enters SLEEP + DC6 when idle.
+    fn try_enable_panel_replay<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        pipe: super::intel_display_timing::Pipe,
+        mode: &super::intel_display_timing::DpMode,
+    ) {
+        use aluminos_display::displayport::{read_dpcd, write_dpcd};
+        if self.panel_replay_active || !self.port.display30 || !self.port.edp || pipe.index() != 0 {
+            return;
+        }
+        let mut pr_cap = [0u8; 2];
+        if read_dpcd(0x00b0, &mut pr_cap, |tx, rx| self.port.exchange(bus, tx, rx)).is_err() {
+            return;
+        }
+        // Require Panel Replay + Selective Update + Early Transport (0x07).
+        if (pr_cap[0] & 0x07) != 0x07 {
+            return;
+        }
+        if write_dpcd(0x0116, &[0x07], |tx, rx| self.port.exchange(bus, tx, rx)).is_err() {
+            return;
+        }
+        // Enable Panel Replay Selective Update + Early Transport, VSC SDP CRC, and ALPM.
+        if write_dpcd(0x01b0, &[0xfb, 0x02], |tx, rx| self.port.exchange(bus, tx, rx)).is_err() {
+            let _ = write_dpcd(0x0116, &[0x00], |tx, rx| self.port.exchange(bus, tx, rx));
+            return;
+        }
+        let _ = write_dpcd(0x01b2, &[0x00], |tx, rx| self.port.exchange(bus, tx, rx));
+        let offset = pipe.offset();
+        let base = self.port.base();
+        let w = mode.mode.width;
+        let h = mode.mode.height;
+        let push_en = if self.vrr_guardband.is_some() { 1 << 31 } else { 0 };
+        let programmed = (|| -> Result<(), B::Fault> {
+            // VSC SDP header for Panel Replay (rev=0x07, type=0x07, len=0x13).
+            bus.write(0x60320 + offset, 0x1307_0700)?;
+            for reg in (0x60324u32..=0x6033cu32).step_by(4) {
+                bus.write(reg + offset, 0)?;
+            }
+            bus.write(0x60200 + offset, 0x0410_0010)?; // VIDEO_DIP_CTL: VSC SDP
+            // Port & transcoder AUX-less ALPM (matching Linux xe/i915 Xe3LPD live values).
+            bus.write(base + 0x2c, 0x80f0_0069)?; // PORT_ALPM_CTL
+            bus.write(base + 0x30, 0x0313_1313)?; // PORT_ALPM_LFPS_CTL
+            bus.write(0x60948 + offset, 0x0000_0011)?; // PR_ALPM_CTL: AS_SDP_DISABLE | T1
+            bus.write(0x60950 + offset, 0xc004_0011)?; // ALPM_CTL: enable + AUX-less
+            bus.write(0x60954 + offset, 0x0000_0003)?; // ALPM_CTL2: 3 ML PHY sleep sequences
+            bus.write(0x60800 + offset, 0x0000_0001)?; // EDP_PSR_CTL: idle_frames=1
+            bus.write(0x60860 + offset, 0x0400_0000)?; // EDP_PSR_DEBUG: MASK_MEMUP
+            bus.write(0x60a70 + offset, push_en | (1 << 16))?; // TRANS_PUSH: LNL_TRANS_PUSH_PSR_PR_EN
+            bus.write(0x60900 + offset, 0x0800_0000)?; // EDP_PSR2_CTL: LNL_EDP_PSR2_SU_REGION_ET_ENABLE
+            bus.write(0x70890 + offset, 0x8000_0000)?; // PLANE_SEL_FETCH_CTL
+            bus.write(0x70894 + offset, 0)?; // PLANE_SEL_FETCH_POS
+            bus.write(0x70898 + offset, ((h - 1) << 16) | (w - 1))?; // PLANE_SEL_FETCH_SIZE
+            bus.write(0x7089c + offset, 0)?; // PLANE_SEL_FETCH_OFF
+            bus.write(0x70074 + offset, ((w - 1) << 16) | (h - 1))?; // PIPE_SRCSZ_ERLY_TPT
+            bus.write(0x60910 + offset, 0x8000_0000 | ((h - 1) & 0x1fff))?; // PSR2_MAN_TRK_CTL: full-screen SU
+            bus.write(0x600a0 + offset, 0x4000_0000)?; // TRANS_DP2_CTL: PANEL_REPLAY_ENABLE
+            Ok(())
+        })();
+        if programmed.is_ok() {
+            self.panel_replay_active = true;
+            let _ = super::intel_dmc::enable_dc6_held(bus);
+        } else {
+            let _ = bus.write(0x600a0 + offset, 0);
+            let _ = bus.write(0x70890 + offset, 0);
+            let _ = bus.write(0x60a70 + offset, push_en);
+            let _ = write_dpcd(0x01b0, &[0x00, 0x00], |tx, rx| self.port.exchange(bus, tx, rx));
+            let _ = write_dpcd(0x0116, &[0x00], |tx, rx| self.port.exchange(bus, tx, rx));
+        }
+    }
+
+    fn disable_panel_replay<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe) {
+        use aluminos_display::displayport::write_dpcd;
+        use super::intel_c10_bus::poll_register;
+        if self.port.display30 {
+            let _ = super::intel_dmc::suspend_dc6(bus);
+        }
+        if !self.panel_replay_active {
+            return;
+        }
+        let offset = pipe.offset();
+        let base = self.port.base();
+        let push_en = if self.vrr_guardband.is_some() { 1 << 31 } else { 0 };
+        let _ = bus.write(0x600a0 + offset, 0);
+        let _ = poll_register(bus, 0x60940 + offset, 0xf000_0000, 0, 50_000_000);
+        let _ = bus.write(0x70890 + offset, 0);
+        let _ = bus.write(0x70074 + offset, 0);
+        let _ = bus.write(0x60910 + offset, 0);
+        let _ = bus.write(0x60800 + offset, 0);
+        let _ = bus.write(0x60a70 + offset, push_en);
+        let _ = bus.write(0x60900 + offset, 0);
+        let _ = bus.write(0x60954 + offset, 0);
+        let _ = bus.write(0x60950 + offset, 0);
+        let _ = bus.write(0x60948 + offset, 0);
+        let _ = bus.write(base + 0x2c, 0);
+        let _ = bus.write(0x60200 + offset, 0);
+        let _ = write_dpcd(0x01b0, &[0x00, 0x00], |tx, rx| self.port.exchange(bus, tx, rx));
+        let _ = write_dpcd(0x0116, &[0x00], |tx, rx| self.port.exchange(bus, tx, rx));
+        self.panel_replay_active = false;
+    }
+    #[allow(dead_code, reason = "Non-Display-30 shorthand exercised by host display tests")]
     pub fn poll_linear<B: Bus>(bus: &mut B, pipe:super::intel_display_timing::Pipe, address:u32) -> Result<Option<u64>,super::intel_c10_bus::Error<B::Fault>> {
-        use super::intel_c10_bus::{poll_register,frame_timestamp_ns};
+        Self::poll_linear_for(bus, pipe, address, false)
+    }
+    pub fn poll_linear_for<B: Bus>(bus: &mut B, pipe:super::intel_display_timing::Pipe, address:u32, display30: bool) -> Result<Option<u64>,super::intel_c10_bus::Error<B::Fault>> {
+        use super::intel_c10_bus::{Error as E, poll_register, frame_timestamp_ns};
+        super::intel_dmc::acquire_wakelock(bus, display30).map_err(E::Io)?;
         let live=poll_register(bus,0x701ac+pipe.offset(),0,0,0)?;
         if live & 0xfffff000 != address {return Ok(None);}
-        frame_timestamp_ns(bus,pipe).map(Some)
+        let stamp = frame_timestamp_ns(bus,pipe);
+        let _ = super::intel_dmc::release_wakelock(bus, display30);
+        stamp.map(Some)
     }
     pub fn present_linear<B: Bus>(&mut self, bus: &mut B, mode: &super::intel_display_timing::DpMode,
         address:u32)->Result<u64,super::intel_c10_bus::Error<B::Fault>> {
         self.arm_linear(bus,mode,address)?;
         let pipe=self.transport.ok_or(super::intel_c10_bus::Error::Active)?;
-        super::intel_c10_bus::poll_register(bus,0x701ac+pipe.offset(),0xfffff000,address,75_000_000)?;
-        super::intel_c10_bus::frame_timestamp_ns(bus,pipe)
+        let display30 = self.port.display30;
+        let result = (|| {
+            super::intel_c10_bus::poll_register(bus,0x701ac+pipe.offset(),0xfffff000,address,200_000_000)?;
+            super::intel_c10_bus::frame_timestamp_ns(bus,pipe)
+        })();
+        let _ = super::intel_dmc::release_wakelock(bus, display30);
+        result
     }
 
     fn stop_stream<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe)
         -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         use super::intel_c10_bus::poll_register;
+        self.disable_panel_replay(bus, pipe);
         if self.plane_armed {
             use super::intel_c10_bus::{Error as E, write_plane_scaler};
             if self.scaler_active {
@@ -1065,6 +1247,9 @@ impl Connection {
     pub fn stop_transport<B: Bus>(&mut self, bus: &mut B)
         -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         use super::intel_c10_bus::poll_register;
+        if self.port.display30 {
+            let _ = super::intel_dmc::suspend_dc6(bus);
+        }
         if self.port.edp {
             let _ = update_phy(bus, PP_CONTROL, EDP_BLC_ENABLE, 0);
         }
@@ -1095,6 +1280,122 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+/// Intel Display 14/20/30 plane watermarks across all six memory-latency levels
+/// (`WM0..WM5`), SAGV, and transition registers. Programming `WM1..WM5` lets the
+/// display engine tolerate LP/self-refresh latencies and unlock Package C2/C6/C8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneWatermarks {
+    pub levels: [u32; 6],
+    pub sagv: u32,
+    pub sagv_trans: u32,
+    pub trans: u32,
+}
+
+/// Compute `LNL_PKG_C_LATENCY` (`0x46460`) for Display 20/30 from the fused
+/// LP0..LP5 memory read latencies (applying `WaWmMemoryReadLatency` +6 us when LP0==0).
+pub fn pkg_c_latency(lp0_lp1: u32, lp2_lp3: u32, lp4_lp5: u32) -> u32 {
+    let raw = [
+        lp0_lp1 & 0x1fff,
+        (lp0_lp1 >> 16) & 0x1fff,
+        lp2_lp3 & 0x1fff,
+        (lp2_lp3 >> 16) & 0x1fff,
+        lp4_lp5 & 0x1fff,
+        (lp4_lp5 >> 16) & 0x1fff,
+    ];
+    let bump = if raw[0] == 0 { 6 } else { 0 };
+    let mut max_lat = if raw[0] == 0 { 6 } else { raw[0] };
+    for &l in &raw[1..] {
+        if l != 0 {
+            max_lat = max_lat.max(l.saturating_add(bump));
+        }
+    }
+    max_lat.saturating_add(4).min(0x1fff)
+}
+
+pub fn compute_lp_watermarks(
+    lp0_lp1: u32,
+    lp2_lp3: u32,
+    lp4_lp5: u32,
+    block_time: u32,
+    mode: &super::intel_display_timing::DpMode,
+    layout: super::intel_c10_bus::PlaneLayout,
+    allocation: u32,
+) -> Option<PlaneWatermarks> {
+    use super::intel_c10_bus::PlaneLayout;
+    let raw = [
+        lp0_lp1 & 0x1fff,
+        (lp0_lp1 >> 16) & 0x1fff,
+        lp2_lp3 & 0x1fff,
+        (lp2_lp3 >> 16) & 0x1fff,
+        lp4_lp5 & 0x1fff,
+        (lp4_lp5 >> 16) & 0x1fff,
+    ];
+    // WaWmMemoryReadLatency: Display 14+ firmware can report 0 us for LP0;
+    // match Linux adjust_wm_latency() by adding 6 us to LP0 and every nonzero LP level.
+    let mut lat = raw;
+    if raw[0] == 0 {
+        lat[0] = 6;
+        for l in &mut lat[1..] {
+            if *l != 0 {
+                *l = l.saturating_add(6);
+            }
+        }
+    }
+    let wm_for = |delay: u32| match layout {
+        PlaneLayout::Linear => mode.timings.linear_watermark(delay, allocation),
+        PlaneLayout::Tile4 => mode.timings.tile4_watermark(delay, allocation),
+    };
+    let wm0 = wm_for(lat[0])?;
+    let mut levels = [wm0, 0, 0, 0, 0, 0];
+    let mut prev_blocks = wm0 & 0x1fff;
+    let mut prev_lines = (wm0 >> 14) & 0x1fff;
+    for i in 1..6 {
+        if lat[i] == 0 {
+            break;
+        }
+        let Some(cand) = wm_for(lat[i]) else {
+            break;
+        };
+        let blocks = (cand & 0x1fff).max(prev_blocks);
+        let lines = ((cand >> 14) & 0x1fff).max(prev_lines);
+        let fits = match layout {
+            PlaneLayout::Linear => blocks + blocks.div_ceil(10) <= allocation,
+            PlaneLayout::Tile4 => blocks < allocation,
+        };
+        if !fits || lines > 0x1fff || blocks > 0x1fff {
+            break;
+        }
+        levels[i] = (1 << 31) | (lines << 14) | blocks;
+        prev_blocks = blocks;
+        prev_lines = lines;
+    }
+    let sagv = if block_time == 0 {
+        0
+    } else {
+        wm_for(lat[0].saturating_add(block_time))?
+    };
+    let transition = |wm: u32| {
+        let selected = (wm & 0x1fff).saturating_sub(1);
+        let tile_min = if layout == PlaneLayout::Tile4 {
+            2 * ((mode.mode.width * 16).div_ceil(512) + 1)
+        } else {
+            0
+        };
+        let blocks = selected.max(tile_min) + 15;
+        if wm != 0 && blocks < allocation {
+            (1 << 31) | blocks
+        } else {
+            0
+        }
+    };
+    Some(PlaneWatermarks {
+        levels,
+        sagv,
+        sagv_trans: transition(sagv),
+        trans: transition(wm0),
+    })
 }
 
 /// Intel Display 14 PSR2 Selective Update (SU) tracking parameters computed from

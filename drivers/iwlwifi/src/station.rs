@@ -61,9 +61,26 @@ fn station_address_uses_network_order_and_rejects_unprogrammed_values() {
     assert_eq!(hardware_address(0x01000002, 3), None);
 }
 
+#[test]
+fn ltr_config_cmd_enables_feature_flag_in_32_byte_payload() {
+    let cmd = ltr_config_cmd();
+    assert_eq!(cmd.len(), 32);
+    assert_eq!(u32::from_le_bytes(cmd[0..4].try_into().unwrap()), 1);
+    assert!(cmd[4..].iter().all(|&b| b == 0));
+}
+
 /// `POWER_TABLE_CMD` (`group=0, opcode=0x77`, `iwl_device_power_cmd`): power table matching iwlmvm.
 pub fn device_power_cmd() -> [u8; 4] {
     [1, 0, 0, 0]
+}
+
+/// `LTR_CONFIG` (`group=0, opcode=0xee`, `iwl_ltr_config_cmd`, 32 bytes):
+/// enable firmware PCIe Latency Tolerance Reporting (`LTR_CFG_FLAG_FEATURE_ENABLE = BIT(0)`)
+/// so CNVi Wi-Fi allows deep SoC Package C-states (PC10) while idle.
+pub fn ltr_config_cmd() -> [u8; 32] {
+    let mut cmd = [0u8; 32];
+    cmd[0] = 1;
+    cmd
 }
 
 /// `REDUCE_TX_POWER_CMD` (`group=1, opcode=0x9f`, 108 bytes): default max TX power (`0x7fff`).

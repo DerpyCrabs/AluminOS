@@ -103,6 +103,15 @@ impl Renderer {
     fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32> {
         match self {Self::Nvidia(r)=>r.capture_scanout(),Self::Intel(r,_)=>Ok((r.extent.0,r.extent.1,r.pixels(0).to_vec()))}
     }
+    fn capture_screenshot_rle(&mut self)->Result<Option<Vec<u8>>,i32> {
+        match self {
+            Self::Nvidia(r)=>{
+                let (w,h,bgra)=r.capture_scanout()?;
+                Ok(pack_screenshot_rle(w,h,&bgra))
+            }
+            Self::Intel(r,_)=>Ok(pack_screenshot_rle(r.extent.0,r.extent.1,r.pixels(0))),
+        }
+    }
     fn verify_scanout(&mut self,index:usize,expected:&Frame)->Result<Vec<u8>,i32> {
         match self {
             Self::Nvidia(r)=>r.verify_scanout(expected),
@@ -214,6 +223,19 @@ impl Backend {
     pub(crate) fn poll_painting(&mut self)->Result<Option<(aluminos_scene::GpuImage,alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,u64,PaintDamage)>,i32> {
         if !crate::desktop_window::scanout_requested() && let Some(Renderer::Intel(renderer,_)) = &mut self.renderer {
             renderer.service_power_sample();
+        }
+        if !self.is_active()
+            && !crate::desktop_window::scanout_requested()
+            && SCREENSHOT_REQUEST.load(core::sync::atomic::Ordering::Acquire)
+        {
+            if let Some(renderer) = self.renderer.as_mut() {
+                if let Ok(Some(packed)) = renderer.capture_screenshot_rle() {
+                    if let Some(mut slot) = SCREENSHOT_DATA.try_lock() {
+                        *slot = Some(packed);
+                        SCREENSHOT_REQUEST.store(false, core::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
         }
         let Some(painting)=&mut self.painting else{return Ok(None);};
         painting.polls=painting.polls.checked_add(1).ok_or(-13)?;
@@ -385,4 +407,95 @@ impl Backend {
         self.observe(&[(45,0)]);
         self.pending[index]=true;self.expected[index]=expected;Ok(())
     }
+}
+
+static SCREENSHOT_REQUEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SCREENSHOT_DATA: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+pub(crate) fn request_screenshot() {
+    if let Some(mut slot) = SCREENSHOT_DATA.try_lock() {
+        *slot = None;
+    }
+    SCREENSHOT_REQUEST.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn take_screenshot() -> Option<Vec<u8>> {
+    SCREENSHOT_DATA.try_lock()?.take()
+}
+
+pub(crate) fn screenshot_pending() -> bool {
+    SCREENSHOT_REQUEST.load(core::sync::atomic::Ordering::Acquire)
+}
+
+fn pack_screenshot_rle(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    if w == 0 || h == 0 || bgra.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let step = if w > 1920 { 3usize } else if w > 1280 { 2usize } else { 1usize };
+    let out_w = w.div_ceil(step);
+    let out_h = h.div_ceil(step);
+    let pixels = out_w.checked_mul(out_h)?;
+    let mut row_buf = Vec::new();
+    row_buf.try_reserve_exact(out_w).ok()?;
+    let mut out = Vec::new();
+    out.try_reserve(20usize.checked_add(pixels / 2)?).ok()?;
+    out.extend_from_slice(b"AS56");
+    out.extend_from_slice(&(out_w as u32).to_be_bytes());
+    out.extend_from_slice(&(out_h as u32).to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    let flush_literals = |lits: &[u16], dst: &mut Vec<u8>| -> Option<()> {
+        for chunk in lits.chunks(128) {
+            dst.try_reserve(1 + chunk.len() * 2).ok()?;
+            dst.push((chunk.len() - 1) as u8);
+            for &px in chunk {
+                dst.extend_from_slice(&px.to_le_bytes());
+            }
+        }
+        Some(())
+    };
+    let mut literals = Vec::new();
+    literals.try_reserve_exact(128).ok()?;
+    for oy in 0..out_h {
+        let row = (oy * step) * w * 4;
+        row_buf.clear();
+        for ox in 0..out_w {
+            let off = row + (ox * step) * 4;
+            let b = u16::from(bgra[off]);
+            let g = u16::from(bgra[off + 1]);
+            let r = u16::from(bgra[off + 2]);
+            row_buf.push(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        }
+        let mut i = 0usize;
+        while i < out_w {
+            let px = row_buf[i];
+            let mut run = 1usize;
+            while i + run < out_w && run < 129 && row_buf[i + run] == px {
+                run += 1;
+            }
+            if run >= 3 {
+                if !literals.is_empty() {
+                    flush_literals(&literals, &mut out)?;
+                    literals.clear();
+                }
+                out.try_reserve(3).ok()?;
+                out.push(0x80 | ((run - 2) as u8));
+                out.extend_from_slice(&px.to_le_bytes());
+                i += run;
+            } else {
+                literals.push(px);
+                if literals.len() == 128 {
+                    flush_literals(&literals, &mut out)?;
+                    literals.clear();
+                }
+                i += 1;
+            }
+        }
+    }
+    if !literals.is_empty() {
+        flush_literals(&literals, &mut out)?;
+    }
+    Some(out)
 }

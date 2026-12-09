@@ -805,7 +805,7 @@ ErrorOr<URL::URL> parse_url(uint8_t const* bytes, size_t size, bool allow_chrome
 {
     if (!bytes || !size || size > 8192) return Error::from_errno(EINVAL);
     auto parsed = URL::Parser::basic_parse(StringView(bytes,size));
-    if (!parsed.has_value() || (parsed->scheme() != "https"sv && !(allow_chrome && NativeDocumentBindings::is_derpbird_chrome(*parsed)))) return Error::from_errno(EINVAL);
+    if (!parsed.has_value() || (!parsed->scheme().is_one_of("https"sv, "http"sv) && !(allow_chrome && NativeDocumentBindings::is_derpbird_chrome(*parsed)))) return Error::from_errno(EINVAL);
     return parsed.release_value();
 }
 u32 post_views(Function<void(NativeBrowserViews&)> command)
@@ -1634,7 +1634,7 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     if (content_tab && (installer || html.has_value() || !DerpBirdController::content_url(url))) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     if (inspected_tab && (!parent || !tab || content_tab || trusted_chrome || html.has_value() || !NativeDocumentBindings::is_derpbird_chrome(url))) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     bool trusted_desktop = installer && !html.has_value() && NativeDocumentBindings::is_desktop_document(url);
-    if (!trusted_desktop && !inspected_tab && !content_tab && !trusted_chrome && (url.scheme() != "https"sv || url.serialized_host().is_empty())) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    if (!trusted_desktop && !inspected_tab && !content_tab && !trusted_chrome && (!url.scheme().is_one_of("https"sv, "http"sv) || url.serialized_host().is_empty())) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     if (profile && !profile->identity) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     if (html.has_value() && (html->is_empty() || html->bytes_as_string_view().length() > 8*MiB)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     auto descriptor = profile ? Optional<AluminOSShell::ViewProfile>(*profile) : Optional<AluminOSShell::ViewProfile> {};

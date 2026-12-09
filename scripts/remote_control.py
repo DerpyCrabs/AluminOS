@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22, "power-profile": 23}
+COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22, "power-profile": 23, "screenshot": 24}
 POWER_PROFILES = {"power-saver": 0, "balanced": 1, "performance": 2}
 
 
@@ -55,7 +55,8 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         connection.sendall(body + auth)
         header = read(4)
         size = int.from_bytes(header, "big")
-        if size > (1024 * 1024 if command == "devices" else 16384):
+        max_size = 16 * 1024 * 1024 if command == "screenshot" else (1024 * 1024 if command == "devices" else 16384)
+        if size > max_size:
             raise ValueError("oversized control response")
         payload = read(size)
         tag = hmac.digest(key, b"AluminOS control response v1" + challenge + op + header + payload, "sha256")
@@ -192,6 +193,7 @@ if __name__ == "__main__":
                         help="additional control path to the same guest")
     parser.add_argument("--timeout", type=float, default=5.0, help="control timeout per path in seconds")
     parser.add_argument("--profile", choices=tuple(POWER_PROFILES), help="power profile for power-profile command")
+    parser.add_argument("--out", type=Path, help="output PNG path for screenshot command")
     parser.add_argument("application", nargs="?", choices=APPLICATIONS)
     tokens = sys.argv[1:]
     split = tokens.index("--") if "--" in tokens else len(tokens)
@@ -224,6 +226,59 @@ if __name__ == "__main__":
         response = paths.query("power-profile", power_profile=args.profile)
         sys.stdout.buffer.write(response)
         sys.exit(0 if response.startswith(b"power_profile=") else 1)
+    if args.command == "screenshot":
+        import struct
+        import zlib
+        paths.timeout = max(paths.timeout, 20.0)
+        payload = paths.query("screenshot")
+        if len(payload) < 20 or payload[:4] != b"AS56":
+            raise ValueError("invalid screenshot header")
+        out_w, out_h, orig_w, orig_h = struct.unpack(">4I", payload[4:20])
+        rgb = bytearray()
+        pos = 20
+        end = len(payload)
+        while pos < end:
+            ctrl = payload[pos]
+            pos += 1
+            if ctrl & 0x80:
+                count = (ctrl & 0x7f) + 2
+                px = payload[pos] | (payload[pos + 1] << 8)
+                pos += 2
+                r = ((px >> 11) & 0x1f) * 255 // 31
+                g = ((px >> 5) & 0x3f) * 255 // 63
+                b = (px & 0x1f) * 255 // 31
+                rgb.extend(bytes((r, g, b)) * count)
+            else:
+                count = (ctrl & 0x7f) + 1
+                for _ in range(count):
+                    px = payload[pos] | (payload[pos + 1] << 8)
+                    pos += 2
+                    r = ((px >> 11) & 0x1f) * 255 // 31
+                    g = ((px >> 5) & 0x3f) * 255 // 63
+                    b = (px & 0x1f) * 255 // 31
+                    rgb.append(r)
+                    rgb.append(g)
+                    rgb.append(b)
+        if len(rgb) != out_w * out_h * 3:
+            raise ValueError(f"screenshot pixel count mismatch: got {len(rgb)} for {out_w}x{out_h}")
+        raw = bytearray()
+        stride = out_w * 3
+        for y in range(out_h):
+            raw.append(0)
+            raw.extend(rgb[y * stride:(y + 1) * stride])
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">2I5B", out_w, out_h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b"")
+        )
+        out_path = args.out or Path("target/screenshot.png")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png)
+        print(f"saved {out_path} ({out_w}x{out_h} from {orig_w}x{orig_h}, wire={len(payload)}B, png={len(png)}B)")
+        sys.exit(0)
     if args.command == "launch":
         response = paths.query("launch", application=args.application, arguments=arguments)
         sys.stdout.buffer.write(response)

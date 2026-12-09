@@ -516,13 +516,16 @@ pub fn service_pending(
     let Ok(id_word) = device.config_read(0, aluminos_acpi::host::Width::U32) else {
         return;
     };
-    let aux_ctl = aux_ctl_for((id_word >> 16) as u16);
+    let pci_id = (id_word >> 16) as u16;
+    let aux_ctl = aux_ctl_for(pci_id);
     if let Ok(applied) = device
         .enable_memory()
         .map_err(Error::Io)
         .and_then(|()| {
             let mut bus = BacklightBus::new(device, host);
-            set_edp_backlight_nits_at(&mut bus, aux_ctl, target)
+            super::intel_dmc::with_wakelock(&mut bus, pci_id == 0xb080, |bus| {
+                set_edp_backlight_nits_at(bus, aux_ctl, target)
+            })
         })
     {
         crate::application_runtime::log_line(format_args!(

@@ -104,6 +104,10 @@ def parse_power_payload(text: str, host_ts: float | None = None) -> dict[str, An
             rapl["pkg_c6"] = _int(kv.get("pkg_c6"))
             rapl["pkg_c8"] = _int(kv.get("pkg_c8"))
             rapl["pkg_c10"] = _int(kv.get("pkg_c10"))
+            if "core_c6" in kv:
+                rapl["core_c6"] = _int(kv.get("core_c6"))
+            if "core_c7" in kv:
+                rapl["core_c7"] = _int(kv.get("core_c7"))
             rapl["pkg_tsc"] = _int(kv.get("pkg_tsc"))
             rapl["pkg_temp_c"] = _int(kv.get("pkg_temp_c"))
             rapl["perf_limit"] = _int(kv.get("perf_limit"))
@@ -115,7 +119,7 @@ def parse_power_payload(text: str, host_ts: float | None = None) -> dict[str, An
             if cpu_id is not None:
                 entry = cpus.setdefault(cpu_id, {})
                 for key in ("hwp_min", "hwp_max", "hwp_desired", "hwp_epp",
-                            "generation", "tsc", "aperf", "mperf"):
+                            "generation", "tsc", "aperf", "mperf", "cc6", "cc7"):
                     if key in kv:
                         entry[key] = _int(kv[key])
         elif first == "cpu_idle":
@@ -132,8 +136,11 @@ def parse_power_payload(text: str, host_ts: float | None = None) -> dict[str, An
                 "requested_mhz": _int(kv.get("gt_requested_mhz")),
                 "limits": _int(kv.get("gt_limits")),
                 "rc6_ticks": _int(kv.get("rc6_ticks")),
+                "mc6_ticks": _int(kv.get("mc6_ticks")),
                 "rc6_tick_ns": _int(kv.get("rc6_tick_ns"), 1280),
             }
+        elif first == "intel_display":
+            sample["intel_display"] = {k: _int(v) for k, v in kv.items()}
         elif first == "display_backlight" or "display_backlight" in tokens:
             if "power_profile" in kv:
                 sample["power_profile"] = kv.get("power_profile")
@@ -251,6 +258,10 @@ def compute_interval(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str, An
                     any_c = True
             if any_c:
                 out["pkg_active_pct"] = round(max(0.0, 100.0 - res_sum), 2)
+            for field, key in (("core_c6", "cc6_pct"), ("core_c7", "cc7_pct")):
+                dc = delta_u64(cr.get(field), pr.get(field))
+                if dc is not None:
+                    out[key] = round(min(100.0, max(0.0, (dc / dtsc) * 100.0)), 2)
         if cr.get("pkg_temp_c") is not None:
             out["pkg_temp_c"] = cr["pkg_temp_c"]
         if cr.get("perf_limit") is not None:
@@ -270,6 +281,9 @@ def compute_interval(prev: dict[str, Any], curr: dict[str, Any]) -> dict[str, An
             tick_ns = cg.get("rc6_tick_ns") or 1280
             if dns and dns > 0 and drc6 is not None:
                 out["gt_rc6_pct"] = round(min(100.0, max(0.0, (drc6 * tick_ns / dns) * 100.0)), 2)
+            dmc6 = delta_wrapped(cg.get("mc6_ticks"), pg.get("mc6_ticks"), 32)
+            if dns and dns > 0 and dmc6 is not None:
+                out["gt_mc6_pct"] = round(min(100.0, max(0.0, (dmc6 * tick_ns / dns) * 100.0)), 2)
 
     # --- Display Backlight ---
     bl = curr.get("display_backlight")

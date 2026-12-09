@@ -163,6 +163,7 @@ pub(crate) struct NativeUsb {
     snapshot_index: usize, snapshot_request: usize,
     root_notification:Option<alloc::sync::Arc<RootNotification>>,
     host:&'static BootstrapHost,
+    device:&'static crate::pci_device::Device<'static>,
     has_msix:bool,
     controller:Box<Controller<NativeBus>>,
     storage:aluminos_usb::storage_service::Storage,
@@ -179,6 +180,7 @@ pub(crate) struct NativeUsb {
 }
 pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend,has_msix:bool)->Result<NativeUsb> {
     let _mask=Mask::new(host);
+    let device = transport.device();
     let source=Some(transport.service_source().map_err(|_|Error::Adapter("irq-source",0))?);
     let memory=ManuallyDrop::new(transport.allocate_dma(MEMORY_BYTES).map_err(|_|Error::Adapter("allocation",MEMORY_BYTES))?);
     transport.enable_dma().map_err(|_|Error::Adapter("bus-master",0))?;
@@ -193,7 +195,7 @@ pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend,has_m
         Ok::<usize, Error>(index)
     })?;
     cameras::refresh(snapshot_index, &controller);
-    Ok(NativeUsb{camera:None,level:None,snapshot_index,snapshot_request:0,root_notification:None,host,has_msix,controller,storage,diagnostic:None,publisher:None,network:None,audio:None,watching:false,writing:false,recovering:false,reconnecting:false,source,route:None,last_counts,last_pen:None})
+    Ok(NativeUsb{camera:None,level:None,snapshot_index,snapshot_request:0,root_notification:None,host,device,has_msix,controller,storage,diagnostic:None,publisher:None,network:None,audio:None,watching:false,writing:false,recovering:false,reconnecting:false,source,route:None,last_counts,last_pen:None})
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BootNetworkPhase { Startup, Recovery }
@@ -610,6 +612,10 @@ impl NativeUsb {
         {if let Some((s,_))=&mut self.network{s.close(&mut self.controller)?;}self.network=None;if let Some((s,_))=&mut self.audio{s.close(&mut self.controller)?;}self.audio=None;self.publisher=None;}
         record(format_args!("usb-shutdown completed"));
         Ok(())
+    }
+    pub(crate) fn shutdown_and_suspend_d3hot(mut self) -> Result<bool> {
+        self.shutdown()?;
+        Ok(self.device.suspend_d3hot().unwrap_or(false))
     }
 }
 fn input_error(error:Error)->aluminos_input::Error {

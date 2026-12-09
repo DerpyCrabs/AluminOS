@@ -10,7 +10,7 @@ pub struct AppWindowId(pub u64);
 pub struct ViewId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRole { Browser, Application, Shell }
-pub const PANEL_HEIGHT:u32=40;
+pub const PANEL_HEIGHT:u32=32;
 /// Native frame layout, independent of frontend DOM refresh. The overlay itself
 /// occupies the full output; ordinary/app frames keep their complete title and
 /// a positive content viewport below its panel.
@@ -26,25 +26,38 @@ pub fn active_output(desktop:&Desktop)->Rect {
     layout.outputs()[index]
 }
 pub fn fit_on_output(bounds:Rect,output:Rect)->Result<Rect,Error> {
+    fit_on_output_for(bounds, output, PANEL_HEIGHT, 36)
+}
+pub fn fit_on_output_for(bounds:Rect,output:Rect,panel_height:u32,title_height:u32)->Result<Rect,Error> {
     let local=Rect{x:bounds.x.saturating_sub(output.x),y:bounds.y.saturating_sub(output.y),..bounds};
-    let fitted=fit_to_output(local,output.width,output.height)?;
+    let fitted=fit_to_output_for(local,output.width,output.height,panel_height,title_height)?;
     Ok(Rect{x:fitted.x.checked_add(output.x).ok_or(Error::InvalidFrame)?,y:fitted.y.checked_add(output.y).ok_or(Error::InvalidFrame)?,..fitted})
 }
 /// Shell geometry requires its panel, complete title and positive body.
 /// Hardware may advertise smaller modes; its consumer must suspend those.
 pub fn validate_output(width:u32,height:u32)->Result<(),Error> {
-    if width==0 || height<PANEL_HEIGHT+37 || width>i32::MAX as u32 || height>i32::MAX as u32 {
+    validate_output_for(width, height, PANEL_HEIGHT, 36)
+}
+pub fn validate_output_for(width:u32,height:u32,panel_height:u32,title_height:u32)->Result<(),Error> {
+    let min_height = panel_height.saturating_add(title_height).saturating_add(1);
+    if width==0 || height<min_height || width>i32::MAX as u32 || height>i32::MAX as u32 {
         return Err(Error::InvalidFrame);
     }
     Ok(())
 }
 pub fn work_area(output: Rect) -> Result<Rect, Error> {
-    validate_output(output.width, output.height)?;
-    Ok(Rect { height: output.height - PANEL_HEIGHT, ..output })
+    work_area_for(output, PANEL_HEIGHT, 36)
+}
+pub fn work_area_for(output: Rect, panel_height: u32, title_height: u32) -> Result<Rect, Error> {
+    validate_output_for(output.width, output.height, panel_height, title_height)?;
+    Ok(Rect { height: output.height - panel_height, ..output })
 }
 fn fit_to_output(bounds:Rect,width:u32,height:u32)->Result<Rect,Error> {
-    let area = work_area(Rect { x: 0, y: 0, width, height })?;
-    if bounds.width==0 || bounds.height<=36 {return Err(Error::InvalidNode);}
+    fit_to_output_for(bounds, width, height, PANEL_HEIGHT, 36)
+}
+fn fit_to_output_for(bounds:Rect,width:u32,height:u32,panel_height:u32,title_height:u32)->Result<Rect,Error> {
+    let area = work_area_for(Rect { x: 0, y: 0, width, height }, panel_height, title_height)?;
+    if bounds.width==0 || bounds.height<=title_height {return Err(Error::InvalidNode);}
     let w=bounds.width.min(width);let h=bounds.height.min(area.height);
     Ok(Rect{x:bounds.x.max(0).min((width-w) as i32),
         y:bounds.y.clamp(0, (area.height-h) as i32),width:w,height:h})

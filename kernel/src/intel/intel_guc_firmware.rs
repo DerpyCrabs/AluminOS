@@ -26,6 +26,11 @@ pub fn pinned_ptl() -> &'static [u8] {
 }
 
 #[cfg(not(test))]
+pub fn pinned_xe3lpd_dmc() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"),"/xe3lpd-dmc-2.36.bin"))
+}
+
+#[cfg(not(test))]
 pub fn pinned_for_device(pci_id: u16) -> &'static [u8] {
     if pci_id == 0xb080 {
         pinned_ptl()

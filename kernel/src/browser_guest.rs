@@ -1015,6 +1015,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
                     let status = unsafe { aluminos_primary_browser_v1_open(url.as_ptr(),url.len()) };
                     native_failure(format_args!("primary-browser open status={status}"));
                 } else {
+                    started.owner.close_primary_browser_for_desktop();
                     native_failure(format_args!("primary-browser skipped url=about:desktop"));
                 }
                 browser_opened_ns = Some(services().unwrap_or_else(||fatal()).host.now_ns());

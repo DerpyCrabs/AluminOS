@@ -30,7 +30,7 @@ extern "C" bool aluminos_derpbird_window_closes_with(void const*, u64, bool);
 extern "C" void aluminos_derpbird_window_destroy(void*);
 extern "C" bool aluminos_derpbird_change_bookmarks(u8 const*, size_t, void*, bool (*)(void*, u8 const*, size_t));
 extern "C" bool aluminos_derpbird_download_action(u8 const*, size_t, u8, bool, void*, void (*)(void*, u8));
-extern "C" bool aluminos_derpbird_window_request(void*, u8 const*, size_t, u32, u32, void*, bool (*)(void*, u8 const*, size_t), void*, void (*)(void*, u8 const*, size_t));
+extern "C" bool aluminos_derpbird_window_request(void*, u8 const*, size_t, u32, u32, u32, void*, bool (*)(void*, u8 const*, size_t), void*, void (*)(void*, u8 const*, size_t));
 
 #ifdef ALUMINOS_CURRENT_DESKTOP
 extern "C" uint32_t aluminos_derpbird_qualification_requested();
@@ -951,8 +951,9 @@ private:
             if (!value.is_error())
                 *static_cast<Optional<JsonValue>*>(context) = value.release_value();
         };
+        auto scale_millis = static_cast<u32>(clamp(m_view.device_pixel_ratio(), 1.0, 4.0) * 1000.0 + 0.5);
         if (!aluminos_derpbird_window_request(m_window, input.bytes().data(), input.bytes().size(),
-            m_view.viewport_size().width().value(), m_view.viewport_size().height().value(), profile, save, &packet, receive)
+            m_view.viewport_size().width().value(), m_view.viewport_size().height().value(), scale_millis, profile, save, &packet, receive)
             || !packet.has_value() || !packet->is_object())
             return Error::from_errno(EINVAL);
         if (proxy_configuration.has_value())

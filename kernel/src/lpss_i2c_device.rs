@@ -88,6 +88,7 @@ pub struct NativeI2cHid {
     descriptor: HidDescriptor,
     decoder: TouchpadDecoder,
     last_poll_ns: u64,
+    last_event_ns: u64,
     ptp_enabled: bool,
     feat04: Option<u8>,
     feat0b: Option<u8>,
@@ -110,10 +111,14 @@ impl NativeI2cHid {
     }
 
     /// Probe an already-claimed Intel LPSS DesignWare I2C controller for an
-    /// I2C-HID touchpad at address `0x2C` (Sensel `SNSL0035:00`).
-    pub fn probe(host: &'static BootstrapHost, device: Device<'static>) -> Result<Self, ProbeError> {
-        device.enable_memory().map_err(ProbeError::Io)?;
-        let (descriptor, ptp_enabled, feat04, feat0b) = {
+    /// I2C-HID touchpad at address `0x2C` (Sensel `SNSL0035:00`). On failure,
+    /// powers the controller down into PCI D3hot and returns `(error, d3hot)`.
+    pub fn probe(
+        host: &'static BootstrapHost,
+        device: Device<'static>,
+    ) -> Result<Self, (ProbeError, bool)> {
+        let probed = (|| -> Result<(HidDescriptor, bool, Option<u8>, Option<u8>), ProbeError> {
+            device.enable_memory().map_err(ProbeError::Io)?;
             let mut bar = device.bar(0).map_err(ProbeError::Io)?;
             let resets = bar.read32(LPSS_RESETS).map_err(ProbeError::Io)?;
             if resets == u32::MAX {
@@ -191,15 +196,24 @@ impl NativeI2cHid {
                     }
                 }
             }
-            (descriptor, ptp_enabled, feat04, feat0b)
+            Ok((descriptor, ptp_enabled, feat04, feat0b))
+        })();
+        let (descriptor, ptp_enabled, feat04, feat0b) = match probed {
+            Ok(v) => v,
+            Err(err) => {
+                let d3 = device.suspend_d3hot().unwrap_or(false);
+                return Err((err, d3));
+            }
         };
+        let now = host.now_ns();
         Ok(Self {
             host,
             device,
             addr: SENSEL_I2C_ADDR,
             descriptor,
             decoder: TouchpadDecoder::new(),
-            last_poll_ns: host.now_ns(),
+            last_poll_ns: now,
+            last_event_ns: now,
             ptp_enabled,
             feat04,
             feat0b,
@@ -210,7 +224,21 @@ impl NativeI2cHid {
     }
 
     pub(crate) fn prepare_wait(&mut self) -> bool {
-        self.host.now_ns().saturating_sub(self.last_poll_ns) >= POLL_INTERVAL_NS
+        // Never report ready solely due to elapsed time: the compositor's own
+        // quiescent poll cadence wakes CPU 0 cleanly without preventing idle
+        // backoff or pinning CPU 0 in 125 Hz blocking I2C transfers.
+        false
+    }
+
+    fn effective_poll_interval_ns(&self, now: u64) -> u64 {
+        if now.saturating_sub(self.last_event_ns) < 2_000_000_000 {
+            return POLL_INTERVAL_NS;
+        }
+        match crate::system_power::power_profile() {
+            crate::system_power::PROFILE_POWER_SAVER => 64_000_000,
+            crate::system_power::PROFILE_PERFORMANCE => 16_000_000,
+            _ => 32_000_000,
+        }
     }
 }
 
@@ -228,7 +256,7 @@ impl InputSource for NativeI2cHid {
             return Ok(0);
         }
         let now = self.host.now_ns();
-        if now.saturating_sub(self.last_poll_ns) < POLL_INTERVAL_NS {
+        if now.saturating_sub(self.last_poll_ns) < self.effective_poll_interval_ns(now) {
             return Ok(0);
         }
         self.last_poll_ns = now;
@@ -265,6 +293,7 @@ impl InputSource for NativeI2cHid {
             .decoder
             .decode_i2c_frame(&frame[..read_len], &mut events);
         if emitted > 0 {
+            self.last_event_ns = now;
             sink.batch_at(&events[..emitted], now);
         }
         Ok(emitted)

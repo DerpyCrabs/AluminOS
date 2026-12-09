@@ -690,6 +690,8 @@ pub(crate) struct Activity {
     pub tsc: u64,
     pub aperf: u64,
     pub mperf: u64,
+    pub cc6: u64,
+    pub cc7: u64,
 }
 
 #[cfg(not(test))]
@@ -719,11 +721,15 @@ pub(crate) fn sample_if_requested(cpu: usize) {
         return;
     }
     if let Some(mut sample) = state.sample.try_lock() {
-        // SAFETY: configure verified native Intel and CPUID.06H:ECX[0] on this CPU.
-        let (aperf, mperf) = unsafe {
+        // SAFETY: configure verified native Intel and CPUID.06H:ECX[0] on this CPU;
+        // architectural core C6/C7 residency MSRs (0x3fd/0x3fe) are present on
+        // native Intel Core/Core Ultra processors where HWP is configured.
+        let (aperf, mperf, cc6, cc7) = unsafe {
             (
                 super::interrupt::read_msr(0xe8),
                 super::interrupt::read_msr(0xe7),
+                super::interrupt::read_msr(0x3fd),
+                super::interrupt::read_msr(0x3fe),
             )
         };
         *sample = Some(Activity {
@@ -731,6 +737,8 @@ pub(crate) fn sample_if_requested(cpu: usize) {
             tsc: super::smp::counter_ticks(),
             aperf,
             mperf,
+            cc6,
+            cc7,
         });
         state.completed.store(generation, Ordering::Relaxed);
     }

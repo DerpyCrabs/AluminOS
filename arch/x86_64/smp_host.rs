@@ -12,7 +12,7 @@ static IDLE_IPI: [AtomicU64; CAPACITY] = [const { AtomicU64::new(0) }; CAPACITY]
 static MEASURE_IDLE: AtomicBool = AtomicBool::new(false);
 static IDLE_TIMING: [[AtomicU64; 5]; CAPACITY] =
     [const { [const { AtomicU64::new(0) }; 5] }; CAPACITY];
-#[repr(C, align(64))]
+#[repr(C, align(256))]
 struct MonitorLine(AtomicU64);
 static MWAIT_LINES: [MonitorLine; CAPACITY] = [const { MonitorLine(AtomicU64::new(0)) }; CAPACITY];
 static IN_MWAIT: [AtomicBool; CAPACITY] = [const { AtomicBool::new(false) }; CAPACITY];

@@ -129,6 +129,7 @@ pub enum DesktopCommand<'a> {
     Merge { source: WindowId, target: WindowId },
     Detach(WindowId),
     Transfer { group: groups::GroupId, output: usize, slot: u8 },
+    UiScale { percent: u32 },
 }
 
 #[derive(Clone)]
@@ -152,6 +153,7 @@ pub struct Desktop {
     deferred_cursor_damage:Option<Rect>,
     width: u32,
     height: u32,
+    ui_scale_percent: u32,
     outputs:outputs::Layout,
     clipboard_anchor: Option<Point>,
     launcher_anchor: Option<Point>,
@@ -205,10 +207,31 @@ impl Desktop {
                 DesktopCommand::Merge { source, target } => candidate.merge_groups(source, target)?,
                 DesktopCommand::Detach(window) => candidate.detach_group_tab(window)?,
                 DesktopCommand::Transfer { group, output, slot } => candidate.transfer_group(group, output, slot)?,
+                DesktopCommand::UiScale { percent } => candidate.set_ui_scale_percent(percent)?,
             }
         }
         *self = candidate;
         *revision = next;
+        Ok(())
+    }
+
+    pub fn ui_scale_percent(&self) -> u32 {
+        self.ui_scale_percent
+    }
+    pub fn title_height(&self) -> u32 {
+        (36 * self.ui_scale_percent + 50) / 100
+    }
+    pub fn panel_height(&self) -> u32 {
+        (shell::PANEL_HEIGHT * self.ui_scale_percent + 50) / 100
+    }
+    pub fn work_area(&self, output: Rect) -> Result<Rect, Error> {
+        shell::work_area_for(output, self.panel_height(), self.title_height())
+    }
+    pub fn set_ui_scale_percent(&mut self, percent: u32) -> Result<(), Error> {
+        if !(100..=300).contains(&percent) {
+            return Err(Error::InvalidNode);
+        }
+        self.ui_scale_percent = percent;
         Ok(())
     }
 
@@ -253,6 +276,7 @@ impl Desktop {
             deferred_cursor_damage:None,
             width,
             height,
+            ui_scale_percent: 100,
             outputs,
             clipboard_anchor: None,
             launcher_anchor: None,
@@ -288,7 +312,7 @@ impl Desktop {
     /// survive; callers negotiate returned body extents with their producers.
     /// Capture is cancelled and the pointer waits for fresh absolute reports.
     pub fn resize_output(&mut self, width:u32, height:u32) -> Result<Vec<(WindowId,Rect)>,Error> {
-        if width==0 || height<36 || width>i32::MAX as u32 || height>i32::MAX as u32 {return Err(Error::InvalidFrame);}
+        if width==0 || height<self.title_height() || width>i32::MAX as u32 || height>i32::MAX as u32 {return Err(Error::InvalidFrame);}
         if (width,height)==(self.width,self.height) {return Ok(Vec::new());}
         let outputs=outputs::Layout::new(&[Rect{x:0,y:0,width,height}])?;
         let projection=GeometryProjection{output:Some((width,height)),..Default::default()};
@@ -372,7 +396,7 @@ impl Desktop {
     }
     /// Apply native shell geometry while retaining the application's image.
     pub fn set_bounds(&mut self,id:WindowId,bounds:Rect)->Result<(),Error> {
-        if bounds.x<0 || bounds.y<0 || bounds.width==0 || bounds.height<36
+        if bounds.x<0 || bounds.y<0 || bounds.width==0 || bounds.height<self.title_height()
             || u64::from(bounds.x as u32)+u64::from(bounds.width)>u64::from(self.width)
             || u64::from(bounds.y as u32)+u64::from(bounds.height)>u64::from(self.height) {return Err(Error::InvalidNode);}
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
@@ -400,7 +424,7 @@ impl Desktop {
     }
     fn prepare_window_mode(&self,i:usize,bounds:Rect,fullscreen:bool)->Result<PreparedWindowBounds,Error> {
         let w=&self.windows[i];let id=w.id;
-        let inset=if fullscreen{0}else{36};
+        let inset=if fullscreen{0}else{self.title_height()};
         let (title_id,body_id,handle_id)=(w.title,w.content,w.resize_handle);
         let mut root=self.scene.get(id.0)?.clone();root.position=Point{x:bounds.x,y:bounds.y};
         root.clip=Some(if self.window_visible(w) {Rect{x:0,y:0,width:bounds.width,height:bounds.height}} else {Rect{x:0,y:0,width:0,height:0}});
@@ -453,19 +477,20 @@ impl Desktop {
         let third = (opening == tiling::Opening::Thirds)
             .then(|| occupied.iter().position(Option::is_none).unwrap_or(2) as u8);
         let bounds = if opening == tiling::Opening::Floating { bounds } else {
-            let area = shell::work_area(self.outputs.outputs()[output])?;
-            opening.group_bounds(area, third, 8).filter(|r| r.height >= 36).ok_or(Error::InvalidNode)?
+            let area = self.work_area(self.outputs.outputs()[output])?;
+            opening.group_bounds(area, third, 8).filter(|r| r.height >= self.title_height()).ok_or(Error::InvalidNode)?
         };
         Ok((bounds, third, third.and_then(|slot| occupied[usize::from(slot)])))
     }
 
     pub fn add_window(&mut self, bounds: Rect, color: Color) -> Result<WindowId, Error> {
+        let title_height = self.title_height();
         if bounds.x < 0
             || bounds.y < 0
             || bounds.x as u32 >= self.width
             || bounds.y as u32 >= self.height
             || bounds.width == 0
-            || bounds.height < 36
+            || bounds.height < title_height
             || bounds.width > i32::MAX as u32
             || bounds.height > i32::MAX as u32
         {
@@ -491,14 +516,14 @@ impl Desktop {
                     x: 0,
                     y: 0,
                     width: bounds.width,
-                    height: 36,
+                    height: title_height,
                 },
                 Color::rgba(60, 86, 140, 255),
             ),
         )?;
         let mut content = Node::group();
-        content.position.y = 36;
-        content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - 36 });
+        content.position.y = title_height as i32;
+        content.clip = Some(Rect { x: 0, y: 0, width: bounds.width, height: bounds.height - title_height });
         let content = self.scene.insert(Some(id.0), content)?;
         let workspace = self.active_workspace(self.outputs.for_rect(bounds));
         self.groups.insert_single(single, id);
@@ -530,7 +555,7 @@ impl Desktop {
         if !self.window_visible(&self.windows[i]) {return Ok(Vec::new());}
         let b=projected_bounds(&self.windows[i],prospective);
         let mut body=Vec::new();body.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
-        body.push(body_rect(b,projected_fullscreen(&self.windows[i],prospective)));
+        body.push(body_rect(b,projected_fullscreen(&self.windows[i],prospective),self.title_height()));
         for upper in order.filter(|w|self.window_visible(w)).skip_while(|w|w.id!=id).skip(1) {body=subtract_regions(body,projected_bounds(upper,prospective))?;}
         for &overlay in self.effective_shell_regions(interactive,prospective)?.iter() {body=subtract_regions(body,overlay)?;}
         Ok(body)
@@ -539,7 +564,7 @@ impl Desktop {
         let (windows,scene)=(&self.windows,&self.scene);
         let w=windows.iter().find(|w|w.id==id)?;
         let Content::Image(image)=&scene.get(w.content).ok()?.content else{return None;};
-        let body=body_rect(w.bounds,w.fullscreen_restore.is_some());
+        let body=body_rect(w.bounds,w.fullscreen_restore.is_some(),self.title_height());
         let regions=self.visible_body_regions(id).ok()?;
         proof::attest(image,frame,body,self.exclude_transient(regions)?)
     }
@@ -854,8 +879,9 @@ impl Desktop {
         if regions.iter().any(|(action,r)|!(100..105 + tab_count).contains(action) || r.x<0 || r.y<0
             || r.width==0 || r.height==0 || r.x as u64+u64::from(r.width)>u64::from(b.width)
             || r.y as u64+u64::from(r.height)>u64::from(b.height)) {return Err(Error::InvalidFrame);}
+        let title_height = self.title_height();
         let mut title=self.scene.get(window.title)?.clone();
-        title.content=image.region(0,0,b.width,36)?.content();
+        title.content=image.region(0,0,b.width,title_height)?.content();
         title.clip=window.fullscreen_restore.is_some().then_some(Rect{x:0,y:0,width:0,height:0});
         let handle=if let Some(handle)=window.resize_handle {
             let mut node=self.scene.get(handle)?.clone();
@@ -873,7 +899,7 @@ impl Desktop {
         } else if adding_chrome {
             self.prepare_window_damage(index, core::iter::once(shadow_bounds(b)))?
         } else {
-            let title_rect = Rect { x: b.x, y: b.y, width: b.width, height: 36.min(b.height) };
+            let title_rect = Rect { x: b.x, y: b.y, width: b.width, height: title_height.min(b.height) };
             let handle_rect = has_handle.then(|| Rect {
                 x: b.x + b.width as i32 - 12,
                 y: b.y + b.height as i32 - 12,
@@ -909,7 +935,7 @@ impl Desktop {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let bounds = window.bounds;
         if window.decoration_extent != Some((bounds.width, bounds.height)) { return Ok(()); }
-        let expected = (bounds.width, bounds.height - window_inset(window));
+        let expected = (bounds.width, bounds.height - window_inset(window, self.title_height()));
         let matches = match &self.scene.get(window.content)?.content {
             Content::Image(image) => (image.width(), image.height()) == expected,
             Content::GpuImage(image) => (image.width(), image.height()) == expected,
@@ -927,7 +953,7 @@ impl Desktop {
         let index = self.windows.iter().position(|w| w.id == id).ok_or(Error::InvalidNode)?;
         let window = &self.windows[index];
         let mut node = self.scene.get(window.content)?.clone();
-        let inset=window_inset(window);
+        let inset=window_inset(window, self.title_height());
         let bounds=window.bounds;
         let previous=match &node.content {Content::Image(old)=>Some(old),_=>None};
         // Replaced geometry can expose old body pixels outside the new image.
@@ -969,7 +995,7 @@ impl Desktop {
         let index=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let window=&self.windows[index];
         let mut node=self.scene.get(window.content)?.clone();
-        let inset=window_inset(window);
+        let inset=window_inset(window, self.title_height());
         let bounds=window.bounds;
         let same_extent=matches!(&node.content,Content::GpuImage(old) if old.width()==image.width() && old.height()==image.height() && old.format()==image.format());
         let prepared = if !same_extent || damage.is_none() {
@@ -1004,7 +1030,7 @@ impl Desktop {
         let window = &self.windows[index];
         let mut node = self.scene.get(window.content)?.clone();
         node.content = Content::Group;
-        let inset=window_inset(window);
+        let inset=window_inset(window, self.title_height());
         let bounds=window.bounds;let content=window.content;
         let rect=Rect{y:bounds.y+inset as i32,height:bounds.height-inset,..bounds};
         let visible = self.window_visible(window);
@@ -1030,7 +1056,7 @@ impl Desktop {
         if self.windows.len() != 1 || self.shell_image.is_some() || self.scene.holds_frame(id.0) { return None; }
         let w = self.windows.iter().find(|w| w.id == id)?;
         if !self.window_visible(w) || w.resize_handle.is_some() || w.bounds.x < 0 || w.bounds.y < 0 { return None; }
-        let body = body_rect(w.bounds,w.fullscreen_restore.is_some());
+        let body = body_rect(w.bounds,w.fullscreen_restore.is_some(),self.title_height());
         if body.height == 0 || body.x as u64 + u64::from(body.width) > u64::from(self.width)
             || body.y as u64 + u64::from(body.height) > u64::from(self.height) { return None; }
         if let Some(p) = self.pointer().filter(|_| !self.cursor_plane) {
@@ -1087,7 +1113,7 @@ impl Desktop {
         let window=&self.windows[i];
         if image.width()>window.bounds.width.saturating_sub(96) || image.height()>24 {return Err(Error::InvalidNode);}
         let (title,existing,bounds)=(window.title,window.title_content,window.bounds);
-        let rect=Rect{height:36,..bounds};
+        let rect=Rect{height:self.title_height(),..bounds};
         let visible = window.fullscreen_restore.is_none() && self.window_visible(window);
         let occluded_check = visible && self.has_occluders_above(i);
         let prepared = if occluded_check {
@@ -1617,13 +1643,14 @@ impl Desktop {
         }
         let target = self.windows.iter().rev().find(|w| w.id != id && self.window_visible(w)
             && w.fullscreen_restore.is_none() && window_contains(w, pointer));
-        if let Some(target) = target.filter(|w| pointer.y - w.bounds.y < 36) {
+        let title_height = self.title_height();
+        if let Some(target) = target.filter(|w| pointer.y - w.bounds.y < title_height as i32) {
             return self.merge_groups(id, target.id);
         }
         let output = self.outputs.outputs()[self.outputs.nearest(pointer).0];
-        let area = shell::work_area(output)?;
+        let area = self.work_area(output)?;
         if let Some(bounds) = tiling::Zone::at_edge(area, pointer).and_then(|zone| zone.bounds(area, 8))
-            && bounds.width > 0 && bounds.height > 36
+            && bounds.width > 0 && bounds.height > title_height
         {
             self.set_bounds(id, bounds)?;
         }
@@ -1666,7 +1693,8 @@ impl Desktop {
     /// Content coordinates exclude decorations in ordinary mode, and cover the
     /// selected physical output in fullscreen. Surface ownership is unchanged.
     pub fn content_bounds(&self,id:WindowId)->Option<Rect> {
-        self.windows.iter().find(|w|w.id==id).map(|w|body_rect(w.bounds,w.fullscreen_restore.is_some()))
+        let title_height = self.title_height();
+        self.windows.iter().find(|w|w.id==id).map(|w|body_rect(w.bounds,w.fullscreen_restore.is_some(),title_height))
     }
     pub fn is_fullscreen(&self,id:WindowId)->bool {
         self.windows.iter().any(|w|w.id==id && w.fullscreen_restore.is_some())
@@ -1813,7 +1841,7 @@ impl Desktop {
             match capture {
                 Capture::Move{offset,..}=>{
                     bounds.x=(p.x-offset.x).clamp(0,self.width.saturating_sub(bounds.width) as i32);
-                    let visible=if w.resize_handle.is_some(){bounds.height}else{36};
+                    let visible=if w.resize_handle.is_some(){bounds.height}else{self.title_height()};
                     bounds.y=(p.y-offset.y).clamp(0,self.height.saturating_sub(visible) as i32);
                 },
                 Capture::Resize{start,original,..}=>{
@@ -1905,7 +1933,7 @@ impl Desktop {
                 || self.title_content_bounds(w.id).is_some_and(|r|
                 p.x>=r.x&&p.y>=r.y&&i64::from(p.x)<i64::from(r.x)+i64::from(r.width)
                 &&i64::from(p.y)<i64::from(r.y)+i64::from(r.height));
-            if i64::from(p.y) - i64::from(w.bounds.y) < i64::from(window_inset(w)) && !editor {
+            if i64::from(p.y) - i64::from(w.bounds.y) < i64::from(window_inset(w, self.title_height())) && !editor {
                 self.capture = Some(Capture::Move {
                     id: w.id, original: w.bounds, tab: member.map(|_| id),
                     offset: Point { x: p.x - w.bounds.x, y: p.y - w.bounds.y },
@@ -1977,9 +2005,9 @@ fn snapshot_node(node:&Node)->Result<Node,Error> {
     }
     Ok(node)
 }
-fn window_inset(window:&Window)->u32 {if window.fullscreen_restore.is_some(){0}else{36}}
-fn body_rect(bounds:Rect,fullscreen:bool)->Rect {
-    let inset=if fullscreen{0}else{36};Rect{y:bounds.y+inset as i32,height:bounds.height-inset,..bounds}
+fn window_inset(window:&Window,title_height:u32)->u32 {if window.fullscreen_restore.is_some(){0}else{title_height}}
+fn body_rect(bounds:Rect,fullscreen:bool,title_height:u32)->Rect {
+    let inset=if fullscreen{0}else{title_height};Rect{y:bounds.y+inset as i32,height:bounds.height-inset,..bounds}
 }
 fn projected_fullscreen(window:&Window,projection:GeometryProjection)->bool {
     projection.fullscreen.filter(|(id,_)|*id==window.id).map_or(window.fullscreen_restore.is_some(),|(_,enabled)|enabled)

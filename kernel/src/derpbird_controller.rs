@@ -75,6 +75,7 @@ pub unsafe extern "C" fn aluminos_derpbird_window_request(
     len: usize,
     width: u32,
     height: u32,
+    scale_millis: u32,
     storage_context: *mut c_void,
     save: extern "C" fn(*mut c_void, *const u8, usize) -> bool,
     context: *mut c_void,
@@ -118,7 +119,7 @@ pub unsafe extern "C" fn aluminos_derpbird_window_request(
             return false;
         }
     };
-    window.controller.publish_layout(width, height, &mut NativeBrowserHost(window.view));
+    window.controller.publish_layout(width, height, scale_millis, &mut NativeBrowserHost(window.view));
     reply(context, result.as_ptr(), result.len());
     true
 }
@@ -201,14 +202,25 @@ pub(crate) fn poll() {
                 let Some(&view) = frames.views.get(&document.id.0) else { continue };
                 if frames.detached.contains_key(&view) { continue; }
                 let output = aluminos_desktop::shell::active_output(&s.desktop);
-                let preferred = aluminos_scene::Rect { x:output.x.saturating_add(64), y:output.y.saturating_add(80),
-                    width:720, height:480 };
-                let Ok(bounds) = aluminos_desktop::shell::fit_on_output(preferred,output) else { retry=true; continue };
+                let scale = s.desktop.ui_scale_percent();
+                let title_height = s.desktop.title_height();
+                let preferred = aluminos_scene::Rect {
+                    x: output.x.saturating_add(((64 * scale + 50) / 100) as i32),
+                    y: output.y.saturating_add(((80 * scale + 50) / 100) as i32),
+                    width: ((720 * scale + 50) / 100).max(1),
+                    height: ((480 * scale + 50) / 100).max(title_height.saturating_add(1)),
+                };
+                let Ok(bounds) = aluminos_desktop::shell::fit_on_output_for(
+                    preferred,
+                    output,
+                    s.desktop.panel_height(),
+                    title_height,
+                ) else { retry=true; continue };
                 let Ok(app) = s.window_registry.frame_surface(&mut s.desktop,aluminos_desktop::shell::ViewId(view),bounds)
                     else { retry=true; continue };
                 frames.detached.insert(view,app);
                 s.shell_revision += 1;
-                configure.push((view,bounds.width,bounds.height-36));
+                configure.push((view,bounds.width,bounds.height.saturating_sub(title_height)));
             }
             s.retire_configures();
             configure

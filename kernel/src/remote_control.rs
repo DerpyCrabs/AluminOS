@@ -88,6 +88,7 @@ pub(crate) struct Session {
     deadline: u64,
     command: Option<u8>,
     pending_snapshot: Option<Vec<u8>>,
+    pending_screenshot: bool,
 }
 struct ControlServer {
     config: &'static Config,
@@ -205,7 +206,7 @@ impl aluminos_network::RuntimeService for ControlServer {
                 Ok(State::Connecting) => return true,
                 Ok(State::Connected) => self.active.push((id, Session {
                     config: self.config, challenge: None, request: Vec::new(),
-                    output: Vec::new(), sent: 0, deadline: now.saturating_add(5000), command: None, pending_snapshot: None,
+                    output: Vec::new(), sent: 0, deadline: now.saturating_add(5000), command: None, pending_snapshot: None, pending_screenshot: false,
                 })),
                 _ => { let _ = net.release(id); }
             }
@@ -249,11 +250,23 @@ impl Session {
             }
         }
         if self.command.is_some() && self.sent < self.output.len() {
-            self.sent += net.write_some(id, &self.output[self.sent..]).ok()?;
+            let end = self.sent.saturating_add(8192).min(self.output.len());
+            let written = net.write_some(id, &self.output[self.sent..end]).ok()?;
+            if written > 0 {
+                self.sent += written;
+                self.deadline = now.saturating_add(10_000);
+            }
             return Some(());
         }
         if self.pending_snapshot.is_some() {
             return self.send_snapshot();
+        }
+        if self.pending_screenshot {
+            if let Some(bytes) = crate::browser_gpu::take_screenshot() {
+                self.pending_screenshot = false;
+                return self.respond(24, &bytes);
+            }
+            return Some(());
         }
         let bytes = match net.receive(id).ok()? {
             Received::Pending => return Some(()),
@@ -364,8 +377,12 @@ impl Session {
                 let mut output = format!("monotonic_ms={now} ");
                 crate::arch::describe_cpu_power(&mut output);
                 if let Some(gt) = crate::intel_memory::request_power_sample() {
-                    let _ = writeln!(output, "gt_sample_ns={} gt_actual_mhz={} gt_requested_mhz={} gt_limits={:#x} rc6_ticks={} rc6_tick_ns=1280",
-                        gt.time_ns, gt.actual_mhz, gt.requested_mhz, gt.limits, gt.rc6_ticks);
+                    let _ = writeln!(output, "gt_sample_ns={} gt_actual_mhz={} gt_requested_mhz={} gt_limits={:#x} rc6_ticks={} mc6_ticks={} rc6_tick_ns=1280",
+                        gt.time_ns, gt.actual_mhz, gt.requested_mhz, gt.limits, gt.rc6_ticks, gt.mc6_ticks);
+                    let _ = writeln!(output, "intel_display dc={:#x} pw={:#x} dc5={} cdclk={:#x} mbus={:#x} dbuf={:#x} pmd_rsp={:#x} pmd_ctl={:#x} wm0={:#x} wm5={:#x} wm_sagv={:#x} sagv_lat={:#x} dp2={:#x} psr2={:#x} alpm={:#x} pkg_c_lat={:#x}",
+                        gt.dc_state_en, gt.pwr_well_ctl2, gt.dc5_count, gt.cdclk_ctl, gt.mbus_ctl, gt.plane_buf_cfg,
+                        gt.pmdemand_rsp, gt.pmdemand_ctl, gt.wm0, gt.wm5, gt.wm_sagv, gt.sagv_lat,
+                        gt.dp2_ctl, gt.psr2_status, gt.alpm_ctl, gt.pkg_c_lat);
                 }
                 let _ = writeln!(
                     output,
@@ -449,6 +466,13 @@ impl Session {
                 } else {
                     b"invalid\n".to_vec()
                 }
+            }
+            24 => {
+                crate::browser_gpu::request_screenshot();
+                crate::browser_guest::wake_foreground();
+                self.pending_screenshot = true;
+                self.deadline = now.saturating_add(10_000);
+                return Some(());
             }
             21 => { crate::browser_guest::wait_tracing::arm(now); b"armed wait tracing for 120 seconds\n".to_vec() }
             3 if crate::system_power::can_reboot() => b"reboot\n".to_vec(),

@@ -2,7 +2,13 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <unistd.h>
+
+namespace AluminOS {
+void set_default_device_pixel_ratio(double ratio);
+double default_device_pixel_ratio();
+}
 #include "Bindings.h"
 #include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/VM.h>
@@ -302,6 +308,8 @@ void restore_workspace_preferences()
         if (selected != (expanded ? count : monitor.workspace))
             commands.append({ output, 0, static_cast<u8>(selected), 0 });
     }
+    if (auto scale_percent = static_cast<u64>(lround(AluminOS::default_device_pixel_ratio() * 100.0)); scale_percent >= 100 && scale_percent <= 300 && scale_percent != 100)
+        commands.append({ 0, 6, 0, 0, scale_percent, nullptr, 0 });
     for (size_t offset = 0; offset < commands.size();) {
         auto count = min(commands.size() - offset, static_cast<size_t>(128));
         auto revision = aluminos_shell_snapshot_v1().revision;
@@ -499,7 +507,7 @@ ShellWindow window_by_id(u64 id) {
 bool browser_url(String const& url) {
     if (!url.byte_count()) return false;
     auto parsed=URL::Parser::basic_parse(url);
-    return parsed.has_value() && parsed->scheme()=="https"sv && !parsed->serialized_host().is_empty();
+    return parsed.has_value() && parsed->scheme().is_one_of("https"sv, "http"sv) && !parsed->serialized_host().is_empty();
 }
 struct LibraryDocument {
     String address;
@@ -510,19 +518,28 @@ struct LibraryDocument {
 };
 HashMap<u64, LibraryDocument> library_documents;
 
-bool schedule_browser(String url, bool private_window = false, Optional<LibraryDocument> document = {}) {
+bool schedule_browser(String url, bool private_window = false, Optional<LibraryDocument> document = {}, bool maximized = false) {
     // The complete UTF-8 launch is owned by a native task; neither VM nor native
     // State/Desktop borrows survive into document construction or callbacks.
     auto source = aluminos_shell_launch_source_v1();
-    auto task=AluminOSBrowser::owned_task([url=move(url), private_window, document=move(document), source] {
+    auto task=AluminOSBrowser::owned_task([url=move(url), private_window, document=move(document), maximized, source] {
         LaunchText path {}, media {};
         if (document.has_value()) {
             path = launch_text(document->path);
             if (document->media_type.has_value()) media = launch_text(*document->media_type);
         }
         auto window=aluminos_shell_new_browser_v1(source, path, media);if (!window.id) return;
-        auto result=aluminos_shell_v1_open_derpbird(window.view,window.width,window.height-36,
-            reinterpret_cast<u8 const*>(url.bytes_as_string_view().characters_without_null_termination()),url.byte_count(),private_window);
+        if (maximized) {
+            aluminos_shell_maximize_v1(aluminos_shell_snapshot_v1().revision, window.id, true);
+            window = window_by_id(window.id);
+            if (!window.id) return;
+        }
+        auto title_height = static_cast<u32>(lround(36.0 * AluminOS::default_device_pixel_ratio()));
+        auto body_height = window.height > title_height ? window.height - title_height : 1u;
+        auto* url_bytes = reinterpret_cast<u8 const*>(url.bytes_as_string_view().characters_without_null_termination());
+        auto result = document.has_value()
+            ? aluminos_shell_v1_open_url_result(window.view, window.width, body_height, url_bytes, url.byte_count(), nullptr, nullptr, true)
+            : aluminos_shell_v1_open_derpbird(window.view, window.width, body_height, url_bytes, url.byte_count(), private_window);
         dbgln("Shell browser startup id={} view={} status={}",window.id,window.view,result.status);
         if (!result.status) {
             VERIFY(result.producer_state == 1);
@@ -721,19 +738,21 @@ bool open_applet(u64 parent, String menu, i32 x, i32 y, bool keyboard, u64 group
     }
     auto task = AluminOSBrowser::owned_task([parent, menu = move(menu), x, y, keyboard, output, group, context] {
         auto display = aluminos_shell_output_v1(output);
-        auto width = min(display.width, menu == "sound"sv ? 368u : 560u);
-        auto height = min(display.height, menu == "sound"sv ? 210u : 420u);
+        double scale = AluminOS::default_device_pixel_ratio();
+        auto scaled_u32 = [scale](u32 v) { return static_cast<u32>(lround(v * scale)); };
+        auto width = min(display.width, scaled_u32(menu == "sound"sv ? 368u : 560u));
+        auto height = min(display.height, scaled_u32(menu == "sound"sv ? 210u : 420u));
         bool toast = menu == "toast"sv;
         bool osd = menu == "audio-osd"sv;
         ScopeGuard clear_pending = [&] { if (osd) audio_osd_pending = false; };
         if (!display.width || !display.height) return;
         if (toast) {
-            width = min(display.width, 336u);
-            height = min(display.height, 92u);
+            width = min(display.width, scaled_u32(336u));
+            height = min(display.height, scaled_u32(92u));
         }
         if (osd) {
-            width = min(display.width, 240u);
-            height = min(display.height, 96u);
+            width = min(display.width, scaled_u32(240u));
+            height = min(display.height, scaled_u32(96u));
         }
         bool blackout = menu == "blackout"sv;
         if (blackout) {
@@ -741,7 +760,7 @@ bool open_applet(u64 parent, String menu, i32 x, i32 y, bool keyboard, u64 group
             height = display.height;
         }
         auto view = blackout ? aluminos_shell_blackout_v1(output) : osd ? aluminos_shell_overlay_v1(display.x + static_cast<i32>((display.width - width) / 2),
-                              display.y + max(0, static_cast<i32>(display.height - height) - 44), width, height, false)
+                              display.y + max(0, static_cast<i32>(display.height - height) - static_cast<i32>(scaled_u32(44u))), width, height, false)
                        : toast ? aluminos_shell_overlay_v1(display.x + static_cast<i32>(display.width - width), display.y, width, height, true)
                           : aluminos_shell_popup_v1(parent, clamp(x, display.x, display.x + static_cast<i32>(display.width - 1)),
                                                   clamp(y, display.y, display.y + static_cast<i32>(display.height - 1)), width, height);
@@ -1002,7 +1021,7 @@ String desktop_state(u64 view)
                     raster.set("inset"sv, origin);
                     raster.set("position"sv, move(origin));
                     paint.set("raster"sv, move(raster));
-                    paint.set("width"sv, window.header_width);
+                    paint.set("width"sv, static_cast<u32>(lround(window.header_width / AluminOS::default_device_pixel_ratio())));
                     paint.set("revision"sv, aluminos_shell_decoration_revision_v1(view));
                     paint.set("active"sv, window.id);
                     paint.set("tabs"sv, move(tabs));
@@ -1056,14 +1075,15 @@ String desktop_state(u64 view)
             modules = move(selected_modules);
         }
         if (view == desktop_view) {
+            double scale = AluminOS::default_device_pixel_ratio();
             JsonObject background;
             background.set("output"sv, output);
             background.set("image"sv, selected_wallpaper(output));
             background.set("position"sv, preferences.has_value() ? preferences->get_string("wallpaperPosition"sv).value_or("center"_string) : "center"_string);
-            background.set("x"sv, monitor.x);
-            background.set("y"sv, monitor.y);
-            background.set("width"sv, monitor.width);
-            background.set("height"sv, monitor.height);
+            background.set("x"sv, static_cast<i32>(lround(monitor.x / scale)));
+            background.set("y"sv, static_cast<i32>(lround(monitor.y / scale)));
+            background.set("width"sv, static_cast<u32>(lround(monitor.width / scale)));
+            background.set("height"sv, static_cast<u32>(lround(monitor.height / scale)));
             backgrounds.must_append(move(background));
         }
         panels.set(name, move(modules));
@@ -1083,6 +1103,7 @@ String desktop_state(u64 view)
         style.set("launcherButton"sv, preferences.has_value() ? preferences->get_bool("launcherButton"sv).value_or(true) : true);
         style.set("tasksWhenOccupied"sv, preferences.has_value() && preferences->get_bool("tasksWhenOccupied"sv).value_or(false));
         style.set("trailingClock"sv, preferences.has_value() && preferences->get_bool("trailingClock"sv).value_or(false));
+        style.set("roundedCorners"sv, preferences.has_value() && preferences->get_bool("roundedCorners"sv).value_or(false));
         styles.set(name, move(style));
     }
     JsonArray choices;
@@ -1155,6 +1176,7 @@ bool commit_desktop_frame(u64 view, JsonObject const& frame)
     if (!revision.has_value() || !list.has_value() || list->size() > 4096) return false;
     Vector<ShellRegion> regions;
     if (regions.try_ensure_capacity(list->size()).is_error()) return false;
+    double scale = AluminOS::default_device_pixel_ratio();
     for (auto const& item : list->values()) {
         if (!item.is_object()) return false;
         auto const& rect = item.as_object();
@@ -1164,7 +1186,13 @@ bool commit_desktop_frame(u64 view, JsonObject const& frame)
         auto height = rect.get_integer<u32>("height"sv);
         auto target = rect.get_integer<u64>("target"sv);
         if (!x.has_value() || !y.has_value() || !width.has_value() || !height.has_value() || !target.has_value()) return false;
-        regions.append({ *x, *y, *width, *height, *target });
+        regions.append({
+            static_cast<i32>(lround(*x * scale)),
+            static_cast<i32>(lround(*y * scale)),
+            static_cast<u32>(lround(*width * scale)),
+            static_cast<u32>(lround(*height * scale)),
+            *target
+        });
     }
     return desktop_command([&] {
         if (!aluminos_shell_regions_v1(view, *revision, regions.data(), regions.size())) return false;
@@ -1371,8 +1399,9 @@ JS::ThrowCompletionOr<Value> desktop_request(u64 view, JS::VM& vm)
                 });
             } else if (auto menu = args->get_string("menu"sv); menu.has_value()) {
                 // DOMRect anchors may be fractional after CSS layout.
+                double scale = AluminOS::default_device_pixel_ratio();
                 auto coordinate = [&](StringView key) {
-                    auto value = args->get_double_with_precision_loss(key).value_or(0.0);
+                    auto value = args->get_double_with_precision_loss(key).value_or(0.0) * scale;
                     return static_cast<i32>(clamp(value, -2147483648.0, 2147483647.0));
                 };
                 auto x = coordinate("x"sv);
@@ -1392,7 +1421,8 @@ JS::ThrowCompletionOr<Value> desktop_request(u64 view, JS::VM& vm)
                     if (!applet_views.contains(view)) return false;
                     auto measured = args->get_integer<u32>("height"sv);
                     if (auto extent = menu_extents.get(view); extent.has_value() && measured.has_value() && *measured) {
-                        auto height = min(*measured, extent->max_height);
+                        auto scaled = static_cast<u32>(lround(*measured * AluminOS::default_device_pixel_ratio()));
+                        auto height = min(scaled, extent->max_height);
                         requested_menu_heights.set(view, height);
                         return true;
                     }
@@ -1573,10 +1603,16 @@ JS::ThrowCompletionOr<Value> desktop_request(u64 view, JS::VM& vm)
     return Value(true);
 }
 
+u32 css_to_device_u32(u32 value) {
+    return static_cast<u32>(lround(value * AluminOS::default_device_pixel_ratio()));
+}
+i32 css_to_device_i32(i32 value) {
+    return static_cast<i32>(lround(value * AluminOS::default_device_pixel_ratio()));
+}
 u64 create_menu(u64 parent,i32 x,i32 y,MenuRecord record) {
     auto output=aluminos_shell_snapshot_v1();
-    auto width=min(256u,output.output_width);
-    auto height=min(static_cast<u32>(record.items.size()*32+10),output.output_height);
+    auto width=min(css_to_device_u32(256u),output.output_width);
+    auto height=min(css_to_device_u32(static_cast<u32>(record.items.size()*32+10)),output.output_height);
     auto view=aluminos_shell_popup_v1(parent,x,y,width,height);if (!view) {
         if (!record.root && !record.native) menu_notifications.append({record.parent,record.token,0,metadata(record.parent).document});
         return 0;
@@ -1615,7 +1651,7 @@ JS::ThrowCompletionOr<Vector<MenuItem>> read_menu(JS::VM& vm,JS::Value value,Has
     return result;
 }
 JS::ThrowCompletionOr<Value> menu_open(u64 parent,JS::VM& vm) {
-    auto x=TRY(vm.argument(0).to_i32(vm)),y=TRY(vm.argument(1).to_i32(vm));
+    auto x=css_to_device_i32(TRY(vm.argument(0).to_i32(vm))),y=css_to_device_i32(TRY(vm.argument(1).to_i32(vm)));
     HashTable<u32> ids;auto items=TRY(read_menu(vm,vm.argument(2),ids));if (items.is_empty()) return JS::js_null();
     u64 token {};
     if (!desktop_command([&] {
@@ -1659,7 +1695,7 @@ JS::ThrowCompletionOr<Value> menu_choose(u64 view,JS::VM& vm) {
             auto const& item=record.items[i];if (item.id!=id || item.disabled) continue;
             if (!item.children.is_empty()) {
                 MenuRecord child{record.parent,record.token,record.root,item.children,0,false,{}};
-                auto task=AluminOSBrowser::owned_task([view,y=row_y,child=move(child)]() mutable {create_menu(view,256,y,move(child));});
+                auto task=AluminOSBrowser::owned_task([view,x=css_to_device_i32(256),y=css_to_device_i32(row_y),child=move(child)]() mutable {create_menu(view,x,y,move(child));});
                 return aluminos_shell_schedule_retirement_v1(task)!=0;
             }
             auto root=menus.find(record.root);if (root==menus.end()) return false;
@@ -1736,16 +1772,30 @@ extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view)
     if (preferences.is_error()) dbgln("AluminOS: invalid desktop configuration: {}", preferences.error());
     preferences_writable = !preferences.is_error();
     desktop_preferences = preferences.is_error() ? JsonObject {} : preferences.release_value();
+    double configured_scale = 1.0;
+    if (auto outputs = desktop_preferences.get_object("outputs"sv); outputs.has_value()) {
+        if (auto settings = outputs->get_object("1"sv); settings.has_value()) {
+            if (auto s = settings->get_double_with_precision_loss("scale"sv); s.has_value() && *s >= 1.0 && *s <= 4.0)
+                configured_scale = *s;
+        }
+    }
+    AluminOS::set_default_device_pixel_ratio(configured_scale);
     restore_workspace_preferences();
     restore_launch_rules();
     sync_desktop_preferences(aluminos_shell_snapshot_v1(), true);
     auto origin = configured_media_origin(desktop_preferences);
     if (origin.is_error()) dbgln("AluminOS: invalid media server: {}", origin.error());
     media_origin = origin.is_error() ? Optional<String> {} : origin.release_value();
+    auto wallpaper_name = selected_wallpaper(0);
+    fprintf(stderr, "AluminOS: desktop-config scale=%.2f wallpaper=%.*s\n",
+        configured_scale, static_cast<int>(wallpaper_name.byte_count()), wallpaper_name.bytes_as_string_view().characters_without_null_termination());
+    desktop_view = view;
     auto status=AluminOSShell::open_desktop_surface(view, data.output_width, data.output_height,
         1, {}, install);
-    if (status) return status;
-    desktop_view=view;
+    if (status) {
+        desktop_view = 0;
+        return status;
+    }
     last_viewport_revision=0;
     return 0;
 }
@@ -1799,12 +1849,55 @@ static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)
     }
     return ready;
 }
+static bool startup_documents_restored = false;
+static void restore_startup_documents()
+{
+    if (startup_documents_restored || !aluminos_shell_network_lease_v1() || !media_origin.has_value())
+        return;
+    startup_documents_restored = true;
+    auto docs = desktop_preferences.get_object("documents"sv);
+    if (!docs.has_value())
+        return;
+    docs->for_each_member([&](String const&, JsonValue const& entry) {
+        if (!entry.is_object()) return;
+        auto spec = entry.as_object().get_object("spec"sv);
+        if (!spec.has_value()) return;
+        auto path = spec->get_string("path"sv);
+        auto folder = spec->get_bool("folder"sv).value_or(false);
+        auto reader = spec->get_bool("reader"sv).value_or(false);
+        if (!path.has_value() || path->byte_count() > 4096 || (path->is_empty() && (!folder || reader)))
+            return;
+        auto encoded = URL::percent_encode(path->bytes_as_string_view(), URL::PercentEncodeSet::Component);
+        StringBuilder address;
+        address.append(*media_origin);
+        if (folder && !reader) {
+            address.appendff("/?dir={}", encoded);
+        } else {
+            address.appendff("/desktop?mode=viewer&viewing={}", encoded);
+            auto raw = path->bytes_as_string_view();
+            if (auto slash = raw.find_last('/'); slash.has_value())
+                address.appendff("&dir={}", URL::percent_encode(raw.substring_view(0, *slash), URL::PercentEncodeSet::Component));
+            auto type = spec->get_string("mediaType"sv);
+            if (reader) address.append("&kind=folder"sv);
+            else if (type.has_value() && type->is_one_of("pdf"sv, "book"sv)) address.appendff("&kind={}", *type);
+        }
+        auto target = address.to_string_without_validation();
+        if (target.byte_count() > 8192) return;
+        LibraryDocument document { target, *path, folder, reader, {} };
+        if (auto type = spec->get_string("mediaType"sv); type.has_value()) document.media_type = *type;
+        bool maximized = false;
+        if (auto placement = entry.as_object().get_object("placement"sv); placement.has_value())
+            maximized = placement->get_string("zone"sv) == "max"sv;
+        schedule_browser(move(target), false, move(document), maximized);
+    });
+}
 extern "C" void aluminos_shell_v1_tick(uint64_t view)
 {
     if (refreshing_desktop) return;
     refreshing_desktop=true;
     ScopeGuard finish_refresh=[] {refreshing_desktop=false;};
     poll_menus();
+    restore_startup_documents();
     auto notice = aluminos_shell_notice_state_v1(aluminos_shell_network_lease_v1() != 0);
     if (toast_view && !notice.toast) aluminos_shell_popup_close_v1(toast_view);
     if (notice.toast != displayed_toast) {
@@ -1909,7 +2002,7 @@ void context_menu(u64 parent,Web::CSSPixelPoint position,String url) {
         auto m=metadata(parent);
         Vector<MenuItem> items;items.append({1,"Back"_string,!m.back,{}});items.append({2,"Forward"_string,!m.forward,{}});items.append({3,"Reload"_string,false,{}});
         if (browser_url(url)) items.append({4,"Open link"_string,false,{}});
-        auto task=AluminOSBrowser::owned_task([parent,x=position.x().to_int(),y=position.y().to_int(),items=move(items),url=move(url)]() mutable {
+        auto task=AluminOSBrowser::owned_task([parent,x=css_to_device_i32(position.x().to_int()),y=css_to_device_i32(position.y().to_int()),items=move(items),url=move(url)]() mutable {
             create_menu(parent,x,y,{parent,++next_menu_token,0,move(items),0,true,move(url)});
         });
         aluminos_shell_schedule_retirement_v1(task);

@@ -518,7 +518,7 @@ impl BrowserRenderer {
             let Some(sink)=sink else{return 4;};
             let Some(pipe)=sink.pipe() else{return 4;};
             if sink.arm(gpu.device,gpu.host,base,&frame_damage).is_err(){return 4;}
-            self.pending_flip[index]=Some((pipe,base,gpu.host.now_ns().saturating_add(75_000_000)));
+            self.pending_flip[index]=Some((pipe,base,gpu.host.now_ns().saturating_add(200_000_000)));
             0
         })};
         if status!=0{return Err(-4);}
@@ -533,17 +533,32 @@ impl BrowserRenderer {
         let Some((pipe,address,deadline))=*pending else{return Ok(Some(submitted));};
         let gpu=&self.graphics.gpu;
         let mut stamp=None;
+        let display30 = crate::intel_gpu::is_panther_lake(gpu.memory.pci_id);
+        let timed_out = gpu.host.now_ns() >= deadline;
         let status=unsafe {crate::intel_memory::owner::on_home(self.graphics.dispatch(),|_| {
             let result=if index==0 && self.scanout.display.lock().dp.is_none() {
                 self.scanout.display.lock().primary_linear_step(address,self.output_pitch,false,&aluminos_scene::DamageRegion::Clean)
             } else {
-                crate::intel_memory::DisplayPortSink::poll(gpu.device,gpu.host,pipe,address)
+                crate::intel_memory::DisplayPortSink::poll_for(gpu.device,gpu.host,pipe,address,display30)
             };
             match result {
-                Ok(result)=>{stamp=result;0},Err(_)=>4
+                Ok(result)=>{
+                    stamp=result;
+                    if result.is_none() && timed_out {
+                        crate::intel_memory::DisplayPortSink::release_wakelock(gpu.device,gpu.host,display30);
+                    }
+                    0
+                }
+                Err(_)=>{
+                    crate::intel_memory::DisplayPortSink::release_wakelock(gpu.device,gpu.host,display30);
+                    4
+                }
             }
         })};
-        if status!=0 || (stamp.is_none() && gpu.host.now_ns()>=deadline) {return Err(-4);}
+        if status!=0 || (stamp.is_none() && timed_out) {
+            crate::browser_guest::native_failure(format_args!("intel-poll-output-timeout index={index} status={status} address={address:#x}"));
+            return Err(-4);
+        }
         if let Some(latched)=stamp {
             if index==0 { self.stamp=latched; self.scanout.display.lock().desktop_presented(address,self.output_pitch); }
             *pending=None;

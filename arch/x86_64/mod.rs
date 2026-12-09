@@ -212,7 +212,7 @@ pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
             );
             let _ = writeln!(
                 output,
-                "rapl_domains pp0_energy_ticks={} pp1_energy_ticks={} psys_energy_ticks={} pkg_c2={} pkg_c6={} pkg_c8={} pkg_c10={} pkg_tsc={} pkg_temp_c={} perf_limit={:#x} hwp_profile={}",
+                "rapl_domains pp0_energy_ticks={} pp1_energy_ticks={} psys_energy_ticks={} pkg_c2={} pkg_c6={} pkg_c8={} pkg_c10={} core_c6={} core_c7={} pkg_tsc={} pkg_temp_c={} perf_limit={:#x} hwp_profile={}",
                 sample.pp0_energy,
                 sample.pp1_energy,
                 sample.psys_energy,
@@ -220,6 +220,8 @@ pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
                 sample.pc6,
                 sample.pc8,
                 sample.pc10,
+                sample.cc6,
+                sample.cc7,
                 sample.tsc,
                 sample.temp_c.unwrap_or(0),
                 sample.perf_limit,
@@ -237,8 +239,8 @@ pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
         let hz = smp::counter_frequency().unwrap_or(0);
         let _ = writeln!(output, "cpu_sample_request={generation} tsc_hz={hz}");
         for (cpu, sample) in hwp::activity() {
-            let _ = writeln!(output, "cpu={cpu} generation={} tsc={} aperf={} mperf={}",
-                sample.generation, sample.tsc, sample.aperf, sample.mperf);
+            let _ = writeln!(output, "cpu={cpu} generation={} tsc={} aperf={} mperf={} cc6={} cc7={}",
+                sample.generation, sample.tsc, sample.aperf, sample.mperf, sample.cc6, sample.cc7);
         }
         let cpus = smp::cpu_count().max(1).min(CPU_CAPACITY);
         for cpu in 0..cpus {

@@ -10,6 +10,8 @@
 #include <LibWebView/ViewImplementation.h>
 
 namespace AluminOS {
+void set_default_device_pixel_ratio(double ratio);
+double default_device_pixel_ratio();
 // The UI owner runs independently from the compositor/network owner. Install
 // browser_service_factory before creating this application and keep it installed
 // until the application and its views have been destroyed.

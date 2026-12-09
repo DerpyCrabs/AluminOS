@@ -843,6 +843,22 @@ pub(crate) fn set_four_lane_c10_edp_levels<B: Bus>(
     Ok(())
 }
 
+/// Enable MAC LFPS transmission in C10 PHY Common Control 0 (`PHY_CMN1_CONTROL(tx, 0)`,
+/// bit 1 = `CONTROL0_MAC_TRANSMIT_LFPS`) on all four eDP transmitters. Required by
+/// Xe2LPD/Xe3LPD BSpec step 6.k so AUX-less ALPM can wake the eDP sink from SLEEP.
+pub(crate) fn enable_c10_mac_transmit_lfps<B: Bus>(
+    bus: &mut MessageBus<'_, B>,
+) -> Result<(), Error<B::Fault>> {
+    for lane in 0..2 {
+        bus.update_byte(lane, 0xc70, 0, 4, true)?;
+        for reg in [0x800u16, 0xa00u16] {
+            bus.update_byte(lane, reg, 0x02, 0x02, true)?;
+        }
+        bus.update_byte(lane, 0xc70, 0, 1, true)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn poll_register<B: Bus>(bus: &mut B, register: u32, mask: u32, expected: u32, timeout: u64) -> Result<u32, Error<B::Fault>> {
     let start = bus.now_ns();
     let mut previous = start;

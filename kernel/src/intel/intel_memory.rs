@@ -169,7 +169,12 @@ static POWER_REQUEST: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 #[derive(Clone, Copy)]
 pub(crate) struct PowerSample {
     pub time_ns: u64, pub actual_mhz: u32, pub requested_mhz: u32,
-    pub limits: u32, pub rc6_ticks: u32,
+    pub limits: u32, pub rc6_ticks: u32, pub mc6_ticks: u32,
+    pub dc_state_en: u32, pub pwr_well_ctl2: u32, pub dc5_count: u32, pub cdclk_ctl: u32,
+    pub mbus_ctl: u32, pub plane_buf_cfg: u32,
+    pub pmdemand_rsp: u32, pub pmdemand_ctl: u32,
+    pub wm0: u32, pub wm5: u32, pub wm_sagv: u32, pub sagv_lat: u32,
+    pub dp2_ctl: u32, pub psr2_status: u32, pub alpm_ctl: u32, pub pkg_c_lat: u32,
 }
 static POWER_SAMPLE: spin::Mutex<Option<PowerSample>> = spin::Mutex::new(None);
 
@@ -187,10 +192,43 @@ fn sample_if_requested(bus: &mut Registers<'_>) {
     let mut read = || -> Result<PowerSample, Fault> {
         let actual = bus.read(0xc60)?;
         let rc6_ticks = bus.read(0x138108)?;
+        let mc6_ticks = bus.read(0x138048).unwrap_or(0);
         let limits = bus.read(0x1381a8)? & 0xde3;
         let request = bus.read(0xa008)?;
+        let dc_state_en = bus.read(0x45504).unwrap_or(0);
+        let pwr_well_ctl2 = bus.read(0x45404).unwrap_or(0);
+        let dc5_count = if (dc_state_en & 0x3) != 0 {
+            bus.read(crate::intel_dmc::DMC_DC5_COUNT).unwrap_or(0)
+        } else {
+            0
+        };
+        let cdclk_ctl = bus.read(0x46000).unwrap_or(0);
+        let mbus_ctl = bus.read(0x4438c).unwrap_or(0);
+        let pmdemand_rsp = bus.read(0x45230).unwrap_or(0);
+        let pmdemand_ctl = bus.read(0x45234).unwrap_or(0);
+        let sagv_lat = bus.read(0x4578c).unwrap_or(0);
+        let pkg_c_lat = bus.read(0x46460).unwrap_or(0);
+        // Only read PW1/Pipe-A registers when PW1 is actually powered on so
+        // 1 Hz telemetry never touches gated registers during DC5/DC6.
+        let pw1_on = (pwr_well_ctl2 & 1) != 0;
+        let (plane_buf_cfg, wm0, wm5, wm_sagv, dp2_ctl, psr2_status, alpm_ctl) = if pw1_on {
+            (
+                bus.read(0x7027c).unwrap_or(0),
+                bus.read(0x70240).unwrap_or(0),
+                bus.read(0x70254).unwrap_or(0),
+                bus.read(0x70258).unwrap_or(0),
+                bus.read(0x600a0).unwrap_or(0),
+                bus.read(0x60940).unwrap_or(0),
+                bus.read(0x60950).unwrap_or(0),
+            )
+        } else {
+            (0, 0, 0, 0, 0, 0, 0)
+        };
         Ok(PowerSample { time_ns: bus.now_ns(), actual_mhz: ((actual & 0x1ff) * 50 + 1) / 3,
-            requested_mhz: ((request >> 23) * 50 + 1) / 3, limits, rc6_ticks })
+            requested_mhz: ((request >> 23) * 50 + 1) / 3, limits, rc6_ticks, mc6_ticks,
+            dc_state_en, pwr_well_ctl2, dc5_count, cdclk_ctl, mbus_ctl, plane_buf_cfg,
+            pmdemand_rsp, pmdemand_ctl, wm0, wm5, wm_sagv, sagv_lat,
+            dp2_ctl, psr2_status, alpm_ctl, pkg_c_lat })
     };
     let sample = read().ok();
     if let Some(mut slot) = POWER_SAMPLE.try_lock() {
@@ -571,6 +609,25 @@ pub fn boot_media(memory:&mut Memory, device:&'static crate::pci_device::Device<
     unsafe {
         memory.vcs_context.read_owned_payload(0, &mut state).map_err(Error::Mapping)?;
         memory.media_golden.write_owned_nonsnooping(0, &state).map_err(Error::Mapping)?;
+    }
+    // Enable Media GuC firmware RC6/MC6 control (SETUP_PC_GUCRC mode=1) so GT1
+    // enters MC6 when idle instead of keeping the SoC out of Package C-states.
+    if let Some(queue) = memory.media_queue.as_mut() {
+        let mut rc = None;
+        gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| {
+            let mut io = CtIo {
+                memory: &mut memory.media_ct,
+                registers: bus.0,
+                notify: crate::intel_guc_mmio::MEDIA_NOTIFY,
+            };
+            rc = Some(queue.request(&mut io, 0x3004, &[1], &mut send, &mut recv, &mut out));
+            Ok(())
+        })
+        .map_err(Error::Wake)?;
+        let rc = rc.ok_or(Error::Io(HostError::Denied))?.map_err(Error::Ct)?;
+        if rc.kind != crate::intel_guc_transport::ReplyKind::Success || rc.words != 2 || rc.data != 0 {
+            return Err(Error::RcControlReply(rc));
+        }
     }
     Ok(status)
 }
@@ -1376,10 +1433,15 @@ impl DisplayPortSink {
         let mut bus=Registers{device,host,window:None,base:0,pending_reads:0};
         self.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?.arm_linear_damage(&mut bus,&self.modes[self.selected],address,damage)
     }
-    pub(crate) fn poll(device:&'static crate::pci_device::Device<'static>,
-        host:&'static crate::acpi_host::BootstrapHost,pipe:display_timing::Pipe,address:u32)->Result<Option<u64>,crate::intel_c10_bus::Error<Fault>> {
+    pub(crate) fn poll_for(device:&'static crate::pci_device::Device<'static>,
+        host:&'static crate::acpi_host::BootstrapHost,pipe:display_timing::Pipe,address:u32,display30:bool)->Result<Option<u64>,crate::intel_c10_bus::Error<Fault>> {
         let mut bus=Registers{device,host,window:None,base:0,pending_reads:0};
-        crate::intel_dp_aux::Connection::poll_linear(&mut bus,pipe,address)
+        crate::intel_dp_aux::Connection::poll_linear_for(&mut bus,pipe,address,display30)
+    }
+    pub(crate) fn release_wakelock(device:&'static crate::pci_device::Device<'static>,
+        host:&'static crate::acpi_host::BootstrapHost,display30:bool) {
+        let mut bus=Registers{device,host,window:None,base:0,pending_reads:0};
+        let _ = crate::intel_dmc::release_wakelock(&mut bus, display30);
     }
     /// Both buffers stay bound while changing refresh at the same resolution.
     /// The compositor supplies the GGTT address of its last presented buffer.
@@ -1620,9 +1682,18 @@ impl Display {
         let mut bus=self.registers();
         let display30 = crate::intel_gpu::is_panther_lake(self.pci_id);
         let power=crate::intel_display_power::Power::acquire(&mut bus)?;
+        if display30 {
+            let loaded = crate::intel_dmc::load_xe3lpd(
+                &mut bus,
+                crate::intel_guc_firmware::pinned_xe3lpd_dmc(),
+            )
+            .map_err(crate::intel_display_power::Error::Io)?;
+            crate::application_runtime::record(format_args!("Intel Xe3LPD DMC loaded={loaded}"));
+        }
         let clock=crate::intel_display_power::CoreClock::acquire_for(&mut bus,&power,display30)?;
-        // DP uses independent DBUF banks even as the sole output.
-        let dbuf=power.stage_dbuf_for(&mut bus,true,display30)?;
+        // Single-pipe Display 30 (eDP) joins both DBUF banks (3986 blocks) like
+        // Linux xe/i915 for deeper memory/fabric sleep; MTL DP keeps independent banks.
+        let dbuf=power.stage_dbuf_for(&mut bus,!display30,display30)?;
         Ok(BrowserScanout{output:self,power,clock,dbuf,phy:None,back:1,desktop_surface:None,crc:None,dp:None})
     }
 
@@ -1667,54 +1738,57 @@ impl BrowserScanout {
     pub(crate) fn poll_pipe_crc(&mut self, now:u64)->Result<bool,Fault> {
         let pipe=self.connector().1;
         let offset=pipe*0x1000;
+        let display30 = crate::intel_gpu::is_panther_lake(self.output.pci_id);
         let mut bus=self.output.registers();
-        let irq_offset=pipe*16;
-        let control=0x60050+offset;
-        let frame_reg=0x70040+offset;
-        let frame=bus.read(frame_reg)?;
-        if self.crc.is_none() {
-            let saved=bus.read(control)?;
-            let saved_mask=bus.read(0x44404+irq_offset)?;
-            let saved_enable=bus.read(0x4440c+irq_offset)?;
-            // The display owner polls the sticky identity. Leave GT MSI delivery alone.
-            bus.write(0x4440c+irq_offset,saved_enable & !FIFO_UNDERRUN)?;
-            bus.write(0x44404+irq_offset,saved_mask & !FIFO_UNDERRUN)?;
-            bus.write(control,0xc0000000)?;
-            self.crc=Some(PipeCrc{saved,saved_mask,saved_enable,until:now+10_000_000_000,last_frame:frame,observed:0,
-                missed:0,values:Default::default(),transitions:Default::default(),previous:None});
-            return Ok(false);
-        }
-        let capture=self.crc.as_mut().unwrap();
-        if now>=capture.until {
-            let identity=bus.read(0x44408+irq_offset)?;
-            bus.write(control,capture.saved)?;
-            crate::intel_irq::restore_bits(&mut bus,0x44404+irq_offset,FIFO_UNDERRUN,capture.saved_mask)?;
-            bus.write(0x44408+irq_offset,identity & FIFO_UNDERRUN)?;
-            crate::intel_irq::restore_bits(&mut bus,0x4440c+irq_offset,FIFO_UNDERRUN,capture.saved_enable)?;
-            let link=self.dp.as_ref().and_then(|s|s.connection.as_ref()).map(|c|c.symbol_errors(&mut bus));
-            crate::application_runtime::record(format_args!("Intel pipe CRC frames={} missed={} pipe-identity={identity:#x} values={:x?} DP-symbol-errors={link:?}",
-                capture.observed,capture.missed,capture.values));
-            crate::application_runtime::record(format_args!("Intel pipe transitions (frame,CRC,live)={:x?}",capture.transitions));
-            self.crc=None;
-            return Ok(true);
-        }
-        if frame!=capture.last_frame {
-            let crc=bus.read(0x60064+offset)?;
-            let live=bus.read(0x701ac+offset)?;
-            if bus.read(frame_reg)?==frame {
-                if capture.previous!=Some((crc,live)) {
-                    if capture.transitions.len()<96 {capture.transitions.push((frame,crc,live));}
-                    capture.previous=Some((crc,live));
-                }
-                capture.missed+=frame.wrapping_sub(capture.last_frame)-1;
-                capture.last_frame=frame;
-                capture.observed+=1;
-                if capture.values.len()<32 || capture.values.contains_key(&crc) {
-                    *capture.values.entry(crc).or_default()+=1;
+        crate::intel_dmc::with_wakelock(&mut bus, display30, |bus| {
+            let irq_offset=pipe*16;
+            let control=0x60050+offset;
+            let frame_reg=0x70040+offset;
+            let frame=bus.read(frame_reg)?;
+            if self.crc.is_none() {
+                let saved=bus.read(control)?;
+                let saved_mask=bus.read(0x44404+irq_offset)?;
+                let saved_enable=bus.read(0x4440c+irq_offset)?;
+                // The display owner polls the sticky identity. Leave GT MSI delivery alone.
+                bus.write(0x4440c+irq_offset,saved_enable & !FIFO_UNDERRUN)?;
+                bus.write(0x44404+irq_offset,saved_mask & !FIFO_UNDERRUN)?;
+                bus.write(control,0xc0000000)?;
+                self.crc=Some(PipeCrc{saved,saved_mask,saved_enable,until:now+10_000_000_000,last_frame:frame,observed:0,
+                    missed:0,values:Default::default(),transitions:Default::default(),previous:None});
+                return Ok(false);
+            }
+            let capture=self.crc.as_mut().unwrap();
+            if now>=capture.until {
+                let identity=bus.read(0x44408+irq_offset)?;
+                bus.write(control,capture.saved)?;
+                crate::intel_irq::restore_bits(bus,0x44404+irq_offset,FIFO_UNDERRUN,capture.saved_mask)?;
+                bus.write(0x44408+irq_offset,identity & FIFO_UNDERRUN)?;
+                crate::intel_irq::restore_bits(bus,0x4440c+irq_offset,FIFO_UNDERRUN,capture.saved_enable)?;
+                let link=self.dp.as_ref().and_then(|s|s.connection.as_ref()).map(|c|c.symbol_errors(bus));
+                crate::application_runtime::record(format_args!("Intel pipe CRC frames={} missed={} pipe-identity={identity:#x} values={:x?} DP-symbol-errors={link:?}",
+                    capture.observed,capture.missed,capture.values));
+                crate::application_runtime::record(format_args!("Intel pipe transitions (frame,CRC,live)={:x?}",capture.transitions));
+                self.crc=None;
+                return Ok(true);
+            }
+            if frame!=capture.last_frame {
+                let crc=bus.read(0x60064+offset)?;
+                let live=bus.read(0x701ac+offset)?;
+                if bus.read(frame_reg)?==frame {
+                    if capture.previous!=Some((crc,live)) {
+                        if capture.transitions.len()<96 {capture.transitions.push((frame,crc,live));}
+                        capture.previous=Some((crc,live));
+                    }
+                    capture.missed+=frame.wrapping_sub(capture.last_frame)-1;
+                    capture.last_frame=frame;
+                    capture.observed+=1;
+                    if capture.values.len()<32 || capture.values.contains_key(&crc) {
+                        *capture.values.entry(crc).or_default()+=1;
+                    }
                 }
             }
-        }
-        Ok(false)
+            Ok(false)
+        })
     }
 
     pub(crate) fn desktop_presented(&mut self, address:u32, pitch:u32) {
@@ -1751,18 +1825,21 @@ impl BrowserScanout {
     }
     pub fn tile4_flip_step(&mut self,base:u32,pitch:u32,width:u32,height:u32,rgbx:bool,immediate:bool,start:&mut Option<u64>)->Result<bool,crate::intel_c10_bus::Error<Fault>> {
         use crate::intel_c10_bus::{Error,PlaneLayout,PlaneSurface};
+        let display30 = crate::intel_gpu::is_panther_lake(self.output.pci_id);
         let mut bus=self.output.registers();
         let live=0x701ac+self.dp.as_ref().and_then(DisplayPortSink::pipe).map_or(0,|pipe|pipe.offset());
         let now=bus.now_ns();
-        if let Some(began)=*start {
-            if now.checked_sub(began).ok_or(Error::Clock)? >=75_000_000 {
-                let observed=bus.read(live).map_err(Error::Io)?;
-                if observed & 0xfffff000 != base {
-                    return Err(Error::Timeout{register:live,mask:0xfffff000,expected:base,observed});
+        if let Some(sink)=&mut self.dp {
+            crate::intel_dmc::acquire_wakelock(&mut bus, display30).map_err(Error::Io)?;
+            if let Some(began)=*start {
+                if now.checked_sub(began).ok_or(Error::Clock)? >= 200_000_000 {
+                    let observed=bus.read(live).map_err(Error::Io)?;
+                    if observed & 0xfffff000 != base {
+                        let _ = crate::intel_dmc::release_wakelock(&mut bus, display30);
+                        return Err(Error::Timeout{register:live,mask:0xfffff000,expected:base,observed});
+                    }
                 }
             }
-        }
-        if let Some(sink)=&mut self.dp {
             if start.is_none() {
                 let mode=&sink.modes[sink.selected];
                 let surface=PlaneSurface{
@@ -1776,7 +1853,19 @@ impl BrowserScanout {
                 crate::browser_idle::page_flip();
                 *start=Some(now);
             }
-            return Ok(bus.read(live).map_err(Error::Io)? & 0xfffff000 == base);
+            let latched = bus.read(live).map_err(Error::Io)? & 0xfffff000 == base;
+            if latched {
+                let _ = crate::intel_dmc::release_wakelock(&mut bus, display30);
+            }
+            return Ok(latched);
+        }
+        if let Some(began)=*start {
+            if now.checked_sub(began).ok_or(Error::Clock)? >=75_000_000 {
+                let observed=bus.read(live).map_err(Error::Io)?;
+                if observed & 0xfffff000 != base {
+                    return Err(Error::Timeout{register:live,mask:0xfffff000,expected:base,observed});
+                }
+            }
         }
         let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
         let result=(||{
@@ -1819,6 +1908,9 @@ impl BrowserScanout {
         if let Some(connection)=self.dp.as_mut().and_then(|s|s.connection.as_mut()) {
             connection.stop_transport(&mut bus).expect("Intel DP retirement");
             connection.release(&mut bus).expect("Intel DP release");
+        }
+        if crate::intel_gpu::is_panther_lake(self.output.pci_id) {
+            let _ = crate::intel_dmc::shutdown(&mut bus);
         }
         self.power.retire_dbuf(&mut bus,self.dbuf).expect("Intel DBUF retirement");
         self.clock.restore(&mut bus).expect("Intel clock retirement");

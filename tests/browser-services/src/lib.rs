@@ -292,9 +292,32 @@ mod origins {
         }
     }
     #[test]
+    fn http_origins_support_dns_and_ipv4_literals_for_lan_services() {
+        let (origin, path) = origin_request_path(
+            b"http://192.168.8.150:8000/desktop?mode=viewer&viewing=book.epub#p1",
+        )
+        .unwrap();
+        assert!(!origin.secure);
+        assert_eq!(origin.server_name, "192.168.8.150");
+        assert_eq!(origin.authority, b"192.168.8.150:8000");
+        assert_eq!(origin.port, 8000);
+        assert_eq!(path, b"/desktop?mode=viewer&viewing=book.epub");
+        let (origin, path) = origin_request_path(b"http://Media.LAN/api/files").unwrap();
+        assert!(!origin.secure);
+        assert_eq!(origin.server_name, "media.lan");
+        assert_eq!(origin.authority, b"media.lan");
+        assert_eq!(origin.port, 80);
+        assert_eq!(path, b"/api/files");
+    }
+    #[test]
     fn malformed_origins_do_not_select_endpoints() {
         for url in [
-            "http://example.org",
+            "ftp://example.org",
+            "http://",
+            "http://192.168.8.150:0",
+            "http://0x7f000001",
+            "http://2130706433",
+            "http://[::1]",
             "https://",
             "https://u@example.org",
             "https://example.org:",
@@ -417,6 +440,16 @@ mod routing {
         assert!(private_root);
         assert!(matches!(route, Destination::Resolved(route) if route.endpoint.address == fixture.endpoint.address && route.endpoint.port == fixture.endpoint.port
             && route.server_name == fixture.server_name && route.authority == fixture.authority));
+        let (plain, _) = origin_request_path(b"http://192.168.8.150:8000/desktop?mode=viewer").unwrap();
+        let (route, private_root) = destination(plain, &fixture);
+        assert!(!private_root);
+        assert!(matches!(route, Destination::ResolvePlain { server_name, authority, port, .. }
+            if server_name == "192.168.8.150" && authority == b"192.168.8.150:8000" && port == 8000));
+        let (plain_fixture, _) = origin_request_path(b"http://aluminos.test/browser").unwrap();
+        let (route, private_root) = destination(plain_fixture, &fixture);
+        assert!(!private_root);
+        assert!(matches!(route, Destination::ResolvePlain { server_name, port, .. }
+            if server_name == "aluminos.test" && port == 80));
     }
 }
 

@@ -666,6 +666,17 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
         None
     };
     let control2 = if pcie_ver >= 2 && cap + 0x28 <= 0xfc { Some(c.read(cap + 0x28, true)?) } else { None };
+    // Preserve PCIe Extended Capability 0x1e (L1 PM Substates: L1SubCtl1/2)
+    // across FLR so endpoints such as NVMe retain ASPM L1.1/L1.2 for PC10.
+    let l1ss = find_pcie_ext_cap(c, 0x001e)?.and_then(|off| {
+        if off <= 0xff0 {
+            let ctl1 = c.read(off + 0x08, false).ok()?;
+            let ctl2 = c.read(off + 0x0c, false).ok()?;
+            Some((off, ctl1, ctl2))
+        } else {
+            None
+        }
+    });
     if identity & 0xffff == 0xffff || control & 0x8000 != 0 { return Err(HostError::Denied); }
     // Containment first: clearing BME alone is deliberately NOT completion.
     let command = c.read(4, true)?;
@@ -699,16 +710,51 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
         || c.read(cap + 8, true)? & 0x8000 != 0 || c.read(cap + 10, true)? & 0x20 != 0 {
         return Err(HostError::Denied);
     }
-    // Restore PCIe DevCtl, LnkCtl (ASPM L0s/L1, Clock PM), and DevCtl2 (LTR, CTO, ExtTag) preserved across FLR.
-    c.write(cap + 8, true, control & !0x8000)?;
-    if let Some(lnk) = link_control {
+    // Restore non-zero PCIe DevCtl, LnkCtl (ASPM L0s/L1, Clock PM), DevCtl2 (LTR, CTO, ExtTag),
+    // and L1 PM Substates (L1SubCtl1/L1SubCtl2) preserved across FLR.
+    if (control & !0x8000) != 0 {
+        c.write(cap + 8, true, control & !0x8000)?;
+    }
+    if let Some(lnk) = link_control.filter(|&v| (v & !(1 << 5)) != 0) {
         // Mask out write-only Retrain Link bit (bit 5).
         c.write(cap + 0x10, true, lnk & !(1 << 5))?;
     }
-    if let Some(ctl2) = control2 {
+    if let Some(ctl2) = control2.filter(|&v| v != 0) {
         c.write(cap + 0x28, true, ctl2)?;
     }
+    if let Some((off, ctl1, ctl2)) = l1ss.filter(|&(_, c1, c2)| c1 != 0 || c2 != 0) {
+        // Program L1SubCtl2 (T_POWER_ON) before enabling L1.1/L1.2 in L1SubCtl1.
+        c.write(off + 0x0c, false, ctl2)?;
+        c.write(off + 0x08, false, ctl1)?;
+    }
     Ok(())
+}
+
+/// Walk the bounded PCIe extended capability list (0x100..=0xffc) for `cap_id`.
+pub(crate) fn find_pcie_ext_cap(c: &mut impl Configuration, cap_id: u16) -> Result<Option<usize>> {
+    let mut offset = 0x100usize;
+    let mut seen = [false; 1024];
+    for _ in 0..960 {
+        if !(0x100..=0xffc).contains(&offset) || offset % 4 != 0 || seen[offset / 4] {
+            return Ok(None);
+        }
+        seen[offset / 4] = true;
+        let header = match c.read(offset, false) {
+            Ok(h) => h,
+            Err(_) => return Ok(None),
+        };
+        if header == 0 || header == u32::MAX {
+            return Ok(None);
+        }
+        if (header & 0xffff) as u16 == cap_id {
+            return Ok(Some(offset));
+        }
+        offset = (header >> 20) as usize;
+        if offset == 0 {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// Restore the exact BAR assignment captured under exclusive config ownership.
@@ -809,12 +855,12 @@ pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme,claim_hda,claim_lpss
 #[cfg(not(test))]
 pub(crate) use native::claim_intel_gpu;
 #[cfg(not(test))]
-pub(crate) use native::{claim_nvidia, claim_nvidia_audio, suspend_unclaimed_d3hot};
+pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
 #[cfg(not(test))]
 mod native {
     use super::*;
     use crate::{acpi_host::{BootstrapHost, FunctionToken}, pci_guest::Inventory};
-    use aluminos_acpi::{host::{Host, MemoryWidth, Width}, pci::PciRoot};
+    use aluminos_acpi::{host::MemoryWidth, pci::PciRoot};
     use core::marker::PhantomData;
     /// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -829,38 +875,6 @@ mod native {
         address: aluminos_pci::Address,
         pub(crate) parent_address: Option<aluminos_pci::Address>,
         _cpu: PhantomData<*mut ()>,
-    }
-
-    struct HostConfig<'h> {
-        host: &'h BootstrapHost,
-        device: aluminos_acpi::host::PciDevice,
-    }
-    impl Configuration for HostConfig<'_> {
-        fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
-            self.host.pci_read(&self.device, offset, if short { Width::U16 } else { Width::U32 })
-        }
-        fn read8(&mut self, offset: usize) -> Result<u8> {
-            self.host.pci_read(&self.device, offset, Width::U8).map(|v| v as u8)
-        }
-        fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
-            self.host.pci_write(&self.device, offset, if short { Width::U16 } else { Width::U32 }, value)
-        }
-    }
-
-    /// Put an unclaimed PCI function into D3hot via its PM capability without
-    /// claiming BARs or DMA.
-    pub(crate) fn suspend_unclaimed_d3hot(host: &BootstrapHost, address: aluminos_pci::Address) -> Result<bool> {
-        let addr = aluminos_acpi::host::PciAddress::new(
-            address.segment,
-            address.bus,
-            address.device(),
-            address.function(),
-        )?;
-        let device = host.pci_open(addr)?;
-        let mut cfg = HostConfig { host, device };
-        let result = suspend_pm_d3hot(&mut cfg);
-        host.pci_close(cfg.device);
-        result
     }
 
     pub fn claim_nvidia<'h>(host: &'h BootstrapHost, root: &PciRoot, inventory: &Inventory<'h>,
@@ -957,6 +971,9 @@ mod native {
         }
     }
     impl Device<'_> {
+        pub(crate) fn suspend_d3hot(&self) -> Result<bool> {
+            self.host.device_suspend_d3hot(&self.id)
+        }
         pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
         pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
         pub(crate) fn enable_service_msi(&self, message: aluminos_platform::MsiMessage) -> Result<()> {
@@ -1304,5 +1321,77 @@ mod lpss_bar_tests {
         // Device without capabilities list returns Ok(false) untouched.
         let mut no_cap = PmConfig { regs: [0u8; 256] };
         assert_eq!(suspend_pm_d3hot(&mut no_cap), Ok(false));
+    }
+
+    #[test]
+    fn function_reset_preserves_pcie_l1_pm_substates() {
+        struct FlrConfig {
+            regs: [u8; 4096],
+        }
+        impl Configuration for FlrConfig {
+            fn read(&mut self, offset: usize, short: bool) -> Result<u32> {
+                if short {
+                    Ok(u32::from(u16::from_le_bytes([self.regs[offset], self.regs[offset + 1]])))
+                } else {
+                    Ok(u32::from_le_bytes([
+                        self.regs[offset],
+                        self.regs[offset + 1],
+                        self.regs[offset + 2],
+                        self.regs[offset + 3],
+                    ]))
+                }
+            }
+            fn read8(&mut self, offset: usize) -> Result<u8> {
+                Ok(self.regs[offset])
+            }
+            fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
+                if short {
+                    let bytes = (value as u16).to_le_bytes();
+                    self.regs[offset] = bytes[0];
+                    self.regs[offset + 1] = bytes[1];
+                } else {
+                    let bytes = value.to_le_bytes();
+                    self.regs[offset..offset + 4].copy_from_slice(&bytes);
+                }
+                // Emulate hardware FLR clearing DevCtl, LnkCtl, DevCtl2, and L1SubCtl1/2.
+                if offset == 0x70 + 8 && (value & 0x8000) != 0 {
+                    self.regs[0x78..0x7a].copy_from_slice(&0u16.to_le_bytes());
+                    self.regs[0x80..0x82].copy_from_slice(&0u16.to_le_bytes());
+                    self.regs[0x98..0x9a].copy_from_slice(&0u16.to_le_bytes());
+                    self.regs[0x208..0x20c].copy_from_slice(&0u32.to_le_bytes());
+                    self.regs[0x20c..0x210].copy_from_slice(&0u32.to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+        let mut cfg = FlrConfig { regs: [0u8; 4096] };
+        cfg.write(0, false, 0x5428_1344).unwrap(); // Micron NVMe vendor/device
+        cfg.write(4, true, 0x0007).unwrap();
+        cfg.write(6, true, 0x0010).unwrap();
+        cfg.regs[0x34] = 0x70;
+        // PCIe capability (0x10) at 0x70, version 2, endpoint type 0
+        cfg.write(0x70, false, 0x0002_0010).unwrap();
+        cfg.write(0x74, false, 1 << 28).unwrap(); // FLR capable
+        cfg.write(0x78, true, 0x0010).unwrap(); // DevCtl
+        cfg.write(0x80, true, 0x0142).unwrap(); // LnkCtl: ASPM L1 + ClockPM + CommClk
+        cfg.write(0x98, true, 0x0400).unwrap(); // DevCtl2: LTR enable
+        // Extended cap 0x100: dummy cap 0x0001 -> next 0x200
+        cfg.write(0x100, false, (0x200 << 20) | 0x0001).unwrap();
+        // Extended cap 0x200: L1 PM Substates (0x001e) -> next 0
+        cfg.write(0x200, false, 0x0001_001e).unwrap();
+        cfg.write(0x208, false, 0x0000_000f).unwrap(); // L1SubCtl1: PCI-PM L1.1/1.2 + ASPM L1.1/1.2
+        cfg.write(0x20c, false, 0x0000_0028).unwrap(); // L1SubCtl2: T_POWER_ON
+
+        let mut clock = 0u64;
+        function_reset(&mut cfg, || {
+            clock += 60_000_000;
+            Ok(clock)
+        })
+        .unwrap();
+
+        assert_eq!(cfg.read(0x80, true).unwrap(), 0x0142);
+        assert_eq!(cfg.read(0x98, true).unwrap(), 0x0400);
+        assert_eq!(cfg.read(0x208, false).unwrap(), 0x0000_000f);
+        assert_eq!(cfg.read(0x20c, false).unwrap(), 0x0000_0028);
     }
 }

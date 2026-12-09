@@ -14,6 +14,18 @@
 extern "C" void aluminos_trace_page_view(u64 page, u64 view) __attribute__((weak));
 
 namespace AluminOS {
+namespace {
+double s_default_device_pixel_ratio { 1.0 };
+}
+void set_default_device_pixel_ratio(double ratio)
+{
+    if (__builtin_isfinite(ratio) && ratio >= 1.0 && ratio <= 4.0)
+        s_default_device_pixel_ratio = ratio;
+}
+double default_device_pixel_ratio()
+{
+    return s_default_device_pixel_ratio;
+}
 NativeBrowser::NativeBrowser(Core::EventLoop& loop, Optional<ByteString> binary_path)
     : WebView::Application(move(binary_path)), m_loop(loop)
 {
@@ -133,6 +145,7 @@ NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size, b
     : WebView::ViewImplementation(privacy), m_native_id(native_id), m_displayed(displayed), m_size(size)
 {
     VERIFY(native_id && !size.is_empty());
+    m_device_pixel_ratio = default_device_pixel_ratio();
     initialize_tab(displayed ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
 
     handle_resize();

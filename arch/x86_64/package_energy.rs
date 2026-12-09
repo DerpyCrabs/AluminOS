@@ -18,6 +18,8 @@ pub(crate) struct PackageSample {
     pub(crate) pc6: u64,
     pub(crate) pc8: u64,
     pub(crate) pc10: u64,
+    pub(crate) cc6: u64,
+    pub(crate) cc7: u64,
     pub(crate) tsc: u64,
 }
 
@@ -70,7 +72,7 @@ pub(crate) fn full_sample() -> Option<PackageSample> {
     static MSR_AUDITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     let do_audit = !MSR_AUDITED.swap(true, core::sync::atomic::Ordering::AcqRel);
     // SAFETY: CPL0, native Arrow Lake-H or Panther Lake; read-only telemetry MSRs.
-    let (units, energy, pp0, pp1, psys, pc2, pc6, pc8, pc10, tsc, temp, perf_limit, audit) = unsafe {
+    let (units, energy, pp0, pp1, psys, pc2, pc6, pc8, pc10, cc6, cc7, tsc, temp, perf_limit, audit) = unsafe {
         let units = read_msr(0x606);
         let energy = read_msr(0x611);
         let pp0 = read_msr(0x639) as u32;
@@ -80,6 +82,8 @@ pub(crate) fn full_sample() -> Option<PackageSample> {
         let pc6 = read_msr(0x3f9);
         let pc8 = read_msr(0x630);
         let pc10 = read_msr(0x632);
+        let cc6 = read_msr(0x3fd);
+        let cc7 = read_msr(0x3fe);
         let tsc = core::arch::x86_64::_rdtsc();
         let perf_limit = read_msr(0x64f) as u32;
         let temp = if has_pkg_therm {
@@ -101,7 +105,7 @@ pub(crate) fn full_sample() -> Option<PackageSample> {
                 read_msr(0x774),
             )
         });
-        (units, energy, pp0, pp1, psys, pc2, pc6, pc8, pc10, tsc, temp, perf_limit, audit)
+        (units, energy, pp0, pp1, psys, pc2, pc6, pc8, pc10, cc6, cc7, tsc, temp, perf_limit, audit)
     };
     if let Some(vals) = audit {
         let (misc, pref, pwr, pat, pl, psys, hwp_req) = vals;
@@ -122,6 +126,8 @@ pub(crate) fn full_sample() -> Option<PackageSample> {
         pc6,
         pc8,
         pc10,
+        cc6,
+        cc7,
         tsc,
     })
 }

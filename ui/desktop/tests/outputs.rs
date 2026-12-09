@@ -41,9 +41,9 @@ fn windows_choose_visible_monitor_and_new_windows_follow_focus() {
     let window=desktop.add_window(Rect{x:2100,y:80,width:800,height:600},aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
     desktop.focus_window(window).unwrap();assert_eq!(active_output(&desktop),monitors()[1]);
     let fitted=fit_on_output(Rect{x:1900,y:0,width:9000,height:9000},active_output(&desktop)).unwrap();
-    assert_eq!(fitted,Rect{x:1920,y:0,width:2560,height:1560});
+    assert_eq!(fitted,Rect{x:1920,y:0,width:2560,height:1568});
     let offset=fit_on_output(Rect{x:4100,y:1500,width:800,height:600},Rect{x:1920,y:200,width:2560,height:1400}).unwrap();
-    assert_eq!(offset,Rect{x:3680,y:960,width:800,height:600});
+    assert_eq!(offset,Rect{x:3680,y:968,width:800,height:600});
 }
 
 #[test]
