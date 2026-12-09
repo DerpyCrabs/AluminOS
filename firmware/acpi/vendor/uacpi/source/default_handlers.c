@@ -597,6 +597,14 @@ static uacpi_status memory_region_do_rw(
     if (offset > ctx->size - data->byte_width)
         return UACPI_STATUS_INVALID_ARGUMENT;
 
+    /* Intel/EDK2 BIOS leaves disabled NVS OpRegions (e.g. VMD \VMNV) at the
+     * unpatched sentinel base=0xFFFF0000, size=0xAA55. Returning all-ones on
+     * read avoids mapping unpopulated MMIO and prevents aborting DSDT load. */
+    if (op == UACPI_REGION_OP_READ && ctx->phys == 0xFFFF0000ULL && ctx->size == 0xAA55ULL) {
+        data->value = data->byte_width >= 8 ? UINT64_MAX : ((1ULL << (data->byte_width * 8)) - 1ULL);
+        return UACPI_STATUS_OK;
+    }
+
     mapping = uacpi_kernel_map(data->address, data->byte_width);
     if (mapping == UACPI_MAP_FAILED)
         return UACPI_STATUS_MAPPING_FAILED;
