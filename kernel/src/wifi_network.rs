@@ -89,6 +89,9 @@ pub(crate) fn observe_irq_count(count: u64) {
         stats.irq_count = count;
     });
 }
+pub(crate) fn irq_count() -> u64 {
+    TX.with(|stats| stats.irq_count)
+}
 pub(crate) fn describe_tx(out: &mut alloc::string::String) {
     use core::fmt::Write;
     LINK_SUMMARY.with(|summary| {

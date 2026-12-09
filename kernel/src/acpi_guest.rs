@@ -11,13 +11,40 @@ pub enum Error { Hda(aluminos_hda::controller::Fault), WifiFirmware(aluminos_iwl
 static POWER: crate::local_lock::LocalLock<Option<aluminos_native_services::PowerReading>> =
     crate::local_lock::LocalLock::new(None);
 static SAMPLING_POWER: spin::Mutex<()> = spin::Mutex::new(());
+static POWER_REFRESH_REQUESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn request_power_refresh() {
+    POWER_REFRESH_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn has_power_refresh_request() -> bool {
+    POWER_REFRESH_REQUESTED.load(core::sync::atomic::Ordering::Acquire)
+}
 
 fn publish_power(host: &BootstrapHost, power: aluminos_acpi::pci::PowerReading) {
     let observed_ns = host.now_ns();
     POWER.with(|cached| *cached = Some(aluminos_native_services::PowerReading {
-        observed_ns, ac_online: power.ac_online, battery_flags: power.battery_flags, battery_percent: power.battery_percent,
-        battery_millivolts: power.battery_millivolts, hottest_zone_decikelvin: power.hottest_zone_decikelvin,
+        observed_ns,
+        ac_online: power.ac_online,
+        battery_flags: power.battery_flags,
+        battery_percent: power.battery_percent,
+        battery_millivolts: power.battery_millivolts,
+        hottest_zone_decikelvin: power.hottest_zone_decikelvin,
         fixed_button_latched: power.fixed_button_latched,
+        battery_power_unit: power.battery_power_unit,
+        battery_present_rate: power.battery_present_rate,
+        battery_remaining_capacity: power.battery_remaining_capacity,
+        battery_full_capacity: power.battery_full_capacity,
+        battery_design_capacity: power.battery_design_capacity,
+        battery_design_millivolts: power.battery_design_millivolts,
+        battery_cycle_count: power.battery_cycle_count,
+        battery_rate_mw: power.battery_rate_mw(),
+        battery_remaining_mwh: power.battery_remaining_mwh(),
+        battery_full_mwh: power.battery_full_mwh(),
+        battery_design_mwh: power.battery_design_mwh(),
+        ec_attached: power.ec_attached,
+        ec_reads: power.ec_reads,
+        ec_errors: power.ec_errors,
     }));
 }
 
@@ -25,14 +52,17 @@ pub(crate) fn cached_power() -> Option<aluminos_native_services::PowerReading> {
 
 pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_services::PowerReading> {
     let cached = POWER.with(|value| *value)?;
+    let requested = POWER_REFRESH_REQUESTED.load(core::sync::atomic::Ordering::Acquire);
+    let min_interval_ns = if requested { 500_000_000 } else { 1_000_000_000 };
     if crate::arch::runtime::current_cpu_index() != Some(0)
         || crate::arch::runtime::host_mask_depth() != 0
         || !crate::arch::interrupt::is_foreground_context()
-        || host.now_ns().saturating_sub(cached.observed_ns) < 1_000_000_000 {
+        || host.now_ns().saturating_sub(cached.observed_ns) < min_interval_ns {
         return Some(cached);
     }
     // A concurrent request can read the previous sample while AML sleeps.
     let Some(_sampling) = SAMPLING_POWER.try_lock() else { return Some(cached) };
+    POWER_REFRESH_REQUESTED.store(false, core::sync::atomic::Ordering::Release);
     // SAFETY: the boot sample proves namespace initialization. Only the host's
     // foreground CPU enters AML, and the sampling guard serializes refreshes.
     publish_power(host, unsafe { aluminos_acpi::pci::sample_power() });
@@ -140,7 +170,8 @@ unsafe fn install_host(
     let mut mmio=Vec::new(); let mut ports: Vec<Span> = Vec::new();
     for request in fixed_resources(acpi.fadt()).map_err(|_|Error::Resources)?.into_iter().flatten()
         .chain(crate::board::network::rtc_resource(acpi.fadt()))
-        .chain(crate::board::network::ps2_resources().into_iter().flatten()) {
+        .chain(crate::board::network::ps2_resources().into_iter().flatten())
+        .chain(crate::board::network::ec_resources().into_iter().flatten()) {
         let value=span(request.start,request.bytes)?;
         match request.space {
             Space::Port=>if !ports.iter().any(|existing| existing.overlaps(value)) { ports.push(value); },

@@ -6,6 +6,7 @@
 #include <uacpi/event.h>
 #include <uacpi/tables.h>
 #include <uacpi/namespace.h>
+#include <uacpi/opregion.h>
 #include <uacpi/acpi.h>
 #include <stdint.h>
 extern int aluminos_pci_open(uint16_t, uint8_t, uint8_t, uint8_t, void **);
@@ -14,7 +15,196 @@ uacpi_status uacpi_kernel_pci_device_open(uacpi_pci_address a, uacpi_handle *out
 /* Each sensor is optional. Unknown firmware fields stay UINT32_MAX. */
 struct native_power {
     uint32_t ac_online, battery_flags, battery_mv, temperature_dk, fixed_button_latched, percent;
+    uint32_t battery_power_unit, battery_present_rate, battery_remaining_capacity;
+    uint32_t battery_full_capacity, battery_design_capacity, battery_design_mv, battery_cycle_count;
+    uint32_t ec_attached, ec_reads, ec_errors;
 };
+_Static_assert(sizeof(struct native_power) == 64, "native power ABI");
+
+/* Bounded polled ACPI 1.0 Embedded Controller (ports 0x62/0x66 or ECDT/_CRS). */
+#define EC_STATUS_OBF 0x01u
+#define EC_STATUS_IBF 0x02u
+#define EC_CMD_READ   0x80u
+#define EC_CMD_WRITE  0x81u
+#define EC_TIMEOUT_NS 20000000ULL
+
+struct ec_state {
+    uacpi_handle data_io;
+    uacpi_handle cmd_io;
+    uint32_t attached; /* 0 = none, 1 = ECDT, 2 = PNP0C09 */
+    uint32_t reads;
+    uint32_t writes;
+    uint32_t errors;
+};
+static struct ec_state g_ec;
+
+static int ec_wait_ibf_clear(struct ec_state *ec)
+{
+    uint64_t start = uacpi_kernel_get_nanoseconds_since_boot();
+    for (;;) {
+        uint8_t status = 0xff;
+        if (uacpi_kernel_io_read8(ec->cmd_io, 0, &status) != UACPI_STATUS_OK) return 0;
+        if ((status & EC_STATUS_IBF) == 0) return 1;
+        if (uacpi_kernel_get_nanoseconds_since_boot() - start >= EC_TIMEOUT_NS) return 0;
+        uacpi_kernel_stall(10);
+    }
+}
+
+static int ec_wait_obf_set(struct ec_state *ec)
+{
+    uint64_t start = uacpi_kernel_get_nanoseconds_since_boot();
+    for (;;) {
+        uint8_t status = 0;
+        if (uacpi_kernel_io_read8(ec->cmd_io, 0, &status) != UACPI_STATUS_OK) return 0;
+        if ((status & EC_STATUS_OBF) != 0) return 1;
+        if (uacpi_kernel_get_nanoseconds_since_boot() - start >= EC_TIMEOUT_NS) return 0;
+        uacpi_kernel_stall(10);
+    }
+}
+
+static void ec_drain_obf(struct ec_state *ec)
+{
+    for (unsigned i = 0; i < 16; i++) {
+        uint8_t status = 0, dummy = 0;
+        if (uacpi_kernel_io_read8(ec->cmd_io, 0, &status) != UACPI_STATUS_OK) break;
+        if ((status & EC_STATUS_OBF) == 0) break;
+        if (uacpi_kernel_io_read8(ec->data_io, 0, &dummy) != UACPI_STATUS_OK) break;
+    }
+}
+
+static uacpi_status ec_read_byte(struct ec_state *ec, uint8_t reg, uint8_t *out)
+{
+    ec_drain_obf(ec);
+    if (!ec_wait_ibf_clear(ec)) return UACPI_STATUS_TIMEOUT;
+    if (uacpi_kernel_io_write8(ec->cmd_io, 0, EC_CMD_READ) != UACPI_STATUS_OK) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    if (!ec_wait_ibf_clear(ec)) return UACPI_STATUS_TIMEOUT;
+    if (uacpi_kernel_io_write8(ec->data_io, 0, reg) != UACPI_STATUS_OK) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    if (!ec_wait_obf_set(ec)) return UACPI_STATUS_TIMEOUT;
+    if (uacpi_kernel_io_read8(ec->data_io, 0, out) != UACPI_STATUS_OK) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    ec->reads++;
+    return UACPI_STATUS_OK;
+}
+
+static uacpi_status ec_write_byte(struct ec_state *ec, uint8_t reg, uint8_t value)
+{
+    ec_drain_obf(ec);
+    if (!ec_wait_ibf_clear(ec)) return UACPI_STATUS_TIMEOUT;
+    if (uacpi_kernel_io_write8(ec->cmd_io, 0, EC_CMD_WRITE) != UACPI_STATUS_OK) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    if (!ec_wait_ibf_clear(ec)) return UACPI_STATUS_TIMEOUT;
+    if (uacpi_kernel_io_write8(ec->data_io, 0, reg) != UACPI_STATUS_OK) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    if (!ec_wait_ibf_clear(ec)) return UACPI_STATUS_TIMEOUT;
+    if (uacpi_kernel_io_write8(ec->data_io, 0, value) != UACPI_STATUS_OK) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    ec->writes++;
+    return UACPI_STATUS_OK;
+}
+
+static uacpi_status ec_region_handler(uacpi_region_op op, uacpi_handle op_data)
+{
+    if (op == UACPI_REGION_OP_ATTACH || op == UACPI_REGION_OP_DETACH)
+        return UACPI_STATUS_OK;
+    if (op != UACPI_REGION_OP_READ && op != UACPI_REGION_OP_WRITE)
+        return UACPI_STATUS_UNIMPLEMENTED;
+    uacpi_region_rw_data *rw = op_data;
+    struct ec_state *ec = rw->handler_context;
+    if (!ec || !ec->attached || rw->byte_width == 0 || rw->byte_width > 8 ||
+        rw->offset > 255 || rw->offset + rw->byte_width > 256)
+        return UACPI_STATUS_INVALID_ARGUMENT;
+    if (op == UACPI_REGION_OP_READ) {
+        uint64_t value = 0;
+        for (unsigned i = 0; i < rw->byte_width; i++) {
+            uint8_t b = 0;
+            uacpi_status s = ec_read_byte(ec, (uint8_t)(rw->offset + i), &b);
+            if (s != UACPI_STATUS_OK) { ec->errors++; return s; }
+            value |= ((uint64_t)b) << (i * 8);
+        }
+        rw->value = value;
+        return UACPI_STATUS_OK;
+    }
+    for (unsigned i = 0; i < rw->byte_width; i++) {
+        uint8_t b = (uint8_t)((rw->value >> (i * 8)) & 0xffu);
+        uacpi_status s = ec_write_byte(ec, (uint8_t)(rw->offset + i), b);
+        if (s != UACPI_STATUS_OK) { ec->errors++; return s; }
+    }
+    return UACPI_STATUS_OK;
+}
+
+static int ec_attach(uacpi_namespace_node *node, uint64_t data_port, uint64_t cmd_port, uint32_t source)
+{
+    if (g_ec.attached || !data_port || !cmd_port || data_port == cmd_port ||
+        data_port > 0xffff || cmd_port > 0xffff)
+        return 0;
+    uacpi_handle data_io = UACPI_NULL, cmd_io = UACPI_NULL;
+    if (uacpi_kernel_io_map(data_port, 1, &data_io) != UACPI_STATUS_OK)
+        return 0;
+    if (uacpi_kernel_io_map(cmd_port, 1, &cmd_io) != UACPI_STATUS_OK) {
+        uacpi_kernel_io_unmap(data_io);
+        return 0;
+    }
+    g_ec.data_io = data_io;
+    g_ec.cmd_io = cmd_io;
+    g_ec.attached = source;
+    uacpi_namespace_node *target = node ? node : uacpi_namespace_root();
+    if (uacpi_install_address_space_handler(
+            target, UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER, ec_region_handler, &g_ec) != UACPI_STATUS_OK) {
+        g_ec.attached = 0;
+        g_ec.data_io = UACPI_NULL;
+        g_ec.cmd_io = UACPI_NULL;
+        uacpi_kernel_io_unmap(cmd_io);
+        uacpi_kernel_io_unmap(data_io);
+        return 0;
+    }
+    (void)uacpi_reg_all_opregions(target, UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER);
+    return 1;
+}
+
+struct ec_ports_ctx {
+    uint16_t ports[2];
+    unsigned count;
+};
+
+static uacpi_iteration_decision ec_crs_port(void *user, uacpi_resource *r)
+{
+    struct ec_ports_ctx *ctx = user;
+    if (ctx->count >= 2) return UACPI_ITERATION_DECISION_BREAK;
+    if (r->type == UACPI_RESOURCE_TYPE_IO && r->io.minimum)
+        ctx->ports[ctx->count++] = r->io.minimum;
+    else if (r->type == UACPI_RESOURCE_TYPE_FIXED_IO && r->fixed_io.address)
+        ctx->ports[ctx->count++] = r->fixed_io.address;
+    return ctx->count >= 2 ? UACPI_ITERATION_DECISION_BREAK : UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_iteration_decision discover_ec_device(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    (void)user; (void)depth;
+    if (g_ec.attached) return UACPI_ITERATION_DECISION_BREAK;
+    struct ec_ports_ctx ctx = {{0, 0}, 0};
+    if (uacpi_for_each_device_resource(node, "_CRS", ec_crs_port, &ctx) == UACPI_STATUS_OK && ctx.count == 2) {
+        if (ec_attach(node, ctx.ports[0], ctx.ports[1], 2))
+            return UACPI_ITERATION_DECISION_BREAK;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static void init_embedded_controller(void)
+{
+    uacpi_table tbl;
+    if (uacpi_table_find_by_signature(ACPI_ECDT_SIGNATURE, &tbl) == UACPI_STATUS_OK) {
+        const struct acpi_ecdt *ecdt = tbl.ptr;
+        if (ecdt && ecdt->hdr.length >= sizeof(struct acpi_ecdt) &&
+            ecdt->ec_data.address_space_id == ACPI_AS_ID_SYS_IO &&
+            ecdt->ec_control.address_space_id == ACPI_AS_ID_SYS_IO) {
+            uacpi_namespace_node *node = UACPI_NULL;
+            if (ecdt->hdr.length > sizeof(struct acpi_ecdt) && ecdt->ec_id[0]) {
+                (void)uacpi_namespace_node_find(UACPI_NULL, ecdt->ec_id, &node);
+            }
+            (void)ec_attach(node, ecdt->ec_data.address, ecdt->ec_control.address, 1);
+        }
+        uacpi_table_unref(&tbl);
+    }
+    if (!g_ec.attached) {
+        uacpi_find_devices("PNP0C09", discover_ec_device, UACPI_NULL);
+    }
+}
 
 static uacpi_iteration_decision read_adapter(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
 {
@@ -28,40 +218,71 @@ static uacpi_iteration_decision read_adapter(void *user, uacpi_namespace_node *n
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
-static uint32_t full_capacity(uacpi_namespace_node *node, const char *method, unsigned index)
+static uint32_t pkg_u32(const uacpi_object_array *fields, unsigned index)
 {
-    uacpi_object *info;
-    if (uacpi_eval_simple_package(node, method, &info) != UACPI_STATUS_OK)
-        return 0;
+    uacpi_u64 val = 0;
+    if (fields->count <= index) return UINT32_MAX;
+    if (uacpi_object_get_integer(fields->objects[index], &val) != UACPI_STATUS_OK || val >= UINT32_MAX)
+        return UINT32_MAX;
+    return (uint32_t)val;
+}
+
+static void read_battery_info(uacpi_namespace_node *node, struct native_power *out)
+{
+    uacpi_object *info = UACPI_NULL;
     uacpi_object_array fields;
-    uacpi_u64 full = 0;
-    if (uacpi_object_get_package(info, &fields) != UACPI_STATUS_OK || fields.count <= index ||
-        uacpi_object_get_integer(fields.objects[index], &full) != UACPI_STATUS_OK || full >= UINT32_MAX)
-        full = 0;
-    uacpi_object_unref(info);
-    return (uint32_t)full;
+    if (uacpi_eval_simple_package(node, "_BIX", &info) == UACPI_STATUS_OK) {
+        if (uacpi_object_get_package(info, &fields) == UACPI_STATUS_OK && fields.count >= 9) {
+            out->battery_power_unit = pkg_u32(&fields, 1);
+            out->battery_design_capacity = pkg_u32(&fields, 2);
+            out->battery_full_capacity = pkg_u32(&fields, 3);
+            out->battery_design_mv = pkg_u32(&fields, 5);
+            out->battery_cycle_count = pkg_u32(&fields, 8);
+            uacpi_object_unref(info);
+            return;
+        }
+        uacpi_object_unref(info);
+    }
+    info = UACPI_NULL;
+    if (uacpi_eval_simple_package(node, "_BIF", &info) == UACPI_STATUS_OK) {
+        if (uacpi_object_get_package(info, &fields) == UACPI_STATUS_OK && fields.count >= 5) {
+            out->battery_power_unit = pkg_u32(&fields, 0);
+            out->battery_design_capacity = pkg_u32(&fields, 1);
+            out->battery_full_capacity = pkg_u32(&fields, 2);
+            out->battery_design_mv = pkg_u32(&fields, 4);
+        }
+        uacpi_object_unref(info);
+    }
 }
 
 static uacpi_iteration_decision read_battery(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
 {
     (void)depth;
     struct native_power *out = user;
+    uint32_t sta = 0;
+    if (uacpi_eval_sta(node, &sta) == UACPI_STATUS_OK &&
+        (sta & ACPI_STA_RESULT_DEVICE_BATTERY_PRESENT) == 0)
+        return UACPI_ITERATION_DECISION_CONTINUE;
     uacpi_object *bst = UACPI_NULL;
     if (uacpi_eval_simple_package(node, "_BST", &bst) != UACPI_STATUS_OK)
         return UACPI_ITERATION_DECISION_CONTINUE;
     uacpi_object_array fields;
-    uacpi_u64 state, voltage;
-    if (uacpi_object_get_package(bst, &fields) == UACPI_STATUS_OK && fields.count == 4 &&
-        uacpi_object_get_integer(fields.objects[0], &state) == UACPI_STATUS_OK && state < UINT32_MAX) {
-        out->battery_flags = (uint32_t)state;
-        uacpi_u64 remaining;
-        if (uacpi_object_get_integer(fields.objects[2], &remaining) == UACPI_STATUS_OK && remaining < UINT32_MAX) {
-            uint32_t full = full_capacity(node, "_BIX", 3);
-            if (!full) full = full_capacity(node, "_BIF", 2);
-            if (full) out->percent = remaining >= full ? 100 : (uint32_t)((remaining * 100 + full / 2) / full);
+    if (uacpi_object_get_package(bst, &fields) == UACPI_STATUS_OK && fields.count >= 4) {
+        uint32_t state = pkg_u32(&fields, 0);
+        if (state != UINT32_MAX) {
+            out->battery_flags = state;
+            out->battery_present_rate = pkg_u32(&fields, 1);
+            out->battery_remaining_capacity = pkg_u32(&fields, 2);
+            out->battery_mv = pkg_u32(&fields, 3);
+            read_battery_info(node, out);
+            uint32_t ref_full = out->battery_full_capacity != UINT32_MAX && out->battery_full_capacity > 0
+                ? out->battery_full_capacity
+                : (out->battery_design_capacity != UINT32_MAX ? out->battery_design_capacity : 0);
+            if (out->battery_remaining_capacity != UINT32_MAX && ref_full > 0) {
+                uint64_t rem = out->battery_remaining_capacity;
+                out->percent = rem >= ref_full ? 100u : (uint32_t)((rem * 100ULL + ref_full / 2u) / ref_full);
+            }
         }
-        if (uacpi_object_get_integer(fields.objects[3], &voltage) == UACPI_STATUS_OK && voltage < UINT32_MAX)
-            out->battery_mv = (uint32_t)voltage;
     }
     uacpi_object_unref(bst);
     return out->battery_flags == UINT32_MAX ? UACPI_ITERATION_DECISION_CONTINUE : UACPI_ITERATION_DECISION_BREAK;
@@ -84,7 +305,12 @@ static uacpi_iteration_decision read_temperature(void *user, uacpi_namespace_nod
 
 void aluminos_uacpi_sample_power(struct native_power *out)
 {
-    *out = (struct native_power){UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    *out = (struct native_power){
+        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        g_ec.attached, g_ec.reads, g_ec.errors,
+    };
     uacpi_find_devices("ACPI0003", read_adapter, out);
     uacpi_find_devices("PNP0C0A", read_battery, out);
     uacpi_namespace_for_each_child(uacpi_namespace_root(), read_temperature, UACPI_NULL,
@@ -94,6 +320,9 @@ void aluminos_uacpi_sample_power(struct native_power *out)
     if (uacpi_table_fadt(&fadt) == UACPI_STATUS_OK && !(fadt->flags & (ACPI_HW_REDUCED_ACPI | ACPI_PWR_BUTTON)) &&
         uacpi_fixed_event_info(UACPI_FIXED_EVENT_POWER_BUTTON, &info) == UACPI_STATUS_OK)
         out->fixed_button_latched = !!(info & UACPI_EVENT_INFO_HW_STATUS);
+    out->ec_attached = g_ec.attached;
+    out->ec_reads = g_ec.reads;
+    out->ec_errors = g_ec.errors;
 }
 
 int aluminos_uacpi_start(void)
@@ -103,6 +332,7 @@ int aluminos_uacpi_start(void)
     if (s != UACPI_STATUS_OK) return s;
     s = uacpi_namespace_load();
     if (s != UACPI_STATUS_OK) return s;
+    init_embedded_controller();
     return uacpi_namespace_initialize();
 }
 

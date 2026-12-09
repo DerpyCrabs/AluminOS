@@ -360,13 +360,59 @@ impl Session {
                 }
             }
             13 => {
+                use core::fmt::Write;
                 let mut output = format!("monotonic_ms={now} ");
                 crate::arch::describe_cpu_power(&mut output);
                 if let Some(gt) = crate::intel_memory::request_power_sample() {
-                    use core::fmt::Write;
                     let _ = writeln!(output, "gt_sample_ns={} gt_actual_mhz={} gt_requested_mhz={} gt_limits={:#x} rc6_ticks={} rc6_tick_ns=1280",
                         gt.time_ns, gt.actual_mhz, gt.requested_mhz, gt.limits, gt.rc6_ticks);
                 }
+                let _ = writeln!(
+                    output,
+                    "display_backlight available={} nits={}",
+                    u8::from(crate::intel::intel_backlight::is_available()),
+                    crate::intel::intel_backlight::current_nits()
+                );
+                crate::acpi_guest::request_power_refresh();
+                crate::browser_guest::wake_foreground();
+                if let Some(acpi) = crate::acpi_guest::cached_power() {
+                    let opt = |v: Option<u32>| -> i64 { v.map_or(-1, i64::from) };
+                    let _ = writeln!(
+                        output,
+                        "acpi_power observed_ns={} ac_online={} bat_flags={} bat_unit={} bat_rate={} bat_rem={} bat_full={} bat_design={} bat_mv={} bat_design_mv={} bat_pct={} bat_cycles={} bat_rate_mw={} bat_rem_mwh={} bat_full_mwh={} bat_design_mwh={} tz_dk={} ec_attached={} ec_reads={} ec_errors={}",
+                        acpi.observed_ns,
+                        acpi.ac_online.map_or(-1, i64::from),
+                        opt(acpi.battery_flags),
+                        acpi.battery_power_unit.map_or(-1, i64::from),
+                        opt(acpi.battery_present_rate),
+                        opt(acpi.battery_remaining_capacity),
+                        opt(acpi.battery_full_capacity),
+                        opt(acpi.battery_design_capacity),
+                        opt(acpi.battery_millivolts),
+                        opt(acpi.battery_design_millivolts),
+                        acpi.battery_percent.map_or(-1, i64::from),
+                        opt(acpi.battery_cycle_count),
+                        opt(acpi.battery_rate_mw),
+                        opt(acpi.battery_remaining_mwh),
+                        opt(acpi.battery_full_mwh),
+                        opt(acpi.battery_design_mwh),
+                        opt(acpi.hottest_zone_decikelvin),
+                        acpi.ec_attached,
+                        acpi.ec_reads,
+                        acpi.ec_errors,
+                    );
+                }
+                let nvme = crate::nvme_device::io_bytes();
+                let ext4 = crate::ext4_channel::io_bytes();
+                let _ = writeln!(
+                    output,
+                    "subsystems nvme_read_bytes={} nvme_written_bytes={} ext4_read_bytes={} ext4_written_bytes={} wifi_irq={}",
+                    nvme.read,
+                    nvme.written,
+                    ext4.read,
+                    ext4.written,
+                    crate::wifi_network::irq_count(),
+                );
                 output.into_bytes()
             }
             7 => {

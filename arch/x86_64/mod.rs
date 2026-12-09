@@ -200,9 +200,29 @@ pub(crate) fn fast_now_ns() -> Option<u64> {
 }
 pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
     use core::fmt::Write;
-    let sample = package_energy::sample();
-    match sample {
-        Some((energy, units)) => { let _ = writeln!(output, "package_energy_ticks={energy} energy_unit_exponent={units} counter_bits=32"); }
+    match package_energy::full_sample() {
+        Some(sample) => {
+            let _ = writeln!(
+                output,
+                "package_energy_ticks={} energy_unit_exponent={} counter_bits=32",
+                sample.pkg_energy, sample.energy_unit_exponent
+            );
+            let _ = writeln!(
+                output,
+                "rapl_domains pp0_energy_ticks={} pp1_energy_ticks={} psys_energy_ticks={} pkg_c2={} pkg_c6={} pkg_c8={} pkg_c10={} pkg_tsc={} pkg_temp_c={} perf_limit={:#x} hwp_profile={}",
+                sample.pp0_energy,
+                sample.pp1_energy,
+                sample.psys_energy,
+                sample.pc2,
+                sample.pc6,
+                sample.pc8,
+                sample.pc10,
+                sample.tsc,
+                sample.temp_c.unwrap_or(0),
+                sample.perf_limit,
+                hwp::active_profile_tag(),
+            );
+        }
         None => output.push_str("package_energy=unavailable\n"),
     }
     {
@@ -216,6 +236,15 @@ pub(crate) fn describe_cpu_power(output: &mut alloc::string::String) {
         for (cpu, sample) in hwp::activity() {
             let _ = writeln!(output, "cpu={cpu} generation={} tsc={} aperf={} mperf={}",
                 sample.generation, sample.tsc, sample.aperf, sample.mperf);
+        }
+        let cpus = smp::cpu_count().max(1).min(CPU_CAPACITY);
+        for cpu in 0..cpus {
+            let (timer_irqs, ipi_irqs) = smp::irq_counts(cpu);
+            let (idle_entries, idle_ipis) = smp::idle_counts(cpu);
+            let _ = writeln!(
+                output,
+                "cpu_idle cpu={cpu} timer_irqs={timer_irqs} ipi_irqs={ipi_irqs} idle_entries={idle_entries} idle_ipis={idle_ipis}"
+            );
         }
     }
 }

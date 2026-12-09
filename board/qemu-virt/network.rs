@@ -52,6 +52,9 @@ pub(crate) fn rtc_resource(fadt: &[u8]) -> Option<crate::acpi_resources::Resourc
 pub(crate) fn ps2_resources() -> [Option<crate::acpi_resources::Resource>; 2] {
     [None, None]
 }
+pub(crate) fn ec_resources() -> [Option<crate::acpi_resources::Resource>; 2] {
+    [None, None]
+}
 
 pub(crate) fn capture_rtc(host: &crate::acpi_host::BootstrapHost, fadt: &[u8]) {
     use aluminos_acpi::host::Host;

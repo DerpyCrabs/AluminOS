@@ -86,6 +86,10 @@ pub struct BacklightInfo {
     pub applied_millinits: u32,
 }
 
+pub fn is_available() -> bool {
+    BACKLIGHT_AVAILABLE.load(Ordering::Acquire)
+}
+
 pub fn current_nits() -> u32 {
     CURRENT_NITS.load(Ordering::Acquire)
 }

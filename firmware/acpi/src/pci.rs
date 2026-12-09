@@ -204,7 +204,26 @@ pub struct Interpreter<'a> {
 }
 #[repr(C)]
 #[derive(Default)]
-struct RawPower { ac: u32, battery: u32, millivolts: u32, decikelvin: u32, button: u32, percent: u32 }
+struct RawPower {
+    ac: u32,
+    battery: u32,
+    millivolts: u32,
+    decikelvin: u32,
+    button: u32,
+    percent: u32,
+    power_unit: u32,
+    present_rate: u32,
+    remaining_capacity: u32,
+    full_capacity: u32,
+    design_capacity: u32,
+    design_mv: u32,
+    cycle_count: u32,
+    ec_attached: u32,
+    ec_reads: u32,
+    ec_errors: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RawPower>() == 64);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PowerReading {
@@ -214,14 +233,97 @@ pub struct PowerReading {
     pub battery_millivolts: Option<u32>,
     pub hottest_zone_decikelvin: Option<u32>,
     pub fixed_button_latched: Option<bool>,
+    /// ACPI `_BIX`/`_BIF` power unit: `Some(0)` = mW/mWh, `Some(1)` = mA/mAh.
+    pub battery_power_unit: Option<u8>,
+    /// Raw `_BST[1]` present discharge/charge rate in mW or mA.
+    pub battery_present_rate: Option<u32>,
+    /// Raw `_BST[2]` remaining capacity in mWh or mAh.
+    pub battery_remaining_capacity: Option<u32>,
+    /// Raw `_BIX[3]`/`_BIF[2]` last full charge capacity in mWh or mAh.
+    pub battery_full_capacity: Option<u32>,
+    /// Raw `_BIX[2]`/`_BIF[1]` design capacity in mWh or mAh.
+    pub battery_design_capacity: Option<u32>,
+    /// Raw `_BIX[5]`/`_BIF[4]` design voltage in mV.
+    pub battery_design_millivolts: Option<u32>,
+    /// Raw `_BIX[8]` battery cycle count.
+    pub battery_cycle_count: Option<u32>,
+    /// Embedded Controller attachment source: 0 = none, 1 = ECDT, 2 = PNP0C09.
+    pub ec_attached: u8,
+    pub ec_reads: u32,
+    pub ec_errors: u32,
+}
+
+impl PowerReading {
+    fn to_milliwatt_units(value: Option<u32>, unit: Option<u8>, voltage_mv: Option<u32>) -> Option<u32> {
+        let v = value?;
+        match unit {
+            Some(0) | None => Some(v),
+            Some(1) => {
+                let mv = voltage_mv.filter(|&mv| mv > 0)?;
+                u32::try_from((u64::from(v) * u64::from(mv) + 500) / 1000).ok()
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Instantaneous battery charge/discharge power in milliwatts.
+    pub fn battery_rate_mw(&self) -> Option<u32> {
+        Self::to_milliwatt_units(
+            self.battery_present_rate,
+            self.battery_power_unit,
+            self.battery_millivolts.or(self.battery_design_millivolts),
+        )
+    }
+
+    /// Remaining battery energy in milliwatt-hours.
+    pub fn battery_remaining_mwh(&self) -> Option<u32> {
+        Self::to_milliwatt_units(
+            self.battery_remaining_capacity,
+            self.battery_power_unit,
+            self.battery_design_millivolts.or(self.battery_millivolts),
+        )
+    }
+
+    /// Last full charge capacity in milliwatt-hours.
+    pub fn battery_full_mwh(&self) -> Option<u32> {
+        Self::to_milliwatt_units(
+            self.battery_full_capacity,
+            self.battery_power_unit,
+            self.battery_design_millivolts.or(self.battery_millivolts),
+        )
+    }
+
+    /// Design capacity in milliwatt-hours.
+    pub fn battery_design_mwh(&self) -> Option<u32> {
+        Self::to_milliwatt_units(
+            self.battery_design_capacity,
+            self.battery_power_unit,
+            self.battery_design_millivolts.or(self.battery_millivolts),
+        )
+    }
 }
 
 impl From<RawPower> for PowerReading {
     fn from(raw: RawPower) -> Self {
         let known = |n| (n != u32::MAX).then_some(n);
-        Self { ac_online: known(raw.ac).map(|n| n != 0),
-            battery_flags: known(raw.battery), battery_percent: u8::try_from(raw.percent).ok().filter(|n| *n <= 100), battery_millivolts: known(raw.millivolts),
-            hottest_zone_decikelvin: known(raw.decikelvin), fixed_button_latched: known(raw.button).map(|n| n != 0) }
+        Self {
+            ac_online: known(raw.ac).map(|n| n != 0),
+            battery_flags: known(raw.battery),
+            battery_percent: u8::try_from(raw.percent).ok().filter(|n| *n <= 100),
+            battery_millivolts: known(raw.millivolts),
+            hottest_zone_decikelvin: known(raw.decikelvin),
+            fixed_button_latched: known(raw.button).map(|n| n != 0),
+            battery_power_unit: known(raw.power_unit).and_then(|n| u8::try_from(n).ok()).filter(|&u| u <= 1),
+            battery_present_rate: known(raw.present_rate),
+            battery_remaining_capacity: known(raw.remaining_capacity),
+            battery_full_capacity: known(raw.full_capacity),
+            battery_design_capacity: known(raw.design_capacity),
+            battery_design_millivolts: known(raw.design_mv),
+            battery_cycle_count: known(raw.cycle_count),
+            ec_attached: u8::try_from(raw.ec_attached).unwrap_or(0),
+            ec_reads: raw.ec_reads,
+            ec_errors: raw.ec_errors,
+        }
     }
 }
 
@@ -401,7 +503,22 @@ mod tests {
     #[test]
     fn unavailable_power_measurements_stay_distinct_from_zero() {
         let reading = PowerReading::from(RawPower {
-            ac: 0, battery: 0, millivolts: u32::MAX, decikelvin: 2982, button: u32::MAX, percent: u32::MAX,
+            ac: 0,
+            battery: 0,
+            millivolts: u32::MAX,
+            decikelvin: 2982,
+            button: u32::MAX,
+            percent: u32::MAX,
+            power_unit: u32::MAX,
+            present_rate: u32::MAX,
+            remaining_capacity: u32::MAX,
+            full_capacity: u32::MAX,
+            design_capacity: u32::MAX,
+            design_mv: u32::MAX,
+            cycle_count: u32::MAX,
+            ec_attached: 0,
+            ec_reads: 0,
+            ec_errors: 0,
         });
         assert_eq!(reading.ac_online, Some(false));
         assert_eq!(reading.battery_flags, Some(0));
@@ -409,6 +526,69 @@ mod tests {
         assert_eq!(reading.battery_millivolts, None);
         assert_eq!(reading.hottest_zone_decikelvin, Some(2982));
         assert_eq!(reading.fixed_button_latched, None);
+        assert_eq!(reading.battery_rate_mw(), None);
+        assert_eq!(reading.battery_remaining_mwh(), None);
+        assert_eq!(reading.battery_full_mwh(), None);
+        assert_eq!(reading.battery_design_mwh(), None);
+        assert_eq!(reading.ec_attached, 0);
+    }
+
+    #[test]
+    fn battery_telemetry_decodes_both_mw_and_ma_units() {
+        let mw = PowerReading::from(RawPower {
+            ac: 0,
+            battery: 1, // discharging
+            millivolts: 15_420,
+            decikelvin: 3132,
+            button: 0,
+            percent: 84,
+            power_unit: 0, // mW / mWh
+            present_rate: 7_850,
+            remaining_capacity: 47_880,
+            full_capacity: 57_000,
+            design_capacity: 57_000,
+            design_mv: 15_440,
+            cycle_count: 12,
+            ec_attached: 1,
+            ec_reads: 42,
+            ec_errors: 0,
+        });
+        assert_eq!(mw.ac_online, Some(false));
+        assert_eq!(mw.battery_flags, Some(1));
+        assert_eq!(mw.battery_percent, Some(84));
+        assert_eq!(mw.battery_rate_mw(), Some(7_850));
+        assert_eq!(mw.battery_remaining_mwh(), Some(47_880));
+        assert_eq!(mw.battery_full_mwh(), Some(57_000));
+        assert_eq!(mw.battery_design_mwh(), Some(57_000));
+        assert_eq!(mw.battery_cycle_count, Some(12));
+        assert_eq!(mw.ec_attached, 1);
+        assert_eq!(mw.ec_reads, 42);
+
+        let ma = PowerReading::from(RawPower {
+            ac: 1,
+            battery: 2, // charging
+            millivolts: 16_000,
+            decikelvin: u32::MAX,
+            button: 0,
+            percent: 50,
+            power_unit: 1, // mA / mAh
+            present_rate: 500, // 500 mA * 16.0 V = 8000 mW
+            remaining_capacity: 2_000, // 2000 mAh * 15.0 V = 30000 mWh
+            full_capacity: 4_000,
+            design_capacity: 4_000,
+            design_mv: 15_000,
+            cycle_count: u32::MAX,
+            ec_attached: 2,
+            ec_reads: 18,
+            ec_errors: 1,
+        });
+        assert_eq!(ma.battery_rate_mw(), Some(8_000));
+        assert_eq!(ma.battery_remaining_mwh(), Some(30_000));
+        assert_eq!(ma.battery_full_mwh(), Some(60_000));
+        assert_eq!(ma.battery_design_mwh(), Some(60_000));
+        assert_eq!(ma.battery_cycle_count, None);
+        assert_eq!(ma.ec_attached, 2);
+        assert_eq!(ma.ec_errors, 1);
     }
 
     #[test]

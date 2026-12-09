@@ -37,6 +37,12 @@ pub(crate) fn ps2_resources() -> [Option<crate::acpi_resources::Resource>; 2] {
         Some(crate::acpi_resources::Resource { start: 0x64, bytes: 1, space: crate::acpi_resources::Space::Port }),
     ]
 }
+pub(crate) fn ec_resources() -> [Option<crate::acpi_resources::Resource>; 2] {
+    [
+        Some(crate::acpi_resources::Resource { start: 0x62, bytes: 1, space: crate::acpi_resources::Space::Port }),
+        Some(crate::acpi_resources::Resource { start: 0x66, bytes: 1, space: crate::acpi_resources::Space::Port }),
+    ]
+}
 
 pub(crate) fn capture_rtc(host: &crate::acpi_host::BootstrapHost, fadt: &[u8]) {
     use aluminos_acpi::host::{Host, Width};

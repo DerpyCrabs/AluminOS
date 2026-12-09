@@ -57,6 +57,20 @@ pub struct PowerReading {
     pub battery_millivolts: Option<u32>,
     pub hottest_zone_decikelvin: Option<u32>,
     pub fixed_button_latched: Option<bool>,
+    pub battery_power_unit: Option<u8>,
+    pub battery_present_rate: Option<u32>,
+    pub battery_remaining_capacity: Option<u32>,
+    pub battery_full_capacity: Option<u32>,
+    pub battery_design_capacity: Option<u32>,
+    pub battery_design_millivolts: Option<u32>,
+    pub battery_cycle_count: Option<u32>,
+    pub battery_rate_mw: Option<u32>,
+    pub battery_remaining_mwh: Option<u32>,
+    pub battery_full_mwh: Option<u32>,
+    pub battery_design_mwh: Option<u32>,
+    pub ec_attached: u8,
+    pub ec_reads: u32,
+    pub ec_errors: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

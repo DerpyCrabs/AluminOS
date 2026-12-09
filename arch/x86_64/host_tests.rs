@@ -31,6 +31,20 @@ mod shootdown;
 mod owned_mapping_tests;
 #[path = "hwp.rs"]
 mod hwp;
+#[path = "package_energy.rs"]
+mod package_energy;
+
+#[test]
+fn rapl_model_admission_covers_arrow_lake_and_panther_lake_only() {
+    // Arrow Lake-H (family 6, model 0xC5, any stepping)
+    assert!(package_energy::is_supported_rapl_model(0x000c_0652));
+    // Panther Lake (family 6, model 0xCC, any stepping)
+    assert!(package_energy::is_supported_rapl_model(0x000c_06c1));
+    // Generic QEMU/unknown/other Intel models stay rejected
+    assert!(!package_energy::is_supported_rapl_model(0x0009_06e9));
+    assert!(!package_energy::is_supported_rapl_model(0x000a_06a4));
+    assert!(!package_energy::is_supported_rapl_model(0));
+}
 
 #[cfg(target_arch="x86_64")]
 #[path = "tco.rs"]

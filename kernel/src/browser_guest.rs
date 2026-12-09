@@ -1226,7 +1226,8 @@ pub unsafe fn run(
         if !crate::desktop_window::scanout_exclusive()
             && !crate::win64_runtime::is_running()
             && !crate::linux_runtime::is_running()
-            && crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some())
+            && (crate::acpi_guest::has_power_refresh_request()
+                || crate::acpi_guest::cached_power().is_some_and(|p| p.battery_flags.is_some()))
         {
             crate::acpi_guest::power_reading(host);
         }
