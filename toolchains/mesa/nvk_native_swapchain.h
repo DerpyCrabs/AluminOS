@@ -30,6 +30,8 @@ VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *, VkQueue, uint32
 VkResult aluminos_wsi_chain_poll(struct aluminos_wsi_chain *);
 /* Earliest display/GPU reader receipt that can make another image available. */
 uint64_t aluminos_wsi_chain_wait_target(const struct aluminos_wsi_chain *);
+/* Most recently submitted presentation receipt, or 0 if none yet. */
+uint64_t aluminos_wsi_chain_last_receipt(const struct aluminos_wsi_chain *);
 void aluminos_wsi_chain_retire(struct aluminos_wsi_chain *);
 /* Caller first completes application GPU accesses, as required by Vulkan.
  * Returns NOT_READY rather than freeing memory still read by the consumer. */

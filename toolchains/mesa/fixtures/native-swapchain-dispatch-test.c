@@ -148,7 +148,32 @@ int main(void) {
    aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[1]);assert(!owners[1].leases);
    owners[0].completed=owners[0].submitted;
    nvk_DestroySwapchainKHR(d,chains[0],NULL);
+   VkSwapchainCreateInfoKHR storage_info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,.surface=surfaces[0],.minImageCount=2,
+      .imageFormat=VK_FORMAT_B8G8R8A8_UNORM,.imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,.imageExtent={1280,720},
+      .imageArrayLayers=1,.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_STORAGE_BIT,
+      .imageSharingMode=VK_SHARING_MODE_EXCLUSIVE,.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+      .compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR};
+   VkSwapchainKHR storage_chain=VK_NULL_HANDLE;
+   assert(nvk_CreateSwapchainKHR(d,&storage_info,NULL,&storage_chain)==VK_SUCCESS);
+   uint32_t storage_idx=0;
+   assert(nvk_AcquireNextImageKHR(d,storage_chain,0,sem,VK_NULL_HANDLE,&storage_idx)==VK_SUCCESS);
+   uint64_t pid_val=7;
+   VkPresentIdKHR pid_ext={.sType=VK_STRUCTURE_TYPE_PRESENT_ID_KHR,.swapchainCount=1,.pPresentIds=&pid_val};
+   VkPresentRegionKHR sreg={.rectangleCount=1,.pRectangles=&rect};
+   VkPresentRegionsKHR sregs={.sType=VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR,.pNext=&pid_ext,.swapchainCount=1,.pRegions=&sreg};
+   VkPresentInfoKHR pid_present={.sType=VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,.pNext=&sregs,.waitSemaphoreCount=2,.pWaitSemaphores=waits,
+      .swapchainCount=1,.pSwapchains=&storage_chain,.pImageIndices=&storage_idx};
+   owners[0].wait_result=VK_NOT_READY;
+   submit_result=VK_SUCCESS;
+   assert(nvk_QueuePresentKHR(q,&pid_present)==VK_SUCCESS);
+   assert(nvk_WaitForPresentKHR(d,storage_chain,0,0)==VK_ERROR_INITIALIZATION_FAILED);
+   assert(nvk_WaitForPresentKHR(d,storage_chain,7,0)==VK_TIMEOUT);
+   owners[0].wait_result=VK_SUCCESS;
+   assert(nvk_WaitForPresentKHR(d,storage_chain,7,1000000)==VK_SUCCESS);
+   assert(nvk_WaitForPresentKHR(d,storage_chain,7,0)==VK_SUCCESS);
+   owners[0].completed=owners[0].submitted;
+   nvk_DestroySwapchainKHR(d,storage_chain,NULL);
    aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[0]);assert(!owners[0].leases);
-   assert(!images && !connections && !allocations && owned_created==4 && owned_destroyed==4 && prepared==1 && wait_calls>0);
-   puts("Native WSI dispatch: batch waits, independent results, acquire notification requirements and retained teardown verified");
+   assert(!images && !connections && !allocations && owned_created==8 && owned_destroyed==8 && prepared==2 && wait_calls>0);
+   puts("Native WSI dispatch: batch waits, independent results, present_id/present_wait, storage usage, and retained teardown verified");
 }

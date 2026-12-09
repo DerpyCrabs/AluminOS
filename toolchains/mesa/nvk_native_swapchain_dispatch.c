@@ -13,6 +13,11 @@
 #include <time.h>
 #include <stdlib.h>
 
+#define NATIVE_PRESENT_ID_RING 16
+struct present_id_entry {
+   uint64_t present_id;
+   uint64_t receipt;
+};
 struct native_swapchain {
    VkDevice device;
    VkAllocationCallbacks allocator;
@@ -21,6 +26,10 @@ struct native_swapchain {
    mtx_t mutex;
    const VkSubmitInfo *present_submit; /* borrowed under the same mutex */
    const VkPresentRegionKHR *region; /* borrowed under mutex during chain_present */
+   uint64_t last_present_id;
+   uint64_t completed_present_id;
+   uint32_t present_id_head;
+   struct present_id_entry present_ids[NATIVE_PRESENT_ID_RING];
 };
 static struct native_swapchain *swapchain(VkSwapchainKHR handle) {return (void *)(uintptr_t)handle;}
 static VkResult create_image(void *context,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
@@ -197,10 +206,26 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
    struct vk_device *device=vk_queue_from_handle(queue)->base.device;
    VkDevice handle=vk_device_to_handle(device);
    VkResult overall=VK_SUCCESS;
-   const VkPresentRegionsKHR *regions = info->pNext;
-   if (regions && (regions->sType != VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR || regions->pNext))
-      return VK_ERROR_FEATURE_NOT_PRESENT;
+   const VkPresentRegionsKHR *regions = NULL;
+   const VkPresentIdKHR *present_ids = NULL;
+   for (const VkBaseInStructure *ext = info->pNext; ext; ext = ext->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR:
+         if (regions) return VK_ERROR_INITIALIZATION_FAILED;
+         regions = (const VkPresentRegionsKHR *)ext;
+         break;
+      case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+         if (present_ids) return VK_ERROR_INITIALIZATION_FAILED;
+         present_ids = (const VkPresentIdKHR *)ext;
+         break;
+      default:
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+   }
    if (regions && (regions->swapchainCount != info->swapchainCount || !regions->pRegions))
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (present_ids && (present_ids->swapchainCount != info->swapchainCount ||
+                       (present_ids->swapchainCount && !present_ids->pPresentIds)))
       return VK_ERROR_INITIALIZATION_FAILED;
    bool fuse = info->swapchainCount == 1 && swapchain(info->pSwapchains[0])->consumer.submit_region;
    VkPipelineStageFlags single_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -221,14 +246,26 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
    const VkResult submit_result=overall;
    for (uint32_t i=0;i<info->swapchainCount;i++) {
       struct native_swapchain *s=swapchain(info->pSwapchains[i]);
+      uint64_t pid = present_ids ? present_ids->pPresentIds[i] : 0;
       VkResult result=submit_result<0 ? submit_result : VK_ERROR_INITIALIZATION_FAILED;
       if (submit_result>=0 && s->device==handle) {
          mtx_lock(&s->mutex);
-         s->present_submit = fuse ? &submit : &empty_submit;
-         s->region = regions ? &regions->pRegions[i] : NULL;
-         result=aluminos_wsi_chain_present(s->chain,queue,info->pImageIndices[i],0,NULL);
-         s->region = NULL;
-         s->present_submit = NULL;
+         if (pid != 0 && pid <= s->last_present_id) {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+         } else {
+            s->present_submit = fuse ? &submit : &empty_submit;
+            s->region = regions ? &regions->pRegions[i] : NULL;
+            result=aluminos_wsi_chain_present(s->chain,queue,info->pImageIndices[i],0,NULL);
+            s->region = NULL;
+            s->present_submit = NULL;
+            if (result >= 0 && pid != 0) {
+               uint64_t receipt = aluminos_wsi_chain_last_receipt(s->chain);
+               s->last_present_id = pid;
+               s->present_ids[s->present_id_head % NATIVE_PRESENT_ID_RING] =
+                  (struct present_id_entry){.present_id = pid, .receipt = receipt};
+               s->present_id_head++;
+            }
+         }
          mtx_unlock(&s->mutex);
       }
       if (info->pResults) info->pResults[i]=result;
@@ -238,6 +275,70 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresent
    return overall;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL nvk_WaitForPresentKHR(VkDevice device, VkSwapchainKHR handle,
+   uint64_t presentId, uint64_t timeout)
+{
+   struct native_swapchain *s = swapchain(handle);
+   if (!s || s->device != device || !presentId)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   uint64_t start = monotonic_ns(), deadline = UINT64_MAX;
+   if (timeout < UINT64_MAX - start) deadline = start + timeout;
+   for (;;) {
+      if (vk_device_is_lost(vk_device_from_handle(device)))
+         return VK_ERROR_DEVICE_LOST;
+      uint64_t target_receipt = 0;
+      bool already_done = false;
+      bool unknown_future = false;
+      mtx_lock(&s->mutex);
+      if (presentId <= s->completed_present_id) {
+         already_done = true;
+      } else if (presentId > s->last_present_id) {
+         unknown_future = true;
+      } else {
+         for (uint32_t i = 0; i < NATIVE_PRESENT_ID_RING; i++) {
+            uint64_t eid = s->present_ids[i].present_id;
+            if (eid >= presentId && (!target_receipt || s->present_ids[i].receipt < target_receipt)) {
+               target_receipt = s->present_ids[i].receipt;
+            }
+         }
+         if (!target_receipt) {
+            /* Evicted older presentId: already retired if last_receipt advanced past it. */
+            already_done = true;
+         }
+      }
+      if (!already_done && !unknown_future && target_receipt) {
+         VkResult polled = s->consumer.poll(s->consumer.context, target_receipt);
+         if (polled == VK_SUCCESS) {
+            if (presentId > s->completed_present_id) s->completed_present_id = presentId;
+            already_done = true;
+         } else if (polled < 0) {
+            mtx_unlock(&s->mutex);
+            return polled;
+         }
+      }
+      mtx_unlock(&s->mutex);
+      if (already_done) return VK_SUCCESS;
+      if (!timeout) return VK_TIMEOUT;
+      uint64_t now = monotonic_ns();
+      if (now >= deadline) return VK_TIMEOUT;
+      if (unknown_future) return VK_TIMEOUT;
+      if (!s->consumer.wait_retired) return VK_ERROR_FEATURE_NOT_PRESENT;
+      uint64_t remaining = deadline - now;
+      VkResult waited = s->consumer.wait_retired(s->consumer.context, target_receipt, remaining);
+      if (waited == VK_SUCCESS) {
+         mtx_lock(&s->mutex);
+         if (presentId > s->completed_present_id) s->completed_present_id = presentId;
+         mtx_unlock(&s->mutex);
+         return VK_SUCCESS;
+      }
+      if (waited == VK_TIMEOUT || waited == VK_NOT_READY) {
+         if (monotonic_ns() >= deadline) return VK_TIMEOUT;
+         continue;
+      }
+      return waited;
+   }
+}
+
 /* Both Mesa entrypoint tables dispatch to the same native window implementation. */
 extern __typeof__(nvk_CreateSwapchainKHR) anv_CreateSwapchainKHR __attribute__((alias("nvk_CreateSwapchainKHR")));
 extern __typeof__(nvk_DestroySwapchainKHR) anv_DestroySwapchainKHR __attribute__((alias("nvk_DestroySwapchainKHR")));
@@ -245,3 +346,4 @@ extern __typeof__(nvk_GetSwapchainImagesKHR) anv_GetSwapchainImagesKHR __attribu
 extern __typeof__(nvk_AcquireNextImageKHR) anv_AcquireNextImageKHR __attribute__((alias("nvk_AcquireNextImageKHR")));
 extern __typeof__(nvk_AcquireNextImage2KHR) anv_AcquireNextImage2KHR __attribute__((alias("nvk_AcquireNextImage2KHR")));
 extern __typeof__(nvk_QueuePresentKHR) anv_QueuePresentKHR __attribute__((alias("nvk_QueuePresentKHR")));
+extern __typeof__(nvk_WaitForPresentKHR) anv_WaitForPresentKHR __attribute__((alias("nvk_WaitForPresentKHR")));

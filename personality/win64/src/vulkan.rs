@@ -156,6 +156,7 @@ pub fn vulkan_int_arity(name: &str) -> u8 {
         // Explicit <=4-arg hot commands
         "vkDeviceWaitIdle"
         | "vkQueueWaitIdle"
+        | "vkWaitForPresentKHR"
         | "vkEndCommandBuffer"
         | "vkCmdEndRenderPass"
         | "vkBeginCommandBuffer"

@@ -279,9 +279,9 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->vk.supported_extensions.KHR_video_decode_vp9 = false;
    device->vk.supported_extensions.KHR_video_maintenance1 = false;
    device->vk.supported_extensions.KHR_video_maintenance2 = false;
-   device->vk.supported_extensions.KHR_present_id = false;
+   device->vk.supported_extensions.KHR_present_id = true;
    device->vk.supported_extensions.KHR_present_id2 = false;
-   device->vk.supported_extensions.KHR_present_wait = false;
+   device->vk.supported_extensions.KHR_present_wait = true;
    device->vk.supported_extensions.KHR_present_wait2 = false;
    device->vk.supported_extensions.KHR_present_mode_fifo_latest_ready = false;
    device->vk.supported_extensions.EXT_present_mode_fifo_latest_ready = false;
@@ -317,9 +317,9 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->vk.supported_features.videoMaintenance1 = false;
    device->vk.supported_features.videoMaintenance2 = false;
    device->vk.supported_features.videoDecodeVP9 = false;
-   device->vk.supported_features.presentId = false;
+   device->vk.supported_features.presentId = true;
    device->vk.supported_features.presentId2 = false;
-   device->vk.supported_features.presentWait = false;
+   device->vk.supported_features.presentWait = true;
    device->vk.supported_features.presentWait2 = false;
    device->vk.supported_features.swapchainMaintenance1 = false;
    device->vk.supported_features.presentModeFifoLatestReady = false;

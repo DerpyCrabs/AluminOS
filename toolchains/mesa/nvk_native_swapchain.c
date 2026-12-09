@@ -96,6 +96,8 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
       .sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
    if (info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) {
       image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      if (info->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT)
+         image.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
       if (format_list.sType) image.pNext = &format_list;
    }
    for (uint32_t i=0;i<image_count;i++) {
@@ -141,6 +143,11 @@ uint64_t aluminos_wsi_chain_wait_target(const struct aluminos_wsi_chain *chain)
    for(uint32_t i=0;i<chain->count;i++)if(chain->images[i].state==PRESENTED &&
       (!target || chain->images[i].receipt<target))target=chain->images[i].receipt;
    return target;
+}
+
+uint64_t aluminos_wsi_chain_last_receipt(const struct aluminos_wsi_chain *chain)
+{
+   return chain ? chain->last_receipt : 0;
 }
 
 VkResult aluminos_wsi_chain_acquire(struct aluminos_wsi_chain *chain, VkSemaphore semaphore, VkFence fence, uint32_t *out)

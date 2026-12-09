@@ -336,10 +336,10 @@ int main(void)
       assert(d->vk.supported_extensions.KHR_video_decode_h264 == instance.native_vcs_ready);
       assert(!d->vk.supported_extensions.KHR_external_memory_fd);
       assert(!d->vk.supported_extensions.EXT_physical_device_drm && !d->vk.supported_extensions.INTEL_performance_query);
-      assert(!d->vk.supported_extensions.KHR_present_wait && !d->vk.supported_extensions.EXT_swapchain_maintenance1);
+      assert(d->vk.supported_extensions.KHR_present_id && d->vk.supported_extensions.KHR_present_wait && !d->vk.supported_extensions.EXT_swapchain_maintenance1);
       assert(d->vk.supported_features.samplerYcbcrConversion == instance.native_vcs_ready);
       assert(!d->vk.supported_features.memoryMapPlaced && !d->vk.supported_features.performanceCounterQueryPools);
-      assert(!d->vk.supported_features.presentWait && !d->vk.supported_features.swapchainMaintenance1);
+      assert(d->vk.supported_features.presentId && d->vk.supported_features.presentWait && !d->vk.supported_features.swapchainMaintenance1);
       assert(!d->vk.supported_extensions.EXT_device_generated_commands);
       assert(!d->vk.supported_extensions.EXT_external_memory_acquire_unmodified);
       assert(!d->vk.supported_extensions.KHR_global_priority);
