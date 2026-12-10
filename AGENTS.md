@@ -82,7 +82,12 @@
 
 ## System builds and deployment
 
-- Use **spark-3** as the ONLY aarch64 runner. NEVER run builds, tests, VMs, or any workloads on **spark-1** (personal services) or **spark-2** (hosts an LLM requiring 100% of RAM).
+- Before running builds, tests, VMs, or other workloads on Spark nodes
+  (`spark-1`, `spark-2`, `spark-3`), check `derp-llm-provider status` to see
+  which nodes are `[idle]` vs `[busy]` hosting an LLM. Use `[idle]` Spark nodes
+  (for example `spark-1` and `spark-2` when no LLM is loaded; check load/RAM on
+  `spark-1` as it may also run personal services), and avoid overloading a node
+  currently `[busy]` with a large LLM.
 - For bare-metal Mind deployments use `scripts/remote.sh deploy-physical` and its installer
   `toolchains/boot/install_physical.py`. Never hand-copy EFI files alone. Sync ext4
   `/res/` and `/licenses/` from the same build and verify Linux stays first in BootOrder.
