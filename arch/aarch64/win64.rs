@@ -38,6 +38,12 @@ pub struct Win64TrapFrame {
     pub fault_addr: u64,
     pub teb_va: u64,
 }
+impl Win64TrapFrame {
+    pub fn instruction_exception(&self) -> Option<(u32, u64)> {
+        None
+    }
+    pub fn redirect_to_exit(&mut self, _stack: Option<(u64, u64)>, _code: u32, _exit: u64) {}
+}
 pub fn install_pf_handler(_handler: extern "C" fn(&mut Win64TrapFrame) -> u64) {}
 pub fn clear_pf_handler() {}
 pub fn is_supported() -> bool {
@@ -53,6 +59,7 @@ pub fn with_kernel_gs<R>(f: impl FnOnce(u64) -> R) -> R {
 pub fn exit_win64_thread(_code: u32) -> ! {
     panic!("Win64 execution is unavailable on aarch64")
 }
+pub fn call_win64_entry(_entry: u64, _args: [u64; 5], _teb: u64) -> u64 { 0 }
 pub fn call_win64_callback(
     _entry: u64,
     _arg0: u64,

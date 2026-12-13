@@ -10,7 +10,7 @@ unsafe impl Host for IdleClock {
 fn idle_composition(deadline:Option<u64>)->(Rc<Pin<Box<Scheduler<'static,IdleClock>>>>,Rc<WaitToken>,BootstrapHost) {
     crate::model::reset();let scheduler=Rc::new(unsafe{Scheduler::new(IdleClock,2)}.unwrap());
     let token=Rc::new(WaitToken::new().unwrap());let drops=Rc::new(Cell::new(0));
-    scheduler.locked(|c|c.slots[0]=slot(State::Waiting(token.0,deadline),&drops));
+    scheduler.locked(|c|c.slots[0]=slot_entry(State::Waiting(token.0,deadline),&drops));
     assert_eq!(scheduler.run(1).unwrap(),RunResult::Idle{next_deadline:deadline});
     (scheduler,token,BootstrapHost::new())
 }

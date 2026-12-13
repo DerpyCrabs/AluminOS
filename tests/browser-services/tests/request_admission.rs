@@ -10,6 +10,9 @@ impl BrowserOwner {
 mod browser_guest {
     pub fn native_failure(_: core::fmt::Arguments) {}
 }
+mod browser_http {
+    pub fn active_dns_server() -> [u8; 4] { [10, 0, 2, 3] }
+}
 #[path="../../../kernel/src/browser_route.rs"]mod browser_route;
 #[derive(Clone,Copy,PartialEq,Eq)]struct NativeId(u64);
 impl NativeId{fn get(self)->u64{self.0}}

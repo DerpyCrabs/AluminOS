@@ -10,7 +10,7 @@ extern crate self as aluminos_scheduler;
 extern crate self as spin;
 use std::sync::atomic::{AtomicU64,AtomicUsize,Ordering};
 pub struct Mutex<T>(std::sync::Mutex<T>);
-impl<T> Mutex<T>{pub const fn new(v:T)->Self{Self(std::sync::Mutex::new(v))}pub fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}}
+impl<T> Mutex<T>{pub const fn new(v:T)->Self{Self(std::sync::Mutex::new(v))}pub fn lock(&self)->std::sync::MutexGuard<'_,T>{self.0.lock().unwrap()}pub fn try_lock(&self)->Option<std::sync::MutexGuard<'_,T>>{self.0.try_lock().ok()}}
 pub const IRQ_OBSERVATION_CAPACITY:usize=64;
 static IRQS:[AtomicU64;2]=[const{AtomicU64::new(0)};2];
 #[derive(Clone,Copy)]pub struct IrqSource(usize);

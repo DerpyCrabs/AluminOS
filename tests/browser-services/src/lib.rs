@@ -387,6 +387,11 @@ mod origins {
         }
     }
 }
+mod browser_http {
+    pub(crate) fn active_dns_server() -> [u8; 4] {
+        [10, 0, 2, 3]
+    }
+}
 #[path="../../../kernel/src/browser_route.rs"]
 mod browser_route;
 

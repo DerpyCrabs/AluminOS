@@ -53,8 +53,8 @@ class BrowserRuntimeCapacity(unittest.TestCase):
         capacity = re.search(r'pub const QUEUE_CAPACITY: usize = \d+;', owner).group()
         native = (ROOT / 'kernel/src/browser_http.rs').read_text()
         reservation = '\n'.join(re.findall(
-            r'pub\(crate\) const (?:REQUESTS|DATA|RESERVATION): usize = [^;]+;', native))
-        self.assertEqual(reservation.count(';'), 3)
+            r'(?:pub\(crate\) )?const (?:REQUESTS|DATA|WS_SLOTS|RESERVATION): usize = [^;]+;', native))
+        self.assertEqual(reservation.count(';'), 4)
         output = ROOT / 'target/browser-runtime-integration'
         output.mkdir(parents=True, exist_ok=True)
         environment = dict(os.environ, CARGO_BUILD_JOBS='2')

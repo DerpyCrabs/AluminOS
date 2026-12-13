@@ -27,7 +27,15 @@ src="$work/native-source" prefix="$work/host-browser"
 common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)
 if [[ "$arch" == host ]]; then
     unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_LIBDIR PKG_CONFIG_PATH
+    host_gcc_flags=()
+    if host_libstdcpp=$(g++ -print-file-name=libstdc++.so 2>/dev/null) && [[ -f "$host_libstdcpp" ]]; then
+        host_gcc_flags=(--gcc-install-dir="$(dirname "$host_libstdcpp")")
+    fi
+    host_cxx="$ALUMINOS_LLVM/clang++${host_gcc_flags:+ ${host_gcc_flags[*]}}"
     common+=(-DCMAKE_C_COMPILER="$ALUMINOS_LLVM/clang" -DCMAKE_CXX_COMPILER="$ALUMINOS_LLVM/clang++" -DCMAKE_INSTALL_PREFIX="$prefix")
+    if ((${#host_gcc_flags[@]})); then
+        common+=(-DCMAKE_CXX_FLAGS="${host_gcc_flags[*]}" -DCMAKE_EXE_LINKER_FLAGS="${host_gcc_flags[*]}")
+    fi
 else
     export ALUMINOS_ARCH="$arch" ALUMINOS_SYSROOT="$work/sysroots/$arch"
     prefix="$ALUMINOS_SYSROOT/usr"
@@ -89,7 +97,7 @@ gperf-host)
     [[ "$arch" == host ]] || exit 2
     mkdir -p "$work/build/host-gperf"
     cd "$work/build/host-gperf"
-    CC="$ALUMINOS_LLVM/clang" CXX="$ALUMINOS_LLVM/clang++" CXXFLAGS="-O2 -std=c++11" "$src/gperf/configure" --prefix="$prefix"
+    CC="$ALUMINOS_LLVM/clang" CXX="$host_cxx" CXXFLAGS="-O2 -std=c++11" "$src/gperf/configure" --prefix="$prefix"
     make -j "$jobs"
     make install
     ;;
@@ -124,6 +132,7 @@ gn-host)
     [[ "$arch" == host ]] || exit 2
     cd "$src/gn"
     CC="$ALUMINOS_LLVM/clang" CXX="$ALUMINOS_LLVM/clang++" AR="$ALUMINOS_LLVM/llvm-ar" \
+        CXXFLAGS="${host_gcc_flags[*]}" LDFLAGS="${host_gcc_flags[*]}" \
         python3 build/gen.py --no-last-commit-position --out-path="$work/build/host-gn"
     ninja -C "$work/build/host-gn" -j "$jobs" gn
     install -m755 "$work/build/host-gn/gn" "$work/host-browser/bin/gn"
@@ -203,7 +212,7 @@ icu-host)
     [[ "$arch" == host ]] || exit 2
     mkdir -p "$work/build/host-icu"
     cd "$work/build/host-icu"
-    CC="$ALUMINOS_LLVM/clang" CXX="$ALUMINOS_LLVM/clang++" "$src/icu/source/configure" \
+    CC="$ALUMINOS_LLVM/clang" CXX="$host_cxx" "$src/icu/source/configure" \
         --prefix="$prefix" --disable-shared --enable-static --disable-tests --disable-samples --with-data-packaging=static
     make -j "$jobs"
     make install
