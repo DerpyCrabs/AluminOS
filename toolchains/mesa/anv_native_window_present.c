@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* A window owns each publication until its compositor retires the sampled
  * image. Receipts belong to individual slots, even when frames are skipped. */
-extern VkResult aluminos_desktop_frame_publish(uint64_t window, const void *chain, bool mailbox,
+extern uintptr_t aluminos_desktop_chain_open(void);
+extern VkResult aluminos_desktop_present_status(uintptr_t chain, uint64_t receipt);
+extern VkResult aluminos_desktop_frame_publish(uint64_t window, uintptr_t chain, uint64_t receipt, bool mailbox,
                                               const struct aluminos_nvk_published_image *image, const VkRectLayerKHR *rectangles, uint32_t count);
-extern void aluminos_desktop_frame_retire(uint64_t window, const void *chain);
+extern void aluminos_desktop_frame_retire(uint64_t window, uintptr_t chain);
 struct desktop_chain {
    uint64_t window, serial;
+   uintptr_t timeline;
    bool mailbox;
    VkDevice device;
    VkQueue queue;
@@ -94,7 +97,7 @@ static VkResult desktop_submit_region(void *context,VkQueue queue,VkImage image,
    s->serial=++c->serial;
    *receipt=s->serial;
    mtx_unlock(&c->mutex);
-   r=aluminos_desktop_frame_publish(c->window,c,c->mailbox,&publication,region ? region->pRectangles : NULL,
+   r=aluminos_desktop_frame_publish(c->window,c->timeline,*receipt,c->mailbox,&publication,region ? region->pRectangles : NULL,
                                    region ? region->rectangleCount : 0);
    if (r!=VK_SUCCESS) desktop_release(s);
    return r;
@@ -174,6 +177,21 @@ static VkResult desktop_wait(void *context,uint64_t serial,uint64_t timeout)
    mtx_unlock(&c->mutex);
    return r;
 }
+/* The compositor owns the presentation timeline. Never consume a fence or
+ * release the displayed image here. Bound sleep even without a new submission. */
+static VkResult desktop_presented(void *context,uint64_t serial,uint64_t timeout)
+{
+   struct desktop_chain *c=context;
+   VkResult result=aluminos_desktop_present_status(c->timeline,serial);
+   if (result!=VK_NOT_READY || !timeout) return result;
+   struct timespec deadline;
+   timespec_from_nsec(&deadline,os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(1000000))));
+   mtx_lock(&c->mutex);
+   int status=u_cnd_monotonic_timedwait(&c->changed,&c->mutex,&deadline);
+   mtx_unlock(&c->mutex);
+   if (status!=thrd_success && status!=thrd_timedout) return VK_ERROR_DEVICE_LOST;
+   return aluminos_desktop_present_status(c->timeline,serial);
+}
 static VkResult desktop_poll(void *context,uint64_t serial) { return desktop_wait(context,serial,0); }
 
 static VkResult anv_window_allocate(VkDevice device,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
@@ -223,7 +241,7 @@ static void desktop_free(void *context,VkImage image,VkDeviceMemory memory)
 static VkResult desktop_retire(void *context)
 {
    struct desktop_chain *c=context;
-   aluminos_desktop_frame_retire(c->window,c);
+   aluminos_desktop_frame_retire(c->window,c->timeline);
    return VK_SUCCESS;
 }
 static VkResult desktop_disconnect(void *context)
@@ -246,10 +264,11 @@ VkResult aluminos_desktop_window_presenter(bool intel,uint64_t window,VkDevice d
    c->allocate=intel ? anv_window_allocate : nvk_window_allocate;
    c->device=device;
    c->window=window;
+   c->timeline=aluminos_desktop_chain_open();
    c->mailbox=info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR || info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR;
    vk_device_from_handle(device)->dispatch_table.GetDeviceQueue(device,0,0,&c->queue);
    *out=(struct aluminos_wsi_consumer){.context=c,.submit=desktop_submit,.submit_region=desktop_submit_region,.poll=desktop_poll,
       .disconnect=desktop_disconnect,.create_image=desktop_allocate,.destroy_image=desktop_free,
-      .prepare_destroy=desktop_retire,.wait_retired=desktop_wait};
+      .prepare_destroy=desktop_retire,.wait_retired=desktop_wait,.wait_presented=desktop_presented};
    return VK_SUCCESS;
 }

@@ -130,7 +130,18 @@ impl<T:BlockDevice+'static> Running<T>{
         let (service,task)=crate::service_publication::after_spawn(service,|task_service|{
             scheduler.spawn(stack,tls,Task::new(move|thread|{
                 let service=task_service.get().expect("ext4 service published before dispatch");
-                let exit=Exit(if service.run(thread,||task_stop.get()).is_ok(){0}else{1});
+                let exit = match service.run(thread, || task_stop.get()) {
+                    Ok(()) => Exit(0),
+                    Err(error) => {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: ext4 owner stopped error={error:?} cause={:?} stopping={} progress={:?} heap={}/{}",
+                            service.failure(), task_stop.get(), crate::ext4_service::diag_ext4(),
+                            crate::HEAP.used_bytes(), crate::HEAP.capacity_bytes()
+                        ));
+                        service.channel().owner_failed(thread, service.failure().map_or(error, |(_, cause)| cause));
+                        Exit(1)
+                    }
+                };
                 task_finished.set(true);thread.wake(&task_completion,true);exit
             })).map_err(|_|"ext4 service task")
         })?;

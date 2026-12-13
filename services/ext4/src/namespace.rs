@@ -113,6 +113,12 @@ impl<D:BlockDevice> Change<D> {
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();if !matches!(self.state,State::Rejected(_))&&(result.is_err()||matches!(result,Ok(Some(_)))){self.state=State::Terminal;}result
     }
+    // The last staged inode is the actual unlink target or rename victim.
+    fn last_unlinked(&self) -> Option<(u32, u32)> {
+        if !self.reclaimed && !self.orphaned { return None; }
+        let inode = self.metadata.last()?;
+        (inode.mode & 0xf000 == 0x8000).then_some((inode.number, inode.metadata().generation))
+    }
     pub(crate) fn target(&self)->Result<u32,Error>{self.source.map(|(_,number)|number).ok_or(Error::State)}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error> {
         let (State::Rejected(device)|State::Noop(device))=self.state else{return Err(Error::State);};
@@ -384,6 +390,9 @@ impl<D:BlockDevice> Rename<D> {
     pub(crate) fn orphan_reclaim_pending(&self)->Option<(u32,u64,u32)>{self.change.orphan_reclaim_pending.map(|n|(n,self.change.seconds,self.change.ns))}
     pub(crate) fn noop(&self)->bool{matches!(self.change.state,State::Noop(_))}
     pub(crate) fn victim(&self)->u32{if self.change.reclaimed{0}else{self.change.victim.as_ref().map_or(0,|i|i.number)}}
+    pub(crate) fn last_unlinked(&self) -> Option<(u32, u32)> {
+        self.change.last_unlinked()
+    }
     pub(crate) fn victim_inode(&self)->u32{self.change.victim.as_ref().map_or(0,|i|i.number)}
     pub(crate) fn freed_blocks(&self)->bool{self.change.reclaimed}
     pub(crate) fn retained(&self)->Option<(u32,u64,u32)>{if self.change.orphaned{self.change.retain.map(|n|(n,self.change.seconds,self.change.ns))}else{None}}
@@ -444,6 +453,9 @@ impl<D:BlockDevice> Unlink<D> {
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{self.change.poll()}
     pub(crate) fn retained(&self)->Option<(u32,u64,u32)>{if self.change.orphaned{self.change.retain.map(|n|(n,self.change.seconds,self.change.ns))}else{None}}
     pub(crate) fn target(&self)->Result<u32,Error>{if self.change.reclaimed{Ok(0)}else{self.change.target()}}
+    pub(crate) fn last_unlinked(&self) -> Option<(u32, u32)> {
+        self.change.last_unlinked()
+    }
     pub(crate) fn removed_inode(&self)->Option<u32>{self.change.source.map(|(_,number)|number)}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}
 }

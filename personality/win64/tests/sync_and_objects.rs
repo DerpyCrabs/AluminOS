@@ -209,3 +209,50 @@ fn probes_observe_recursive_mutex_release_and_thread_exit() {
     assert_eq!(s.probe_wait_one(thread, 4), Ready(0));
     assert_eq!(s.release_mutex(mutex, 3).unwrap(), vec![]);
 }
+
+#[test]
+fn thread_lifetime_outlasts_creator_handle_and_exit_survives_on_aliases() {
+    let mut s = NtSyncEngine::new();
+    s.register_thread(5, 42);
+    let initial = s.create_thread_object(42).unwrap();
+    assert!(s.close_handle(initial));
+    let event = s.create_event(true, false).unwrap();
+    assert_eq!(s.open_thread(6, 42, 0x40), Err(5));
+    assert_eq!(s.open_thread(5, 42, 0x01), Err(5));
+    let query = s.open_thread(5, 42, 0x40).unwrap();
+    let alias = s.duplicate_handle(query).unwrap();
+    let wait = s.open_thread(5, 42, 0x100000).unwrap();
+    assert_eq!(s.get_thread_exit_code(query), Ok(STILL_ACTIVE));
+    assert_eq!(s.try_wait_single(alias, 13), Invalid);
+    assert!(s.get_thread_exit_code(wait).is_err());
+    assert_eq!(s.try_wait_single(wait, 13), Pending);
+    s.register_waiter(&[wait], 13);
+    s.close_handle(query);
+    assert_eq!(s.complete_thread(42, 72), vec![13]);
+    assert_eq!(s.try_wait_single(wait, 13), Ready(0));
+    assert_eq!(s.get_thread_exit_code(alias), Ok(72));
+    assert_eq!(s.open_thread(5, 42, 0x40), Err(87));
+    assert_eq!(s.probe_wait_one(event, 13), Pending);
+}
+
+#[test]
+fn registered_wait_validation_preserves_signals_and_checks_thread_access() {
+    let mut s = NtSyncEngine::new();
+    let event = s.create_event(false, true).unwrap();
+    let sem = s.create_semaphore(1, 2).unwrap();
+    let mutex = s.create_mutex(None).unwrap();
+    assert!(s.can_register_wait(event, true));
+    assert!(s.can_register_wait(event, false));
+    assert_eq!(s.probe_wait_one(event, 1), Ready(0));
+    assert!(!s.can_register_wait(sem, true));
+    assert!(s.can_register_wait(sem, false));
+    assert_eq!(s.probe_wait_one(sem, 1), Ready(0));
+    assert!(!s.can_register_wait(mutex, false));
+    s.register_thread(5, 42);
+    let query = s.open_thread(5, 42, 0x40).unwrap();
+    let sync = s.open_thread(5, 42, 0x0010_0000).unwrap();
+    assert!(!s.can_register_wait(query, false));
+    assert!(s.can_register_wait(sync, false));
+    assert!(s.close_handle(event));
+    assert!(!s.can_register_wait(event, false));
+}

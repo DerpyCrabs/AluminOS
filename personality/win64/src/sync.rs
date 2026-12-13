@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::objects::HandleTable;
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 pub const WAIT_OBJECT_0: u32 = 0;
 pub const WAIT_ABANDONED_0: u32 = 0x80;
@@ -9,6 +9,8 @@ pub const WAIT_TIMEOUT: u32 = 0x102;
 pub const WAIT_FAILED: u32 = u32::MAX;
 pub const INFINITE: u32 = u32::MAX;
 pub const STILL_ACTIVE: u32 = 259;
+const THREAD_QUERY: u32 = 0x40 | 0x800;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NtError {
@@ -229,7 +231,51 @@ impl NtObject {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncKind { Event, Mutex, Semaphore }
+
+#[derive(Clone, Copy)]
+pub enum SyncInitial {
+    Event { manual: bool, signaled: bool },
+    Mutex { owner: Option<u64> },
+    Semaphore { count: i32, max: i32 },
+}
+
+impl SyncInitial {
+    pub fn kind(self) -> SyncKind {
+        match self {
+            Self::Event { .. } => SyncKind::Event,
+            Self::Mutex { .. } => SyncKind::Mutex,
+            Self::Semaphore { .. } => SyncKind::Semaphore,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NamedHandle {
+    pid: u32,
+    signals: u64,
+    resets: u64,
+    acquisitions: u64,
+}
+
+/// A transient diagnostic identity shared by aliases, with per-handle activity.
+/// No names or contents of application objects cross the diagnostic boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NamedActivity {
+    pub pid: u32,
+    pub handle: u64,
+    pub object: usize,
+    pub kind: SyncKind,
+    pub state: u64,
+    pub signals: u64,
+    pub resets: u64,
+    pub acquisitions: u64,
+    pub waiter: Option<u64>,
+}
+
 struct Entry {
+    name: Option<Arc<str>>,
     object: NtObject,
     waiters: Vec<u64>,
 }
@@ -270,6 +316,12 @@ struct Request {
 #[derive(Default)]
 pub struct NtSyncEngine {
     table: HandleTable<Entry>,
+    names: BTreeMap<Arc<str>, (SyncKind, usize)>,
+    named_owners: BTreeMap<u64, NamedHandle>,
+    // Closing the creator's handle does not end a thread. The optional
+    // object index exists only while at least one handle is open.
+    live_threads: BTreeMap<u64, (u32, Option<usize>)>,
+    thread_rights: BTreeMap<u64, u32>,
     requests: BTreeMap<u64, Request>,
     completed: BTreeMap<u64, (Request, u32)>,
     locks: BTreeMap<u64, SrwState>,
@@ -282,6 +334,7 @@ impl NtSyncEngine {
     }
     fn insert(&mut self, object: NtObject) -> Option<u64> {
         self.table.insert(Entry {
+            name: None,
             object,
             waiters: Vec::new(),
         })
@@ -289,16 +342,110 @@ impl NtSyncEngine {
     fn entry(&mut self, h: u64) -> Result<&mut Entry, NtError> {
         self.table.get_mut(h).ok_or(NtError::InvalidHandle)
     }
+    /// Validate without acquiring a semaphore or consuming an auto-reset event.
+    pub fn can_register_wait(&mut self, h: u64, event_only: bool) -> bool {
+        if self.denied(h, SYNCHRONIZE) {
+            return false;
+        }
+        self.entry(h).is_ok_and(|entry| match entry.object {
+            NtObject::Event { .. } => true,
+            NtObject::Semaphore { .. } | NtObject::Thread { .. } => !event_only,
+            NtObject::Mutex { .. } | NtObject::File(_) => false,
+        })
+    }
+
     pub fn duplicate_handle(&mut self, h: u64) -> Option<u64> {
-        self.table.duplicate(h)
+        let alias = self.table.duplicate(h)?;
+        if let Some(owner) = self.named_owners.get(&h) {
+            self.assign_named_owner(alias, owner.pid);
+        }
+        if let Some(&access) = self.thread_rights.get(&h) {
+            self.thread_rights.insert(alias, access);
+        }
+        Some(alias)
     }
     pub fn close_handle(&mut self, h: u64) -> bool {
         if self.table.id(h).is_none() {
             return false;
         }
-        self.table.remove(h);
+        self.named_owners.remove(&h);
+        self.thread_rights.remove(&h);
+        if let Some(entry) = self.table.remove(h) {
+            if let Some(name) = entry.name { self.names.remove(&name); }
+            if let NtObject::Thread { tid, exited: false, .. } = entry.object
+                && let Some((_, object)) = self.live_threads.get_mut(&tid)
+            {
+                *object = None;
+            }
+        }
         true
     }
+
+    pub fn assign_named_owner(&mut self, h: u64, pid: u32) {
+        if self.table.get(h).is_some_and(|entry| entry.name.is_some()) {
+            self.named_owners.insert(h, NamedHandle { pid, ..Default::default() });
+        }
+    }
+
+    pub fn named_activity(&self) -> impl Iterator<Item = NamedActivity> + '_ {
+        self.named_owners.iter().filter_map(|(&handle, owner)| {
+            let entry = self.table.get(handle)?;
+            let (kind, state) = match entry.object {
+                NtObject::Event { signaled, .. } => (SyncKind::Event, u64::from(signaled)),
+                NtObject::Mutex { owner_tid, .. } => (SyncKind::Mutex, owner_tid.unwrap_or(0)),
+                NtObject::Semaphore { count, .. } => (SyncKind::Semaphore, count as u64),
+                _ => return None,
+            };
+            Some(NamedActivity {
+                pid: owner.pid,
+                handle,
+                object: self.table.id(handle)?,
+                kind,
+                state,
+                signals: owner.signals,
+                resets: owner.resets,
+                acquisitions: owner.acquisitions,
+                waiter: entry.waiters.first().copied(),
+            })
+        })
+    }
+
+    pub fn release_named_handles(&mut self, pid: u32) {
+        let handles: Vec<_> = self.named_owners.iter()
+            .filter_map(|(&h, owner)| (owner.pid == pid).then_some(h)).collect();
+        for h in handles { self.close_handle(h); }
+    }
+
+    /// The name identifies the object, not the first handle ever returned.
+    /// Opening it must neither reset its state nor consume the creator's handle.
+    pub fn open_named(&mut self, name: &str, kind: SyncKind) -> Result<u64, u32> {
+        let &(actual, id) = self.names.get(name).ok_or(2u32)?;
+        if actual != kind { return Err(6); }
+        self.table.duplicate_object(id).ok_or(8)
+    }
+
+    pub fn create_named(&mut self, name: &str, init: SyncInitial) -> Result<(u64, bool), u32> {
+        if name.is_empty() { return Err(87); }
+        match self.open_named(name, init.kind()) {
+            Ok(h) => return Ok((h, true)),
+            Err(2) => {}
+            Err(code) => return Err(code),
+        }
+        let h = match init {
+            SyncInitial::Event { manual, signaled } => self.create_event(manual, signaled),
+            SyncInitial::Mutex { owner } => self.create_mutex(owner),
+            SyncInitial::Semaphore { count, max } => {
+                if max <= 0 || !(0..=max).contains(&count) { return Err(87); }
+                self.create_semaphore(count, max).ok()
+            }
+        }.ok_or(8u32)?;
+        let name = Arc::<str>::from(name);
+        let id = self.table.id(h).unwrap();
+        self.table.get_mut(h).unwrap().name = Some(name.clone());
+        self.names.insert(name, (init.kind(), id));
+        Ok((h, false))
+    }
+
     pub fn create_event(&mut self, manual_reset: bool, initial_state: bool) -> Option<u64> {
         self.insert(NtObject::Event {
             manual_reset,
@@ -315,11 +462,11 @@ impl NtSyncEngine {
             return Err(NtError::InvalidHandle);
         };
         *signaled = true;
-        if e.waiters.is_empty() {
-            return Ok(Vec::new());
-        }
         let limit = if *manual_reset { usize::MAX } else { 1 };
         let candidates = e.waiters.clone();
+        if let Some(owner) = self.named_owners.get_mut(&h) {
+            owner.signals = owner.signals.saturating_add(1);
+        }
         Ok(self.dispatch(candidates, limit))
     }
     pub fn reset_event(&mut self, h: u64) -> Result<(), NtError> {
@@ -327,6 +474,9 @@ impl NtSyncEngine {
             return Err(NtError::InvalidHandle);
         };
         *signaled = false;
+        if let Some(owner) = self.named_owners.get_mut(&h) {
+            owner.resets = owner.resets.saturating_add(1);
+        }
         Ok(())
     }
     pub fn pulse_event(&mut self, h: u64) -> Result<Vec<u64>, NtError> {
@@ -394,14 +544,40 @@ impl NtSyncEngine {
         let candidates = e.waiters.clone();
         Ok((prev, self.dispatch(candidates, n as usize)))
     }
+    pub fn live_thread_count(&self, pid: u32) -> u32 {
+        self.live_threads.values().filter(|(p, _)| *p == pid).count() as u32
+    }
+
+    pub fn register_thread(&mut self, pid: u32, tid: u64) {
+        self.live_threads.insert(tid, (pid, None));
+    }
+
     pub fn create_thread_object(&mut self, tid: u64) -> Option<u64> {
-        self.insert(NtObject::Thread {
-            tid,
-            exited: false,
-            exit_code: STILL_ACTIVE,
-        })
+        if let Some(&(_, Some(id))) = self.live_threads.get(&tid) {
+            return self.table.duplicate_object(id);
+        }
+        let h = self.insert(NtObject::Thread { tid, exited: false, exit_code: STILL_ACTIVE })?;
+        if let Some((_, object)) = self.live_threads.get_mut(&tid) {
+            *object = self.table.id(h);
+        }
+        Some(h)
+    }
+
+    pub fn open_thread(&mut self, pid: u32, tid: u64, access: u32) -> Result<u64, u32> {
+        let &(owner, _) = self.live_threads.get(&tid).ok_or(87u32)?;
+        if pid != owner || access & !(THREAD_QUERY | SYNCHRONIZE) != 0 {
+            return Err(5);
+        }
+        let h = self.create_thread_object(tid).ok_or(8u32)?;
+        self.thread_rights.insert(h, access);
+        Ok(h)
+    }
+
+    fn denied(&self, h: u64, rights: u32) -> bool {
+        self.thread_rights.get(&h).is_some_and(|access| access & rights == 0)
     }
     pub fn complete_thread(&mut self, tid: u64, code: u32) -> Vec<u64> {
+        self.live_threads.remove(&tid);
         self.clear_request(tid);
         self.completed.remove(&tid);
         let mut candidates = Vec::new();
@@ -431,12 +607,14 @@ impl NtSyncEngine {
         self.dispatch(candidates, usize::MAX)
     }
     pub fn get_thread_exit_code(&self, h: u64) -> Result<u32, NtError> {
+        if self.denied(h, THREAD_QUERY) { return Err(NtError::InvalidHandle); }
         match self.table.get(h).map(|e| &e.object) {
             Some(NtObject::Thread { exit_code, .. }) => Ok(*exit_code),
             _ => Err(NtError::InvalidHandle),
         }
     }
     pub fn get_thread_id(&self, h: u64) -> Result<u64, NtError> {
+        if self.denied(h, THREAD_QUERY) { return Err(NtError::InvalidHandle); }
         match self.table.get(h).map(|e| &e.object) {
             Some(NtObject::Thread { tid, .. }) => Ok(*tid),
             _ => Err(NtError::InvalidHandle),
@@ -506,6 +684,7 @@ impl NtSyncEngine {
         let mut first = None;
         let mut every = true;
         for (i, &h) in handles.iter().enumerate() {
+            if self.denied(h, SYNCHRONIZE) { return WaitPoll::Invalid; }
             let Some(e) = self.table.get(h) else {
                 return WaitPoll::Invalid;
             };
@@ -532,6 +711,9 @@ impl NtSyncEngine {
         let indices = if all { 0..handles.len() } else { i..i + 1 };
         let mut abandoned = None;
         for index in indices {
+            if let Some(owner) = self.named_owners.get_mut(&handles[index]) {
+                owner.acquisitions = owner.acquisitions.saturating_add(1);
+            }
             if self
                 .table
                 .get_mut(handles[index])
@@ -761,16 +943,61 @@ pub const GENERIC_ALL: u32 = 0x1000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const GENERIC_READ: u32 = 0x8000_0000;
 
-/// Decodes a Win32 `CreateFile` desired-access mask into `(readable, writable)`.
+/// Concrete rights on one file handle. Duplicates share the file offset but
+/// can independently shed rights. Zero requests metadata access only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileGrant(u32);
+
+impl FileGrant {
+    pub fn open(requested: u32) -> Self {
+        let mut rights = requested & !(0xf000_0000 | MAXIMUM_ALLOWED);
+        if requested & GENERIC_ALL != 0 {
+            rights |= 0x001f_01ff;
+        }
+        if requested & 0x2000_0000 != 0 {
+            rights |= 0x0012_00a0;
+        }
+        if requested & GENERIC_WRITE != 0 {
+            rights |= FILE_GENERIC_WRITE;
+        }
+        // The current backend offers read access for MAXIMUM_ALLOWED.
+        if requested & (GENERIC_READ | MAXIMUM_ALLOWED) != 0 {
+            rights |= FILE_GENERIC_READ;
+        }
+        Self(rights)
+    }
+
+    pub fn duplicate(self, requested: u32, same: bool) -> Option<Self> {
+        if same {
+            return Some(self);
+        }
+        let mut grant = Self::open(requested & !MAXIMUM_ALLOWED);
+        if requested & MAXIMUM_ALLOWED != 0 {
+            grant.0 |= self.0;
+        }
+        (grant.0 & !self.0 == 0).then_some(grant)
+    }
+
+    pub fn access(self) -> u32 {
+        self.0
+    }
+
+    pub fn readable(self) -> bool {
+        self.0 & FILE_READ_DATA != 0
+    }
+
+    pub fn writable(self) -> bool {
+        self.0 & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0
+    }
+
+    pub fn append_only(self) -> bool {
+        self.0 & (FILE_WRITE_DATA | FILE_APPEND_DATA) == FILE_APPEND_DATA
+    }
+}
+
 pub fn decode_file_access(access_mask: u32) -> (bool, bool) {
-    let readable = access_mask == 0
-        || (access_mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) != 0
-        || (access_mask & FILE_GENERIC_READ) == FILE_GENERIC_READ;
-    let writable = (access_mask
-        & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL))
-        != 0
-        || (access_mask & FILE_GENERIC_WRITE) == FILE_GENERIC_WRITE;
-    (readable, writable)
+    let grant = FileGrant::open(access_mask);
+    (grant.readable(), grant.writable())
 }
 
 /// Decodes `SetFilePointer(lDistanceToMove, lpDistanceToMoveHigh)` into a signed 64-bit delta.
@@ -872,7 +1099,15 @@ mod write_buffer_tests {
     #[test]
     fn decode_file_access_handles_specific_and_generic_masks() {
         use super::*;
-        assert_eq!(decode_file_access(0), (true, false));
+        assert_eq!(decode_file_access(0), (false, false));
+        let rw = FileGrant::open(GENERIC_READ | GENERIC_WRITE);
+        let ro = rw.duplicate(GENERIC_READ, false).unwrap();
+        assert_eq!(ro.access(), FILE_GENERIC_READ);
+        assert_eq!(ro.duplicate(GENERIC_ALL, true), Some(ro));
+        assert_eq!(ro.duplicate(FILE_APPEND_DATA, false), None);
+        assert_eq!(ro.duplicate(MAXIMUM_ALLOWED, false), Some(ro));
+        assert_eq!(ro.duplicate(0, false).unwrap().access(), 0);
+        assert!(rw.duplicate(FILE_APPEND_DATA, false).unwrap().append_only());
         assert_eq!(decode_file_access(GENERIC_READ), (true, false));
         assert_eq!(decode_file_access(GENERIC_WRITE), (false, true));
         assert_eq!(decode_file_access(GENERIC_ALL), (true, true));
@@ -930,4 +1165,76 @@ mod write_buffer_tests {
         assert_eq!(&buf[..4], &[0, 0, 0, 0]);
         assert!(engine.dirty_file_handles().is_empty());
     }
+}
+
+#[test]
+fn named_objects_survive_creator_close_and_handle_reuse_until_last_alias_closes() {
+    let mut nt = NtSyncEngine::new();
+    let (a, exists) = nt.create_named("Ready", SyncInitial::Event { manual: false, signaled: false }).unwrap();
+    assert!(!exists);
+    let b = nt.open_named("Ready", SyncKind::Event).unwrap();
+    assert_ne!(a, b);
+    assert!(nt.close_handle(a));
+    let reused = nt.create_mutex(None).unwrap();
+    assert_eq!(a, reused);
+    let (c, exists) = nt.create_named("Ready", SyncInitial::Event { manual: true, signaled: true }).unwrap();
+    assert!(exists);
+    assert_eq!(nt.try_wait_single(c, 1), WaitPoll::Pending);
+    nt.set_event(b).unwrap();
+    assert_eq!(nt.try_wait_single(c, 1), WaitPoll::Ready(WAIT_OBJECT_0));
+    assert_eq!(nt.try_wait_single(b, 2), WaitPoll::Pending);
+    assert_eq!(nt.open_named("ready", SyncKind::Event), Err(2));
+    assert_eq!(nt.open_named("Ready", SyncKind::Mutex), Err(6));
+    let duplicate = nt.duplicate_handle(c).unwrap();
+    assert!(nt.close_handle(b) && nt.close_handle(c));
+    assert_eq!(nt.create_named("Ready", SyncInitial::Mutex { owner: None }), Err(6));
+    assert!(nt.close_handle(duplicate));
+    assert_eq!(nt.open_named("Ready", SyncKind::Event), Err(2));
+    let (mutex, exists) = nt.create_named("Ready", SyncInitial::Mutex { owner: Some(1) }).unwrap();
+    assert!(!exists);
+    let other = nt.open_named("Ready", SyncKind::Mutex).unwrap();
+    assert_eq!(nt.try_wait_single(other, 2), WaitPoll::Pending);
+    nt.release_mutex(mutex, 1).unwrap();
+    assert_eq!(nt.try_wait_single(other, 2), WaitPoll::Ready(WAIT_OBJECT_0));
+    let (semaphore, _) = nt.create_named("Work", SyncInitial::Semaphore { count: 0, max: 1 }).unwrap();
+    let peer = nt.open_named("Work", SyncKind::Semaphore).unwrap();
+    nt.release_semaphore(semaphore, 1).unwrap();
+    assert_eq!(nt.try_wait_single(peer, 3), WaitPoll::Ready(WAIT_OBJECT_0));
+}
+
+#[test]
+fn process_exit_releases_its_own_named_handles_including_duplicates() {
+    let mut nt = NtSyncEngine::new();
+    let (a, _) = nt.create_named("Ready", SyncInitial::Event { manual: true, signaled: false }).unwrap();
+    nt.assign_named_owner(a, 100);
+    let b = nt.open_named("Ready", SyncKind::Event).unwrap();
+    nt.assign_named_owner(b, 101);
+    let c = nt.duplicate_handle(b).unwrap();
+    nt.release_named_handles(101);
+    assert!(nt.set_event(a).is_ok());
+    assert_eq!(nt.set_event(c), Err(NtError::InvalidHandle));
+    nt.release_named_handles(100);
+    assert_eq!(nt.open_named("Ready", SyncKind::Event), Err(2));
+}
+
+#[test]
+fn named_wait_activity_distinguishes_aliases_and_handle_reuse() {
+    let mut s = NtSyncEngine::new();
+    let (a, _) = s.create_named("event", SyncInitial::Event { manual: false, signaled: false }).unwrap();
+    s.assign_named_owner(a, 100);
+    let b = s.open_named("event", SyncKind::Event).unwrap();
+    s.assign_named_owner(b, 101);
+    assert_eq!(s.try_wait_single(b, 42), WaitPoll::Pending);
+    s.register_waiter(&[b], 42);
+    assert_eq!(s.named_activity().next().unwrap().waiter, Some(42));
+    assert_eq!(s.set_event(a).unwrap(), [42]);
+    assert_eq!(s.probe_wait_one(b, 42), WaitPoll::Ready(0));
+    let snapshot: Vec<_> = s.named_activity().collect();
+    assert_eq!(snapshot[0].object, snapshot[1].object);
+    assert_eq!((snapshot[0].signals, snapshot[1].acquisitions), (1, 1));
+    assert_eq!((snapshot[0].acquisitions, snapshot[1].signals), (0, 0));
+    s.release_named_handles(100);
+    assert_eq!(s.create_event(true, false), Some(a));
+    assert_eq!(s.named_activity().count(), 1);
+    assert_eq!(s.named_activity().next().unwrap().pid, 101);
 }

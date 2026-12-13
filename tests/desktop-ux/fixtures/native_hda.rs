@@ -22,6 +22,7 @@ mod arch {pub mod runtime {
  pub fn current_cpu_index()->Option<usize>{Some(crate::CPU.load(crate::Ordering::Relaxed) as usize)}
  pub fn with_local_interrupts_masked<R>(f:impl FnOnce()->R)->R{f()}
 }}
+pub mod pcm { pub use crate::hda_device::Position; }
 mod hda_device {
  use crate::controller::Fault;
  pub const PERIOD_FRAMES:u32=1024;pub const PERIODS:u8=4;pub const PERIOD_SAMPLES:usize=2048;

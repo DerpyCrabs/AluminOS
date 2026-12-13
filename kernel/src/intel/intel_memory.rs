@@ -1798,6 +1798,9 @@ impl BrowserScanout {
     pub(crate) fn restore_after_application(&mut self)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         if let Some((address,pitch))=self.desktop_surface {
             self.flip_linear(address,pitch).map(|_|())
+        } else if let Some(sink) = &mut self.dp {
+            sink.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?
+                .retire_plane(&mut self.output.registers())
         } else {
             self.flip(self.back,false)
         }

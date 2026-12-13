@@ -400,6 +400,20 @@ impl Frame {
             known_opaque: false,
         })
     }
+    /// Adopt tightly packed BGRX bytes. The reserved byte is unspecified by
+    /// GDI, so overwrite it once before publishing the immutable opaque image.
+    pub fn from_bgrx(width: u32, height: u32, mut bytes: Vec<u8>) -> Result<Image> {
+        let stride = (width as usize).checked_mul(4).ok_or(Error::InvalidFrame)?;
+        if width == 0 || height == 0 || stride.checked_mul(height as usize) != Some(bytes.len()) {
+            return Err(Error::InvalidFrame);
+        }
+        for pixel in bytes.chunks_exact_mut(4) { pixel[3] = 255; }
+        Ok(Self {
+            width, height, stride, bytes, format: PixelFormat::Bgra8Premultiplied,
+            validated_pixels: true, known_opaque: true,
+        }.freeze_validated(true))
+    }
+
     /// Copy visible pixel rows into packed owned storage, without first clearing
     /// that storage or copying producer padding. Pixel validation happens on freeze.
     pub fn copy_rows(width: u32, height: u32, stride: usize, format: PixelFormat, source: &[u8]) -> Result<Self> {

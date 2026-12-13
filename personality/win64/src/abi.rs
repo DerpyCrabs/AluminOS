@@ -338,6 +338,7 @@ VirtualQuery;
     GetWindowRect => "GetWindowRect",
     AdjustWindowRect => "AdjustWindowRect",
     AdjustWindowRectEx => "AdjustWindowRectEx",
+    AdjustWindowRectExForDpi => "AdjustWindowRectExForDpi",
     SetWindowTextA => "SetWindowTextA",
     SetWindowTextW => "SetWindowTextW",
     GetWindowLongPtrA => "GetWindowLongPtrA",
@@ -622,4 +623,85 @@ mod win64_file_io_tests {
         assert_eq!(mapping_view_range(10, file_offset(1, 0), 1), None);
         assert_eq!(mapping_view_range(10, 1, usize::MAX), None);
     }
+}
+
+pub const USER_VA_END: u64 = 0x0000_7fff_ffff_0000;
+
+/// VirtualAlloc rounds a fixed reservation down to allocation granularity.
+/// Commit-only ranges start at the page containing the requested address.
+pub fn allocation_range(address: u64, bytes: u64, reserve: bool) -> Option<(u64, u64)> {
+    if bytes == 0 { return None; }
+    let base = address & if reserve { !0xffff } else { !0xfff };
+    let end = address.checked_add(bytes)?.checked_next_multiple_of(4096)?;
+    if end > USER_VA_END || (address != 0 && base < 65536) { return None; }
+    Some((base, end - base))
+}
+
+#[test]
+fn fixed_allocation_covers_the_last_page_and_never_wraps_to_automatic() {
+    assert_eq!(allocation_range(0x12fff, 2, true), Some((0x10000, 0x4000)));
+    assert_eq!(allocation_range(0x12fff, 2, false), Some((0x12000, 0x2000)));
+    assert_eq!(allocation_range(0, 1, true), Some((0, 4096)));
+    assert_eq!(allocation_range(1, 1, true), None);
+    assert_eq!(allocation_range(u64::MAX, 4096, true), None);
+    assert_eq!(allocation_range(USER_VA_END - 1, 2, true), None);
+}
+
+/// In-place Win32 case conversion cannot expand a UTF-16 code unit.
+pub fn case_unit(unit: u16, upper: bool) -> u16 {
+    let Some(c) = char::from_u32(u32::from(unit)) else { return unit };
+    fn single(mut result: impl Iterator<Item=char>, original:u16)->u16 {
+        match (result.next(), result.next()) {
+            (Some(mapped), None) if mapped.len_utf16() == 1 => mapped as u16,
+            _ => original,
+        }
+    }
+    if upper { single(c.to_uppercase(), unit) } else { single(c.to_lowercase(), unit) }
+}
+
+/// Offset of the last extension or the terminator, measured in UTF-16 units.
+pub fn extension_offset(units: impl Iterator<Item=u16>) -> usize {
+    let mut dot = None;
+    let mut length = 0;
+    for unit in units {
+        match unit {
+            0 => break,
+            0x20 | 0x5c | 0x2f => dot = None,
+            0x2e => dot = Some(length),
+            _ => {}
+        }
+        length += 1;
+    }
+    dot.unwrap_or(length)
+}
+
+#[test]
+fn utf16_in_place_case_and_path_indices() {
+    assert_eq!(case_unit('я' as u16,true),'Я' as u16);
+    assert_eq!(case_unit('É' as u16,false),'é' as u16);
+    assert_eq!(case_unit('ß' as u16,true),'ß' as u16);
+    assert_eq!(case_unit(0xd800,true),0xd800);
+    for (name, stem) in [(r"C:\d.e\a.tar.gz", r"C:\d.e\a.tar"), ("😀.txt","😀"),
+        ("a.b c","a.b c"), (r"d.e\file",r"d.e\file")] {
+        assert_eq!(extension_offset(name.encode_utf16()),stem.encode_utf16().count());
+    }
+}
+
+/// 100 ns ticks since 1601-01-01. Zero denotes an unrepresentable or missing time.
+pub fn unix_filetime(seconds: i64, nanos: u32) -> u64 {
+    if nanos >= 1_000_000_000 {
+        return 0;
+    }
+    let ticks = (i128::from(seconds) + 11_644_473_600) * 10_000_000 + i128::from(nanos / 100);
+    u64::try_from(ticks).unwrap_or(0)
+}
+
+#[test]
+fn filetime_epoch_precision_and_range() {
+    assert_eq!(unix_filetime(0, 0), 116_444_736_000_000_000);
+    assert_eq!(unix_filetime(-1, 999_999_999), 116_444_735_999_999_999);
+    assert_eq!(unix_filetime(-11_644_473_600, 199), 1);
+    assert_eq!(unix_filetime(-11_644_473_601, 0), 0);
+    assert_eq!(unix_filetime(i64::MAX, 0), 0);
+    assert_eq!(unix_filetime(0, 1_000_000_000), 0);
 }

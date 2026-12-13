@@ -69,11 +69,11 @@ fn x86_bootstrap_blocks_are_explicit_normal_and_exact_permissions(){
     for level in [0,1,3,4]{assert!(f.encode_block(level,PhysAddr::new(BLOCK),Permissions::ReadWrite,MemoryKind::Normal).is_err());}
 }
 #[test]
-fn x86_owned_blocks_admit_normal_rw_ro_only() {
+fn x86_owned_blocks_match_normal_leaf_permissions() {
     let f = format(48).with_owned_blocks();
     let pa = PhysAddr::new(BLOCK);
     assert_eq!(f.leaf_pages(2), Some(512));
-    for p in [Permissions::ReadWrite, Permissions::ReadOnly] {
+    for p in [Permissions::ReadWrite, Permissions::ReadOnly, Permissions::ReadExecute] {
         assert_eq!(f.owned_block_pages(p, MemoryKind::Normal), Some(512));
         let raw = f.encode_block(2, pa, p, MemoryKind::Normal).unwrap();
         let page = f.encode_leaf(pa, p, MemoryKind::Normal).unwrap();
@@ -81,8 +81,6 @@ fn x86_owned_blocks_admit_normal_rw_ro_only() {
         assert_eq!(f.owned_block_pages(p, MemoryKind::Device), None);
         assert!(f.encode_block(2, pa, p, MemoryKind::Device).is_err());
     }
-    assert_eq!(f.owned_block_pages(Permissions::ReadExecute, MemoryKind::Normal), None);
-    assert!(f.encode_block(2, pa, Permissions::ReadExecute, MemoryKind::Normal).is_err());
 }
 #[test]
 fn x86_block_pat_is_bit12_and_reserved_alignment_and_ad_are_checked(){

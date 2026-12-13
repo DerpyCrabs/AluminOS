@@ -3577,3 +3577,67 @@ mod tests {
         assert_eq!(pipes.named_instance_count(), 0);
     }
 }
+
+/// Win64 threads may execute on pooled host workers. Cancellation follows
+/// the guest tid until retirement, never the reusable host worker.
+#[derive(Default)]
+pub struct ChildThreads {
+    owners: BTreeMap<u64, u32>,
+    stopping: alloc::collections::BTreeSet<u64>,
+}
+
+impl ChildThreads {
+    pub fn register(&mut self, pid: u32, tid: u64) {
+        self.owners.insert(tid, pid);
+    }
+
+    pub fn stop(&mut self, pid: u32) -> Vec<u64> {
+        let mut wake = Vec::new();
+        for (&tid, &owner) in &self.owners {
+            if owner == pid && self.stopping.insert(tid) {
+                wake.push(tid);
+            }
+        }
+        wake
+    }
+
+    pub fn live_threads(&self, pid: u32) -> usize {
+        self.owners.values().filter(|&&owner| owner == pid).count()
+    }
+
+    pub fn cancelled(&self, tid: u64) -> bool {
+        self.stopping.contains(&tid)
+    }
+
+    pub fn has_cancellations(&self) -> bool {
+        !self.stopping.is_empty()
+    }
+
+    pub fn retire(&mut self, tid: u64) -> Option<u32> {
+        let pid = self.owners.remove(&tid)?;
+        if self.stopping.remove(&tid) && !self.owners.values().any(|&owner| owner == pid) {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+}
+
+#[test]
+fn closing_child_cancels_only_its_threads_and_retires_once() {
+    let mut group = ChildThreads::default();
+    group.register(101, 1002);
+    group.register(101, 1003);
+    assert_eq!(group.live_threads(101), 2);
+    group.register(102, 1004);
+    assert_eq!(group.stop(101), [1002, 1003]);
+    assert!(group.stop(101).is_empty());
+    assert!(group.cancelled(1003));
+    assert!(!group.cancelled(1004));
+    assert_eq!(group.retire(1002), None);
+    assert!(group.has_cancellations());
+    assert_eq!(group.retire(1003), Some(101));
+    assert_eq!(group.retire(1003), None);
+    assert!(!group.has_cancellations());
+    assert_eq!(group.retire(1004), None);
+}

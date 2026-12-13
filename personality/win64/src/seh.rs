@@ -523,3 +523,56 @@ pub fn virtual_unwind_step(
 ) -> R<u64> {
     virtual_unwind_detailed(image, module_base, func, ctx, read_u64).map(|step| step.return_ip)
 }
+
+/// Advance a diagnostic stack walk by one x64 frame. No handler is invoked.
+/// A leaf without a runtime function has its return address at RSP.
+pub fn walk_frame(
+    image: &[u8],
+    base: u64,
+    pdata_rva: u32,
+    pdata_size: u32,
+    ctx: &mut Win64Context,
+    read_stack: &dyn Fn(u64) -> Option<u64>,
+) -> Option<()> {
+    let rva = u32::try_from(ctx.rip.checked_sub(base)?).ok()?;
+    if rva as usize >= image.len() { return None; }
+    let start = pdata_rva as usize;
+    let pdata = image.get(start..start.checked_add(pdata_size as usize)?)?;
+    let sp = ctx.rsp;
+    if let Some((_, entry)) = lookup_runtime_function_index(pdata, rva) {
+        virtual_unwind_step(image, base, &entry, ctx, read_stack).ok()?;
+    } else {
+        let next = sp.checked_add(8)?;
+        ctx.rip = read_stack(sp)?;
+        ctx.rsp = next;
+    }
+    (ctx.rsp > sp && ctx.rip != 0).then_some(())
+}
+
+/// Find the PE continuation for a nested search which just left a language
+/// handler. The subsequent unwind must still be able to visit the same frame.
+pub fn dispatch_parent<'a>(
+    saved: &'a [Win64Context],
+    rsp: u64,
+    stack: &core::ops::Range<u64>,
+) -> Option<&'a Win64Context> {
+    if !stack.contains(&rsp) { return None; }
+    saved.iter().rev().find(|frame| frame.rsp > rsp && stack.contains(&frame.rsp))
+}
+
+#[test]
+fn nested_search_skips_its_own_frame_and_preserves_the_cleanup_target() {
+    let frame = |rsp| {
+        let mut ctx=Win64Context::init();
+        ctx.rsp=rsp;
+        ctx
+    };
+    let saved = [frame(0xa000), frame(0x9000), frame(0x4000)];
+    let stack=0x2000..0xb000;
+    let parent=|rsp| dispatch_parent(&saved,rsp,&stack).map(|ctx|ctx.rsp);
+    assert_eq!(parent(0x4000),Some(0x9000));
+    assert_eq!(parent(0x5000),Some(0x9000));
+    assert_eq!(parent(0x9000),Some(0xa000));
+    assert_eq!(parent(0xa000),None);
+    assert_eq!(parent(0x1000),None);
+}

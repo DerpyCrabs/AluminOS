@@ -18,16 +18,19 @@ impl ReservationAccess {
     }
 }
 
-/// Immutable, reference-counted physical backing shared read-only / read-execute
-/// across multiple reservations (e.g. ELF `.text`/`.rodata` aliased at distinct
-/// virtual addresses in SAS without allocating or copying physical frames).
+/// A shared extent is either immutable (RO/RX) or data (RO/RW, never
+/// executable). Only the former can safely lend Rust slices after publication.
 pub struct SharedPhysExtent {
     pages: Pages<'static>,
+    data: bool,
 }
 
 impl SharedPhysExtent {
     pub fn new(pages: Pages<'static>) -> Arc<Self> {
-        Arc::new(Self { pages })
+        Arc::new(Self { pages, data: false })
+    }
+    pub fn new_data(pages: Pages<'static>) -> Option<Arc<Self>> {
+        Some(Arc::new(Self { pages, data: true }))
     }
     #[inline]
     pub fn bytes(&self) -> u64 {
@@ -43,6 +46,7 @@ impl SharedPhysExtent {
     }
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
+        assert!(!self.data, "writable aliases cannot lend immutable slices");
         self.pages.as_bytes()
     }
 }
@@ -76,6 +80,13 @@ impl CommitmentBacking {
         match self {
             Self::Owned(p) => p.address() as u64 - p.range().start().get(),
             Self::Shared { extent, .. } => extent.hhdm(),
+        }
+    }
+    fn permits(&self, access: ReservationAccess) -> bool {
+        match self {
+            Self::Owned(_) => true,
+            Self::Shared { extent, .. } if extent.data => access != ReservationAccess::ReadExecute,
+            Self::Shared { .. } => access != ReservationAccess::ReadWrite,
         }
     }
     #[inline]
@@ -369,7 +380,7 @@ impl Active {
     }
     /// # Safety
     /// Authenticated shared mapping transaction; caller prepared metadata and
-    /// supplies exclusive, initialized Pages or immutable SharedPhysExtents.
+    /// supplies exclusive, initialized Pages or access-checked SharedPhysExtents.
     /// No new range is exposed yet.
     pub(crate) unsafe fn commit_owned_batch_inner(
         &mut self,
@@ -390,8 +401,8 @@ impl Active {
             if access.permissions().is_none() {
                 return Err("commit access requires present permissions");
             }
-            if backing.is_shared() && access == ReservationAccess::ReadWrite {
-                return Err("shared backing cannot be writable");
+            if !backing.permits(access) {
+                return Err("incompatible shared backing access");
             }
             let bytes = backing.bytes();
             if huge {
@@ -506,8 +517,8 @@ impl Active {
                     break;
                 }
                 if chunk.access == access { continue; }
-                if chunk.backing.is_shared() && access == ReservationAccess::ReadWrite {
-                    protect_err = Some("shared backing read-only");
+                if !chunk.backing.permits(access) {
+                    protect_err = Some("incompatible shared backing access");
                     break;
                 }
                 let hhdm = chunk.backing.hhdm();

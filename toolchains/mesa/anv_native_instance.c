@@ -720,8 +720,9 @@ static VkResult submit_image_copy_rects(struct aluminos_anv_session *s, VkImage 
 VkResult
 aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *scene,
                           uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity,
-                          const struct aluminos_nvk_rect *rects, uint32_t rect_count)
+                          const struct aluminos_nvk_rect *rects, uint32_t rect_count, uint64_t *uploaded)
 {
+   *uploaded = 0;
    if (slot/2 >= s->output_count) return VK_ERROR_INITIALIZATION_FAILED;
    const struct aluminos_nvk_target *target = &s->outputs[slot/2].target;
    const size_t bytes = (size_t)target->width * target->height * 4;
@@ -779,6 +780,7 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *s
       uint64_t copied;
       TRY(aluminos_nvk_texture_upload(device, cmd, &d->texture->texture, d->pixels,
                                       d->bytes, d->stride, &rect, 1, &copied));
+      *uploaded += copied;
       TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &d->texture->texture, &d->texture->descriptor));
       draws[i].texture = d->texture->descriptor;
    }
@@ -839,7 +841,7 @@ struct anv_presenter {
    struct anv_output *output;
    struct anv_present_job *images;
    bool immediate, rgbx;
-   uint64_t submitted, completed;
+   uint64_t submitted, completed, presented;
 };
 
 static int output_worker(void *context)
@@ -875,6 +877,7 @@ static int output_worker(void *context)
          if (o->current) o->current->completed=o->current_receipt;
          o->current=p;
          o->current_receipt=job->receipt;
+         p->presented=job->receipt;
          o->pending=job->next;
          if (!o->pending) o->tail=NULL;
          job->queued=false;
@@ -963,25 +966,30 @@ static VkResult present_image(void *ctx,VkQueue queue,VkImage image,uint64_t *re
    return r;
 }
 
-static VkResult present_wait(void *ctx,uint64_t receipt,uint64_t timeout)
+static VkResult present_progress(void *ctx,uint64_t receipt,uint64_t timeout,bool presentation)
 {
    struct anv_presenter *p=ctx;
    struct anv_output *o=p->output;
    mtx_lock(&o->mutex);
-   if (!o->lost && receipt>p->completed && timeout) {
+   const uint64_t *progress=presentation ? &p->presented : &p->completed;
+   if (!o->lost && receipt>*progress && timeout) {
       struct timespec deadline;
       timespec_from_nsec(&deadline,os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(2000000000))));
-      while (!o->lost && receipt>p->completed) {
+      while (!o->lost && receipt>*progress) {
          int r=u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline);
          if (r==thrd_timedout) break;
          if (r!=thrd_success) o->lost=true;
       }
    }
-   VkResult r=o->lost ? VK_ERROR_DEVICE_LOST : receipt<=p->completed ? VK_SUCCESS : VK_NOT_READY;
+   VkResult r=o->lost ? VK_ERROR_DEVICE_LOST : receipt<=*progress ? VK_SUCCESS : VK_NOT_READY;
    mtx_unlock(&o->mutex);
    return r;
 }
 
+static VkResult present_wait(void *ctx,uint64_t receipt,uint64_t timeout)
+{return present_progress(ctx,receipt,timeout,false);}
+static VkResult present_wait_display(void *ctx,uint64_t receipt,uint64_t timeout)
+{return present_progress(ctx,receipt,timeout,true);}
 static VkResult present_poll(void *ctx,uint64_t receipt)
 {
    return present_wait(ctx,receipt,0);
@@ -990,7 +998,9 @@ static VkResult present_disconnect(void *ctx)
 {
    struct anv_presenter *p=ctx;
    if(present_poll(p,p->submitted)!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
-   if (p->images) return VK_ERROR_DEVICE_LOST;
+   if (p->images || p->presented != p->submitted) return VK_ERROR_DEVICE_LOST;
+   fprintf(stderr,"AluminOS: WSI direct-scanout submitted=%llu retired=%llu image-copies=0 teardown=verified\n",
+      (unsigned long long)p->submitted,(unsigned long long)p->completed);
    free(p);
    return VK_SUCCESS;
 }
@@ -1123,7 +1133,7 @@ VkResult aluminos_anv_wsi_presenter(const void *scanout,VkDevice device,uint32_t
    struct vk_device *dev=vk_device_from_handle(device);
    dev->dispatch_table.GetDeviceQueue(device,0,0,&p->queue);
    if (!p->queue) { free(p);return VK_ERROR_INITIALIZATION_FAILED; }
-   *out=(struct aluminos_wsi_consumer){.context=p,.submit=present_image,.poll=present_poll,.disconnect=present_disconnect,.wait_retired=present_wait,
+   *out=(struct aluminos_wsi_consumer){.context=p,.submit=present_image,.poll=present_poll,.disconnect=present_disconnect,.wait_retired=present_wait,.wait_presented=present_wait_display,
       .create_image=create_present_image,.destroy_image=destroy_present_image,.prepare_destroy=retire_present_images};
    return VK_SUCCESS;
 }

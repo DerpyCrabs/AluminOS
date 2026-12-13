@@ -10,10 +10,21 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def isolated_project(base):
+    project = base/'project'
+    for folder, files in [('scripts', ('remote.sh', 'machine_config.py', 'machines.json', 'evidence.filter', 'runner-spans.py')),
+                          ('xtask', ('report.py',))]:
+        (project/folder).mkdir(parents=True)
+        for name in files:
+            shutil.copyfile(ROOT/folder/name, project/folder/name)
+    return project
+
+
 class RemoteTests(unittest.TestCase):
     def test_shared_machine_composition_and_runtime_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
+            project = isolated_project(base)
             binary = base/'bin'
             binary.mkdir()
             marker = base/'contacted'
@@ -24,8 +35,8 @@ class RemoteTests(unittest.TestCase):
             env.update(PATH=str(binary)+':'+env['PATH'], TEST_CONTACT=str(marker))
             def run(arguments):
                 marker.unlink(missing_ok=True)
-                result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), *arguments],
-                                        env=env, capture_output=True, text=True)
+                result = subprocess.run(['bash', str(project/'scripts/remote.sh'), *arguments],
+                                        cwd=project, env=env, capture_output=True, text=True)
                 return result, marker.exists()
             for arguments in (
                 ['build'],
@@ -57,12 +68,10 @@ class RemoteTests(unittest.TestCase):
     def test_incremental_sync_deletions_cache_and_current_results(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
-            project, remote, binary = (base/name for name in ('project', 'remote', 'bin'))
-            for path in (project/'scripts', project/'xtask', remote, binary): path.mkdir(parents=True)
-            for name in ('remote.sh', 'machine_config.py', 'machines.json', 'evidence.filter'):
-                shutil.copyfile(ROOT/'scripts'/name, project/'scripts'/name)
-            shutil.copyfile(ROOT/'scripts/runner-spans.py', project/'scripts/runner-spans.py')
-            shutil.copyfile(ROOT/'xtask/report.py', project/'xtask/report.py')
+            project = isolated_project(base)
+            remote, binary = base/'remote', base/'bin'
+            remote.mkdir()
+            binary.mkdir()
             (project/'keep').write_text('same bytes')
             (project/'remove').write_text('obsolete source')
             (remote/'target').mkdir()

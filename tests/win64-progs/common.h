@@ -38,7 +38,7 @@ static inline void write_hex(unsigned long long v)
     write_str(buf);
 }
 
-static inline void fail(const char *msg, unsigned int code)
+static inline _Noreturn void fail(const char *msg, unsigned int code)
 {
     write_str(msg);
     write_str(" (");

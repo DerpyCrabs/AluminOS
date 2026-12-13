@@ -327,6 +327,10 @@ struct FileInfo {
 }
 
 impl FileInfo {
+    fn times(&self) -> [u64; 4] {
+        self.path.as_deref().map_or([0; 4], rt::file_times)
+    }
+
     fn lookup(handle: u64) -> Option<Self> {
         if let Some((path, attrs, bytes)) = rt::file_handle_info(handle) {
             return Some(Self {
@@ -572,14 +576,13 @@ pub(crate) fn GetFileInformationByHandle(handle: u64, info: u64) -> u32 {
     if info == 0 { return fail(87); }
     kernel(|_| {
         let Some(file) = FileInfo::lookup(handle) else { return Err(6) };
-        let time = rt::clock();
-        let lo = time as u32;
-        let hi = (time >> 32) as u32;
+        let [created, accessed, modified, _] = file.times();
         let index = file.path.as_deref().map_or(handle as u32, |path| {
             path.bytes().fold(0x811c_9dc5u32, |hash, b| (hash ^ u32::from(b)).wrapping_mul(0x0100_0193))
         });
-        put(info, [file.attrs, lo, hi, lo, hi, lo, hi, 0x414c_554d,
-                   (file.bytes >> 32) as u32, file.bytes as u32, 1, 0, index]);
+        put(info, file.attrs);
+        put(info + 4, [created, accessed, modified]);
+        put(info + 28, [0x414c_554d, (file.bytes >> 32) as u32, file.bytes as u32, 1, 0, index]);
         Ok(1)
     }).unwrap_or_else(fail)
 }
@@ -590,7 +593,7 @@ pub(crate) fn GetFileInformationByHandleEx(handle: u64, class: u32, info: u64, s
         let Some(file) = FileInfo::lookup(handle) else { return Err(6) };
         match class {
             0 if size >= 40 => {
-                put(info, [rt::clock(); 4]);
+                put(info, file.times());
                 put(info + 32, [file.attrs, 0]);
             }
             1 if size >= 24 => {
@@ -711,9 +714,12 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
 }
 
 pub(crate) fn GetFileTime(handle: u64, created: u64, accessed: u64, written: u64) -> u32 {
-    if !valid_file(handle) { return fail(6); }
-    let time = rt::clock();
-    for dst in [created, accessed, written] { put(dst, time); }
+    let Some([birth, access, write, _]) = kernel(|_| FileInfo::lookup(handle).map(|file| file.times())) else {
+        return fail(6);
+    };
+    put(created, birth);
+    put(accessed, access);
+    put(written, write);
     1
 }
 
@@ -778,7 +784,13 @@ pub(crate) fn UnlockFileEx(
     unlock_file_range(handle, start, len)
 }
 
-pub(crate) fn SetHandleInformation(handle: u64, _mask: u32, _flags: u32) -> u32 {
+pub(crate) fn SetHandleInformation(handle: u64, mask: u32, flags: u32) -> u32 {
+    if crate::win64_multiprocess::is_named_pipe_handle_range(handle) {
+        return kernel(|_|crate::win64_multiprocess::pipe_flags(handle,mask,flags)).map_or_else(fail,|_|1);
+    }
+    if let Some(result) = kernel(|_| rt::set_mapping_flags(handle, mask, flags)) {
+        return result.map(|_| 1).unwrap_or_else(fail);
+    }
     if handle == 0 || handle == u64::MAX { fail(6) } else { 1 }
 }
 
@@ -847,19 +859,8 @@ pub(crate) fn GetEnvironmentStrings() -> u64 {
 
 pub(crate) fn FreeEnvironmentStringsA(ptr: u64) -> u32 { rt::free(ptr) as u32 }
 
-pub(crate) fn QueryFullProcessImageNameA(_proc: u64, _flags: u32, dst: u64, size_ptr: u64) -> u32 {
-    let Some(cap) = get::<u32>(size_ptr) else { return fail(87) };
-    if dst == 0 { return fail(87); }
-    kernel(|_| {
-        let Some(path) = rt::module_path(0) else { return Err(6) };
-        let path = path.replace('/', "\\");
-        let text = if path.as_bytes().get(1) == Some(&b':') { path }
-            else { format!("C:\\{}", path.trim_start_matches('\\')) };
-        if cap as usize <= text.len() { return Err(122); }
-        write_ansi(&text, dst, cap);
-        put(size_ptr, text.len() as u32);
-        Ok(1)
-    }).unwrap_or_else(fail)
+pub(crate) fn QueryFullProcessImageNameA(process: u64, flags: u32, dst: u64, size: u64) -> u32 {
+    crate::win64_multiprocess::info::query_image(process,flags,dst,size,false)
 }
 
 pub(crate) fn K32GetProcessMemoryInfo(_proc: u64, counters: u64, cb: u32) -> u32 {

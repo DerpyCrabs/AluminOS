@@ -7,18 +7,35 @@ import sys
 import time
 from pathlib import Path
 
-COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22, "power-profile": 23, "screenshot": 24}
+COMMANDS = {"status": 1, "log": 2, "reboot": 3, "shutdown": 4, "follow": 5, "keepalive": 6, "devices": 7, "force-reset": 8, "launch": 9, "renew-boot": 11, "journal": 12, "power": 13, "pointer": 14, "presents": 15, "sample-display": 16, "microphone-level": 17, "camera-frame": 18, "input-latency": 19, "camera-stream": 20, "trace-waits": 21, "video-events": 22, "power-profile": 23, "screenshot": 24, "keypress": 25, "stop-win64": 26, "control-only": 28}
 POWER_PROFILES = {"power-saver": 0, "balanced": 1, "performance": 2}
 
 
 APPLICATIONS = {"derpbird": 1, "ladybird": 1, "derp": 2, "vkquake": 3, "camera": 4, "win64": 5, "linux-vm": 6, "ext4-stress": 7, "linux": 8}
 
 
+# USB HID keyboard page, unshifted US labels.
+KEYS = {label: usage for usage, label in enumerate("abcdefghijklmnopqrstuvwxyz1234567890", 4)}
+KEYS.update({"enter": 40, "esc": 41, "backspace": 42, "tab": 43, "space": 44,
+             "insert": 73, "home": 74, "pageup": 75, "delete": 76, "end": 77,
+             "pagedown": 78, "right": 79, "left": 80, "down": 81, "up": 82})
+KEYS.update({f"f{i}": 57 + i for i in range(1, 13)})
+KEYS.update({label: i for i, label in enumerate(r"""-=[]\#;'`,./""", 45)})
+MODIFIERS = {"ctrl": 1, "shift": 2, "alt": 4, "meta": 8}
+
+
+def keypress_report(chord):
+    *mods, key = chord.lower().split("+")
+    if key not in KEYS or any(m not in MODIFIERS for m in mods) or len(mods) != len(set(mods)):
+        raise argparse.ArgumentTypeError("expected a US key label or chord, e.g. tab, ctrl+a, shift+tab")
+    return bytes([sum(MODIFIERS[m] for m in mods), KEYS[key]])
+
+
 class ChallengeUnavailable(ConnectionError):
     """The peer closed before it received a command."""
 
 
-def control(connection, key, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None, power_profile=None):
+def control(connection, key, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None, power_profile=None, keypress=None, region=None):
     with connection.makefile("rb") as stream:
         def read(size):
             data = stream.read(size)
@@ -32,6 +49,11 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
             raise ChallengeUnavailable("peer did not send the challenge") from exc
         op = bytes([COMMANDS[command]])
         body = op + (cursor.to_bytes(8, "big") + boot_id if command in ("follow", "journal", "video-events") else b"")
+        if command == "screenshot" and region is not None:
+            op = bytes([27])
+            body = op + b"".join(n.to_bytes(2, "big") for n in region)
+        if command == "keypress":
+            body += keypress
         if command == "pointer":
             x, y, action = pointer
             body += x.to_bytes(2, "big") + y.to_bytes(2, "big") + bytes([action])
@@ -55,7 +77,8 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         connection.sendall(body + auth)
         header = read(4)
         size = int.from_bytes(header, "big")
-        max_size = 16 * 1024 * 1024 if command == "screenshot" else (1024 * 1024 if command == "devices" else 16384)
+        max_size = {"screenshot": 16 * 1024 * 1024, "devices": 1024 * 1024,
+                    "status": 64 * 1024}.get(command, 16384)
         if size > max_size:
             raise ValueError("oversized control response")
         payload = read(size)
@@ -66,7 +89,7 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         return payload
 
 
-def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, application=None, arguments=(), pointer=None, power_profile=None):
+def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, application=None, arguments=(), pointer=None, power_profile=None, keypress=None, region=None):
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -77,7 +100,7 @@ def query_peer(peer, key, command, cursor=0, boot_id=bytes(16), timeout=5, appli
             except OSError as exc:
                 raise ChallengeUnavailable(f"cannot connect to {peer[0]}:{peer[1]}") from exc
             with sock as connection:
-                return control(connection, key, command, cursor, boot_id, application, arguments, pointer, power_profile=power_profile)
+                return control(connection, key, command, cursor, boot_id, application, arguments, pointer, power_profile=power_profile, keypress=keypress, region=region)
         except ChallengeUnavailable:
             # No command was sent. A closing TCP forwarding connection can
             # precede the replacement listener during a rapid series of queries.
@@ -93,14 +116,14 @@ class MonitorPeers:
         self.key = key
         self.timeout = timeout
 
-    def query(self, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None, power_profile=None):
+    def query(self, command, cursor=0, boot_id=bytes(16), application=None, arguments=(), pointer=None, power_profile=None, keypress=None, region=None):
         for peer in tuple(self.peers):
             try:
                 result = query_peer(peer, self.key, command, cursor, boot_id, timeout=self.timeout,
-                                    application=application, arguments=arguments, pointer=pointer, power_profile=power_profile)
+                                    application=application, arguments=arguments, pointer=pointer, power_profile=power_profile, keypress=keypress, region=region)
             except (OSError, EOFError) as error:
                 # A lost reply can follow successful execution of a one-shot action.
-                if command in ("pointer", "launch", "reboot", "shutdown", "force-reset") and not isinstance(error, ChallengeUnavailable):
+                if command in ("pointer", "keypress", "control-only", "launch", "reboot", "shutdown", "force-reset") and not isinstance(error, ChallengeUnavailable):
                     raise
                 failure = error
                 continue
@@ -180,12 +203,19 @@ def decode_journal(payload):
     return payload[:24] + payload[26 + size:], payload[26:26 + size]
 
 
+def journal_idle_delay(empty_reads):
+    # During active startup the last entries can disappear in a reset. Back
+    # off to the normal polling interval after a short burst of empty reads.
+    return min(0.2, 0.01 * (1 << min(empty_reads, 5)))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("peer", help="guest IPv4:journal-port")
     parser.add_argument("command", choices=[name for name in COMMANDS if name not in ("renew-boot", "journal")] + ["supervise"],
                         help="supervise renews the trial watchdog; force-reset immediately resets hardware and can lose unflushed writes")
     parser.add_argument("--key", type=Path, required=True)
+    parser.add_argument("--chord", type=keypress_report, help="US key label with optional ctrl+shift+alt+meta modifiers")
     parser.add_argument("--position", type=int, nargs=2, metavar=("X","Y"), help="normalized pointer coordinates, 0..65535")
     parser.add_argument("--button", choices=("move","press","release"), default="move")
     parser.add_argument("--archive", type=Path, help="keep the three most recent boot logs in this directory")
@@ -193,11 +223,18 @@ if __name__ == "__main__":
                         help="additional control path to the same guest")
     parser.add_argument("--timeout", type=float, default=5.0, help="control timeout per path in seconds")
     parser.add_argument("--profile", choices=tuple(POWER_PROFILES), help="power profile for power-profile command")
+    parser.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"),
+                        help="capture a screenshot region at native pixel resolution (up to 4 Mi pixels)")
     parser.add_argument("--out", type=Path, help="output PNG path for screenshot command")
     parser.add_argument("application", nargs="?", choices=APPLICATIONS)
     tokens = sys.argv[1:]
     split = tokens.index("--") if "--" in tokens else len(tokens)
     args = parser.parse_args(tokens[:split])
+    if args.region is not None:
+        x, y, width, height = args.region
+        if (args.command != "screenshot" or not all(0 <= n <= 65535 for n in args.region)
+                or not 1 <= width * height <= 4194304):
+            parser.error("--region requires screenshot and a valid pixel rectangle")
     arguments = tokens[split + 1:]
     if arguments and args.command != "launch":
         parser.error("program arguments require launch")
@@ -213,6 +250,12 @@ if __name__ == "__main__":
         parser.error("expected a 32-byte key")
     endpoints = [item.rsplit(":", 1) for item in [args.peer, *args.alternate]]
     paths = MonitorPeers([(name, int(number)) for name, number in endpoints], key, timeout=args.timeout)
+    if (args.command == "keypress") != (args.chord is not None):
+        parser.error("--chord is required for keypress only")
+    if args.command == "keypress":
+        response = paths.query("keypress", keypress=args.chord)
+        sys.stdout.buffer.write(response)
+        sys.exit(0 if response == b"queued\n" else 1)
     if args.command == "pointer":
         if args.position is None or any(not 0 <= n <= 65535 for n in args.position):
             parser.error("pointer requires --position X Y in 0..65535")
@@ -220,6 +263,10 @@ if __name__ == "__main__":
         response = paths.query("pointer", pointer=(*args.position, action))
         sys.stdout.buffer.write(response)
         sys.exit(0 if response == b"queued\n" else 1)
+    if args.command == "control-only":
+        response = paths.query("control-only")
+        sys.stdout.buffer.write(response)
+        sys.exit(0 if response == b"control-only\n" else 1)
     if args.command == "power-profile":
         if not args.profile:
             parser.error("power-profile requires --profile power-saver|balanced|performance")
@@ -230,7 +277,9 @@ if __name__ == "__main__":
         import struct
         import zlib
         paths.timeout = max(paths.timeout, 20.0)
-        payload = paths.query("screenshot")
+        payload = paths.query("screenshot", region=args.region)
+        if payload == b"invalid screenshot region":
+            raise ValueError("screenshot rectangle outside the output")
         if len(payload) < 20 or payload[:4] != b"AS56":
             raise ValueError("invalid screenshot header")
         out_w, out_h, orig_w, orig_h = struct.unpack(">4I", payload[4:20])
@@ -326,6 +375,7 @@ if __name__ == "__main__":
     boot_id = bytes(16)
     disconnected = False
     last_fatal = None
+    empty_reads = 0
     while True:
         try:
             fault = b""
@@ -374,4 +424,7 @@ if __name__ == "__main__":
             sys.stdout.buffer.flush()
         cursor = first + len(result) - 24
         if len(result) == 24:
-            time.sleep(0.2)
+            time.sleep(journal_idle_delay(empty_reads))
+            empty_reads += 1
+        else:
+            empty_reads = 0

@@ -1015,6 +1015,9 @@ mod production {
                 Resource::Ext4(_)=>Err(Error::BadHandle),
             }
         }
+        fn prepare_file_lock(&self, file: &OwnedFile) -> Result<()> {
+            self.disk_file(file)?.ok_or(Error::Unsupported)?.prepare_lock()
+        }
         fn descriptor_closed(&self,file:&OwnedFile){
             match self.disk_file(file){
                 Ok(Some(file))=>if file.release_locks(self.component.0).is_err(){backend_failure!(self.hooks.fatal)},

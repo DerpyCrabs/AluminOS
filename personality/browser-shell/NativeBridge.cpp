@@ -1907,11 +1907,8 @@ static void restore_startup_documents()
         schedule_browser(move(target), false, move(document), maximized);
     });
 }
-extern "C" void aluminos_shell_v1_tick(uint64_t view)
+static void poll_desktop_applets(uint64_t view)
 {
-    if (refreshing_desktop) return;
-    refreshing_desktop=true;
-    ScopeGuard finish_refresh=[] {refreshing_desktop=false;};
     poll_menus();
     restore_startup_documents();
     auto notice = aluminos_shell_notice_state_v1(aluminos_shell_network_lease_v1() != 0);
@@ -1965,6 +1962,13 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
             aluminos_shell_v1_configure_ready(entry.key);
     }
     poll_browser_stops();
+}
+extern "C" void aluminos_shell_v1_tick(uint64_t view)
+{
+    if (refreshing_desktop) return;
+    refreshing_desktop=true;
+    ScopeGuard finish_refresh=[] {refreshing_desktop=false;};
+    poll_desktop_applets(view);
     auto data=aluminos_shell_snapshot_v1();
     sync_desktop_preferences(data);
     refresh_metadata(data);

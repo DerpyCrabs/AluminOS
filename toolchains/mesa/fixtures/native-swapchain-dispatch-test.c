@@ -35,6 +35,12 @@ static VkResult poll(void *p,uint64_t receipt) {
    struct owner *o=p;
    return receipt<=o->completed || receipt==o->displaced ? VK_SUCCESS : VK_NOT_READY;
 }
+static VkResult wait_presented(void *p,uint64_t receipt,uint64_t timeout) {
+   struct owner *o=p;
+   assert(receipt==o->submitted);
+   (void)timeout;
+   return o->wait_result;
+}
 static VkResult disconnect(void *p) {(void)p;assert(connections);connections--;return VK_SUCCESS;}
 static VkResult owned_create(void *p,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory) {
    assert(((struct owner *)p)->owned);owned_created++;
@@ -63,7 +69,7 @@ static VkResult consume_region(void *p,VkQueue queue,VkImage image,uint64_t *rec
 }
 static VkResult connect(void *p,VkDevice device,const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *out) {
    assert(device && info->minImageCount==2);connections++;
-   *out=(struct aluminos_wsi_consumer){.context=p,.submit=consume,.poll=poll,.disconnect=disconnect};
+   *out=(struct aluminos_wsi_consumer){.context=p,.submit=consume,.poll=poll,.disconnect=disconnect,.wait_presented=wait_presented};
    if(((struct owner *)p)->owned) {out->submit_region=consume_region;out->create_image=owned_create;out->destroy_image=owned_destroy;out->prepare_destroy=prepare_destroy;out->wait_retired=wait_retired;}
    return VK_SUCCESS;
 }
@@ -167,7 +173,9 @@ int main(void) {
    submit_result=VK_SUCCESS;
    assert(nvk_QueuePresentKHR(q,&pid_present)==VK_SUCCESS);
    assert(nvk_WaitForPresentKHR(d,storage_chain,0,0)==VK_ERROR_INITIALIZATION_FAILED);
+   owners[0].displaced=owners[0].submitted; /* release alone is insufficient */
    assert(nvk_WaitForPresentKHR(d,storage_chain,7,0)==VK_TIMEOUT);
+   owners[0].displaced=0; /* a retained current image can already be visible */
    owners[0].wait_result=VK_SUCCESS;
    assert(nvk_WaitForPresentKHR(d,storage_chain,7,1000000)==VK_SUCCESS);
    assert(nvk_WaitForPresentKHR(d,storage_chain,7,0)==VK_SUCCESS);

@@ -408,7 +408,7 @@ def main():
     directory=ROOT/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}';directory.mkdir(parents=True)
     print('Invocation: '+str(directory),flush=True)
     if opts.host_only:
-        outcome = dict(success=False, scope='host i915 Vulkan buffer fill and readback')
+        outcome = dict(success=False, scope='host Intel Vulkan buffer fill and readback')
         try:
             prepare_probe(directory)
             outcome.update(gpu=probe_host(directory),success=True)

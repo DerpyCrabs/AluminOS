@@ -367,7 +367,7 @@ pub struct Owner<D:BlockDevice> {
     next: u64,
     payload: usize,
     internal_id: Option<RequestId>,
-    failed: bool,
+    failure: Option<(&'static str, Error)>,
 }
 impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
@@ -401,7 +401,7 @@ impl<D:BlockDevice> Owner<D> {
             next:1,
             payload:0,
             internal_id:None,
-            failed:false,
+            failure:None,
         })
     }
     pub fn outstanding(&self)->usize {
@@ -414,12 +414,13 @@ impl<D:BlockDevice> Owner<D> {
     pub fn checkpoint_active(&self)->bool{self.active.is_none()&&!self.session.fg_idle()}
     pub fn has_background_work(&self)->bool{self.has_background_reads()||self.checkpoint_active()}
     pub fn begin_checkpoint(&mut self,clean:bool)->Result<bool,Error>{
-        if self.failed{return Err(Error::State)}
+        if self.failed(){return Err(Error::State)}
         if self.active.is_some()||!self.session.fg_idle(){return Ok(false)}
         if clean&&!self.reads.is_empty(){return Ok(false)}
         self.session.checkpoint_journal(clean)
     }
-    pub fn failed(&self)->bool {self.failed}
+    pub fn failed(&self)->bool {self.failure.is_some()}
+    pub fn failure(&self) -> Option<(&'static str, Error)> { self.failure }
     pub fn device(&self)->&D {self.session.device()}
     pub fn tx_flushes(&self)->u64 {self.session.tx_flushes()}
     pub fn read_stats(&self)->ReadStats{
@@ -429,7 +430,7 @@ impl<D:BlockDevice> Owner<D> {
     /// No I/O. Failure returns the original request and allocates no ID.
     pub fn submit(&mut self,request:Request)->Result<RequestId,(Error,Request)> {
         let charge=match request.charge(){Ok(n)=>n,Err(e)=>return Err((e,request))};
-        if self.failed{return Err((Error::State,request))}
+        if self.failed(){return Err((Error::State,request))}
         let count=self.outstanding();
         let client_count=count.saturating_sub(usize::from(self.internal_id.is_some()));
         if self.next==0||client_count>=MAX_REQUESTS||charge>MAX_PAYLOAD_BYTES-self.payload{return Err((Error::Io(aluminos_block::Error::Resources),request))}
@@ -442,7 +443,7 @@ impl<D:BlockDevice> Owner<D> {
     /// `Mailbox`-admitted client requests with `Io(Resources)`.
     pub(crate) fn submit_internal(&mut self,request:Request)->Result<RequestId,(Error,Request)> {
         if let Err(e)=request.charge(){return Err((e,request))}
-        if self.failed||self.internal_id.is_some(){return Err((Error::State,request))}
+        if self.failed()||self.internal_id.is_some(){return Err((Error::State,request))}
         let count=self.outstanding();
         if self.next==0{return Err((Error::Io(aluminos_block::Error::Resources),request))}
         if self.queued.try_reserve(1).is_err()||self.finished.try_reserve(count+1-self.finished.len()).is_err(){return Err((Error::Io(aluminos_block::Error::Resources),request))}
@@ -616,7 +617,7 @@ impl<D:BlockDevice> Owner<D> {
 
     pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         if !self.finished.is_empty(){return Ok(crate::ProgressState::Ready)}
-        if self.failed{return Err(Error::State)}
+        if self.failed(){return Err(Error::State)}
         if self.find_admittable_read().is_some() || self.find_admittable_foreground().is_some() {
             return Ok(crate::ProgressState::Ready);
         }
@@ -624,14 +625,14 @@ impl<D:BlockDevice> Owner<D> {
     }
     /// Activate hardware interrupts on the underlying block device while idle.
     pub fn activate_interrupts(&mut self)->Result<(),Error>{
-        if self.failed || self.active.is_some() || !self.reads.is_empty() || !self.queued.is_empty() {
+        if self.failed() || self.active.is_some() || !self.reads.is_empty() || !self.queued.is_empty() {
             return Err(Error::State);
         }
         self.session.activate_interrupts()
     }
     /// Arm pending waits without consuming completions.
     pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
-        if self.failed{return Err(Error::State)}
+        if self.failed(){return Err(Error::State)}
         if !self.finished.is_empty()
             || self.find_admittable_read().is_some()
             || self.find_admittable_foreground().is_some()
@@ -642,7 +643,7 @@ impl<D:BlockDevice> Owner<D> {
     }
 
     fn poison_all(&mut self, err: Error) {
-        self.failed = true;
+        self.failure.get_or_insert(("device or read lanes", err));
         self.coalesced_first = None;
         self.coalesce_fallback.clear();
         if let Some((id, charge)) = self.active.take() {
@@ -703,7 +704,12 @@ impl<D:BlockDevice> Owner<D> {
         let Some((id, charge)) = self.active.take() else {
             return false;
         };
-        match self.session.poll_foreground() {
+        let phase = self.session.foreground_phase();
+        let reply = self.session.poll_foreground();
+        if let Err(error) = reply.as_ref() && !self.session.fg_idle() {
+            self.failure.get_or_insert((phase, *error));
+        }
+        match reply {
             Ok(None) => {
                 self.active = Some((id, charge));
                 false
@@ -718,8 +724,8 @@ impl<D:BlockDevice> Owner<D> {
                         }
                         result => {
                             let cleanup = path.release(&mut self.session);
-                            if cleanup.is_err() {
-                                self.failed = true;
+                            if let Err(error) = cleanup {
+                                self.failure.get_or_insert(("directory release", error));
                             }
                             let result = result
                                 .and_then(|bytes| bytes.ok_or(Error::State))
@@ -859,7 +865,7 @@ impl<D:BlockDevice> Owner<D> {
                             }
                         }
                         _ => {
-                            self.failed = true;
+                            self.failure.get_or_insert(("unexpected reply", Error::Corrupt));
                             self.complete(id, charge, Err(Error::Corrupt));
                             return true;
                         }
@@ -881,7 +887,7 @@ impl<D:BlockDevice> Owner<D> {
                             ));
                         }
                     } else {
-                        self.failed = true;
+                        self.failure.get_or_insert(("unexpected reply", Error::Corrupt));
                         self.complete(id, charge, Err(Error::Corrupt));
                         for w in self.coalesced_rest.drain(..) {
                             self.finished.push_back(Finished::plain(w.id, w.charge, Err(Error::Corrupt)));
@@ -900,7 +906,7 @@ impl<D:BlockDevice> Owner<D> {
                             ));
                         }
                     } else {
-                        self.failed = true;
+                        self.failure.get_or_insert(("unexpected reply", Error::Corrupt));
                         self.complete(id, charge, Err(Error::Corrupt));
                         for (rid, rcharge, _) in self.coalesced_batches.drain(..) {
                             self.finished.push_back(Finished::plain(rid, rcharge, Err(Error::Corrupt)));
@@ -985,7 +991,7 @@ impl<D:BlockDevice> Owner<D> {
             }
             Err(error) => {
                 if self.coalesced_first.take().is_some() {
-                    if self.session.fg_idle() && !self.failed && !self.coalesce_fallback.is_empty() {
+                    if self.session.fg_idle() && !self.failed() && !self.coalesce_fallback.is_empty() {
                         self.coalesced_rest.clear();
                         let fallback = core::mem::take(&mut self.coalesce_fallback);
                         for item in fallback.into_iter().rev() {
@@ -1199,7 +1205,7 @@ impl<D:BlockDevice> Owner<D> {
                 Some(false)
             }
             Err(error) => {
-                if !fallback.is_empty() && self.session.fg_idle() && !self.failed {
+                if !fallback.is_empty() && self.session.fg_idle() && !self.failed() {
                     for item in fallback.into_iter().rev() {
                         self.queued.push_front(item);
                     }
@@ -1340,7 +1346,7 @@ impl<D:BlockDevice> Owner<D> {
     /// Admit non-conflicting reads and at most one foreground op, pump the
     /// shared device mux at most once, and publish any completed event.
     pub fn poll(&mut self)->bool {
-        if self.failed {
+        if self.failed() {
             if let Some(Queued { id, charge, .. }) = self.queued.pop_front() {
                 self.complete(id, charge, Err(Error::State));
                 return true;
@@ -1470,10 +1476,12 @@ impl<D:BlockDevice> Owner<D> {
 
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
         let meta = self.session.last_reply_meta();
-        if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
-        if let Some(dir_id)=self.owned_temp_dir.take(){if self.session.close(dir_id).is_err(){self.failed=true;}}
+        if let Some(path)=self.directory_path.take(){if let Err(e)=path.release(&mut self.session){self.failure.get_or_insert(("release path",e));}}
+        if let Some(dir_id)=self.owned_temp_dir.take(){if let Err(e)=self.session.close(dir_id){self.failure.get_or_insert(("close directory",e));}}
         self.pending_path=None;self.create_open=None;self.create_fallback=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
-        if !self.session.fg_idle(){self.failed=true;}
+        if !self.session.fg_idle() {
+            self.failure.get_or_insert((self.session.foreground_phase(), result.as_ref().err().copied().unwrap_or(Error::State)));
+        }
         self.finished.push_back(Finished{id,charge,result,meta});
     }
     pub fn take(&mut self)->Option<(RequestId,Result<SessionEvent,Error>)>{
@@ -1490,7 +1498,7 @@ impl<D:BlockDevice> Owner<D> {
     }
     /// No accepted request/result may be abandoned to extract the device owner.
     pub fn into_session(self)->Result<WriteSession<D>,Self>{
-        if self.outstanding()!=0||self.failed||!self.session.idle(){return Err(self)}Ok(self.session)
+        if self.outstanding()!=0||self.failed()||!self.session.idle(){return Err(self)}Ok(self.session)
     }
     fn begin_rename(&mut self,pending:PendingRename)->Result<(),Error>{
         self.session.rename_to(pending.source,&pending.old,pending.destination,&pending.new,pending.seconds,pending.nanos)

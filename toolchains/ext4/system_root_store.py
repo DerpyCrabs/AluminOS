@@ -16,11 +16,12 @@ from browser_volume import LIMIT as RESOURCE_LIMIT, run, debug, verify
 
 PAKS = {'native/quake/id1/pak0.pak', 'native/quake/id1/pak1.pak'}
 COMMAND = 'native/quake-command'
+INITIAL_ROOT_BYTES = 128 * 1024 * 1024
 
 
 def root_image_stat(path):
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size != 128*1024*1024:
+    if not stat.S_ISREG(info.st_mode) or info.st_size < INITIAL_ROOT_BYTES or info.st_size % 4096:
         raise ValueError('invalid owned system root')
     return info
 
@@ -186,7 +187,9 @@ class SystemRootStore:
         leaf=owner['image']
         if not re.fullmatch(r'system-root-[0-9a-f]{32}\.raw',leaf):raise ValueError('invalid root generation')
         path=self.deployment/leaf
-        root_image_stat(path)
+        # Legacy receipts describe the original fixed 128 MiB filesystem.
+        if root_image_stat(path).st_size != owner.get('size_bytes', INITIAL_ROOT_BYTES):
+            raise ValueError('active root size changed')
         if resources_digest is not None and owner['resources_sha256'] != resources_digest:
             raise ValueError('system root resources mismatch')
         return path,owner
@@ -209,7 +212,7 @@ class SystemRootStore:
         verify(candidate,files)
         generation=self.deployment/f'system-root-{token}.raw'
         copy_owned(candidate,generation)
-        owner=dict(image=generation.name,resources_sha256=resources_digest,
+        owner=dict(image=generation.name,size_bytes=generation.stat().st_size,resources_sha256=resources_digest,
                    installed_sha256={name:hashlib.sha256(data).hexdigest() for name,data in files.items() if name in PAKS},
                    resources_files_sha256={name:hashlib.sha256(data).hexdigest() for name,data in files.items() if resource_name(name)})
         temporary=self.deployment/f'system-root-{token}.json'

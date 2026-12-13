@@ -19,6 +19,9 @@ struct aluminos_wsi_consumer {
    /* Recheck the receipt under the completion producer's lock before parking.
     * NOT_READY is a bounded observation timeout; the caller owns its deadline. */
    VkResult (*wait_retired)(void *,uint64_t,uint64_t);
+   /* Presentation progress is independent of permission to reuse a slot. */
+   VkResult (*wait_presented)(void *,uint64_t,uint64_t);
+   bool serialize_present_wait;
    VkResult (*submit_region)(void *, VkQueue, VkImage, uint64_t *, const VkPresentRegionKHR *, const VkSubmitInfo *);
 };
 

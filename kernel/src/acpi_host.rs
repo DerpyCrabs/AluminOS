@@ -61,8 +61,13 @@ impl HostAdmission {
         self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .ok().map(|_| HostAdmissionGuard(self))
     }
+    // An independent CounterReader owns its scale and never borrows State.
+    // A read from a callback inside a CPU0 device transaction is safe too.
+    pub(crate) fn independent_clock_allowed(&self) -> bool {
+        !self.poisoned.load(Ordering::Acquire)
+    }
     pub(crate) fn counter_read_allowed(&self) -> bool {
-        !self.busy.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
+        !self.busy.load(Ordering::Acquire) && self.independent_clock_allowed()
     }
     pub(crate) fn shared_read_allowed(&self, cpu: usize) -> bool {
         !self.poisoned.load(Ordering::Acquire)
@@ -3141,7 +3146,7 @@ pub(crate) mod native {
                 // Independent admitted CPUs do not borrow CPU0 device State.
                 let cpu = crate::arch::runtime::current_cpu_index().expect("Host clock CPU admission");
                 assert!(
-                    self.admission.shared_read_allowed(cpu),
+                    self.admission.independent_clock_allowed(),
                     "unavailable bootstrap Host clock cpu={} poisoned={} busy={}",
                     cpu,
                     self.admission.poisoned.load(Ordering::Acquire),

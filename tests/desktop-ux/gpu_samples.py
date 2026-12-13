@@ -4,13 +4,14 @@ from scanout_samples import distribution
 
 PHASES=('gpu-capture-start','gpu-encode-start','gpu-submitted','gpu-presented')
 TIMES=('gpu-render-ns','gpu-scanout-copy-ns')
+COPY=('gpu-cached-textures','gpu-copied-pixels')
 COUNTS=('gpu-upload-bytes','gpu-textures','gpu-draws')
 
 
 def summarize(events):
     grouped={}
     for row in events:
-        if row['kind'] not in PHASES+COUNTS+TIMES:continue
+        if row['kind'] not in PHASES+COUNTS+TIMES+COPY:continue
         output=row['view']
         if not isinstance(output,int) or not 0<=output<2**32:raise ValueError('invalid GPU output identity')
         grouped.setdefault(output,[]).append(dict(row,view=0))
@@ -28,7 +29,7 @@ def summarize(events):
 def _summarize_one(events):
     groups={}
     for row in events:
-        if row['kind'] in PHASES+COUNTS+TIMES:
+        if row['kind'] in PHASES+COUNTS+TIMES+COPY:
             groups.setdefault((row['view'],row['operation']),[]).append(row)
     frames=[];incomplete=[]
     for (output,frame),rows in sorted(groups.items()):
@@ -47,6 +48,12 @@ def _summarize_one(events):
             retirement_observation_ns=ns[3]-ns[2],total_ns=ns[3]-ns[0],observed_begun_ns=ns[3],
             gpu_stamp=phases[-1]['detail'],upload_bytes=counts['gpu-upload-bytes'],textures=counts['gpu-textures'],
             draws=counts['gpu-draws'],diagnostic_readback=bool(phases[0]['detail'])))
+        copy={r['kind']:r['detail'] for r in rows if r['kind'] in COPY}
+        if copy:
+            if (set(copy)!=set(COPY) or not 0<=copy[COPY[0]]<=counts['gpu-textures']
+                    or copy[COPY[1]]<=0):
+                raise ValueError('incomplete or invalid GPU copy counters')
+            frames[-1].update(cached_textures=copy[COPY[0]],copied_pixels=copy[COPY[1]])
         times={r['kind']:r['detail'] for r in rows if r['kind'] in TIMES}
         if times:
             if set(times)!=set(TIMES) or any(v<0 for v in times.values()):
@@ -59,7 +66,7 @@ def _summarize_one(events):
         if b['frame']!=a['frame']+1:missing+=b['frame']-a['frame']-1;continue
         intervals.append(b['observed_begun_ns']-a['observed_begun_ns']);gpu_deltas.append(b['gpu_stamp']-a['gpu_stamp'])
     output={k:distribution([f[k] for f in frames]) for k in ('capture_ns','encode_upload_ns','retirement_observation_ns','total_ns','upload_bytes')}
-    for key in ('gpu_render_ns','gpu_scanout_copy_ns'):
+    for key in ('gpu_render_ns','gpu_scanout_copy_ns','cached_textures','copied_pixels','textures','draws'):
         output[key]=distribution([f[key] for f in frames if key in f])
     output['hardware_timestamp_frames']=sum('gpu_render_ns' in f for f in frames)
     output.update(observed_interval_ns=distribution(intervals),gpu_delta_ticks=distribution(gpu_deltas),missing_frames=missing,

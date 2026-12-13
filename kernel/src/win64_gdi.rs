@@ -1,11 +1,11 @@
 //! Win64 GDI32 & USER32 2D Surface / Software Blitter ABI bridge backed by `aluminos_win64::gdi`.
-//!
-//! `desktop_window` currently presents Vulkan `PublishedGpuImage` frames only, so
-//! window BGRA32 surfaces are maintained cleanly in `GdiState` with a
-//! `snapshot_window_surface(hwnd)` hook ready for software compositor presentation.
+//! Window surfaces enter the compositor through the software frame queue.
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 #![allow(dead_code)]
+
+pub(crate) mod region;
+pub(crate) mod text;
 
 use crate::arch::win64::win64_fn;
 use crate::win64_extended::{callback, copy, get, kernel, put, read_bytes};
@@ -21,13 +21,32 @@ use aluminos_win64::gdi::{
     dib_row_stride, get_dibits_from_surface, set_dibits_to_surface, stretch_dibits_to_surface,
     validate_surface_dims,
 };
-use aluminos_win64::window::WinRect;
+use aluminos_win64::window::{DESKTOP_WINDOW, WinRect};
 use core::mem::size_of;
 use spin::Mutex;
 
 const MAX_DIB_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
 
 static GDI_STATE: Mutex<Option<GdiState>> = Mutex::new(None);
+
+pub(crate) fn window_from_dc(hdc: u64) -> u64 {
+    with_gdi(|gdi| gdi.window_from_dc(hdc).unwrap_or(0))
+}
+
+pub(crate) fn forget_window(hwnd: u64) {
+    if let Some(gdi) = GDI_STATE.lock().as_mut() { gdi.forget_window(hwnd); }
+}
+
+pub(crate) fn update_window(hwnd: u64, teb: u64) -> i32 {
+    let Some((owner, _)) = rt::window_owner(hwnd) else { return 0 };
+    if rt::update_rect(hwnd, false).is_some() && rt::window_visible(hwnd) {
+        let proc = rt::wndproc(hwnd);
+        if proc != 0 && owner == rt::tid() && teb != 0 {
+            callback(proc, [hwnd, u64::from(WM_PAINT), 0, 0], teb);
+        }
+    }
+    1
+}
 
 fn with_gdi<R>(f: impl FnOnce(&mut GdiState) -> R) -> R {
     let mut guard = GDI_STATE.lock();
@@ -57,24 +76,16 @@ pub(crate) fn snapshot_window_surface(hwnd: u64) -> Option<WindowSurfaceSnapshot
     guard.as_ref()?.snapshot_window_surface(hwnd)
 }
 
-fn present_window_surface(hwnd: u64) {
+pub(crate) fn present_window_surface(hwnd: u64) {
     if hwnd == 0 {
         return;
     }
-    let native_id = rt::native_window_id(hwnd);
-    if native_id == 0 {
-        return;
-    }
+    let Some((native_id, pos)) = rt::visible_native_window(hwnd) else { return };
     if let Some(snap) = snapshot_window_surface(hwnd) {
-        let mut bgra = Vec::with_capacity(snap.pixels.len().saturating_mul(4));
-        for px in snap.pixels {
-            bgra.extend_from_slice(&px.to_le_bytes());
-        }
         crate::desktop_window::publish_software_frame(
             native_id,
-            snap.width,
-            snap.height,
-            bgra,
+            aluminos_scene::Rect { x:pos.x, y:pos.y, width:snap.width, height:snap.height },
+            snap.bgra,
         );
     }
 }
@@ -161,6 +172,10 @@ fn read_bitmap_info(lpbmi: u64) -> Option<(BITMAPINFOHEADER, [u32; 3], Vec<RGBQU
 }
 
 fn sync_bitmap_dib_from_guest(gdi: &mut GdiState, hbm: u64) {
+    sync_bitmap(gdi,hbm,false)
+}
+
+fn sync_bitmap(gdi:&mut GdiState,hbm:u64,alpha:bool) {
     let Some(meta) = gdi
         .bitmaps
         .get(&hbm)
@@ -176,6 +191,15 @@ fn sync_bitmap_dib_from_guest(gdi: &mut GdiState, hbm: u64) {
         && let Some(entry) = gdi.bitmaps.get_mut(&hbm)
     {
         let _ = entry.surface.sync_from_dib_bytes(&buf);
+        if alpha && meta.bpp==32 {
+            let surface=&mut entry.surface;
+            for (y,row) in surface.pixels.chunks_exact_mut(surface.width as usize).enumerate() {
+                let index=if meta.top_down {y} else {surface.height as usize-1-y};
+                for (p,bytes) in row.iter_mut().zip(buf[index*meta.stride..].chunks_exact(4)) {
+                    *p=(*p & 0x00ff_ffff)|(u32::from(bytes[3])<<24);
+                }
+            }
+        }
     }
 }
 
@@ -205,6 +229,25 @@ fn sync_dc_dib_to_guest(gdi: &GdiState, hdc: u64) {
     if let Some((hbm, _)) = gdi.dc_dib_meta(hdc) {
         sync_bitmap_dib_to_guest(gdi, hbm);
     }
+}
+
+pub(crate) fn transfer(hdc:u64,d:[i32;4],source:u64,s:[i32;4],op:aluminos_win64::gdi::Transfer)->i32 {
+    use aluminos_win64::gdi::Transfer;
+    let (ok,present)=with_gdi(|gdi|{
+        if let Some((bitmap,_))=gdi.dc_dib_meta(source) {
+            sync_bitmap(gdi,bitmap,matches!(op,Transfer::Alpha{per_pixel:true,..}));
+        }
+        if hdc!=source {sync_dc_dib_from_guest(gdi,hdc);}
+        let ok=gdi.transfer(hdc,d,source,s,op);
+        if ok {sync_dc_dib_to_guest(gdi,hdc);}
+        let present=match gdi.dc_target(hdc) {
+            Some(SurfaceTarget::Window(w)) if ok && w!=0 => Some(w),
+            _=>None,
+        };
+        (ok,present)
+    });
+    if let Some(w)=present {present_window_surface(w);}
+    i32::from(ok)
 }
 
 fn get_object_impl(h: u64, c: i32, pv: u64) -> i32 {
@@ -386,31 +429,7 @@ pub(crate) fn BitBlt(
     y1: i32,
     rop: u32,
 ) -> i32 {
-    kernel(|_| {
-        let (ok, present_hwnd) = with_gdi(|gdi| {
-            if hdcSrc != 0 {
-                sync_dc_dib_from_guest(gdi, hdcSrc);
-            }
-            if hdc != hdcSrc {
-                sync_dc_dib_from_guest(gdi, hdc);
-            }
-            let ok = gdi.bit_blt(hdc, x, y, cx, cy, hdcSrc, x1, y1, rop);
-            let hwnd = if ok {
-                sync_dc_dib_to_guest(gdi, hdc);
-                match gdi.dc_target(hdc) {
-                    Some(SurfaceTarget::Window(h)) if h != 0 => Some(h),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (ok, hwnd)
-        });
-        if let Some(hwnd) = present_hwnd {
-            present_window_surface(hwnd);
-        }
-        i32::from(ok)
-    })
+    kernel(|_| transfer(hdc,[x,y,cx,cy],hdcSrc,[x1,y1,cx,cy],aluminos_win64::gdi::Transfer::Raster(rop)))
 }
 
 pub(crate) fn StretchBlt(
@@ -426,33 +445,8 @@ pub(crate) fn StretchBlt(
     hSrc: i32,
     rop: u32,
 ) -> i32 {
-    kernel(|_| {
-        let (ok, present_hwnd) = with_gdi(|gdi| {
-            if hdcSrc != 0 {
-                sync_dc_dib_from_guest(gdi, hdcSrc);
-            }
-            if hdcDest != hdcSrc {
-                sync_dc_dib_from_guest(gdi, hdcDest);
-            }
-            let ok = gdi.stretch_blt(
-                hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, rop,
-            );
-            let hwnd = if ok {
-                sync_dc_dib_to_guest(gdi, hdcDest);
-                match gdi.dc_target(hdcDest) {
-                    Some(SurfaceTarget::Window(h)) if h != 0 => Some(h),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (ok, hwnd)
-        });
-        if let Some(hwnd) = present_hwnd {
-            present_window_surface(hwnd);
-        }
-        i32::from(ok)
-    })
+    kernel(|_| transfer(hdcDest,[xDest,yDest,wDest,hDest],hdcSrc,[xSrc,ySrc,wSrc,hSrc],
+        aluminos_win64::gdi::Transfer::Raster(rop)))
 }
 
 pub(crate) fn StretchDIBits(
@@ -840,6 +834,7 @@ pub(crate) fn GetDeviceCaps(hdc: u64, index: i32) -> i32 {
 // --- user32.dll ---
 
 pub(crate) fn GetDC(hWnd: u64) -> u64 {
+    let hWnd = if hWnd == DESKTOP_WINDOW { 0 } else { hWnd };
     kernel(|_| {
         if hWnd != 0 && rt::window_exists(hWnd) == 0 {
             return 0;
@@ -858,6 +853,7 @@ pub(crate) fn GetWindowDC(hWnd: u64) -> u64 {
 }
 
 pub(crate) fn ReleaseDC(hWnd: u64, hDC: u64) -> i32 {
+    let hWnd = if hWnd == DESKTOP_WINDOW { 0 } else { hWnd };
     kernel(|_| {
         let ok = with_gdi(|gdi| gdi.release_dc(hWnd, hDC));
         if ok && hWnd != 0 {
@@ -868,18 +864,30 @@ pub(crate) fn ReleaseDC(hWnd: u64, hDC: u64) -> i32 {
 }
 
 pub(crate) fn BeginPaint(hWnd: u64, lpPaint: u64) -> u64 {
+    let hWnd = if hWnd == DESKTOP_WINDOW { 0 } else { hWnd };
     if lpPaint == 0 {
         return 0;
     }
-    kernel(|_| {
+    kernel(|teb| {
         if hWnd != 0 && rt::window_exists(hWnd) == 0 {
             return 0;
         }
         let (w, h) = resolve_window_size(hWnd);
-        let Some(ps) = with_gdi(|gdi| gdi.begin_paint(hWnd, w, h)) else {
+        let Some(mut ps) = with_gdi(|gdi| gdi.begin_paint(hWnd, w, h)) else {
             return 0;
         };
+        if let Some((rect, erase)) = rt::update_rect(hWnd, true) {
+            ps.rcPaint = rect;
+            if erase {
+                let proc = rt::wndproc(hWnd);
+                let handled = proc != 0 && teb != 0
+                    && rt::window_owner(hWnd).is_some_and(|(owner, _)| owner == rt::tid())
+                    && callback(proc, [hWnd, 0x14, ps.hdc, 0], teb) != 0; // WM_ERASEBKGND
+                ps.fErase = i32::from(!handled);
+            }
+        }
         if !put(lpPaint, ps) {
+            rt::invalidate(hWnd, Some(ps.rcPaint), ps.fErase != 0);
             with_gdi(|gdi| {
                 let _ = gdi.end_paint(hWnd, ps.hdc);
             });
@@ -890,6 +898,7 @@ pub(crate) fn BeginPaint(hWnd: u64, lpPaint: u64) -> u64 {
 }
 
 pub(crate) fn EndPaint(hWnd: u64, lpPaint: u64) -> i32 {
+    let hWnd = if hWnd == DESKTOP_WINDOW { 0 } else { hWnd };
     kernel(|_| {
         let paint_hdc = if lpPaint != 0 {
             get::<PAINTSTRUCT>(lpPaint).map_or(0, |ps| ps.hdc)
@@ -923,41 +932,24 @@ pub(crate) fn FillRect(hDC: u64, lprc: u64, hbr: u64) -> i32 {
     })
 }
 
-pub(crate) fn InvalidateRect(hWnd: u64, lpRect: u64, _bErase: i32) -> i32 {
+pub(crate) fn InvalidateRect(hWnd: u64, lpRect: u64, bErase: i32) -> i32 {
     kernel(|_| {
-        if hWnd != 0 && rt::window_exists(hWnd) == 0 {
-            return 0;
-        }
-        let rect = if lpRect != 0 { get::<RECT>(lpRect) } else { None };
-        let (w, h) = resolve_window_size(hWnd);
-        i32::from(with_gdi(|gdi| gdi.invalidate_rect(hWnd, rect, w, h)))
+        let rect = if lpRect == 0 { None } else { get::<RECT>(lpRect) };
+        if lpRect != 0 && rect.is_none() { return 0; }
+        i32::from(rt::invalidate(hWnd, rect, bErase != 0))
     })
 }
 
 pub(crate) fn ValidateRect(hWnd: u64, lpRect: u64) -> i32 {
     kernel(|_| {
-        if hWnd != 0 && rt::window_exists(hWnd) == 0 {
-            return 0;
-        }
-        let rect = if lpRect != 0 { get::<RECT>(lpRect) } else { None };
-        i32::from(with_gdi(|gdi| gdi.validate_rect(hWnd, rect)))
+        let rect = if lpRect == 0 { None } else { get::<RECT>(lpRect) };
+        if lpRect != 0 && rect.is_none() { return 0; }
+        i32::from(rt::validate(hWnd, rect))
     })
 }
 
 pub(crate) fn UpdateWindow(hWnd: u64) -> i32 {
-    kernel(|teb| {
-        if hWnd == 0 || rt::window_exists(hWnd) == 0 {
-            return 0;
-        }
-        let dirty = with_gdi(|gdi| gdi.has_dirty_rect(hWnd));
-        if dirty && teb != 0 {
-            let proc = rt::wndproc(hWnd);
-            if proc != 0 {
-                let _ = callback(proc, [hWnd, u64::from(WM_PAINT), 0, 0], teb);
-            }
-        }
-        1
-    })
+    kernel(|teb| update_window(hWnd, teb))
 }
 }
 
@@ -967,61 +959,5 @@ pub(crate) fn UpdateWindow(hWnd: u64) -> i32 {
 
 /// Resolves Win64 `gdi32.dll` and `user32.dll` 2D GDI API symbols.
 pub(crate) fn resolve_gdi_symbol(dll: &str, name: &str) -> Option<u64> {
-    let base = dll
-        .strip_suffix(".dll")
-        .or_else(|| dll.strip_suffix(".DLL"))
-        .unwrap_or(dll);
-
-    if base.eq_ignore_ascii_case("gdi32") || base.eq_ignore_ascii_case("gdi32full") {
-        let ptr: *const () = match name {
-            "CreateCompatibleDC" => CreateCompatibleDC as *const (),
-            "DeleteDC" => DeleteDC as *const (),
-            "CreateCompatibleBitmap" => CreateCompatibleBitmap as *const (),
-            "CreateDIBSection" => CreateDIBSection as *const (),
-            "SelectObject" => SelectObject as *const (),
-            "DeleteObject" => DeleteObject as *const (),
-            "GetObjectA" => GetObjectA as *const (),
-            "GetObjectW" => GetObjectW as *const (),
-            "GetCurrentObject" => GetCurrentObject as *const (),
-            "GetObjectType" => GetObjectType as *const (),
-            "BitBlt" => BitBlt as *const (),
-            "StretchBlt" => StretchBlt as *const (),
-            "StretchDIBits" => StretchDIBits as *const (),
-            "SetDIBitsToDevice" => SetDIBitsToDevice as *const (),
-            "GetDIBits" => GetDIBits as *const (),
-            "SetDIBits" => SetDIBits as *const (),
-            "PatBlt" => PatBlt as *const (),
-            "CreateSolidBrush" => CreateSolidBrush as *const (),
-            "CreatePen" => CreatePen as *const (),
-            "GetStockObject" => GetStockObject as *const (),
-            "SetPixel" => SetPixel as *const (),
-            "GetPixel" => GetPixel as *const (),
-            "SetBkColor" => SetBkColor as *const (),
-            "SetTextColor" => SetTextColor as *const (),
-            "SetBkMode" => SetBkMode as *const (),
-            "GdiFlush" => GdiFlush as *const (),
-            "GetDeviceCaps" => GetDeviceCaps as *const (),
-            _ => return None,
-        };
-        return Some(ptr as u64);
-    }
-
-    if base.eq_ignore_ascii_case("user32") {
-        let ptr: *const () = match name {
-            "GetDC" => GetDC as *const (),
-            "GetDCEx" => GetDCEx as *const (),
-            "GetWindowDC" => GetWindowDC as *const (),
-            "ReleaseDC" => ReleaseDC as *const (),
-            "BeginPaint" => BeginPaint as *const (),
-            "EndPaint" => EndPaint as *const (),
-            "FillRect" => FillRect as *const (),
-            "InvalidateRect" => InvalidateRect as *const (),
-            "ValidateRect" => ValidateRect as *const (),
-            "UpdateWindow" => UpdateWindow as *const (),
-            _ => return None,
-        };
-        return Some(ptr as u64);
-    }
-
-    None
+    aluminos_win64::win64_gdi_exports!(native_address, aluminos_win64::extended_abi::canonical_system_dll(dll), name)
 }

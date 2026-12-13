@@ -108,6 +108,18 @@ def target_output(serial):
     return dict(index=index,refresh_millihz=rate,rectangle=rectangles[index])
 
 
+def focused_page(layout, serial, page_id):
+    """Match the page producing rAF to its actual top-level shell window."""
+    if not layout or layout['focused'] not in layout['windows']:
+        return False
+    parents = {int(window) for view, window in re.findall(
+        r'^AluminOS: current-browser display-child view=(\d+) parent=(\d+)\r?$', serial, re.M)
+        if int(view) == page_id}
+    if len(parents) > 1:
+        raise ValueError('conflicting browser page parents')
+    return layout['focused'] == next(iter(parents), page_id)
+
+
 def verify_display_rate(serial,page_id):
     output=target_output(serial)
     rates=[int(rate) for view,rate in re.findall(

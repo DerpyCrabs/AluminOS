@@ -22,11 +22,8 @@ use crate::win64_runtime::cp2077 as rt;
 
 static NEXT_MENU_HANDLE: AtomicU64 = AtomicU64::new(0x5500_0001);
 static NEXT_FONT_HANDLE: AtomicU64 = AtomicU64::new(0x5600_0001);
-static NEXT_JOB_HANDLE: AtomicU64 = AtomicU64::new(0x5700_0001);
 static NEXT_CERT_STORE: AtomicU64 = AtomicU64::new(0x5800_0001);
 static NEXT_TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
-static NEXT_MSG_A: AtomicU32 = AtomicU32::new(0xC400);
-static REGISTERED_MSGS_A: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 static CLASS_LONG_PTRS: Mutex<BTreeMap<(u64, i32), u64>> = Mutex::new(BTreeMap::new());
 
 struct CertContextRecord {
@@ -69,7 +66,6 @@ pub(crate) fn reset_process_state() {
     state.stores.clear();
     state.contexts.clear();
     state.chains.clear();
-    REGISTERED_MSGS_A.lock().clear();
     CLASS_LONG_PTRS.lock().clear();
 }
 
@@ -311,7 +307,7 @@ fn GetDriveTypeA(root_ptr: u64) -> u32 {
 fn GetLogicalDriveStringsA(buf_len: u32, buf_ptr: u64) -> u32 {
     const DRIVES: &[u8] = b"C:\\\0\0";
     if buf_ptr == 0 || (buf_len as usize) < DRIVES.len() {
-        return (DRIVES.len() - 1) as u32;
+        return DRIVES.len() as u32;
     }
     copy(buf_ptr, DRIVES);
     (DRIVES.len() - 1) as u32
@@ -532,8 +528,7 @@ fn GetBinaryTypeW(app_ptr: u64, out_type: u64) -> i32 {
 }
 
 fn CreateJobObjectA(_sec: u64, _name: u64) -> u64 {
-    rt::error(0);
-    NEXT_JOB_HANDLE.fetch_add(1, Ordering::Relaxed)
+    crate::win64_sysapi::CreateJobObjectW(_sec,_name)
 }
 
 fn DebugActiveProcess(_pid: u32) -> i32 {
@@ -595,45 +590,16 @@ fn ReadEventLogW(
 }
 
 fn CreateProcessAsUserW(
-    _token: u64,
-    _app: u64,
-    _cmd: u64,
-    _proc_attr: u64,
-    _thread_attr: u64,
-    _inherit: i32,
-    _flags: u32,
-    _env: u64,
-    _cwd: u64,
-    _startup: u64,
-    _proc_info: u64,
+    token: u64, app: u64, cmd: u64, _proc_attr: u64, _thread_attr: u64,
+    inherit: i32, flags: u32, _env: u64, cwd: u64, startup: u64, proc_info: u64,
 ) -> i32 {
-    fail(ERROR_NOT_SUPPORTED);
-    0
-}
-
-fn DuplicateTokenEx(
-    _existing: u64,
-    _access: u32,
-    _attrs: u64,
-    _imp_level: u32,
-    _tok_type: u32,
-    out_token: u64,
-) -> i32 {
-    if out_token == 0 {
-        fail(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    put(out_token, 0x7000_0001u64);
-    rt::error(0);
-    1
+    crate::win64_extended::create_as_user(
+        token, app, cmd, inherit != 0, flags, cwd, startup, proc_info, true,
+    ) as i32
 }
 
 fn IsValidSid(sid_ptr: u64) -> i32 {
-    if sid_ptr == 0 {
-        return 0;
-    }
-    let rev = get::<u8>(sid_ptr).unwrap_or(0);
-    i32::from(rev == 1)
+    kernel(|_| i32::from(crate::win64_security::read_sid(sid_ptr).is_ok()))
 }
 
 fn QueryServiceConfigW(_svc: u64, _cfg: u64, _size: u32, needed: u64) -> i32 {
@@ -1070,21 +1036,27 @@ fn GetBestInterface(_dest_addr: u32, idx_out: u64) -> u32 {
 fn GetExtendedTcpTable(
     table_ptr: u64,
     size_ptr: u64,
-    _order: i32,
-    _af: u32,
-    _class: u32,
-    _reserved: u32,
+    order: i32,
+    af: u32,
+    class: u32,
+    reserved: u32,
 ) -> u32 {
-    if size_ptr == 0 {
+    if size_ptr == 0 || reserved != 0 {
         return ERROR_INVALID_PARAMETER;
     }
-    let cap = get::<u32>(size_ptr).unwrap_or(0);
-    if table_ptr == 0 || cap < 4 {
-        put(size_ptr, 4u32);
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
-    put(table_ptr, 0u32);
-    0
+    kernel(|_| {
+        let bytes = match crate::win64_winsock::tcp_table(af as i32, class, order != 0) {
+            Ok(bytes) => bytes,
+            Err(error) => return error,
+        };
+        let cap = get::<u32>(size_ptr).unwrap_or(0) as usize;
+        put(size_ptr, bytes.len() as u32);
+        if table_ptr == 0 || cap < bytes.len() {
+            return ERROR_INSUFFICIENT_BUFFER;
+        }
+        copy(table_ptr, &bytes);
+        0
+    })
 }
 
 fn GetIfEntry2(row_ptr: u64) -> u32 {
@@ -1206,11 +1178,9 @@ fn SetClassLongPtrA(hwnd: u64, idx: i32, val: u64) -> u64 {
     kernel(|_| CLASS_LONG_PTRS.lock().insert((hwnd, idx), val).unwrap_or(0))
 }
 
-fn GetClassNameA(_hwnd: u64, out_ptr: u64, max_count: i32) -> i32 {
-    if out_ptr == 0 || max_count <= 0 {
-        return 0;
-    }
-    write_ansi_capped(out_ptr, max_count as usize, "AluminOSWindow") as i32
+fn GetClassNameA(hwnd:u64, out:u64, cap:i32)->i32 {
+    if cap<=0 {return 0;}
+    kernel(|_|rt::window_class(hwnd).map_or(0,|name|write_ansi_capped(out,cap as usize,&name) as i32))
 }
 
 fn GetClipCursor(rect_ptr: u64) -> i32 {
@@ -1248,11 +1218,13 @@ fn GetWindowInfo(_hwnd: u64, info_ptr: u64) -> i32 {
     1
 }
 
-fn GetWindowTextLengthA(_hwnd: u64) -> i32 { 0 }
+fn GetWindowTextLengthA(hwnd:u64)->i32 { kernel(|_|rt::window_title(hwnd).map_or(0,|t|t.len() as i32)) }
 fn InitializeTouchInjection(_max: u32, _mode: u32) -> i32 { 0 }
 fn InjectTouchInput(_count: u32, _contacts: u64) -> i32 { 0 }
 fn InsertMenuW(_menu: u64, _pos: u32, _flags: u32, _id: u64, _item: u64) -> i32 { 1 }
-fn IsProcessDPIAware() -> i32 { 1 }
+fn IsProcessDPIAware() -> i32 {
+    i32::from(matches!(crate::win64_shell_net::process_dpi_context(), -2 | -3 | -4))
+}
 fn IsWindowUnicode(_hwnd: u64) -> i32 { 1 }
 fn IsZoomed(_hwnd: u64) -> i32 { 0 }
 fn MapDialogRect(_dlg: u64, _rect: u64) -> i32 { 1 }
@@ -1275,28 +1247,18 @@ fn MapVirtualKeyExA(code: u32, map_type: u32, _hkl: u64) -> u32 {
 }
 
 fn OpenDesktopA(_name: u64, _flags: u32, _inherit: i32, _access: u32) -> u64 { 0x5500_00E0 }
-fn PostThreadMessageA(_tid: u32, _msg: u32, _wp: u64, _lp: u64) -> i32 { 1 }
-fn PostThreadMessageW(_tid: u32, _msg: u32, _wp: u64, _lp: u64) -> i32 { 1 }
-
-fn RegisterWindowMessageA(name_ptr: u64) -> u32 {
-    if name_ptr == 0 {
-        return 0;
-    }
-    kernel(|_| {
-        let Some(name) = ansi(name_ptr) else {
-            return 0;
-        };
-        let mut map = REGISTERED_MSGS_A.lock();
-        if let Some(&id) = map.get(&name) {
-            return id;
-        }
-        let id = NEXT_MSG_A.fetch_add(1, Ordering::Relaxed);
-        map.insert(name, id);
-        id
-    })
+fn PostThreadMessageA(tid: u32, msg: u32, wp: u64, lp: u64) -> i32 {
+    rt::post_thread_message(tid, msg, wp, lp)
 }
-
-fn SendMessageA(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0 }
+fn PostThreadMessageW(tid: u32, msg: u32, wp: u64, lp: u64) -> i32 {
+    rt::post_thread_message(tid, msg, wp, lp)
+}
+fn RegisterWindowMessageA(name: u64) -> u32 {
+    kernel(|_| crate::win64_user_gdi_ext::register_message(ansi(name)))
+}
+fn SendMessageA(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64 {
+    crate::win64_extended::SendMessageW(hwnd, msg, wp, lp)
+}
 
 fn SendMessageTimeoutA(
     _hwnd: u64,
@@ -1384,7 +1346,6 @@ fn AddFontMemResourceEx(_pb: u64, _cb: u32, _res: u64, num_fonts: u64) -> u64 {
 }
 
 fn RemoveFontMemResourceEx(_fh: u64) -> i32 { 1 }
-fn CombineRgn(_dst: u64, _src1: u64, _src2: u64, _mode: i32) -> i32 { 2 } // SIMPLEREGION
 
 fn CreateFontW(
     _h: i32,
@@ -1402,7 +1363,7 @@ fn CreateFontW(
     _pitch: u32,
     _face: u64,
 ) -> u64 {
-    NEXT_FONT_HANDLE.fetch_add(1, Ordering::Relaxed)
+    kernel(|_| crate::win64_gdi::text::create(_h))
 }
 
 fn DescribePixelFormat(_hdc: u64, _idx: i32, bytes: u32, pfd: u64) -> i32 {
@@ -1420,20 +1381,15 @@ fn GetPixelFormat(_hdc: u64) -> i32 { 1 }
 
 fn GetBitmapBits(_hbmp: u64, _count: i32, _bits: u64) -> i32 { 0 }
 
-fn GetTextExtentPoint32A(_hdc: u64, _text: u64, count: i32, size_out: u64) -> i32 {
-    if size_out == 0 {
-        return 0;
-    }
-    let n = count.max(0);
-    put(size_out, [n.saturating_mul(8), 16i32]);
-    1
+fn GetTextExtentPoint32A(hdc: u64, text: u64, count: i32, size_out: u64) -> i32 {
+    kernel(|_| crate::win64_gdi::text::extent(hdc, text, count, size_out, false))
 }
-
-fn GetTextExtentPoint32W(_hdc: u64, _text: u64, count: i32, size_out: u64) -> i32 {
-    GetTextExtentPoint32A(_hdc, _text, count, size_out)
+fn GetTextExtentPoint32W(hdc: u64, text: u64, count: i32, size_out: u64) -> i32 {
+    kernel(|_| crate::win64_gdi::text::extent(hdc, text, count, size_out, true))
 }
-
-fn TextOutW(_hdc: u64, _x: i32, _y: i32, _text: u64, _count: i32) -> i32 { 1 }
+fn TextOutW(hdc: u64, x: i32, y: i32, text: u64, count: i32) -> i32 {
+    kernel(|_| crate::win64_gdi::text::out(hdc, x, y, 0, 0, text, count as u32, 0, true))
+}
 
 // ---------------------------------------------------------------------------
 // imm32.dll
@@ -1504,7 +1460,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::SHDeleteKeyA => crate::win64_registry::SHDeleteKeyA as *const (),
         ExtendedWin32Api::CloseEventLog => CloseEventLog as *const (),
         ExtendedWin32Api::CreateProcessAsUserW => CreateProcessAsUserW as *const (),
-        ExtendedWin32Api::DuplicateTokenEx => DuplicateTokenEx as *const (),
+        ExtendedWin32Api::DuplicateTokenEx => crate::win64_security::DuplicateTokenEx as *const (),
         ExtendedWin32Api::IsValidSid => IsValidSid as *const (),
         ExtendedWin32Api::OpenEventLogA => OpenEventLogA as *const (),
         ExtendedWin32Api::QueryServiceConfigW => QueryServiceConfigW as *const (),
@@ -1606,7 +1562,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::keybd_event => keybd_event as *const (),
         // gdi32
         ExtendedWin32Api::AddFontMemResourceEx => AddFontMemResourceEx as *const (),
-        ExtendedWin32Api::CombineRgn => CombineRgn as *const (),
+        ExtendedWin32Api::CombineRgn => crate::win64_gdi::region::CombineRgn as *const (),
         ExtendedWin32Api::CreateFontW => CreateFontW as *const (),
         ExtendedWin32Api::DescribePixelFormat => DescribePixelFormat as *const (),
         ExtendedWin32Api::GetBitmapBits => GetBitmapBits as *const (),

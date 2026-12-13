@@ -479,19 +479,20 @@ fn wait_for_departed_children() {
     }
 }
 #[derive(Clone, Copy)]
-struct ExitTrace { pcs: [usize; 20], count: usize, last_frame: usize }
+struct ExitTrace { pcs: [usize; 20], count: usize, last_frame: usize, last_sp: usize }
 extern "C" fn trace_exit(ctx: &unwinding::abi::UnwindContext<'_>, data: *mut c_void) -> unwinding::abi::UnwindReasonCode {
     use unwinding::abi::*;
     // The synchronous walker passes back the uniquely borrowed buffer.
     let trace = unsafe { &mut *data.cast::<ExitTrace>() };
     if trace.count == trace.pcs.len() { return UnwindReasonCode::END_OF_STACK; }
+    trace.last_sp = _Unwind_GetCFA(ctx);
     trace.last_frame = _Unwind_GetGR(ctx, crate::arch::FRAME_POINTER_REGISTER);
     trace.pcs[trace.count] = _Unwind_GetIP(ctx);
     trace.count += 1;
     UnwindReasonCode::NO_REASON
 }
 fn unwind_trace() -> ExitTrace {
-        let mut trace = ExitTrace { pcs: [0; 20], count: 0, last_frame: 0 };
+        let mut trace = ExitTrace { pcs: [0; 20], count: 0, last_frame: 0, last_sp: 0 };
         unwinding::abi::_Unwind_Backtrace(trace_exit, core::ptr::from_mut(&mut trace).cast());
         trace
 }
@@ -528,14 +529,32 @@ pub(crate) mod wait_tracing {
     use super::*;
     type Slot = spin::Mutex<Option<(usize,i32,ExitTrace)>>;
     static SLOTS: [Slot;3] = [const { spin::Mutex::new(None) };3];
-    type Win64Slot = spin::Mutex<Option<(u64, &'static core::panic::Location<'static>)>>;
-    static WIN64_SLOTS: [Win64Slot;8] = [const { spin::Mutex::new(None) };8];
+    type WaitSlot = spin::Mutex<Option<(&'static str, u64, &'static core::panic::Location<'static>)>>;
+    static WAIT_SLOTS: [WaitSlot;128] = [const { spin::Mutex::new(None) };128];
     static UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    static WIN64_REMAINING: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn win64_event(message: core::fmt::Arguments<'_>) {
+        if WIN64_REMAINING.load(Ordering::Relaxed) != 0 && enabled()
+            && WIN64_REMAINING.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+        {
+            crate::application_runtime::log_line(format_args!("AluminOS: win64-trace {message}"));
+        }
+    }
+
     pub(crate) fn arm(now_ms:u64) {
+        WIN64_REMAINING.store(512, Ordering::Relaxed);
         UNTIL_MS.store(now_ms.saturating_add(120_000),Ordering::Release);
     }
+    pub(crate) fn guest_caller() -> Option<(u64, u64, u64)> {
+        let trace = unwind_trace();
+        let pc = *trace.pcs[..trace.count].last()?;
+        (0x10000..0x8000_0000_0000).contains(&pc)
+            .then_some((pc as u64, trace.last_sp as u64, trace.last_frame as u64))
+    }
+    pub(crate) fn generation() -> u64 { UNTIL_MS.load(Ordering::Acquire) }
     pub(crate) fn enabled() -> bool {
-        let until = UNTIL_MS.load(Ordering::Acquire);
+        let until = generation();
         until != 0 && services().is_some_and(|s| s.host.now_ns()/1_000_000 < until)
     }
     pub(crate) struct TraceGuard(usize);
@@ -544,28 +563,29 @@ pub(crate) mod wait_tracing {
             crate::arch::runtime::with_local_interrupts_masked(|| SLOTS[self.0].lock().take());
         }
     }
-    pub(crate) struct Win64TraceGuard(usize);
-    impl Drop for Win64TraceGuard {
+    pub(crate) struct WaitTraceGuard(usize);
+    impl Drop for WaitTraceGuard {
         fn drop(&mut self) {
-            crate::arch::runtime::with_local_interrupts_masked(|| WIN64_SLOTS[self.0].lock().take());
+            crate::arch::runtime::with_local_interrupts_masked(|| WAIT_SLOTS[self.0].lock().take());
         }
     }
-    pub(crate) fn enter_win64(tid: u64, loc: &'static core::panic::Location<'static>) -> Option<Win64TraceGuard> {
+    pub(crate) fn enter_wait(kind: &'static str, tid: u64, loc: &'static core::panic::Location<'static>) -> Option<WaitTraceGuard> {
         if !enabled() {
             return None;
         }
         let mut chosen = None;
         crate::arch::runtime::with_local_interrupts_masked(|| {
-            for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
-                let mut guard = slot.lock();
+            for offset in 0..WAIT_SLOTS.len() {
+                let idx = (tid as usize).wrapping_add(offset) % WAIT_SLOTS.len();
+                let mut guard = WAIT_SLOTS[idx].lock();
                 if guard.is_none() {
-                    *guard = Some((tid, loc));
+                    *guard = Some((kind, tid, loc));
                     chosen = Some(idx);
                     break;
                 }
             }
         });
-        chosen.map(Win64TraceGuard)
+        chosen.map(WaitTraceGuard)
     }
     pub(crate) fn enter(name:&[u8],word:usize,expected:i32) -> Option<TraceGuard> {
         let index = match name {
@@ -587,6 +607,7 @@ pub(crate) mod wait_tracing {
                 let _ = writeln!(out,"{name}-futex={word:#x} expected={expected} pcs={:x?}", &trace.pcs[..trace.count]);
             }
         }
+        crate::win64_runtime::describe_fault(out);
         let (running, workers) = crate::win64_runtime::status_summary();
         let apst = crate::nvme_device::apst_deepest_ps();
         let em = crate::ext4_service::diag_metrics();
@@ -596,10 +617,21 @@ pub(crate) mod wait_tracing {
             "ext4-owner nvme-irq-stage={} io-waits={} irq-wakes={} spin-us={} spin-hits={} yields={} busy-us={}",
             crate::nvme_block::diag_stage(), em.io_waits, em.irq_wakes, em.spin_ns / 1000, em.spin_hits, em.yields, em.busy_ns / 1000
         );
-        for (idx, slot) in WIN64_SLOTS.iter().enumerate() {
+        if enabled() {
+            crate::win64_runtime::describe_pumps(out);
+            let (stage, ops) = crate::ext4_service::diag_ext4();
+            let _ = writeln!(out, "ext4-progress stage={stage} replies={ops} dirty_bytes={} pending={} writes={} flushes={}",
+                crate::file_cache::dirty_bytes(), crate::vfs_cache::pending_namespace_count(), em.blk_writes, em.tx_flushes);
+            let _ = write!(out, "last-preempt-pc");
+            for cpu in 0..crate::browser_smp::homes().cpu_count() {
+                let _ = write!(out, " {cpu}:{:#x}", crate::arch::preemption::last_preempt_rip(cpu));
+            }
+            let _ = writeln!(out);
+        }
+        for (idx, slot) in WAIT_SLOTS.iter().enumerate() {
             let snapshot = slot.try_lock().and_then(|guard| *guard);
-            if let Some((tid, loc)) = snapshot {
-                let _ = writeln!(out,"win64-wait-{idx}=tid:{tid} loc:{}:{}", loc.file(), loc.line());
+            if let Some((kind, tid, loc)) = snapshot {
+                let _ = writeln!(out,"{kind}-wait-{idx}=tid:{tid} loc:{}:{}", loc.file(), loc.line());
             }
         }
     }

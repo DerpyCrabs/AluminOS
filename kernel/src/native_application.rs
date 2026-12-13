@@ -28,7 +28,7 @@ impl ScreenClaim {
  }
  fn release(&mut self)->bool{assert!(self.users>0 && !self.releasing);self.users-=1;if self.users==0{self.window=0;self.device=0;true}else{false}}
 }
-enum Presenter { Nvidia, Intel(*mut c_void), Desktop{ output:*mut c_void, intel:bool } }
+enum Presenter { Software, Nvidia, Intel(*mut c_void), Desktop{ output:*mut c_void, intel:bool } }
 pub(crate) struct GameScanout { output:*mut c_void, dispatch:*mut c_void, client:Option<usize>, pub(crate) display:spin::Mutex<crate::intel_memory::BrowserScanout> }
 impl GameScanout {
  pub(crate) fn for_desktop(client:usize,dispatch:*mut c_void,display:crate::intel_memory::BrowserScanout)->Box<Self>{
@@ -66,10 +66,16 @@ impl Window {
  fn set_output(&self,o:Arc<Screen>){crate::arch::runtime::with_local_interrupts_masked(||*self.screen.lock()=o);}
 }
 enum Graphics {
+ SoftwareDesktop,
  NvidiaDesktop{owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo},
  Desktop{owner:*mut c_void,snapshot:crate::intel_application::Snapshot,output:*mut c_void},
  Nvidia{gpu:Box<RetainedDisplay>,owner:*mut c_void,info:crate::nvidia_gsp_init::RenderInfo},
  Intel{gpu:crate::intel_application::GraphicsOwner,scanout:Box<GameScanout>},
+}
+impl Graphics {
+    fn desktop(&self)->bool {
+        matches!(self, Self::Desktop{..}|Self::NvidiaDesktop{..}|Self::SoftwareDesktop)
+    }
 }
 struct State {gpu:Option<Graphics>,provider:&'static Provider,
  leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,
@@ -132,10 +138,9 @@ unsafe extern "C" {
 }
 static INTEL_PROVIDER:Provider=Provider{vulkan_proc:aluminos_anv_application_proc,vulkan_surface:aluminos_anv_application_surface,..WINDOW_PROVIDER};
 pub(crate) fn start_intel(gpu:Box<crate::intel_memory::Retained>,inputs:Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
- let display=crate::intel_application::discover_display(&gpu).expect("Intel application HDMI mode");
- let timing=display.0;
  let mut gpu=gpu;
- let scanout=crate::intel_application::GraphicsOwner::start_outputs(&mut gpu,&display,false);
+ let ((timing,_),scanout)=crate::intel_application::GraphicsOwner::start_outputs(&mut gpu,false)
+     .unwrap_or_else(||crate::application_runtime::fatal("Intel display startup failed"));
  let gpu=crate::intel_application::GraphicsOwner::new(gpu,frames,true);
  let mode=Output{geometry:Geometry{x:0,y:0,width:timing.width,height:timing.height},refresh:timing.refresh_millihz().unwrap()};
  let mut scanout=Box::new(GameScanout{output:core::ptr::null_mut(),dispatch:gpu.dispatch(),client:None,display:spin::Mutex::new(scanout)});
@@ -144,6 +149,24 @@ pub(crate) fn start_intel(gpu:Box<crate::intel_memory::Retained>,inputs:Vec<crat
  let screen=Arc::new(Screen{index:0,mode,claim:spin::Mutex::new(ScreenClaim::default()),presenter:Presenter::Intel(scanout.output),immediate_present:true});
  crate::native_usb_audio::install(||Some(current()));
  install(Graphics::Intel{gpu,scanout},&INTEL_PROVIDER,alloc::vec![screen],inputs,frames);
+}
+extern "C" fn no_proc(_: *mut c_void, _: *const c_char) -> Proc { None }
+extern "C" fn no_surface(_: u64, _: *mut c_void, _: *const c_void, _: *mut u64) -> i32 { -9 }
+extern "C" fn no_support(_: *mut c_void, _: *mut c_void, _: u32) -> u32 { 0 }
+extern "C" fn no_owner(_:u64,_:*mut c_void)->i32 { -9 }
+static SOFTWARE_PROVIDER: Provider = Provider {
+    surface_owner: no_owner,
+    vulkan_proc: no_proc,
+    vulkan_surface: no_surface,
+    vulkan_support: no_support,
+    ..WINDOW_PROVIDER
+};
+pub(crate) fn start_software_desktop(mode: Output, frames: &'static crate::frame_owner::Frames) {
+    let screen = Screen {
+        index: 0, mode, claim: spin::Mutex::new(ScreenClaim::default()),
+        presenter: Presenter::Software, immediate_present: false,
+    };
+    install(Graphics::SoftwareDesktop, &SOFTWARE_PROVIDER, alloc::vec![Arc::new(screen)], Vec::new(), frames);
 }
 pub(crate) fn start_desktop(scanout:Option<usize>,owner:*mut c_void,snapshot:crate::intel_application::Snapshot,mode:Output,frames:&'static crate::frame_owner::Frames) {
  let output=scanout.map_or(core::ptr::null_mut(), |context| unsafe { aluminos_anv_output_create(context as *const c_void) });
@@ -169,7 +192,11 @@ fn install(gpu:Graphics,provider:&'static Provider,screens:Vec<Arc<Screen>>,inpu
  let s=Box::new(State{gpu:Some(gpu),provider,leases:AtomicUsize::new(0),screens,windows:Vec::new(),inputs,usb_services,events:VecDeque::new(),position:[0.0;2],visible:None});
  assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
  assert!(crate::native_window::install(provider));
- crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=ready\n");
+ if core::ptr::eq(provider,&SOFTWARE_PROVIDER) {
+    crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=software input=ready\n");
+ } else {
+    crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=ready\n");
+ }
 }
 pub(crate) fn stop(){
  let mut s = {
@@ -202,7 +229,7 @@ pub(crate) fn stop(){
     crate::application_runtime::log_line(format_args!("AluminOS: native-application anv-owner-reclaim rc={reclaim}"));
    }
   }
-  Graphics::NvidiaDesktop{..}=>{}
+  Graphics::SoftwareDesktop | Graphics::NvidiaDesktop{..}=>{}
   Graphics::Nvidia{gpu,owner,..}=>{unsafe{aluminos_nvk_owner_destroy(owner)};gpu.shutdown().expect("application GPU shutdown");}
   Graphics::Intel{gpu,scanout}=>{unsafe{aluminos_anv_output_destroy(scanout.output)};gpu.finish(scanout.display.into_inner().stop()).expect("Intel application shutdown");}
  }
@@ -304,7 +331,7 @@ unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {
 pub(crate) fn set_scaled_fullscreen(id:u64,enabled:bool) {
  let is_desktop=with_state(|s|{
   if let Some(w)=window(s,id){w.direct_fullscreen.store(enabled,Ordering::Release);}
-  matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}))
+  s.gpu.as_ref().is_some_and(Graphics::desktop)
  });
  if is_desktop {crate::desktop_window::fullscreen(id,enabled);}
 }
@@ -321,14 +348,14 @@ unsafe extern "C" fn window_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geom
   }
   if !enabled { w.direct_fullscreen.store(false,Ordering::Release); }
   crate::arch::runtime::with_local_interrupts_masked(||w.geometry.lock().output=enabled.then_some(screen.mode.geometry));
-  Some((w,matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}))))
+  Some((w,s.gpu.as_ref().is_some_and(Graphics::desktop)))
  }) else{return 0;};
  if is_desktop {crate::desktop_window::fullscreen(id,enabled);}
  unsafe{g.write(w.bounds())};1
 }
 extern "C" fn window_visible(id:u64,visible:i32)->i32 {
  with_state(|s|{
-  if window(s,id).is_none(){return 0;}s.visible=if visible!=0{Some(id)}else{None};
+  if window(s,id).is_none(){return 0;}if visible!=0{s.visible=Some(id);}else if s.visible==Some(id){s.visible=None;}
   s.events.push_back(Input{window:id,kind:5,flags:u32::from(visible!=0),..Default::default()});1
  })
 }
@@ -342,7 +369,7 @@ extern "C" fn window_relative(id:u64,enabled:i32)->i32 {
 }
 extern "C" fn window_destroy(id:u64){
  let is_desktop=with_state(|s|{
-  let is_desktop=matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..}));
+  let is_desktop=s.gpu.as_ref().is_some_and(Graphics::desktop);
   if let Some(w)=window(s,id){w.closed.store(true,Ordering::Release);}s.windows.retain(|w|w.id!=id);if s.visible==Some(id){s.visible=None;}
   is_desktop
  });
@@ -390,6 +417,7 @@ unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:
    unsafe extern "C" {fn aluminos_desktop_window_presenter(intel:bool,window:u64,device:*mut c_void,info:*const c_void,out:*mut Consumer)->i32;}
    aluminos_desktop_window_presenter(intel,w.id,d,info,inner.as_mut_ptr())
   }
+  Presenter::Software=>-9,
   Presenter::Nvidia=>aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr()),
   Presenter::Intel(context)=>aluminos_anv_wsi_presenter(context.cast(),d,index,info,inner.as_mut_ptr()),
  }};
@@ -463,7 +491,7 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
      unsafe{out.write(event)};return 1;
  }
  if s.events.is_empty(){let mut batch=Batch(Vec::new());
- if matches!(s.gpu,Some(Graphics::Desktop{..}|Graphics::NvidiaDesktop{..})){crate::desktop_window::poll_input(&mut batch);}
+ if s.gpu.as_ref().is_some_and(Graphics::desktop){crate::desktop_window::poll_input(&mut batch);}
  for d in &mut s.inputs{if let Err(error)=d.poll(128,&mut batch){panic!("native input poll: {error:?}");}}
  if let Some(w)=s.visible.and_then(|id|window(s,id)){let g=w.bounds();for event in batch.0 {let mut e=Input{window:w.id,..Default::default()};match event {
  Event::Key{key,state}=>{if state==KeyState::Repeat{continue;}e.kind=1;e.code=scancode(key);e.flags=u32::from(state==KeyState::Pressed);},

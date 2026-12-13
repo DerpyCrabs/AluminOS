@@ -5,7 +5,7 @@ use core::{ffi::c_void,ptr::NonNull};
 use aluminos_scene::{GpuImage,GpuImageDomain,GpuImageRetirement,PixelFormat};
 
 unsafe extern "C" {
-    fn aluminos_anv_session_draw(session:*mut c_void,draws:*mut DesktopDraw,count:u32,slot:u32,output:*mut *const u8,bytes:usize,rects:*const aluminos_scene::DamageRect,rect_count:u32)->i32;
+    fn aluminos_anv_session_draw(session:*mut c_void,draws:*mut DesktopDraw,count:u32,slot:u32,output:*mut *const u8,bytes:usize,rects:*const aluminos_scene::DamageRect,rect_count:u32,uploaded:*mut u64)->i32;
     fn aluminos_anv_desktop_texture_release(session:*mut c_void,texture:*mut c_void);
     fn aluminos_anv_session_import(session:*mut c_void,image:*const crate::mesa_gpu::PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_anv_session_release(session:*mut c_void,publication:*mut c_void)->i32;
@@ -72,18 +72,19 @@ impl Renderer {
         self.completed[output].map_or(&[], |(ptr,len)|unsafe {core::slice::from_raw_parts(ptr.as_ptr(),len)})
     }
 
-    pub(crate) fn render(&mut self, scene:&aluminos_scene::composition::Composition, slot:u32, bytes:usize, rects:&[aluminos_scene::DamageRect])->i32 {
-    if rects.is_empty() { return -13; }
-    let Some(completed)=self.completed.get_mut(slot as usize / 2) else {return -13;};
+    pub(crate) fn render(&mut self, scene:&aluminos_scene::composition::Composition, slot:u32, bytes:usize, rects:&[aluminos_scene::DamageRect])->Result<crate::mesa_gpu::Presented,i32> {
+    if rects.is_empty() { return Err(-13); }
+    let Some(completed)=self.completed.get_mut(slot as usize / 2) else {return Err(-13);};
     *completed=None;
     use aluminos_scene::{composition::Source,DamageRect,PixelFormat};
-    if let Err(status)=self.collect() {return status;}
+    self.collect()?;
     // Each output retains its own previous scene until its next submission.
     let textures=&mut self.textures[slot as usize / 2];
     let mut draws=Vec::with_capacity(scene.draws().len());
     let mut submitted_ids: Vec<(DrawId, Option<ImagePublication>)> = Vec::with_capacity(scene.draws().len());
     let mut live_ids: alloc::collections::BTreeSet<DrawId> = alloc::collections::BTreeSet::new();
     let mut uploads = BTreeMap::new();
+    let mut sampled_gpu = alloc::collections::BTreeSet::new();
     for draw in scene.draws() {
         live_ids.insert(draw.id);
         let r=draw.destination;
@@ -112,7 +113,7 @@ impl Renderer {
                 } else if let Some(first) = uploads.get(&draw.id) {
                     d.shared_texture = *first;
                 } else {
-                    let Ok(index) = u32::try_from(draws.len() + 1) else { return -13; };
+                    let Ok(index) = u32::try_from(draws.len() + 1) else { return Err(-13); };
                     uploads.insert(draw.id, index);
                     d.pixels=image.bytes().as_ptr();
                 }
@@ -120,8 +121,9 @@ impl Renderer {
                 d.format=match image.format(){PixelFormat::Rgba8Premultiplied=>37,PixelFormat::Bgra8Premultiplied=>44};
             }
             Source::GpuImage{image,x,y}=>{
-                if !self.domain.owns(image) {return -13;}
-                let Some((native,_))=self.publications.get(&image.serial()) else{return -13;};
+                if !self.domain.owns(image) {return Err(-13);}
+                let Some((native,_))=self.publications.get(&image.serial()) else{return Err(-13);};
+                sampled_gpu.insert(image.serial());
                 let (left,top)=image.origin();
                 d.source_x=left+x; d.source_y=top+y; d.publication=native.as_ptr();
             }
@@ -132,8 +134,10 @@ impl Renderer {
     let count=u32::try_from(draws.len()).expect("Intel desktop draw count");
     let rect_count=u32::try_from(rects.len()).expect("Intel desktop dirty rect count");
     let mut output=core::ptr::null();
-    let status=unsafe {aluminos_anv_session_draw(self.session,draws.as_mut_ptr(),count,slot,&mut output,bytes,rects.as_ptr(),rect_count)};
-    if status==0 {
+    let mut uploaded = 0;
+    let status=unsafe {aluminos_anv_session_draw(self.session,draws.as_mut_ptr(),count,slot,&mut output,bytes,rects.as_ptr(),rect_count,&mut uploaded)};
+    if status != 0 { return Err(status); }
+    let (textures_used, cached_textures) = {
         let mut retained=BTreeMap::new();
         for ((draw_id, pub_meta), d) in submitted_ids.into_iter().zip(&draws) {
             if let Some(publication) = pub_meta {
@@ -143,6 +147,9 @@ impl Renderer {
                 retained.insert(draw_id,(publication,texture));
             }
         }
+        let sampled = retained.len() + sampled_gpu.len();
+        // One CPU texture per draw id, even when clipped into several draws.
+        let cached = retained.len() - uploads.len();
         // Keep cached textures for live off-damage draws so sub-rect updates do not churn uploads.
         for (draw_id, entry) in core::mem::take(textures) {
             if !retained.contains_key(&draw_id) && live_ids.contains(&draw_id) {
@@ -152,9 +159,14 @@ impl Renderer {
             }
         }
         *textures = retained;
-        let Some(ptr)=NonNull::new(output.cast_mut()) else {return -13;};
+        let Some(ptr)=NonNull::new(output.cast_mut()) else {return Err(-13);};
         self.completed[slot as usize / 2]=Some((ptr,bytes));
-    }
-    status
+        (sampled, cached)
+    };
+    let copied_pixels = rects.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum();
+    Ok(crate::mesa_gpu::Presented {
+        stamp: 0, uploaded, textures: textures_used, draws: draws.len(),
+        copy: Some(crate::mesa_gpu::CopyStats { cached_textures, copied_pixels }),
+    })
 }
 }

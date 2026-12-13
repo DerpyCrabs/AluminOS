@@ -1146,6 +1146,12 @@ impl Registry {
         Ok(())
     }
 
+    pub fn delete_open_key(&mut self, handle: u64, now: u64) -> Result<(), u32> {
+        let (root, path) = self.resolve_handle(handle)?;
+        if path.is_empty() { return Err(ERROR_ACCESS_DENIED); }
+        self.delete_key(root.to_hkey(), &path.join("\\"), now)
+    }
+
     /// Enumerates the `index`-th subkey of `handle`.
     pub fn enum_key(&self, handle: u64, index: u32) -> Result<EnumKeyEntry, u32> {
         let node = self.get_node(handle)?;
@@ -2114,4 +2120,41 @@ mod tests {
         // ANSI string without trailing NUL decodes cleanly
         assert_eq!(decode_ansi_sz(b"XY"), "XY");
     }
+}
+
+pub const CURRENT_USER_PATH: &str = r"\Registry\User\S-1-5-21-1000-1000-1001";
+
+pub fn native_key_path(root: u64, name: &str) -> Option<(u64, &str)> {
+    if root != 0 {
+        return (!name.starts_with('\\')).then_some((root, name));
+    }
+    for (prefix, hive) in [
+        (CURRENT_USER_PATH, HKEY_CURRENT_USER),
+        (r"\Registry\Machine", HKEY_LOCAL_MACHINE),
+        (r"\Registry\User", HKEY_USERS),
+    ] {
+        if let Some(first) = name.get(..prefix.len()) && first.eq_ignore_ascii_case(prefix) {
+            let tail = &name[prefix.len()..];
+            if tail.is_empty() { return Some((hive, "")); }
+            if let Some(subkey) = tail.strip_prefix('\\') { return Some((hive, subkey)); }
+        }
+    }
+    None
+}
+
+#[test]
+fn native_and_win32_registry_handles_share_the_same_tree() {
+    let mut reg = Registry::with_default_windows10();
+    let (root, path) = native_key_path(0, r"\REGISTRY\Machine\Software\Example").unwrap();
+    let (created, _) = reg.create_key(root, Some(path), None, 1).unwrap();
+    let opened = reg.open_key(HKEY_LOCAL_MACHINE, Some(r"Software\Example")).unwrap();
+    assert_eq!(native_key_path(0, CURRENT_USER_PATH), Some((HKEY_CURRENT_USER, "")));
+    assert_eq!(native_key_path(0, r"\Registry\MachineExtra"), None);
+    assert_eq!(native_key_path(opened, "Child"), Some((opened, "Child")));
+    assert_eq!(native_key_path(opened, r"\Child"), None);
+    assert_eq!(reg.delete_open_key(HKEY_LOCAL_MACHINE, 2), Err(ERROR_ACCESS_DENIED));
+    reg.delete_open_key(created, 3).unwrap();
+    assert!(reg.open_key(root, Some(path)).is_err());
+    reg.close_key(created).unwrap();
+    reg.close_key(opened).unwrap();
 }

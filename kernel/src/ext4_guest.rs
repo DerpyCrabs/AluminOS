@@ -321,9 +321,27 @@ pub fn namespace(device:aluminos_virtio::block::Driver<crate::virtio_device::Bac
     let mut ids=alloc::vec::Vec::new();
     for request in [Request::Read{file:id,offset:0,length:64},Request::Metadata(id),Request::Sync{file:id,data_only:false},Request::Close(id)]{ids.push(mailbox.submit(request).map_err(|_|"owner submit")?);}
     while let Some(submission)=mailbox.dispatch(){worker.accept(submission).map_err(|_|"worker capacity")?;}
-    let mut completed=0;
-    for _ in 0..2_000_000{if let Some(reply)=worker.poll(){let ticket=mailbox.publish(reply).map_err(|_|"mailbox publish")?;let result=mailbox.take(ticket).map_err(|_|"mailbox ticket")?.ok_or("mailbox pending")?;if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
-    if completed!=4{return Err("owner timeout")}
+    // Metadata can finish while a read lane waits on the device. Match
+    // replies by ticket, but still enforce the same-inode sync/close barriers.
+    let mut completed = [false; 4];
+    for _ in 0..2_000_000 {
+        let Some(reply) = worker.poll() else { continue };
+        let ticket = mailbox.publish(reply).map_err(|_| "mailbox publish")?;
+        let index = ids.iter().position(|&id| id == ticket).ok_or("owner unknown ticket")?;
+        if completed[index] { return Err("owner duplicate ticket"); }
+        let result = mailbox.take(ticket).map_err(|_| "mailbox ticket")?
+            .ok_or("mailbox pending")?.map_err(|_| "owner request")?;
+        match (index, result) {
+            (0, SessionEvent::Read(bytes)) if bytes == data[..64] => {}
+            (1, SessionEvent::Metadata(stat)) if stat.size == 4096 && stat.links == 2 => {}
+            (2, SessionEvent::Synced(file)) if file == id && completed[0] && completed[1] => {}
+            (3, SessionEvent::Closed(file)) if file == id && completed[2] => {}
+            _ => return Err("owner completion or barrier"),
+        }
+        completed[index] = true;
+        if completed[3] { break; }
+    }
+    if !completed[3] { return Err("owner timeout"); }
     let mut session=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?;
     session.open_directory("/pages").map_err(|_|"snapshot cleanup open")?;let SessionEvent::Opened(pages,_)=write_session_event(&mut session)?else{return Err("snapshot cleanup event")};
     for index in 0..35u8 {let name=[b'f',b'0'+index/10,b'0'+index%10];let name=core::str::from_utf8(&name).map_err(|_|"snapshot cleanup name")?;
@@ -349,7 +367,7 @@ pub fn namespace(device:aluminos_virtio::block::Driver<crate::virtio_device::Bac
     }
     drop(device);
     if persisted {writeln!(out,"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified").map_err(|_|"console")?;} else {
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=barriers mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
     }
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

@@ -154,6 +154,10 @@ fn incoming_tls_record_fits_without_an_intermediate_application_read() {
             queued += socket.send_slice(&payload[queued..]).unwrap();
         }
     }
+    let (local, peer) = network.tcp_endpoints(connection).unwrap();
+    assert_eq!(peer, endpoint());
+    assert_eq!(local.port, sockets.get::<tcp::Socket>(server).remote_endpoint().unwrap().port);
+    assert_ne!(local.address, [0; 4]);
     assert_eq!(queued, payload.len());
     assert_eq!(sockets.get::<tcp::Socket>(server).send_queue(), 0);
     let mut snapshot = String::new();
@@ -834,4 +838,47 @@ fn destination_answer_retains_only_the_cname_chain_and_its_addresses() {
     assert_eq!(answer.aliases, ["real.example"]);
     assert_eq!(answer.addresses, [[192, 0, 2, 9]]);
     assert_eq!(network.resolve_result(id, 100), Err(Error::InvalidQuery));
+}
+
+#[test]
+fn control_only_preserves_the_peer_and_drops_other_queued_traffic() {
+    let (mut n, mut w, mut peer, mut iface, mut sockets, server) = setup();
+    let control = n.listen(48162).unwrap();
+    assert_eq!(n.restrict_to_control(control), Err(Error::InvalidConnection));
+    let other = n.connect(endpoint(), 0).unwrap();
+    let mut client = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    );
+    let remote = (Ipv4Address::new(10, 0, 2, 15), 48162);
+    client.connect(iface.context(), remote, 52000).unwrap();
+    let handle = sockets.add(client);
+    for ms in 0..50 {
+        n.poll(&mut w, ms).unwrap();
+        iface.poll(Instant::from_millis(ms as i64), &mut peer, &mut sockets);
+    }
+    assert_eq!(n.state(control), Ok(State::Connected));
+    assert_eq!(n.state(other), Ok(State::Connected));
+    w.busy = true;
+    n.write(other, b"unsent".to_vec()).unwrap();
+    n.poll(&mut w, 51).unwrap();
+    n.restrict_to_control(control).unwrap();
+    assert!(n.control_only());
+    assert_eq!(n.restrict_to_control(other), Err(Error::InvalidEndpoint));
+    assert_eq!(n.connect(endpoint(), 52), Err(Error::InvalidEndpoint));
+    assert_eq!(n.start_resolve_ipv4(endpoint().address, "example.test", 52), Err(Error::InvalidEndpoint));
+    let (udp, _) = n.open_udp(0).unwrap();
+    assert_eq!(n.udp_send_to(udp, endpoint(), b"offline"), Err(Error::InvalidEndpoint));
+    w.busy = false;
+    n.write(control, b"ready".to_vec()).unwrap();
+    sockets.get_mut::<tcp::Socket>(server).send_slice(b"blocked").unwrap();
+    sockets.get_mut::<tcp::Socket>(handle).send_slice(b"next").unwrap();
+    for ms in 52..200 {
+        n.poll(&mut w, ms).unwrap();
+        iface.poll(Instant::from_millis(ms as i64), &mut peer, &mut sockets);
+    }
+    assert_eq!(n.receive(control), Ok(Received::Bytes(b"next".to_vec())));
+    assert_eq!(n.receive(other), Ok(Received::Pending));
+    assert_eq!(sockets.get::<tcp::Socket>(server).recv_queue(), 0);
+    assert_eq!(sockets.get::<tcp::Socket>(handle).recv_queue(), 5);
 }

@@ -10,3 +10,33 @@ pub fn ready<T,E>(count:usize,cursor:&mut usize,mut poll:impl FnMut(usize)->Resu
     }
     Ok(None)
 }
+
+/// Keep the programmed address pinned while the output is late. Only the
+/// hardware latch observation may retire it. Timers never synthesize a flip.
+#[derive(Clone, Copy)]
+pub struct PendingFlip<P> {
+    pub pipe: P,
+    pub address: u32,
+    deadline: u64,
+    warned: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PollDelay { Waiting, Late, Stalled }
+
+impl<P> PendingFlip<P> {
+    pub fn new(pipe: P, address: u32, now: u64, budget: u64) -> Self {
+        Self { pipe, address, deadline: now.saturating_add(budget), warned: false }
+    }
+
+    pub fn delay(&mut self, now: u64) -> PollDelay {
+        if now >= self.deadline.saturating_add(1_000_000_000) {
+            PollDelay::Stalled
+        } else if now >= self.deadline && !self.warned {
+            self.warned = true;
+            PollDelay::Late
+        } else {
+            PollDelay::Waiting
+        }
+    }
+}

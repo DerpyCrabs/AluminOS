@@ -107,7 +107,13 @@ enum SocketTransport {
     },
 }
 
+mod events;
+pub(crate) mod overlapped;
+
 struct SocketEntry {
+    owner: u32,
+    modes: u8,
+    accepted_from: Option<u64>,
     family: i32,
     sock_type: i32,
     protocol: i32,
@@ -117,7 +123,8 @@ struct SocketEntry {
     local_port: u16,
     peer_ip: [u8; 4],
     peer_port: u16,
-    event_select: Option<(u64, i32)>,
+    event_select: Option<events::Selection>,
+    connecting_failed: bool,
     transport: SocketTransport,
 }
 
@@ -176,7 +183,6 @@ static SOCKETS: Mutex<BTreeMap<u64, SocketEntry>> = Mutex::new(BTreeMap::new());
 static DNS_QUERIES: Mutex<BTreeMap<u64, DnsSlot>> = Mutex::new(BTreeMap::new());
 static NET_RETIRED: Mutex<Vec<NetRetireCmd>> = Mutex::new(Vec::new());
 static PENDING_UDP_CLOSES: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
-static PENDING_WSA_EVENTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static ADDRINFO_CHAINS: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
 static HOSTENT_SLOTS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 
@@ -186,6 +192,17 @@ static NEXT_EPHEMERAL_PORT: AtomicU32 = AtomicU32::new(EPHEMERAL_PORT_START as u
 static WSA_STARTUP_REFS: AtomicU32 = AtomicU32::new(0);
 static NET_DRIVER_ATTACHED: AtomicBool = AtomicBool::new(false);
 static NET_NOTIFY_PENDING: AtomicBool = AtomicBool::new(false);
+use aluminos_win64::winsock::adapters::Adapter;
+static ADAPTER: Mutex<Option<Adapter>> = Mutex::new(None);
+
+pub(crate) fn adapter() -> Option<Adapter> {
+    *ADAPTER.lock()
+}
+
+pub(crate) fn is_socket(handle: u64) -> bool {
+    SOCKETS.lock().get(&handle).is_some_and(|s| s.owner == rt::pid())
+}
+
 static LOCAL_IPV4_PACKED: AtomicU32 = AtomicU32::new(0);
 
 static SOCKET_EVENT: spin::Once<Option<Arc<Event>>> = spin::Once::new();
@@ -200,6 +217,7 @@ pub(crate) fn reset_process() {
         for entry in table.values_mut() {
             collect_retired_transport(&mut entry.transport, &mut retired, &mut retired_udp);
         }
+        overlapped::reset();
         table.clear();
     }
     {
@@ -223,7 +241,6 @@ pub(crate) fn reset_process() {
     if wake {
         wake_network_worker();
     }
-    PENDING_WSA_EVENTS.lock().clear();
     ADDRINFO_CHAINS.lock().clear();
     HOSTENT_SLOTS.lock().clear();
     NEXT_SOCKET_HANDLE.store(FIRST_SOCKET_HANDLE, Ordering::Release);
@@ -282,7 +299,7 @@ pub(crate) fn has_pending_network_work() -> bool {
     if !DNS_QUERIES.lock().is_empty() {
         return true;
     }
-    let table = SOCKETS.lock();
+    let Some(table) = SOCKETS.try_lock() else { return true };
     table.values().any(|entry| {
         matches!(
             entry.transport,
@@ -298,14 +315,18 @@ pub(crate) fn has_pending_network_work() -> bool {
 /// timestamp in milliseconds when work remains active.
 pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
     NET_DRIVER_ATTACHED.store(true, Ordering::Release);
-    if let Some(cfg) = net.ipv4_configuration() {
-        LOCAL_IPV4_PACKED.store(u32::from_be_bytes(cfg.address), Ordering::Release);
-    }
+    let config = net.ipv4_configuration().map(|cfg| Adapter {
+        ip: cfg.address,
+        prefix: cfg.prefix_len,
+        gateway: cfg.gateway,
+        dns: net.dns_server(),
+    });
+    *ADAPTER.lock() = config;
+    LOCAL_IPV4_PACKED.store(config.map_or(0, |cfg| u32::from_be_bytes(cfg.ip)), Ordering::Release);
     let local_ip = cached_local_ipv4();
     let mut changed = false;
     let mut immediate_poll = false;
     let mut any_active = false;
-    let mut pending_events: Vec<u64> = Vec::new();
     let mut udp_rx_buf: Option<Vec<u8>> = None;
 
     // 1. Retire closed/abandoned native TCP/DNS/UDP handles first.
@@ -400,8 +421,14 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
 
     // 3. Drive native TCP connections and listeners.
     {
-        let mut table = SOCKETS.lock();
+        // Never block the control path or other network clients on a PE
+        // worker. The worker may itself be waiting for this CPU to run.
+        let Some(mut table) = SOCKETS.try_lock() else {
+            if changed { NET_NOTIFY_PENDING.store(true, Ordering::Release); }
+            return Some(now_ms.saturating_add(1));
+        };
         for entry in table.values_mut() {
+            let connecting = entry.state == SocketState::Connecting;
             let rcv_cap = (entry.options.rcv_buf as usize).max(4096);
             match &mut entry.transport {
                 SocketTransport::NativeTcp {
@@ -418,6 +445,10 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                     {
                         match net.connect(ep, now_ms) {
                             Ok(c) => {
+                                if let Some((local, _)) = net.tcp_endpoints(c) {
+                                    entry.local_ip = local.address;
+                                    entry.local_port = local.port;
+                                }
                                 *conn = Some(c);
                                 *pending_connect = None;
                                 any_active = true;
@@ -571,8 +602,10 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                     native_listeners.retain(|&listener_id| match net.state(listener_id) {
                         Ok(NetTcpState::Connecting) => true,
                         Ok(NetTcpState::Connected) => {
-                            if accepted_native.len() < *backlog {
-                                accepted_native.push_back((listener_id, [0; 4], 0));
+                            if accepted_native.len() < *backlog
+                                && let Some((_, remote)) = net.tcp_endpoints(listener_id)
+                            {
+                                accepted_native.push_back((listener_id, remote.address, remote.port));
                                 changed = true;
                             } else {
                                 let _ = net.release(listener_id);
@@ -630,11 +663,6 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                                 entry.state = SocketState::Failed(wsa);
                                 entry.options.set_last_error(wsa);
                                 changed = true;
-                                if let Some((ev, mask)) = entry.event_select
-                                    && (mask & (FD_READ | FD_WRITE | FD_CLOSE)) != 0
-                                {
-                                    pending_events.push(ev);
-                                }
                             }
                         }
                     }
@@ -664,14 +692,8 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                         }
                         if was_tx_full && tx_datagrams.len() < MAX_UDP_QUEUE_LEN {
                             changed = true;
-                            if let Some((ev, mask)) = entry.event_select
-                                && (mask & FD_WRITE) != 0
-                            {
-                                pending_events.push(ev);
-                            }
                         }
 
-                        let mut got_rx = false;
                         while rx_datagrams.len() < MAX_UDP_QUEUE_LEN
                             && net.udp_can_recv(h).unwrap_or(false)
                         {
@@ -692,17 +714,10 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                                         ep.port,
                                         buf[..n].to_vec(),
                                     ));
-                                    got_rx = true;
                                     changed = true;
                                 }
                                 Ok(None) | Err(_) => break,
                             }
-                        }
-                        if got_rx
-                            && let Some((ev, mask)) = entry.event_select
-                            && (mask & FD_READ) != 0
-                        {
-                            pending_events.push(ev);
                         }
                         any_active = true;
                     }
@@ -711,11 +726,10 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
                 | SocketTransport::LoopbackTcp { .. }
                 | SocketTransport::LoopbackUdp { .. } => {}
             }
+            if connecting && matches!(entry.state, SocketState::Failed(_)) {
+                entry.connecting_failed = true;
+            }
         }
-    }
-
-    if !pending_events.is_empty() {
-        PENDING_WSA_EVENTS.lock().extend(pending_events);
     }
     if changed {
         NET_NOTIFY_PENDING.store(true, Ordering::Release);
@@ -724,7 +738,7 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
     if immediate_poll {
         return Some(now_ms);
     }
-    if any_active {
+    if any_active || NET_NOTIFY_PENDING.load(Ordering::Acquire) {
         Some(now_ms.saturating_add(5))
     } else {
         None
@@ -734,18 +748,11 @@ pub(crate) fn drive_network(net: &mut Network, now_ms: u64) -> Option<u64> {
 /// Flushes deferred Winsock2 socket wakeups outside `native_operation::run_owned`.
 pub(crate) fn flush_notifications() {
     if NET_NOTIFY_PENDING.swap(false, Ordering::AcqRel) {
-        notify_sockets();
-    }
-    let events = {
-        let mut queue = PENDING_WSA_EVENTS.lock();
-        if queue.is_empty() {
-            Vec::new()
-        } else {
-            core::mem::take(&mut *queue)
-        }
-    };
-    for ev in events {
-        let _ = rt::set_event(ev);
+        let Some(table) = SOCKETS.try_lock() else {
+            NET_NOTIFY_PENDING.store(true, Ordering::Release);
+            return;
+        };
+        publish_ready(table);
     }
 }
 
@@ -785,6 +792,17 @@ fn socket_epoch_in_kernel() -> Option<u64> {
 }
 
 fn notify_sockets() {
+    publish_ready(SOCKETS.lock());
+}
+
+fn publish_ready(mut table: spin::MutexGuard<'_, BTreeMap<u64, SocketEntry>>) {
+    let mut wake = crate::win64_overlapped::WakeList::default();
+    overlapped::progress(&mut table, &mut wake);
+    for entry in table.values_mut() {
+        entry.record_events();
+    }
+    drop(table);
+    drop(wake);
     if let Some(Some(ev)) = SOCKET_EVENT.get() {
         ev.notify();
     }
@@ -884,16 +902,74 @@ fn read_sockaddr_ipv4(addr_ptr: u64, addr_len: i32) -> Result<(i32, [u8; 4], u16
 }
 
 fn ipv4_to_sockaddr_in6(ip: [u8; 4], port: u16) -> SockAddrIn6 {
-    let addr = if ip == [0, 0, 0, 0] {
-        [0u8; 16]
-    } else if ip == [127, 0, 0, 1] {
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    } else {
-        [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, ip[0], ip[1], ip[2], ip[3],
-        ]
+    SockAddrIn6::new(aluminos_win64::winsock::tcp_table::address6(ip), port, 0, 0)
+}
+
+/// Take one consistent snapshot, then release SOCKETS before sorting and
+/// writing the caller's buffer. Both ends of a loopback connection are real
+/// sockets and can belong to different Win64 processes.
+pub(crate) fn tcp_table(family: i32, class: u32, order: bool) -> Result<Vec<u8>, u32> {
+    use aluminos_win64::winsock::tcp_table::*;
+    let rows = SOCKETS.lock().values().filter_map(|s| {
+        if s.sock_type != SOCK_STREAM || s.family != family { return None; }
+        let state = match s.state {
+            SocketState::Listening => LISTEN,
+            SocketState::Connecting => SYN_SENT,
+            SocketState::Connected if is_socket_hup(s) => CLOSE_WAIT,
+            SocketState::Connected => ESTABLISHED,
+            _ => return None,
+        };
+        Some(Row {
+            state,
+            local: (s.local_ip, s.local_port),
+            remote: (s.peer_ip, s.peer_port),
+            pid: s.owner,
+        })
+    }).collect();
+    encode(family, class, order, rows)
+}
+
+fn sockaddr_size(address: u64) -> u32 {
+    if get::<u16>(address) == Some(AF_INET6 as u16) { 28 } else { 16 }
+}
+
+pub(crate) fn notification_modes(handle: u64, flags: u8) -> Result<(), u32> {
+    if flags & !3 != 0 { return Err(87); }
+    let mut table = SOCKETS.lock();
+    let socket = table.get_mut(&handle).filter(|s| s.owner == rt::pid()).ok_or(6u32)?;
+    socket.modes |= flags;
+    drop(table);
+    trace_io("notification", handle, 0);
+    Ok(())
+}
+
+pub(crate) fn describe_local_sockets(out: &mut impl core::fmt::Write) {
+    let Some(table) = SOCKETS.try_lock() else {
+        let _ = writeln!(out, "win64-local busy");
+        return;
     };
-    SockAddrIn6::new(addr, port, 0, 0)
+    for (h, entry) in table.iter().filter(|(_, s)| matches!(
+        s.transport, SocketTransport::NativeListener { .. } | SocketTransport::LoopbackTcp { .. }
+    )).take(32) {
+        let (queued, peer) = match &entry.transport {
+            SocketTransport::NativeListener { accepted_loopback, .. } => (accepted_loopback.len(), 0),
+            SocketTransport::LoopbackTcp { peer_handle, rx_queue, .. } =>
+                (rx_queue.len(), peer_handle.unwrap_or(0)),
+            _ => continue,
+        };
+        let _ = writeln!(out,
+            "win64-local pid={} h={h:#x} state={:?} port={} peer={peer:#x} queued={queued} events={:#x}",
+            entry.owner, entry.state, entry.local_port, entry.event_select.as_ref().map_or(0, |s| s.mask));
+    }
+}
+
+fn trace_io(op: &str, handle: u64, error: i32) {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    if crate::browser_guest::wait_tracing::enabled() && COUNT.fetch_add(1, Ordering::Relaxed) < 120 {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-socket pid={} h={handle:#x} op={op} error={error}", rt::pid()
+        ));
+    }
 }
 
 fn write_sockaddr_out(
@@ -1329,7 +1405,6 @@ fn send_core(
                         Err(e) => return SendStep::Err(e),
                     }
                 };
-                let mut dest_event: Option<u64> = None;
                 let delivered = if let Some(dest) = table.values_mut().find(|s| {
                     s.sock_type == SOCK_DGRAM
                         && s.local_port == dst_port
@@ -1349,12 +1424,6 @@ fn send_core(
                         }
                         _ => false,
                     };
-                    if pushed
-                        && let Some((ev, mask)) = dest.event_select
-                        && (mask & FD_READ) != 0
-                    {
-                        dest_event = Some(ev);
-                    }
                     pushed
                 } else {
                     false
@@ -1363,9 +1432,6 @@ fn send_core(
                 drop(table);
                 if delivered {
                     notify_sockets();
-                    if let Some(ev) = dest_event {
-                        let _ = rt::set_event(ev);
-                    }
                 }
                 return SendStep::Done(sent_len);
             }
@@ -1449,7 +1515,12 @@ fn send_core(
 
         match step {
             SendStep::Done(n) => return Ok(n),
-            SendStep::Err(code) => return Err(code),
+            SendStep::Err(code) => {
+                if code == WSAEWOULDBLOCK {
+                    kernel(|_| events::rearm(sock, FD_WRITE));
+                }
+                return Err(code);
+            }
             SendStep::Wait(epoch, rem) => wait_for_socket_activity(epoch, rem),
         }
     }
@@ -1541,6 +1612,17 @@ fn sink_capacity_in_kernel(sink: RecvSink) -> Result<usize, i32> {
 }
 
 fn recv_core(
+    sock: u64,
+    sink: RecvSink,
+    flags: i32,
+    want_from: bool,
+) -> Result<(usize, Option<(i32, [u8; 4], u16)>), i32> {
+    let result = recv_inner(sock, sink, flags, want_from);
+    kernel(|_| events::rearm(sock, FD_READ));
+    result
+}
+
+fn recv_inner(
     sock: u64,
     sink: RecvSink,
     flags: i32,
@@ -2138,6 +2220,9 @@ pub(crate) fn socket(af: i32, sock_type: i32, protocol: i32) -> u64 {
         SOCKETS.lock().insert(
             handle,
             SocketEntry {
+                owner: rt::pid(),
+                modes: 0,
+                accepted_from: None,
                 family: af,
                 sock_type,
                 protocol: resolved_proto,
@@ -2148,6 +2233,7 @@ pub(crate) fn socket(af: i32, sock_type: i32, protocol: i32) -> u64 {
                 peer_ip: [0; 4],
                 peer_port: 0,
                 event_select: None,
+                connecting_failed: false,
                 transport,
             },
         );
@@ -2181,7 +2267,13 @@ pub(crate) fn WSASocketW(
 
 pub(crate) fn closesocket(sock: u64) -> i32 {
     let removed = kernel(|_| {
-        let mut entry = SOCKETS.lock().remove(&sock)?;
+        let mut signals = crate::win64_overlapped::WakeList::default();
+        let mut table = SOCKETS.lock();
+        if table.get(&sock)?.owner != rt::pid() { return None; }
+        let mut entry = table.remove(&sock)?;
+        overlapped::closing(sock, entry.owner, &mut signals);
+        drop(table);
+        drop(signals);
         let mut peer_to_eof = None;
         let mut retired = Vec::new();
         let mut retired_udp = Vec::new();
@@ -2331,6 +2423,7 @@ pub(crate) fn bind(sock: u64, addr: u64, addrlen: i32) -> i32 {
         }
         Ok::<_, i32>(())
     });
+    kernel(|_| trace_io("bind", sock, res.as_ref().err().copied().unwrap_or(0)));
     match res {
         Ok(()) => {
             set_last_error(0);
@@ -2366,6 +2459,7 @@ pub(crate) fn listen(sock: u64, backlog: i32) -> i32 {
         wake_network_worker();
         Ok::<_, i32>(())
     });
+    kernel(|_| trace_io("listen", sock, res.as_ref().err().copied().unwrap_or(0)));
     match res {
         Ok(()) => {
             set_last_error(0);
@@ -2376,6 +2470,12 @@ pub(crate) fn listen(sock: u64, backlog: i32) -> i32 {
 }
 
 pub(crate) fn accept(sock: u64, addr_out: u64, addrlen_out: u64) -> u64 {
+    let result = accept_inner(sock, addr_out, addrlen_out);
+    kernel(|_| events::rearm(sock, FD_ACCEPT));
+    result
+}
+
+fn accept_inner(sock: u64, addr_out: u64, addrlen_out: u64) -> u64 {
     let deadline = kernel(|_| {
         let table = SOCKETS.lock();
         let entry = table.get(&sock).ok_or(WSAENOTSOCK)?;
@@ -2451,6 +2551,9 @@ pub(crate) fn accept(sock: u64, addr_out: u64, addrlen_out: u64) -> u64 {
                 table.insert(
                     new_handle,
                     SocketEntry {
+                        owner: rt::pid(),
+                        modes: 0,
+                        accepted_from: Some(sock),
                         family,
                         sock_type: SOCK_STREAM,
                         protocol,
@@ -2461,6 +2564,7 @@ pub(crate) fn accept(sock: u64, addr_out: u64, addrlen_out: u64) -> u64 {
                         peer_ip,
                         peer_port,
                         event_select: None,
+                        connecting_failed: false,
                         transport: SocketTransport::NativeTcp {
                             conn: Some(conn),
                             pending_connect: None,
@@ -2512,6 +2616,7 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
         WaitNative(u64),
         Err(i32),
     }
+    let mut local = false;
     let init = kernel(|_| {
         let (family, dst_ip, dst_port) = match read_sockaddr_ipv4(addr, addrlen) {
             Ok(v) => v,
@@ -2585,8 +2690,9 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
             _ => {}
         }
 
-        // In-process loopback TCP connection.
-        if is_loopback_or_any(dst_ip) {
+        // Loopback TCP can connect distinct Win64 processes.
+        local = is_loopback_or_any(dst_ip);
+        if local {
             let target_ip = if dst_ip == [0; 4] {
                 [127, 0, 0, 1]
             } else {
@@ -2618,6 +2724,7 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
                 }
             };
             let server_h = NEXT_SOCKET_HANDLE.fetch_add(1, Ordering::AcqRel);
+            let listener_owner = table[&listener_h].owner;
             let (listener_family, listener_nb, listener_nd) = table
                 .get(&listener_h)
                 .map_or((AF_INET, false, false), |l| {
@@ -2629,6 +2736,9 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
             table.insert(
                 server_h,
                 SocketEntry {
+                    owner: listener_owner,
+                    modes: 0,
+                    accepted_from: Some(listener_h),
                     family: listener_family,
                     sock_type: SOCK_STREAM,
                     protocol,
@@ -2639,6 +2749,7 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
                     peer_ip: [127, 0, 0, 1],
                     peer_port: client_port,
                     event_select: None,
+                    connecting_failed: false,
                     transport: SocketTransport::LoopbackTcp {
                         peer_handle: Some(sock),
                         rx_queue: VecDeque::new(),
@@ -2679,6 +2790,7 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
         if client.local_ip == [0; 4] {
             client.local_ip = cached_local_ipv4();
         }
+        client.connecting_failed = false;
         client.state = SocketState::Connecting;
         client.transport = SocketTransport::NativeTcp {
             conn: None,
@@ -2702,6 +2814,18 @@ pub(crate) fn connect(sock: u64, addr: u64, addrlen: i32) -> i32 {
         }
     });
 
+    kernel(|_| {
+        let op = if local {
+            "connect-local"
+        } else {
+            "connect"
+        };
+        trace_io(op, sock, match init {
+            ConnectInit::Err(code) => code,
+            ConnectInit::NonBlockingPending => WSAEWOULDBLOCK,
+            _ => 0,
+        });
+    });
     match init {
         ConnectInit::Done => {
             set_last_error(0);
@@ -2913,6 +3037,7 @@ pub(crate) fn WSASendTo(
     overlapped: u64,
     _completion: u64,
 ) -> i32 {
+    if overlapped != 0 && _completion != 0 { return fail_i32(WSAEOPNOTSUPP); }
     let dest = if to != 0 {
         match read_sockaddr_ipv4(to, tolen) {
             Ok((_, ip, port)) => Some((ip, port)),
@@ -2933,8 +3058,8 @@ pub(crate) fn WSASendTo(
             if sent_out != 0 {
                 put(sent_out, n as u32);
             }
-            if overlapped != 0 {
-                put(overlapped + 8, n as u64);
+            if overlapped != 0 && let Err(code) = kernel(|_| overlapped::immediate(sock, overlapped, n as usize)) {
+                return fail_i32(code);
             }
             set_last_error(0);
             0
@@ -2979,6 +3104,23 @@ pub(crate) fn WSARecvFrom(
     let Some(flags) = get::<u32>(flags_ptr) else {
         return fail_i32(WSAEFAULT);
     };
+    if overlapped != 0 {
+        if _completion != 0 { return fail_i32(WSAEOPNOTSUPP); }
+        let result = kernel(|_| {
+            let result = overlapped::read(sock, bufs, buf_count, flags as i32, overlapped, from, fromlen);
+            events::rearm(sock, FD_READ);
+            result
+        });
+        return match result {
+            Ok(n) => {
+                put(flags_ptr, 0u32);
+                if recvd_out != 0 { put(recvd_out, n as u32); }
+                set_last_error(0);
+                0
+            }
+            Err(code) => fail_i32(code),
+        };
+    }
     let want_from = from != 0 && fromlen != 0;
     match recv_core(
         sock,
@@ -2998,9 +3140,6 @@ pub(crate) fn WSARecvFrom(
             put(flags_ptr, 0u32);
             if recvd_out != 0 {
                 put(recvd_out, n as u32);
-            }
-            if overlapped != 0 {
-                put(overlapped + 8, n as u64);
             }
             set_last_error(0);
             0
@@ -3221,8 +3360,21 @@ pub(crate) fn setsockopt(sock: u64, level: i32, optname: i32, optval: u64, optle
         }
         let mut table = SOCKETS.lock();
         let entry = table.get_mut(&sock).ok_or(WSAENOTSOCK)?;
+        if level == 0xffff && optname == 0x700b { // SO_UPDATE_ACCEPT_CONTEXT
+            let listener = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            if len != 8 || entry.accepted_from != Some(listener) { return Err(WSAEINVAL); }
+            let source = table.get(&listener).ok_or(WSAENOTSOCK)?;
+            if source.state != SocketState::Listening { return Err(WSAEINVAL); }
+            let options = source.options.clone();
+            table.get_mut(&sock).unwrap().options = options;
+            return Ok(());
+        }
+        if level == 0xffff && optname == 0x7010 { // SO_UPDATE_CONNECT_CONTEXT
+            return if entry.state == SocketState::Connected { Ok(()) } else { Err(WSAENOTCONN) };
+        }
         entry.options.set_option(level, optname, &bytes[..len])
     });
+    kernel(|_| trace_io("setsockopt", sock, res.as_ref().err().copied().unwrap_or(0)));
     match res {
         Ok(()) => {
             set_last_error(0);
@@ -3487,6 +3639,7 @@ pub(crate) fn WSAIoctl(
         }
         Ok::<_, i32>(())
     });
+    kernel(|_| trace_io("WSAIoctl", sock, res.as_ref().err().copied().unwrap_or(0)));
     match res {
         Ok(()) => {
             set_last_error(0);
@@ -3999,24 +4152,25 @@ pub(crate) fn WSAStringToAddressW(
 }
 
 pub(crate) fn WSAGetOverlappedResult(
-    _sock: u64,
-    overlapped: u64,
-    transferred: u64,
-    _wait: u32,
-    flags_out: u64,
+    sock: u64, over: u64, transferred: u64, wait: u32, flags: u64,
 ) -> u32 {
-    if overlapped == 0 {
+    if over < 0x10000 || over.checked_add(32).is_none() {
         set_last_error(WSAEFAULT);
         return 0;
     }
-    if transferred != 0 {
-        put(transferred, get::<u64>(overlapped + 8).unwrap_or(0) as u32);
+    loop {
+        let (epoch, status) = kernel(|_| (socket_epoch_in_kernel(), overlapped::status(sock, over)));
+        match status {
+            Ok(n) => {
+                if transferred != 0 { put(transferred, n); }
+                if flags != 0 { put(flags, 0u32); }
+                set_last_error(0);
+                return 1;
+            }
+            Err(996) if wait != 0 && !rt::is_process_exiting() => wait_for_socket_activity(epoch, 10_000_000),
+            Err(error) => { set_last_error(error); return 0; }
+        }
     }
-    if flags_out != 0 {
-        put(flags_out, 0u32);
-    }
-    set_last_error(0);
-    1
 }
 
 pub(crate) fn WSADuplicateSocketW(_sock: u64, _pid: u32, _info: u64) -> i32 {
@@ -4048,36 +4202,8 @@ pub(crate) fn WSACloseEvent(event: u64) -> i32 {
 }
 
 pub(crate) fn WSAEventSelect(sock: u64, event: u64, network_events: i32) -> i32 {
-    let res = kernel(|_| {
-        let mut table = SOCKETS.lock();
-        let Some(entry) = table.get_mut(&sock) else {
-            return Err(WSAENOTSOCK);
-        };
-        if event == 0 || network_events == 0 {
-            entry.event_select = None;
-        } else {
-            entry.event_select = Some((event, network_events));
-            entry.options.non_blocking = true;
-        }
-        let ready = ((network_events & (FD_READ | FD_ACCEPT)) != 0 && is_socket_readable(entry))
-            || ((network_events & FD_WRITE) != 0 && is_socket_writable(entry))
-            || ((network_events & FD_CONNECT) != 0
-                && matches!(entry.state, SocketState::Connected | SocketState::Failed(_)))
-            || ((network_events & FD_CLOSE) != 0 && is_socket_hup(entry));
-        Ok(ready)
-    });
-    match res {
-        Ok(ready) => {
-            if event != 0 {
-                if ready {
-                    let _ = rt::set_event(event);
-                } else {
-                    let _ = rt::reset_event(event);
-                }
-            }
-            set_last_error(0);
-            0
-        }
+    match kernel(|_| events::select(sock, event, network_events)) {
+        Ok(()) => { set_last_error(0); 0 }
         Err(code) => fail_i32(code),
     }
 }
@@ -4086,37 +4212,9 @@ pub(crate) fn WSAEnumNetworkEvents(sock: u64, event: u64, out_events: u64) -> i3
     if out_events == 0 {
         return fail_i32(WSAEFAULT);
     }
-    let res = kernel(|_| {
-        let table = SOCKETS.lock();
-        let Some(entry) = table.get(&sock) else {
-            return Err(WSAENOTSOCK);
-        };
-        let mut mask = 0i32;
-        if is_socket_readable(entry) {
-            mask |= FD_READ;
-            if entry.state == SocketState::Listening {
-                mask |= FD_ACCEPT;
-            }
-        }
-        if is_socket_writable(entry) {
-            mask |= FD_WRITE;
-        }
-        if matches!(
-            entry.transport,
-            SocketTransport::NativeTcp { peer_eof: true, .. }
-                | SocketTransport::LoopbackTcp { peer_eof: true, .. }
-        ) {
-            mask |= FD_CLOSE;
-        }
-        Ok(mask)
-    });
-    match res {
-        Ok(mask) => {
-            put(out_events, [0i32; 11]);
-            put(out_events, mask);
-            if event != 0 {
-                let _ = rt::reset_event(event);
-            }
+    match kernel(|_| events::take(sock, event)) {
+        Ok(record) => {
+            put(out_events, record);
             set_last_error(0);
             0
         }
@@ -4235,8 +4333,8 @@ pub(crate) fn WSARecvMsg(
             if recvd_out != 0 {
                 put(recvd_out, n as u32);
             }
-            if overlapped != 0 {
-                put(overlapped + 8, n as u64);
+            if overlapped != 0 && let Err(code) = kernel(|_| overlapped::immediate(sock, overlapped, n as usize)) {
+                return fail_i32(code);
             }
             set_last_error(0);
             0
@@ -4296,8 +4394,9 @@ pub(crate) fn ConnectEx(
     if sent_out != 0 {
         put(sent_out, sent);
     }
-    if overlapped != 0 {
-        put(overlapped + 8, u64::from(sent));
+    if let Err(code) = kernel(|_| overlapped::immediate(sock, overlapped, sent as usize)) {
+        set_last_error(code);
+        return 0;
     }
     set_last_error(0);
     1
@@ -4313,17 +4412,23 @@ pub(crate) fn DisconnectEx(sock: u64, _overlapped: u64, _flags: u32, _reserved: 
 }
 
 pub(crate) fn AcceptEx(
-    _listen_sock: u64,
-    _accept_sock: u64,
-    _out_buf: u64,
-    _recv_len: u32,
-    _local_len: u32,
-    _remote_len: u32,
-    _received_out: u64,
-    _overlapped: u64,
+    listener: u64, target: u64, output: u64, receive: u32,
+    local: u32, remote: u32, received_out: u64, over: u64,
 ) -> i32 {
-    set_last_error(WSAEWOULDBLOCK);
-    0
+    let result = kernel(|_| {
+        let result = overlapped::accept(listener, target, output, receive, local, remote, over);
+        events::rearm(listener, FD_ACCEPT);
+        trace_io("AcceptEx", listener, result.err().unwrap_or(0));
+        result
+    });
+    match result {
+        Ok(n) => {
+            if received_out != 0 { put(received_out, n as u32); }
+            set_last_error(0);
+            1
+        }
+        Err(code) => { set_last_error(code); 0 }
+    }
 }
 
 pub(crate) fn GetAcceptExSockaddrs(
@@ -4342,13 +4447,13 @@ pub(crate) fn GetAcceptExSockaddrs(
         put(local_sa_out, local_ptr);
     }
     if local_len_out != 0 {
-        put(local_len_out, local_len.min(16) as i32);
+        put(local_len_out, local_len.min(sockaddr_size(local_ptr)) as i32);
     }
     if remote_sa_out != 0 {
         put(remote_sa_out, remote_ptr);
     }
     if remote_len_out != 0 {
-        put(remote_len_out, remote_len.min(16) as i32);
+        put(remote_len_out, remote_len.min(sockaddr_size(remote_ptr)) as i32);
     }
 }
 }
@@ -4358,82 +4463,5 @@ pub(crate) fn GetAcceptExSockaddrs(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn resolve_winsock_symbol(dll: &str, name: &str) -> Option<u64> {
-    let base = dll
-        .strip_suffix(".dll")
-        .or_else(|| dll.strip_suffix(".DLL"))
-        .unwrap_or(dll);
-    if !base.eq_ignore_ascii_case("ws2_32") && !base.eq_ignore_ascii_case("wsock32") {
-        return None;
-    }
-    let ptr: *const () = match name {
-        "WSAStartup" => WSAStartup as *const (),
-        "WSACleanup" => WSACleanup as *const (),
-        "WSAGetLastError" => WSAGetLastError as *const (),
-        "WSASetLastError" => WSASetLastError as *const (),
-        "socket" => socket as *const (),
-        "WSASocketA" => WSASocketA as *const (),
-        "WSASocketW" => WSASocketW as *const (),
-        "closesocket" => closesocket as *const (),
-        "shutdown" => shutdown as *const (),
-        "connect" => connect as *const (),
-        "bind" => bind as *const (),
-        "listen" => listen as *const (),
-        "accept" => accept as *const (),
-        "send" => send as *const (),
-        "recv" => recv as *const (),
-        "WSASend" => WSASend as *const (),
-        "WSARecv" => WSARecv as *const (),
-        "sendto" => sendto as *const (),
-        "recvfrom" => recvfrom as *const (),
-        "WSASendTo" => WSASendTo as *const (),
-        "WSARecvFrom" => WSARecvFrom as *const (),
-        "WSASendMsg" => WSASendMsg as *const (),
-        "WSASendDisconnect" => WSASendDisconnect as *const (),
-        "select" => select as *const (),
-        "__WSAFDIsSet" => __WSAFDIsSet as *const (),
-        "WSAPoll" => WSAPoll as *const (),
-        "getsockopt" => getsockopt as *const (),
-        "setsockopt" => setsockopt as *const (),
-        "ioctlsocket" => ioctlsocket as *const (),
-        "WSAIoctl" => WSAIoctl as *const (),
-        "getsockname" => getsockname as *const (),
-        "getpeername" => getpeername as *const (),
-        "getaddrinfo" | "GetAddrInfoA" => getaddrinfo as *const (),
-        "freeaddrinfo" | "FreeAddrInfoA" => freeaddrinfo as *const (),
-        "GetAddrInfoW" => GetAddrInfoW as *const (),
-        "FreeAddrInfoW" => FreeAddrInfoW as *const (),
-        "getnameinfo" => getnameinfo as *const (),
-        "GetNameInfoW" => GetNameInfoW as *const (),
-        "gethostbyname" => gethostbyname as *const (),
-        "gethostbyaddr" => gethostbyaddr as *const (),
-        "gethostname" => gethostname as *const (),
-        "inet_addr" => inet_addr as *const (),
-        "inet_ntoa" => inet_ntoa as *const (),
-        "inet_pton" | "InetPtonA" => inet_pton as *const (),
-        "InetPtonW" => InetPtonW as *const (),
-        "inet_ntop" | "InetNtopA" => inet_ntop as *const (),
-        "InetNtopW" => InetNtopW as *const (),
-        "htons" => htons as *const (),
-        "htonl" => htonl as *const (),
-        "ntohs" => ntohs as *const (),
-        "ntohl" => ntohl as *const (),
-        "WSAAddressToStringW" => WSAAddressToStringW as *const (),
-        "WSAStringToAddressW" => WSAStringToAddressW as *const (),
-        "WSAGetOverlappedResult" => WSAGetOverlappedResult as *const (),
-        "WSADuplicateSocketW" => WSADuplicateSocketW as *const (),
-        "WSADuplicateSocketA" => WSADuplicateSocketA as *const (),
-        "WSACreateEvent" => WSACreateEvent as *const (),
-        "WSACloseEvent" => WSACloseEvent as *const (),
-        "WSAResetEvent" => WSAResetEvent as *const (),
-        "WSASetEvent" => WSASetEvent as *const (),
-        "WSAWaitForMultipleEvents" => WSAWaitForMultipleEvents as *const (),
-        "WSAEventSelect" => WSAEventSelect as *const (),
-        "WSAEnumNetworkEvents" => WSAEnumNetworkEvents as *const (),
-        "WSAConnect" => WSAConnect as *const (),
-        "WSAAccept" => WSAAccept as *const (),
-        "getservbyname" => getservbyname as *const (),
-        "getservbyport" => getservbyport as *const (),
-        _ => return None,
-    };
-    Some(ptr as u64)
+    aluminos_win64::win64_winsock_exports!(native_address, aluminos_win64::extended_abi::canonical_system_dll(dll), name)
 }

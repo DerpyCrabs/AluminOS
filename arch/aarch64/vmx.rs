@@ -43,6 +43,17 @@ pub fn invept_all_context() -> Result<(), VmxError> {
 pub fn vmx_run(_regs: &mut VmxGuestRegs) -> Result<(), VmxError> {
     Err(VmxError::Unsupported)
 }
+impl UserCpu {
+    pub fn run(
+        &mut self,
+        _caps: &VmxCapabilities,
+        _base: u64,
+        _eptp: u64,
+        _cr3: u64,
+    ) -> Result<UserExit, VmxRunFailure> {
+        Err((VmxError::Unsupported, None))
+    }
+}
 pub fn run_linux_guest(
     _caps: &VmxCapabilities,
     _base: u64,

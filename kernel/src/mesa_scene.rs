@@ -38,7 +38,15 @@ pub(crate) struct SceneRenderer<'a> {
     _owner:PhantomData<&'a mut RetainedDisplay>,
 }
 #[derive(Debug)]
-pub(crate) struct Presented {pub stamp:u64,pub uploaded:u64,pub textures:usize,pub draws:usize}
+pub(crate) struct CopyStats {
+    pub cached_textures: usize,
+    pub copied_pixels: u64,
+}
+#[derive(Debug)]
+pub(crate) struct Presented {
+    pub stamp:u64, pub uploaded:u64, pub textures:usize, pub draws:usize,
+    pub copy: Option<CopyStats>,
+}
 impl<'a> SceneRenderer<'a> {
     pub(crate) fn new(gpu:&'a mut RetainedDisplay)->Result<Self,i32> {
         let mode=gpu.render_scanout_surface().map_err(status)?;
@@ -141,7 +149,7 @@ impl<'a> SceneRenderer<'a> {
         if let Some(image)=scene.direct_scanout_image() {
             let surface=self.gpu_images.get(&image.serial()).ok_or(-13)?.native;
             match unsafe {aluminos_nvk_scene_try_direct(self.native.as_ptr(),index as u32,surface.as_ptr())} {
-                0=>return Ok(Presented{stamp:0,uploaded:0,textures:self.gpu_images.len()+self.textures.len(),draws:0}),
+                0=>return Ok(Presented{stamp:0,uploaded:0,textures:self.gpu_images.len()+self.textures.len(),draws:0,copy:None}),
                 -8 | -11 => (), // unsupported allocation or display format
                 error=>return Err(error),
             }
@@ -203,7 +211,7 @@ impl<'a> SceneRenderer<'a> {
             self.draws.push(native);
         }
         check(unsafe {aluminos_nvk_scene_submit_rects(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32,rects.as_ptr(),rects.len() as u32)})?;
-        Ok(Presented {stamp:0,uploaded,textures:self.textures.len()+self.gpu_images.len(),draws:self.draws.len()})
+        Ok(Presented {stamp:0,uploaded,textures:self.textures.len()+self.gpu_images.len(),draws:self.draws.len(),copy:None})
     }
 }
 impl Drop for SceneRenderer<'_> {

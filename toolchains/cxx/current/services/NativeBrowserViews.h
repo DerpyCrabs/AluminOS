@@ -29,6 +29,16 @@ public:
         for (auto id : windows)
             if (auto* view = find(id); view && view->refresh_browser_snapshot) view->refresh_browser_snapshot();
     }
+    // A shell window and its embedded pages share a monitor and cadence.
+    template<typename Callback>
+    void for_each_display_view(u64 window, Callback callback)
+    {
+        VERIFY(m_owner.is_current_thread());
+        for (auto const& entry : m_views) {
+            if (entry.key == window || entry.value->browser_window_id == window)
+                callback(entry.key, *entry.value);
+        }
+    }
     NativeBrowserView* find(u64);
     NativeBrowserView* browser_tab(Web::PageId) const;
     NativeBrowserView* browser_tab(u64 window, u64 tab) const;

@@ -138,7 +138,42 @@ pub struct Network {
     next: u64,
     next_port: u16,
     bounded: bool,
+    maintenance: Option<Maintenance>,
 }
+/// Temporary offline diagnostic session. Keep the existing on-link control
+/// peer reachable across TCP reconnects, including its ARP resolution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Maintenance {
+    local: Endpoint,
+    peer: [u8; 4],
+}
+
+impl Maintenance {
+    fn permits(self, bytes: &[u8], outgoing: bool) -> bool {
+        use smoltcp::wire::{ArpPacket, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
+        let Ok(frame) = EthernetFrame::new_checked(bytes) else { return false };
+        let (src, dst) = if outgoing { (self.local.address, self.peer) } else { (self.peer, self.local.address) };
+        match frame.ethertype() {
+            EthernetProtocol::Arp => {
+                let Ok(arp) = ArpPacket::new_checked(frame.payload()) else { return false };
+                arp.source_protocol_addr() == src && arp.target_protocol_addr() == dst
+            }
+            EthernetProtocol::Ipv4 => {
+                let Ok(ip) = Ipv4Packet::new_checked(frame.payload()) else { return false };
+                if ip.src_addr().octets() != src || ip.dst_addr().octets() != dst
+                    || ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0
+                {
+                    return false;
+                }
+                let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else { return false };
+                let port = if outgoing { tcp.src_port() } else { tcp.dst_port() };
+                port == self.local.port
+            }
+            _ => false,
+        }
+    }
+}
+
 fn unicast(a: [u8; 4]) -> bool {
     a[0] != 0 && a[0] < 224 && a[0] != 127 && a != [255; 4]
 }
@@ -291,6 +326,7 @@ impl Network {
             next: 1,
             next_port: 49152 + (config.random_seed as u16 & 0x3fff),
             bounded: false,
+            maintenance: None,
         })
     }
     /// Acquire the interface configuration before handing it to its owner.
@@ -373,6 +409,7 @@ impl Network {
         name: &str,
         now_ms: u64,
     ) -> Result<DnsQuery, Error> {
+        if self.control_only() { return Err(Error::InvalidEndpoint); }
         self.time(now_ms)?;
         let server = if self.dhcp.is_some() { self.lease_dns.ok_or(Error::WouldBlock)? } else { server };
         if !unicast(server) {
@@ -494,6 +531,7 @@ impl Network {
         Ok(id)
     }
     pub fn connect(&mut self, endpoint: Endpoint, now_ms: u64) -> Result<Connection, Error> {
+        if self.control_only() { return Err(Error::InvalidEndpoint); }
         self.time(now_ms)?;
         if !unicast(endpoint.address) || endpoint.port == 0 {
             return Err(Error::InvalidEndpoint);
@@ -540,6 +578,38 @@ impl Network {
                 socket.recv_queue(), socket.recv_capacity(), socket.send_queue(), socket.send_capacity())?;
         }
         Ok(())
+    }
+    /// One-way until the network owner is recreated. No peer or port is
+    /// accepted from the command payload. Both endpoints come from the stack.
+    pub fn restrict_to_control(&mut self, id: Connection) -> Result<(), Error> {
+        let (local, remote) = self.tcp_endpoints(id).ok_or(Error::InvalidConnection)?;
+        let mask = u32::MAX.checked_shl(32 - u32::from(self.config.prefix_len)).unwrap_or(0);
+        if local.address != self.config.address || !unicast(remote.address)
+            || (u32::from_be_bytes(local.address) ^ u32::from_be_bytes(remote.address)) & mask != 0
+        {
+            return Err(Error::InvalidEndpoint);
+        }
+        let policy = Maintenance { local, peer: remote.address };
+        if self.maintenance.is_some_and(|active| active != policy) {
+            return Err(Error::InvalidEndpoint);
+        }
+        self.maintenance = Some(policy);
+        self.adapter.rx.retain(|frame| policy.permits(frame.as_ref().bytes(), false));
+        Ok(())
+    }
+
+    pub fn control_only(&self) -> bool {
+        self.maintenance.is_some()
+    }
+
+    /// The stack chooses the actual source port and resolves wildcard binds.
+    pub fn tcp_endpoints(&self, id: Connection) -> Option<(Endpoint, Endpoint)> {
+        let socket = self.sockets.get::<tcp::Socket>(self.entries[self.index(id).ok()?].socket);
+        let endpoint = |ep: IpEndpoint| {
+            let IpAddress::Ipv4(address) = ep.addr;
+            Endpoint { address: address.octets(), port: ep.port }
+        };
+        Some((endpoint(socket.local_endpoint()?), endpoint(socket.remote_endpoint()?)))
     }
     pub fn state(&self, id: Connection) -> Result<State, Error> {
         let e = &self.entries[self.index(id)?];
@@ -737,6 +807,7 @@ impl Network {
     }
     /// Enqueue one outbound IPv4 UDP datagram for transmission on the next poll.
     pub fn udp_send_to(&mut self, id: UdpSocket, dst: Endpoint, payload: &[u8]) -> Result<(), Error> {
+        if self.control_only() { return Err(Error::InvalidEndpoint); }
         let i = self.udp_index(id)?;
         if !valid_udp_destination(dst.address)
             || dst.port == 0
@@ -814,6 +885,9 @@ impl Network {
         device
             .poll(WORK, &mut self.adapter)
             .map_err(Error::Device)?;
+        if let Some(policy) = self.maintenance {
+            self.adapter.rx.retain(|frame| policy.permits(frame.as_ref().bytes(), false));
+        }
         for frame in self.adapter.rx.iter().skip(queued) {observe(false,frame.as_ref().bytes());}
         for query in &mut self.dns_entries { query.poll(&mut self.sockets, now_ms); }
         self.adapter.remaining = WORK;
@@ -832,6 +906,11 @@ impl Network {
             self.adapter.remaining = WORK;
             self.interface
                 .poll(now, &mut self.adapter, &mut self.sockets);
+        }
+        // Apply after service.drive: the mode can change during this poll,
+        // with outbound frames from other sockets already queued.
+        if let Some(policy) = self.maintenance {
+            self.adapter.tx.retain(|frame| policy.permits(frame.as_ref().bytes(), true));
         }
         let mut sent_any = false;
         let tx_budget = self.adapter.tx.len().min(adapter::FRAMES);

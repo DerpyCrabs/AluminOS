@@ -617,6 +617,7 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             // Only this masked CPU owns it; every IRQ gets its private IST4.
             let table = prior.base as *mut Gate;
             for vector in 32..256 {
+                if vector == super::interrupt::FAST_FAIL_VECTOR as usize { continue; }
                 (*table.add(vector)).ist = 4;
             }
             table

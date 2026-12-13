@@ -16,6 +16,67 @@ use alloc::vec::Vec;
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use aluminos_win64::teb::{Apartment, TEB_APARTMENT, TEB_DPI_CONTEXT, dpi_awareness, effective_dpi_context};
+
+fn sid_from_text(text: Option<String>, out: u64) -> u32 {
+    let Some(bytes) = text.as_deref().and_then(aluminos_win64::sid::parse) else { return fail(1337) };
+    let ptr = rt::alloc(bytes.len(), false);
+    if ptr == 0 { return fail(14); }
+    copy(ptr, &bytes);
+    if !put(out, ptr) { rt::free(ptr); return fail(87); }
+    1
+}
+
+fn sid_to_text(sid: u64, out: u64, wide: bool) -> u32 {
+    if sid == 0 || out == 0 { return fail(87); }
+    let Some(count @ 1..=15) = get::<u8>(sid.saturating_add(1)) else { return fail(1337) };
+    let mut bytes = [0u8; 68];
+    let bytes = &mut bytes[..8 + 4 * usize::from(count)];
+    if !read_bytes(sid, bytes) { return fail(1337); }
+    let Some(text) = aluminos_win64::sid::numeric(bytes) else { return fail(1337) };
+    let len = text.len() + 1;
+    let ptr = rt::alloc(if wide { len * 2 } else { len }, false);
+    if ptr == 0 { return fail(14); }
+    if wide { write_text(&text, ptr, len as u32); } else { write_ansi(&text, ptr, len as u32); }
+    if !put(out, ptr) { rt::free(ptr); return fail(87); }
+    1
+}
+
+pub(crate) fn process_dpi_context() -> i32 {
+    let pid = rt::pid();
+    kernel(|_| crate::win64_multiprocess::dpi_context(pid))
+}
+
+pub(crate) fn set_process_dpi_context(ctx: i32) -> bool {
+    let pid = rt::pid();
+    kernel(|_| crate::win64_multiprocess::set_dpi_context(pid, ctx))
+}
+
+pub(crate) fn init_apartment(multi: bool) -> i32 {
+    let teb = rt::teb_va();
+    if teb == 0 { return 0x800401f0u32 as i32; }
+    let mut state = get::<Apartment>(teb + TEB_APARTMENT).unwrap_or_default();
+    let result = state.initialize(multi);
+    put(teb + TEB_APARTMENT, state);
+    result
+}
+
+pub(crate) fn uninit_apartment() {
+    let teb = rt::teb_va();
+    if teb == 0 { return; }
+    let mut state = get::<Apartment>(teb + TEB_APARTMENT).unwrap_or_default();
+    state.uninitialize();
+    put(teb + TEB_APARTMENT, state);
+}
+
+fn pipe_process_id(pipe: u64, out_pid: u64, server: bool) -> u32 {
+    match kernel(|_| crate::win64_multiprocess::named_pipe_pid(pipe, server)) {
+        Ok(pid) if put(out_pid, pid) => 1,
+        Ok(_) => fail(87),
+        Err(code) => fail(code),
+    }
+}
+
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
@@ -128,9 +189,103 @@ fn to_lower_u16(c: u16) -> u16 {
     }
 }
 
+use crate::win64_registry::with_registry;
+use aluminos_win64::registry::{native_key_path, RegValue, CURRENT_USER_PATH};
+
+fn registry_status(code: u32) -> i32 {
+    match code {
+        2 => STATUS_OBJECT_NAME_NOT_FOUND,
+        5 => 0xc0000022u32 as i32,
+        6 => STATUS_INVALID_HANDLE,
+        87 => STATUS_INVALID_PARAMETER,
+        _ => STATUS_UNSUCCESSFUL,
+    }
+}
+
+fn nt_key(out: u64, attrs: u64, create: bool, disposition: u64) -> i32 {
+    kernel(|_| {
+        if out == 0 { return STATUS_INVALID_PARAMETER; }
+        let Some(oa) = get::<ObjectAttributes>(attrs) else { return STATUS_INVALID_PARAMETER };
+        if oa.length < size_of::<ObjectAttributes>() as u32 { return STATUS_INVALID_PARAMETER; }
+        let Some(name) = read_unicode_string(oa.object_name) else { return STATUS_INVALID_PARAMETER };
+        let Some((root, path)) = native_key_path(oa.root_directory, &name) else { return STATUS_OBJECT_NAME_NOT_FOUND };
+        let result = if create {
+            let now = rt::clock();
+            with_registry(|r| r.create_key(root, Some(path), None, now))
+        } else {
+            with_registry(|r| r.open_key(root, Some(path)).map(|k| (k, 2)))
+        };
+        match result {
+            Ok((key, action)) => {
+                put(out, key);
+                if disposition != 0 { put(disposition, action); }
+                STATUS_SUCCESS
+            }
+            Err(error) => registry_status(error),
+        }
+    })
+}
+
+win64_fn! {
+pub(crate) fn NtOpenKeyEx(out: u64, _access: u32, attrs: u64, options: u32) -> i32 {
+    if options != 0 { return STATUS_NOT_IMPLEMENTED; }
+    nt_key(out, attrs, false, 0)
+}
+pub(crate) fn NtCreateKey(out: u64, _access: u32, attrs: u64, _title: u32, _class: u64, options: u32, disposition: u64) -> i32 {
+    if options & !1 != 0 { return STATUS_NOT_IMPLEMENTED; }
+    nt_key(out, attrs, true, disposition)
+}
+pub(crate) fn NtDeleteKey(key: u64) -> i32 {
+    kernel(|_| {
+        let now = rt::clock();
+        with_registry(|r| r.delete_open_key(key, now)).map_or_else(registry_status, |()| STATUS_SUCCESS)
+    })
+}
+pub(crate) fn NtSetValueKey(key: u64, name: u64, _title: u32, kind: u32, data: u64, len: u32) -> i32 {
+    kernel(|_| {
+        if len > 16 * 1024 * 1024 || (len != 0 && data == 0) { return STATUS_INVALID_PARAMETER; }
+        let Some(name) = read_unicode_string(name) else { return STATUS_INVALID_PARAMETER };
+        let mut bytes = alloc::vec![0; len as usize];
+        if !read_bytes(data, &mut bytes) { return STATUS_INVALID_PARAMETER; }
+        let value = RegValue::decode_utf16(kind, &bytes);
+        let now = rt::clock();
+        with_registry(|r| r.set_value(key, Some(&name), value, now)).map_or_else(registry_status, |()| STATUS_SUCCESS)
+    })
+}
+pub(crate) fn NtQueryValueKey(key: u64, name: u64, class: u32, out: u64, len: u32, required: u64) -> i32 {
+    kernel(|_| {
+        if class != 2 { return STATUS_NOT_IMPLEMENTED; } // KeyValuePartialInformation
+        let Some(name) = read_unicode_string(name) else { return STATUS_INVALID_PARAMETER };
+        let value = match with_registry(|r| r.query_value(key, Some(&name))) {
+            Ok(value) => value,
+            Err(error) => return registry_status(error),
+        };
+        let bytes = value.encode_utf16();
+        let size = 12 + bytes.len() as u32;
+        put(required, size);
+        if out == 0 || len < 12 { return 0xc0000023u32 as i32; }
+        put(out, [0u32, value.kind(), size - 12]);
+        copy(out + 12, &bytes[..bytes.len().min((len - 12) as usize)]);
+        if len < size { 0x80000005u32 as i32 } else { STATUS_SUCCESS }
+    })
+}
+pub(crate) fn RtlFormatCurrentUserKeyPath(out: u64) -> i32 {
+    if out == 0 { return STATUS_INVALID_PARAMETER; }
+    kernel(|_| {
+        let units: Vec<u16> = CURRENT_USER_PATH.encode_utf16().chain(core::iter::once(0)).collect();
+        let buffer = crate::win64_extended::alloc_copy(&units);
+        if buffer == 0 { return STATUS_NO_MEMORY; }
+        let max_length = (units.len() * 2) as u16;
+        put(out, UnicodeString { length: max_length - 2, max_length, _pad: 0, buffer });
+        STATUS_SUCCESS
+    })
+}
+}
+
 win64_fn! {
 // --- ntdll.dll ---
 fn NtClose(handle: u64) -> i32 {
+    if crate::win64_registry::RegCloseKey(handle) == 0 { return STATUS_SUCCESS; }
     if rt::close_handle(handle) { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
 }
 fn NtCancelIoFileEx(_handle: u64, _iosb: u64, out_iosb: u64) -> i32 {
@@ -155,6 +310,8 @@ fn NtDuplicateObject(
     if rt::duplicate_handle(src_proc, src_handle, dst_proc, &mut out as *mut u64, access, 0, options) {
         put(dst_handle, out);
         STATUS_SUCCESS
+    } else if rt::last_error() == 5 {
+        0xc0000022u32 as i32
     } else {
         STATUS_INVALID_HANDLE
     }
@@ -165,7 +322,13 @@ fn NtMapViewOfSection(
 ) -> i32 {
     let off = if offset_ptr != 0 { get::<u64>(offset_ptr).unwrap_or(0) } else { 0 };
     let view_size = if view_size_ptr != 0 { get::<usize>(view_size_ptr).unwrap_or(0) } else { 0 };
-    let view = rt::map_view_of_file(section, 0xF001F, (off >> 32) as u32, off as u32, view_size);
+    let access = match _protect & 0xff {
+        2 => 4,
+        4 => 2,
+        8 => 1,
+        _ => return 0xc0000045u32 as i32,
+    };
+    let view = rt::map_view_of_file(section, access, (off >> 32) as u32, off as u32, view_size);
     if view == 0 {
         return STATUS_UNSUCCESSFUL;
     }
@@ -209,9 +372,22 @@ fn NtOpenFile(
     }
     STATUS_SUCCESS
 }
-fn NtQueryObject(_handle: u64, _info_class: u32, _buf: u64, _len: u32, ret_len: u64) -> i32 {
-    if ret_len != 0 { put(ret_len, 0u32); }
-    STATUS_NOT_IMPLEMENTED
+fn NtQueryObject(handle: u64, info_class: u32, buf: u64, len: u32, ret_len: u64) -> i32 {
+    const BASIC_SIZE: u32 = 56;
+    let size = if info_class == 0 { BASIC_SIZE } else { 0 };
+    if ret_len != 0 && !put(ret_len, size) { return 0xc0000005u32 as i32; }
+    if info_class != 0 { return STATUS_NOT_IMPLEMENTED; }
+    let Some((attributes, access, handles)) = kernel(|_| rt::object_basic_info(handle)) else {
+        return 0xc0000008u32 as i32;
+    };
+    if len < size { return 0xc0000004u32 as i32; }
+    let mut basic = [0u32; BASIC_SIZE as usize / 4];
+    basic[0] = attributes;
+    basic[1] = access;
+    basic[2] = handles;
+    basic[3] = handles;
+    if buf == 0 || !copy(buf, &basic) { return 0xc0000005u32 as i32; }
+    STATUS_SUCCESS
 }
 fn NtQueryInformationThread(_handle: u64, info_class: u32, buf: u64, len: u32, ret_len: u64) -> i32 {
     match info_class {
@@ -549,7 +725,7 @@ fn GetProcessHeaps(max_heaps: u32, out: u64) -> u32 {
 }
 fn GetProcessIdOfThread(_thread: u64) -> u32 { rt::pid() }
 fn GetUserDefaultLangID() -> u16 { 0x0409 } // en-US
-fn GetUserPreferredUILanguages(_flags: u32, out_num: u64, buf: u64, out_len: u64) -> u32 {
+pub(crate) fn GetUserPreferredUILanguages(_flags: u32, out_num: u64, buf: u64, out_len: u64) -> u32 {
     let lang: [u16; 7] = [b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0, 0];
     if out_num != 0 { put(out_num, 1u32); }
     if out_len == 0 { return fail(87); }
@@ -624,18 +800,7 @@ fn GetVolumeInformationW(
 fn GetFileAttributesExA(path_ptr: u64, info_level: u32, out: u64) -> u32 {
     if info_level != 0 || out == 0 { return fail(87); }
     let Some(path) = ansi(path_ptr) else { return fail(87); };
-    let Some((attrs, size)) = kernel(|_| rt::file_metadata(&path)) else {
-        return fail(2); // ERROR_FILE_NOT_FOUND
-    };
-    const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
-    // WIN32_FILE_ATTRIBUTE_DATA (36 bytes)
-    put(out, attrs);
-    put(out + 4, DEFAULT_FILETIME);
-    put(out + 12, DEFAULT_FILETIME);
-    put(out + 20, DEFAULT_FILETIME);
-    put(out + 28, (size >> 32) as u32);
-    put(out + 32, size as u32);
-    1
+    kernel(|_| crate::win64_extended::file_attributes_ex(&path, out))
 }
 fn GetDateFormatA(_lcid: u32, _flags: u32, _st: u64, _fmt: u64, out: u64, cap: i32) -> i32 {
     let text = "12/05/2026";
@@ -659,28 +824,24 @@ fn GetQueuedCompletionStatusEx(
     port: u64, entries: u64, count: u32, removed_out: u64, timeout_ms: u32, _alertable: u32,
 ) -> u32 {
     if entries == 0 || count == 0 || removed_out == 0 { return fail(87); }
-    let mut bytes = 0u32;
-    let mut key = 0u64;
-    let mut ov = 0u64;
-    let ok = crate::win64_sync_once::GetQueuedCompletionStatus(
-        port,
-        &mut bytes as *mut u32 as u64,
-        &mut key as *mut u64 as u64,
-        &mut ov as *mut u64 as u64,
-        timeout_ms,
-    );
-    if ok != 0 {
-        // OVERLAPPED_ENTRY: lpCompletionKey (8), lpOverlapped (8), Internal (8), dwNumberOfBytesTransferred (4), pad (4)
-        put(entries, key);
-        put(entries + 8, ov);
-        put(entries + 16, 0u64);
-        put(entries + 24, bytes);
-        put(removed_out, 1u32);
-        1
-    } else {
-        put(removed_out, 0u32);
-        0
+    put(removed_out,0u32);
+    let mut removed=0u32;
+    while removed<count {
+        let (mut bytes,mut key,mut ov)=(0u32,0u64,0u64);
+        let ok=crate::win64_sync_once::GetQueuedCompletionStatus(
+            port, &raw mut bytes as u64, &raw mut key as u64, &raw mut ov as u64,
+            if removed==0 {timeout_ms} else {0},
+        );
+        if ok==0 && ov==0 {break;}
+        let entry=entries+32*u64::from(removed);
+        put(entry,key);
+        put(entry+8,ov);
+        put(entry+16,if ok==0 {get::<u64>(ov).unwrap_or(0)} else {0});
+        put(entry+24,bytes);
+        removed+=1;
     }
+    put(removed_out,removed);
+    u32::from(removed!=0)
 }
 fn TrySubmitThreadpoolCallback(pfn: u64, ctx: u64, env: u64) -> u32 {
     let work = crate::win64_sync_once::CreateThreadpoolWork(pfn, ctx, env);
@@ -699,9 +860,11 @@ fn CreateWaitableTimerExA(sec: u64, name: u64, flags: u32, access: u32) -> u64 {
     let _ = name;
     crate::win64_sync_once::CreateWaitableTimerExW(sec, 0, flags, access)
 }
-fn OpenSemaphoreA(_access: u32, _inherit: u32, _name: u64) -> u64 {
-    fail(2);
-    0
+fn OpenSemaphoreW(_access: u32, _inherit: u32, name: u64) -> u64 {
+    rt::open_sync(name, true, aluminos_win64::sync::SyncKind::Semaphore)
+}
+fn OpenSemaphoreA(_access: u32, _inherit: u32, name: u64) -> u64 {
+    rt::open_sync(name, false, aluminos_win64::sync::SyncKind::Semaphore)
 }
 fn K32GetMappedFileNameW(_proc: u64, _lpv: u64, _out: u64, _cap: u32) -> u32 {
     fail(2)
@@ -713,10 +876,8 @@ fn GetSystemTimes(idle: u64, kernel_t: u64, user_t: u64) -> u32 {
     if user_t != 0 { put(user_t, ticks / 2); }
     1
 }
-fn K32GetProcessImageFileNameW(_proc: u64, out: u64, cap: u32) -> u32 {
-    let path = r"\Device\HarddiskVolume1\native\win64\apps\firefox\firefox.exe";
-    if out == 0 || cap == 0 { return 0; }
-    write_text(path, out, cap).saturating_sub(1)
+fn K32GetProcessImageFileNameW(process: u64, out: u64, cap: u32) -> u32 {
+    crate::win64_multiprocess::info::image_name(process,1,out,cap,true).unwrap_or_else(fail)
 }
 fn K32QueryWorkingSet(_proc: u64, _buf: u64, _size: u32) -> u32 { fail(50) }
 fn WriteProcessMemory(_proc: u64, base: u64, src: u64, size: usize, written: u64) -> u32 {
@@ -746,16 +907,34 @@ fn GetApplicationRestartSettings(_proc: u64, _cmd: u64, _len: u64, _flags: u64) 
 fn GetCurrentApplicationUserModelId(_len: u64, _out: u64) -> u32 { 15703 } // APPMODEL_ERROR_NO_APPLICATION
 fn GetCurrentPackageFamilyName(_len: u64, _out: u64) -> u32 { 15700 } // APPMODEL_ERROR_NO_PACKAGE
 fn GetCurrentPackageFullName(_len: u64, _out: u64) -> u32 { 15700 } // APPMODEL_ERROR_NO_PACKAGE
-fn GetNamedPipeServerProcessId(_pipe: u64, out_pid: u64) -> u32 {
-    if out_pid != 0 { put(out_pid, rt::pid()); }
-    1
+fn GetNamedPipeServerProcessId(pipe: u64, out_pid: u64) -> u32 {
+    pipe_process_id(pipe, out_pid, true)
 }
-fn GetProcessMitigationPolicy(_proc: u64, _policy: u32, buf: u64, len: usize) -> u32 {
-    if buf != 0 && len > 0 { copy(buf, &alloc::vec![0u8; len]); }
-    1
+fn GetNamedPipeClientProcessId(pipe: u64, out_pid: u64) -> u32 {
+    pipe_process_id(pipe, out_pid, false)
 }
-fn SetProcessDEPPolicy(_flags: u32) -> u32 { 1 }
-fn SetProcessMitigationPolicy(_policy: u32, _buf: u64, _len: usize) -> u32 { 1 }
+fn GetProcessMitigationPolicy(process:u64,policy:u32,buf:u64,len:usize)->u32 {
+    if buf==0 {return fail(87);}
+    kernel(|_| {
+        let pid=if process==u64::MAX {rt::pid()} else {
+            let Some(pid)=crate::win64_multiprocess::process_handle_pid(process) else {return fail(6);};
+            pid
+        };
+        match policy {
+            5 if len==8=>put(buf,0u64) as u32,
+            5 if len==16=>put(buf,[0u64;2]) as u32,
+            13 if len==4=>{
+                let denied=crate::win64_multiprocess::with_child(pid,|c|c.deny_children).unwrap_or(false);
+                put(buf,u32::from(denied)) as u32
+            }
+            15 if len==4=>put(buf,0u32) as u32,
+            5|13|15=>fail(87),
+            _=>fail(50),
+        }
+    })
+}
+fn SetProcessDEPPolicy(_flags:u32)->u32 {fail(50)}
+fn SetProcessMitigationPolicy(_policy:u32,_buf:u64,_len:usize)->u32 {fail(50)}
 fn SetDefaultDllDirectories(_flags: u32) -> u32 { 1 }
 fn SetDllDirectoryW(_path: u64) -> u32 { 1 }
 fn SetProcessShutdownParameters(_level: u32, _flags: u32) -> u32 { 1 }
@@ -764,18 +943,18 @@ fn SetThreadErrorMode(new_mode: u32, old_mode: u64) -> u32 {
     if old_mode != 0 { put(old_mode, 0u32); }
     1
 }
-fn IsProcessInJob(_proc: u64, _job: u64, out: u64) -> u32 {
-    if out != 0 { put(out, 0u32); }
-    1
+fn IsProcessInJob(process:u64,job:u64,out:u64)->u32 {
+    if out==0{return fail(87);}
+    kernel(|_|crate::win64_jobs::contains(process,job)).map_or_else(fail,|yes|put(out,u32::from(yes)) as u32)
 }
-fn QueryInformationJobObject(_job: u64, _class: u32, buf: u64, len: u32, ret_len: u64) -> u32 {
-    if buf != 0 && len > 0 { copy(buf, &alloc::vec![0u8; len as usize]); }
-    if ret_len != 0 { put(ret_len, len); }
-    1
+fn QueryInformationJobObject(job:u64,class:u32,buf:u64,len:u32,ret_len:u64)->u32 {
+    kernel(|_|crate::win64_jobs::query(job,class,buf,len,ret_len)).map_or_else(fail,|_|1)
 }
-fn TerminateJobObject(_job: u64, _code: u32) -> u32 { 1 }
+fn TerminateJobObject(job:u64,code:u32)->u32 {
+    kernel(|_|crate::win64_jobs::terminate(job,code)).map_or_else(fail,|_|1)
+}
 fn PowerCreateRequest(_ctx: u64) -> u64 {
-    static NEXT_POWER_REQ: AtomicU64 = AtomicU64::new(0x3680_0004);
+    static NEXT_POWER_REQ: AtomicU64 = AtomicU64::new(0x3700_0004);
     NEXT_POWER_REQ.fetch_add(4, Ordering::Relaxed)
 }
 fn PowerSetRequest(_req: u64, _kind: u32) -> u32 { 1 }
@@ -790,70 +969,47 @@ fn WaitNamedPipeA(_name: u64, _timeout: u32) -> u32 { fail(2) }
 fn TransactNamedPipe(_h: u64, _in: u64, _in_len: u32, _out: u64, _out_len: u32, _read: u64, _ov: u64) -> u32 { fail(50) }
 
 // --- advapi32.dll ---
-fn CreateWellKnownSid(sid_type: u32, _domain: u64, out_sid: u64, out_size: u64) -> u32 {
-    if out_size == 0 { return fail(87); }
-    let needed = 12u32;
-    let cap = get::<u32>(out_size).unwrap_or(0);
-    put(out_size, needed);
-    if out_sid == 0 || cap < needed {
-        return fail(122); // ERROR_INSUFFICIENT_BUFFER
-    }
-    // Revision=1, SubAuthCount=1, Authority=5 (NT Authority), SubAuth0=sid_type
-    let mut sid = [0u8; 12];
-    sid[0] = 1;
-    sid[1] = 1;
-    sid[7] = 5;
-    sid[8..12].copy_from_slice(&sid_type.to_le_bytes());
-    copy(out_sid, &sid);
+fn CreateWellKnownSid(kind: u32, domain: u64, out: u64, size: u64) -> u32 {
+    let Some(cap) = get::<u32>(size) else { return fail(87); };
+    if domain != 0 { return fail(50); }
+    let Some(sid) = kernel(|_| aluminos_win64::sid::well_known(kind)) else { return fail(87); };
+    put(size, sid.len() as u32);
+    if out == 0 || (cap as usize) < sid.len() { return fail(122); }
+    copy(out, &sid);
     1
 }
-fn CopySid(dst_len: u32, dst: u64, src: u64) -> u32 {
-    if dst < 0x10000 || src < 0x10000 || dst_len < 8 { return fail(87); }
-    let sub_count = get::<u8>(src + 1).unwrap_or(0).min(15) as usize;
-    let len = 8 + sub_count * 4;
-    if (dst_len as usize) < len { return fail(122); }
-    let mut buf = alloc::vec![0u8; len];
-    if !read_bytes(src, &mut buf) { return fail(87); }
-    copy(dst, &buf);
-    1
+fn CopySid(len: u32, dst: u64, src: u64) -> u32 {
+    if dst == 0 { return fail(87); }
+    kernel(|_| {
+        let bytes = crate::win64_security::read_sid(src)?;
+        if (len as usize) < bytes.len() { return Err(122); }
+        copy(dst, &bytes);
+        Ok(1)
+    }).unwrap_or_else(fail)
 }
 fn EqualSid(a: u64, b: u64) -> u32 {
-    if a < 0x10000 || b < 0x10000 { return 0; }
-    let ca = get::<u8>(a + 1).unwrap_or(0).min(15) as usize;
-    let cb = get::<u8>(b + 1).unwrap_or(0).min(15) as usize;
-    if ca != cb { return 0; }
-    let len = 8 + ca * 4;
-    let mut ba = alloc::vec![0u8; len];
-    let mut bb = alloc::vec![0u8; len];
-    u32::from(read_bytes(a, &mut ba) && read_bytes(b, &mut bb) && ba == bb)
+    kernel(|_| {
+        let left = crate::win64_security::read_sid(a)?;
+        let right = crate::win64_security::read_sid(b)?;
+        Ok(u32::from(left == right))
+    }).unwrap_or_else(fail)
 }
-fn ConvertSidToStringSidA(_sid: u64, out_str: u64) -> u32 {
-    if out_str == 0 { return fail(87); }
-    let s = b"S-1-5-21-1000-1000-1000-1001\0";
-    let p = rt::alloc(s.len(), false);
-    if p == 0 { return fail(14); }
-    copy(p, s);
-    put(out_str, p);
-    1
+fn ConvertStringSidToSidW(text: u64, out: u64) -> u32 {
+    if text == 0 || out == 0 { return fail(87); }
+    sid_from_text(wide(text), out)
 }
-fn ConvertSidToStringSidW(_sid: u64, out_str: u64) -> u32 {
-    if out_str == 0 { return fail(87); }
-    let s = "S-1-5-21-1000-1000-1000-1001";
-    let p = rt::alloc((s.len() + 1) * 2, false);
-    if p == 0 { return fail(14); }
-    let _ = write_text(s, p, (s.len() + 1) as u32);
-    put(out_str, p);
-    1
+fn ConvertStringSidToSidA(text: u64, out: u64) -> u32 {
+    if text == 0 || out == 0 { return fail(87); }
+    sid_from_text(ansi(text), out)
+}
+fn ConvertSidToStringSidA(sid: u64, out: u64) -> u32 {
+    sid_to_text(sid, out, false)
+}
+fn ConvertSidToStringSidW(sid: u64, out: u64) -> u32 {
+    sid_to_text(sid, out, true)
 }
 fn LsaNtStatusToWinError(status: i32) -> u32 { RtlNtStatusToDosError(status) }
-fn DuplicateToken(_existing: u64, _level: u32, out_tok: u64) -> u32 {
-    static NEXT_DUP_TOK: AtomicU64 = AtomicU64::new(0x3700_0004);
-    if out_tok != 0 {
-        put(out_tok, NEXT_DUP_TOK.fetch_add(4, Ordering::Relaxed));
-    }
-    1
-}
-fn SetThreadToken(_thread: u64, _tok: u64) -> u32 { 1 }
+fn SetThreadToken(thread: u64, tok: u64) -> u32 { if thread == 0 && tok == 0 { 1 } else { fail(50) } }
 fn BuildTrusteeWithSidW(trustee: u64, sid: u64) {
     if trustee != 0 {
         copy(trustee, &[0u8; 32]);
@@ -861,17 +1017,13 @@ fn BuildTrusteeWithSidW(trustee: u64, sid: u64) {
         put(trustee + 24, sid);
     }
 }
-fn GetSecurityDescriptorDacl(_sd: u64, present: u64, dacl: u64, defaulted: u64) -> u32 {
-    if present != 0 { put(present, 0u32); }
-    if dacl != 0 { put(dacl, 0u64); }
-    if defaulted != 0 { put(defaulted, 0u32); }
-    1
+fn GetSecurityDescriptorDacl(sd: u64, present: u64, dacl: u64, defaulted: u64) -> u32 {
+    crate::win64_sysapi::descriptor_part(sd, 3, present, dacl, defaulted)
 }
 fn GetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64, _sd: u64) -> u32 { 5 }
-fn SetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64) -> u32 { 0 }
-fn SetEntriesInAclW(_count: u32, _list: u64, _old: u64, new_acl: u64) -> u32 {
-    if new_acl != 0 { put(new_acl, 0u64); }
-    0
+fn SetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64) -> u32 { 50 }
+fn SetEntriesInAclW(count:u32, list:u64, old:u64, out:u64) -> u32 {
+    crate::win64_security::merge_acl(count,list,old,out)
 }
 fn CreatePrivateObjectSecurityEx(_p: u64, _c: u64, _new: u64, _ty: u64, _is_dir: u32, _auto: u32, _tok: u64, _map: u64) -> u32 { fail(50) }
 fn DestroyPrivateObjectSecurity(_sd: u64) -> u32 { 1 }
@@ -1021,6 +1173,11 @@ fn CoIncrementMTAUsage(out_cookie: u64) -> i32 {
     if out_cookie != 0 { put(out_cookie, 0x4900_0001u64); }
     0
 }
+fn RoInitialize(mode: u32) -> i32 {
+    if mode > 1 { return 0x80070057u32 as i32; }
+    init_apartment(mode == 1)
+}
+fn RoUninitialize() { uninit_apartment(); }
 fn RoGetActivationFactory(_class_id: u64, _iid: u64, out_factory: u64) -> i32 {
     if out_factory != 0 { put(out_factory, 0u64); }
     REGDB_E_CLASSNOTREG
@@ -1041,67 +1198,58 @@ fn WindowsCreateStringReference(src: u64, len: u32, header: u64, out_hstr: u64) 
 }
 
 // --- user32 DPI ---
-fn GetThreadDpiAwarenessContext() -> u64 { (-3i64) as u64 }
-fn AreDpiAwarenessContextsEqual(a: u64, b: u64) -> u32 { u32::from(a == b) }
+pub(crate) fn SetProcessDPIAware() -> u32 {
+    SetProcessDpiAwarenessContext((-2i64) as u64)
+}
+pub(crate) fn SetProcessDpiAwarenessContext(ctx: u64) -> u32 {
+    if IsValidDpiAwarenessContext(ctx) == 0 { return fail(87); }
+    if set_process_dpi_context(ctx as i32) { 1 } else { fail(5) }
+}
+fn GetThreadDpiAwarenessContext() -> u64 {
+    let teb = rt::teb_va();
+    let local = if teb == 0 { 0 } else { get::<i32>(teb + TEB_DPI_CONTEXT).unwrap_or(0) };
+    effective_dpi_context(local, process_dpi_context()) as u64
+}
+fn AreDpiAwarenessContextsEqual(a: u64, b: u64) -> u32 {
+    u32::from(a == b && IsValidDpiAwarenessContext(a) != 0)
+}
 fn IsValidDpiAwarenessContext(ctx: u64) -> u32 {
-    let signed = ctx as i64;
-    u32::from((-5..=-1).contains(&signed))
+    u32::from(i32::try_from(ctx as i64).ok().and_then(dpi_awareness).is_some())
 }
 fn GetAwarenessFromDpiAwarenessContext(ctx: u64) -> i32 {
-    match ctx as i64 {
-        -1 => 0,      // DPI_AWARENESS_UNAWARE
-        -2 => 1,      // DPI_AWARENESS_SYSTEM_AWARE
-        -3 | -4 => 2, // DPI_AWARENESS_PER_MONITOR_AWARE
-        -5 => 0,      // DPI_AWARENESS_UNAWARE_GDISCALED
-        _ => -1,      // DPI_AWARENESS_INVALID
-    }
+    i32::try_from(ctx as i64).ok().and_then(dpi_awareness).map_or(-1, |a| a as i32)
 }
-fn GetSystemMetricsForDpi(index: i32, _dpi: u32) -> i32 {
-    let (w, h) = rt::physical_output_size();
-    match index {
-        0 => w as i32,  // SM_CXSCREEN
-        1 => h as i32,  // SM_CYSCREEN
-        2 => 17,        // SM_CXVSCROLL
-        3 => 17,        // SM_CYHSCROLL
-        4 => 23,        // SM_CYCAPTION
-        5 | 6 => 1,     // SM_CXBORDER / SM_CYBORDER
-        11 | 12 => 32,  // SM_CXICON / SM_CYICON
-        13 | 14 => 32,  // SM_CXCURSOR / SM_CYCURSOR
-        15 => 20,       // SM_CYMENU
-        32 | 33 => 4,   // SM_CXFRAME / SM_CYFRAME
-        49 | 50 => 16,  // SM_CXSMICON / SM_CYSMICON
-        78 => w as i32, // SM_CXVIRTUALSCREEN
-        79 => h as i32, // SM_CYVIRTUALSCREEN
-        80 => 1,        // SM_CMONITORS
-        _ => 0,
-    }
+fn GetSystemMetricsForDpi(index:i32,dpi:u32)->i32 {
+    kernel(|_|aluminos_win64::window::metric(index,dpi,crate::win64_runtime::primary_output_size()))
+}
+fn GetWindowDpiAwarenessContext(hwnd: u64) -> u64 {
+    kernel(|_| rt::window_dpi_context(hwnd)).map_or_else(|| u64::from(fail(1400)), |v| v as u64)
 }
 fn GetDpiForWindow(_hwnd: u64) -> u32 { 96 }
 fn EnableNonClientDpiScaling(_hwnd: u64) -> u32 { 1 }
-fn SetThreadDpiAwarenessContext(_ctx: u64) -> u64 { (-3i64) as u64 }
+fn SetThreadDpiAwarenessContext(ctx: u64) -> u64 {
+    let teb = rt::teb_va();
+    if teb == 0 || IsValidDpiAwarenessContext(ctx) == 0 { return u64::from(fail(87)); }
+    let old = GetThreadDpiAwarenessContext();
+    put(teb + TEB_DPI_CONTEXT, ctx as i32);
+    old
+}
 
 // --- ole32 / combase / winrt extended ---
 fn CoGetApartmentType(apt_type: u64, apt_qual: u64) -> i32 {
     if apt_type == 0 || apt_qual == 0 {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
-    put(apt_type, 0u32); // APTTYPE_STA
+    let teb = rt::teb_va();
+    let kind = (teb != 0).then(|| get::<Apartment>(teb + TEB_APARTMENT)).flatten().and_then(|a| a.kind());
+    let Some(kind) = kind else { return 0x800401f0u32 as i32 };
+    put(apt_type, kind);
     put(apt_qual, 0u32); // APTTYPEQUALIFIER_NONE
     0
 }
 fn CoGetCallerTID(tid_out: u64) -> i32 {
     if tid_out != 0 { put(tid_out, rt::tid() as u32); }
     0
-}
-fn CoTaskMemRealloc(pv: u64, cb: usize) -> u64 {
-    if pv == 0 {
-        return rt::alloc(cb.max(1), false);
-    }
-    if cb == 0 {
-        rt::free(pv);
-        return 0;
-    }
-    rt::realloc(pv, cb, 0)
 }
 fn CLSIDFromString(_s: u64, out_clsid: u64) -> i32 {
     if out_clsid != 0 { copy(out_clsid, &[0u8; 16]); }
@@ -1133,8 +1281,11 @@ fn DoDragDrop(_data: u64, _src: u64, _eff: u32, out_eff: u64) -> i32 {
     if out_eff != 0 { put(out_eff, 0u32); }
     0x0004_0101 // DRAGDROP_S_CANCEL
 }
-fn OleInitialize(_res: u64) -> i32 { 0 }
-fn OleUninitialize() {}
+fn OleInitialize(res: u64) -> i32 {
+    if res != 0 { return 0x80070057u32 as i32; }
+    init_apartment(false)
+}
+fn OleUninitialize() { uninit_apartment(); }
 fn RevokeDragDrop(_hwnd: u64) -> i32 { 0 }
 fn OleFlushClipboard() -> i32 { 0 }
 fn OleSetClipboard(_data: u64) -> i32 { 0 }
@@ -1287,7 +1438,10 @@ fn ShellExecuteExW(_info: u64) -> u32 { fail(2) }
 
 // --- shlwapi extended ---
 fn AssocQueryStringW(_flags: u32, _str: u32, _assoc: u64, _extra: u64, _out: u64, _cch: u64) -> i32 { E_FAIL }
-fn IsOS(_feature: u32) -> u32 { 0 }
+fn IsOS(feature: u32) -> u32 {
+    // OS_NT, OS_WIN2000ORGREATER. The local workstation is not domain joined.
+    u32::from(matches!(feature, 1 | 7))
+}
 fn PathCombineW(out: u64, dir: u64, file: u64) -> u64 {
     if out == 0 { return 0; }
     let d = wide(dir).unwrap_or_default();
@@ -1303,6 +1457,16 @@ fn PathCombineW(out: u64, dir: u64, file: u64) -> u64 {
     };
     let _ = write_text(&combined, out, 260);
     out
+}
+fn PathFindExtensionW(path:u64)->u64 {
+    if path == 0 {return 0;}
+    let offset=aluminos_win64::abi::extension_offset((0..32768).map(|i|get::<u16>(path+i*2).unwrap_or(0)));
+    if offset==32768 {return 0;}
+    path+offset as u64*2
+}
+fn PathRemoveExtensionW(path:u64) {
+    let ext=PathFindExtensionW(path);
+    if ext!=0 {put(ext,0u16);}
 }
 fn PathFindFileNameW(path: u64) -> u64 {
     if path == 0 { return 0; }
@@ -1534,8 +1698,9 @@ fn NtQuerySection(
     if info_buf == 0 || info_len < BASIC_INFO_LEN {
         return 0xC000_0023u32 as i32; // STATUS_BUFFER_TOO_SMALL
     }
-    let Some(size) = kernel(|_| rt::section_size(handle)) else {
-        return STATUS_INVALID_HANDLE;
+    let size = match kernel(|_| rt::section_size(handle)) {
+        Ok(size) => size,
+        Err(status) => return status,
     };
     put(info_buf, 0u64); // BaseAddress
     put(info_buf + 8, 0x0800_0000u32); // SEC_COMMIT
@@ -1787,6 +1952,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetCurrentPackageFullName => GetCurrentPackageFullName as *const (),
         ExtendedWin32Api::GetDateFormatA => GetDateFormatA as *const (),
         ExtendedWin32Api::GetFileAttributesExA => GetFileAttributesExA as *const (),
+        ExtendedWin32Api::GetNamedPipeClientProcessId => GetNamedPipeClientProcessId as *const (),
         ExtendedWin32Api::GetNamedPipeServerProcessId => GetNamedPipeServerProcessId as *const (),
         ExtendedWin32Api::GetProcessHandleCount => GetProcessHandleCount as *const (),
         ExtendedWin32Api::GetProcessHeaps => GetProcessHeaps as *const (),
@@ -1810,6 +1976,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::K32GetMappedFileNameW => K32GetMappedFileNameW as *const (),
         ExtendedWin32Api::K32GetProcessImageFileNameW => K32GetProcessImageFileNameW as *const (),
         ExtendedWin32Api::K32QueryWorkingSet => K32QueryWorkingSet as *const (),
+        ExtendedWin32Api::OpenSemaphoreW => OpenSemaphoreW as *const (),
         ExtendedWin32Api::OpenSemaphoreA => OpenSemaphoreA as *const (),
         ExtendedWin32Api::PowerClearRequest => PowerClearRequest as *const (),
         ExtendedWin32Api::PowerCreateRequest => PowerCreateRequest as *const (),
@@ -1854,6 +2021,8 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::lstrcpynW => lstrcpynW as *const (),
         // advapi32
         ExtendedWin32Api::BuildTrusteeWithSidW => BuildTrusteeWithSidW as *const (),
+        ExtendedWin32Api::ConvertStringSidToSidA => ConvertStringSidToSidA as *const (),
+        ExtendedWin32Api::ConvertStringSidToSidW => ConvertStringSidToSidW as *const (),
         ExtendedWin32Api::ConvertSidToStringSidA => ConvertSidToStringSidA as *const (),
         ExtendedWin32Api::ConvertSidToStringSidW => ConvertSidToStringSidW as *const (),
         ExtendedWin32Api::CopySid => CopySid as *const (),
@@ -1864,7 +2033,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CredReadA => CredReadA as *const (),
         ExtendedWin32Api::CredWriteA => CredWriteA as *const (),
         ExtendedWin32Api::DestroyPrivateObjectSecurity => DestroyPrivateObjectSecurity as *const (),
-        ExtendedWin32Api::DuplicateToken => DuplicateToken as *const (),
+        ExtendedWin32Api::DuplicateToken => crate::win64_security::DuplicateToken as *const (),
         ExtendedWin32Api::EqualSid => EqualSid as *const (),
         ExtendedWin32Api::EventWrite => EventWrite as *const (),
         ExtendedWin32Api::GetNamedSecurityInfoW => GetNamedSecurityInfoW as *const (),
@@ -1895,6 +2064,8 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::UuidToStringW => UuidToStringW as *const (),
         ExtendedWin32Api::CoCreateFreeThreadedMarshaler => CoCreateFreeThreadedMarshaler as *const (),
         ExtendedWin32Api::CoIncrementMTAUsage => CoIncrementMTAUsage as *const (),
+        ExtendedWin32Api::RoInitialize => RoInitialize as *const (),
+        ExtendedWin32Api::RoUninitialize => RoUninitialize as *const (),
         ExtendedWin32Api::RoGetActivationFactory => RoGetActivationFactory as *const (),
         ExtendedWin32Api::RoGetAgileReference => RoGetAgileReference as *const (),
         ExtendedWin32Api::WindowsCreateStringReference => WindowsCreateStringReference as *const (),
@@ -1912,6 +2083,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::WSCEnumProtocols => WSCEnumProtocols as *const (),
         ExtendedWin32Api::WSCGetProviderInfo => WSCGetProviderInfo as *const (),
         ExtendedWin32Api::WSCGetProviderPath => WSCGetProviderPath as *const (),
+        ExtendedWin32Api::GetWindowDpiAwarenessContext => GetWindowDpiAwarenessContext as *const (),
         ExtendedWin32Api::GetThreadDpiAwarenessContext => GetThreadDpiAwarenessContext as *const (),
         ExtendedWin32Api::AreDpiAwarenessContextsEqual => AreDpiAwarenessContextsEqual as *const (),
         ExtendedWin32Api::IsValidDpiAwarenessContext => IsValidDpiAwarenessContext as *const (),
@@ -1929,7 +2101,6 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CoMarshalInterThreadInterfaceInStream => CoMarshalInterThreadInterfaceInStream as *const (),
         ExtendedWin32Api::CoRegisterChannelHook => CoRegisterChannelHook as *const (),
         ExtendedWin32Api::CoRegisterMessageFilter => CoRegisterMessageFilter as *const (),
-        ExtendedWin32Api::CoTaskMemRealloc => CoTaskMemRealloc as *const (),
         ExtendedWin32Api::CreateBindCtx => CreateBindCtx as *const (),
         ExtendedWin32Api::CreateStreamOnHGlobal => CreateStreamOnHGlobal as *const (),
         ExtendedWin32Api::DoDragDrop => DoDragDrop as *const (),
@@ -1963,6 +2134,8 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::AssocQueryStringW => AssocQueryStringW as *const (),
         ExtendedWin32Api::IsOS => IsOS as *const (),
         ExtendedWin32Api::PathCombineW => PathCombineW as *const (),
+        ExtendedWin32Api::PathFindExtensionW => PathFindExtensionW as *const (),
+        ExtendedWin32Api::PathRemoveExtensionW => PathRemoveExtensionW as *const (),
         ExtendedWin32Api::PathFindFileNameW => PathFindFileNameW as *const (),
         ExtendedWin32Api::PathIsNetworkPathW => PathIsNetworkPathW as *const (),
         ExtendedWin32Api::PathUnExpandEnvStringsW => PathUnExpandEnvStringsW as *const (),

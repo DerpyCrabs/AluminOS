@@ -70,6 +70,15 @@ impl Mailbox {
         slot.state = State::Finished(reply.result, reply.meta);
         Ok(reply.ticket)
     }
+    /// Terminal owner failure. Complete one unfinished ticket without
+    /// disturbing published results. Drop any queued payload outside the lock.
+    pub fn fail_next(&mut self, error: Error) -> Option<(Ticket, Option<Request>)> {
+        let slot = self.slots.iter_mut().flatten()
+            .find(|slot| !matches!(slot.state, State::Finished(..)))?;
+        let old = core::mem::replace(&mut slot.state, State::Finished(Err(error), ReplyMeta::default()));
+        Some((slot.ticket, match old { State::Queued(request) => Some(request), _ => None }))
+    }
+
     /// Non-consuming condition for scheduler compare-and-park. Invalid tickets
     /// are errors rather than a condition that could sleep forever.
     pub fn ready(&self, ticket: Ticket) -> Result<bool, Error> {
@@ -140,6 +149,7 @@ impl<D: BlockDevice> Worker<D> {
     pub fn quiescent(&self)->bool{
         !self.owner.failed()&&self.work.iter().all(Option::is_none)&&self.internal.is_none()&&self.owner.outstanding()==0&&!self.has_background_work()
     }
+    pub fn failure(&self) -> Option<(&'static str, Error)> { self.owner.failure() }
     pub fn failed(&self)->bool{self.owner.failed()&&self.work.iter().all(Option::is_none)}
     pub fn device(&self)->&D{self.owner.device()}
     pub fn tx_flushes(&self)->u64{self.owner.tx_flushes()}
@@ -188,6 +198,25 @@ impl<D: BlockDevice> Worker<D> {
 mod tests {
     extern crate alloc;
     use super::*;
+
+    #[test]
+    fn owner_failure_completes_pending_tickets_and_preserves_a_published_reply() {
+        let mut mailbox = Mailbox::new().unwrap();
+        let mut submit = || mailbox.submit(Request::PathMetadata { path: "/test".into(), follow: true }).ok().unwrap();
+        let (done, active, queued) = (submit(), submit(), submit());
+        mailbox.dispatch().unwrap();
+        mailbox.dispatch().unwrap();
+        mailbox.publish(Reply { ticket: done, result: Err(Error::Unsupported), meta: ReplyMeta::default() }).ok().unwrap();
+        let failure = Error::Io(aluminos_block::Error::Resources);
+        assert!(matches!(mailbox.fail_next(failure), Some((t, None)) if t == active));
+        assert!(matches!(mailbox.fail_next(failure), Some((t, Some(_))) if t == queued));
+        assert!(mailbox.fail_next(failure).is_none());
+        for (ticket, error) in [(done, Error::Unsupported), (active, failure), (queued, failure)] {
+            assert!(mailbox.ready(ticket).unwrap());
+            assert!(matches!(mailbox.take(ticket), Ok(Some(Err(e))) if e == error));
+        }
+        assert_eq!((mailbox.outstanding(), mailbox.reserved_payload()), (0, 0));
+    }
 
     #[test]
     fn temporarily_full_distinguishes_transient_pressure_from_oversized() {

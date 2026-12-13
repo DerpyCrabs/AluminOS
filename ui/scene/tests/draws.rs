@@ -367,3 +367,18 @@ fn translucent_isolation_does_not_occlude_background_but_is_culled_by_opaque_cov
     let p2 = scene.capture_composition(20, 20).unwrap();
     assert_eq!(p2.draws().map(|d| d.id.node).collect::<Vec<_>>(), [opaque_top]);
 }
+
+#[test]
+fn packed_windows_pixels_are_opaque_and_preserve_red_and_blue() {
+    use aluminos_scene::{Frame, Content, CpuRenderer, Node, Renderer, Scene};
+    let bytes = vec![0, 0, 255, 0, 255, 0, 0, 37];
+    let address = bytes.as_ptr();
+    let image = Frame::from_bgrx(2, 1, bytes).unwrap();
+    assert_eq!(image.bytes().as_ptr(), address);
+    let mut scene = Scene::new();
+    scene.insert(None, Node { content: Content::Image(image), ..Node::group() }).unwrap();
+    let mut frame = Frame::new(2, 1, 8).unwrap();
+    CpuRenderer.render(&scene, &mut frame);
+    assert_eq!(frame.bytes(), &[255, 0, 0, 255, 0, 0, 255, 255]);
+    assert!(Frame::from_bgrx(2, 1, vec![0; 7]).is_err());
+}

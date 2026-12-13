@@ -95,6 +95,7 @@ pub struct Backend {
     pub pages: Rc<Cell<usize>>,
     pub files: std::sync::Arc<DropCount>,
     pub descriptor_closes: std::sync::atomic::AtomicUsize,
+    pub prepare_lock_hook: RefCell<Option<Box<dyn FnOnce()>>>,
     pub lock_conflict: Cell<Option<FileLock>>,
     pub lock_query: Cell<Option<(u64,u64,FileLockKind)>>,
     pub io_hook: RefCell<Option<Box<dyn Fn()>>>,
@@ -139,6 +140,7 @@ impl Backend {
             pages: Rc::new(Cell::new(0)),
             files: std::sync::Arc::new(DropCount(std::sync::atomic::AtomicUsize::new(0))),
             descriptor_closes: std::sync::atomic::AtomicUsize::new(0),
+            prepare_lock_hook: RefCell::new(None),
             lock_conflict: Cell::new(None),lock_query:Cell::new(None),
             io_hook: RefCell::new(None), park_pair: None, park_entered: None,
             opens: Cell::new(0),
@@ -349,7 +351,13 @@ unsafe impl NativeServices for Backend {
         self.sync_result.get()
     }
     fn descriptor_closed(&self,_file:&File){self.descriptor_closes.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+    fn prepare_file_lock(&self, _: &File) -> Result<()> {
+        assert_eq!(self.depth.get(), 0);
+        if let Some(hook) = self.prepare_lock_hook.take() { hook(); }
+        Ok(())
+    }
     fn query_file_lock(&self,_file:&File,start:u64,length:u64,kind:FileLockKind)->Result<Option<FileLock>>{
+        assert!(self.depth.get() > 0);
         self.lock_query.set(Some((start,length,kind)));Ok(self.lock_conflict.get())
     }
     fn file_kind(&self, file: &File) -> Result<FileKind> {

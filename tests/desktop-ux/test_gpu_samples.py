@@ -31,6 +31,17 @@ class GPUObservations(unittest.TestCase):
         rows[3]['detail']=-1
         with self.assertRaises(ValueError):summarize(rows)
 
+    def test_copy_counters_distinguish_cached_textures_from_missing_samples(self):
+        rows=self.frame(upload=0)
+        self.assertIsNone(summarize(rows)['outputs']['0']['copied_pixels'])
+        cached=dict(rows[3],kind='gpu-cached-textures',detail=2)
+        pixels=dict(rows[3],kind='gpu-copied-pixels',detail=4608)
+        frame=summarize(rows+[cached,pixels])['frames'][0]
+        self.assertEqual((frame['cached_textures'],frame['textures'],frame['copied_pixels'],frame['upload_bytes']),
+                         (2,3,4608,0))
+        for bad in ([cached],[pixels],[dict(cached,detail=4),pixels],[cached,dict(pixels,detail=0)]):
+            with self.assertRaises(ValueError):summarize(rows+bad)
+
     def test_outputs_keep_independent_clocks_and_frame_sequences(self):
         primary=self.frame()+self.frame(2,200,1900,0)
         secondary=[dict(row,view=1) for row in self.frame(1,10,5)+self.frame(2,60,505,0)]

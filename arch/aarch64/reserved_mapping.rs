@@ -12,6 +12,10 @@ pub struct SharedPhysExtent {
 
 #[allow(dead_code)]
 impl SharedPhysExtent {
+    // This backend does not implement commit_shared_batch.
+    pub fn new_data(_pages: Pages<'static>) -> Option<Arc<Self>> {
+        None
+    }
     pub fn new(pages: Pages<'static>) -> Arc<Self> {
         Arc::new(Self { pages })
     }

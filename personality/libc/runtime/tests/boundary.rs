@@ -813,6 +813,26 @@ fn descriptor_close_notifications_cover_alias_replacement_and_exit() {
 }
 
 #[test]
+fn fcntl_rechecks_the_pinned_file_after_unmasked_preparation() {
+    unsafe {
+        let b = Box::leak(Box::new(Backend::new()));
+        let r = &*Box::leak(Box::new(Runtime::<_,8,8,8>::new(b, config(), [None,None,None]).unwrap()));
+        let (mut fd, mut other) = (-1, -1);
+        assert_eq!(r.open(c"/lazy".as_ptr(), 2, 0, &mut fd), 0);
+        assert_eq!(r.open(c"/other".as_ptr(), 2, 0, &mut other), 0);
+        b.prepare_lock_hook.replace(Some(Box::new(move || assert_eq!(r.dup2(other, 0, fd), 0))));
+        let mut lock = abi::Flock { kind: 1, whence: 0, start: 0, length: 0, pid: 0 };
+        let mut out = -1;
+        assert_eq!(r.fcntl(fd, 5, (&mut lock as *mut abi::Flock) as usize, &mut out), 9);
+        assert_eq!(out, -1);
+        assert_eq!(b.lock_query.get(), None);
+        b.prepare_lock_hook.replace(Some(Box::new(move || assert_eq!(r.close(fd), 0))));
+        assert_eq!(r.fcntl(fd, 6, (&mut lock as *mut abi::Flock) as usize, &mut out), 9);
+        assert_eq!(r.close(other), 0);
+    }
+}
+
+#[test]
 fn fcntl_reports_conflict_owner_and_normalized_range(){
     unsafe {
         let b=Box::leak(Box::new(Backend::new()));

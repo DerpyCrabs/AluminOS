@@ -91,10 +91,13 @@ def assignment(out, seconds):
                 yield
         finally:_active=None
 
+def gpu_device():
+    return f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=on,rombar=0,ats=off'
+
 def arguments():
     if not enabled():return []
     if _active is None:raise RuntimeError('Intel arguments require active ownership')
-    args = ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=on,rombar=0,ats=off']
+    args = ['-device',gpu_device()]
     if _lpss_device is not None:
         args += ['-device', f'vfio-pci,host={_lpss_device},bus=pcie.0,addr=0x9,rombar=0']
     return args

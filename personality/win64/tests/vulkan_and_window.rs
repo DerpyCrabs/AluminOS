@@ -7,20 +7,20 @@ use aluminos_win64::{
 #[test]
 fn classes_handles_and_lifecycle() {
     let mut m = WindowManager::new();
-    let atom = m.register_class("Main", 12, 8, 3);
+    let atom = m.register_class(1, "Main", 12, 8, 3);
     assert_ne!(atom, 0);
-    assert_eq!(m.register_class("MAIN", 1, 2, 0), 0);
-    assert_eq!(m.class_by_name("main").unwrap().instance, 8);
-    assert_eq!(m.class_by_atom(atom).unwrap().style, 3);
-    assert!(m.create_window(0u16, "", 0, 0, 1, 1, 0, 0, 22).is_none());
+    assert_eq!(m.register_class(1, "MAIN", 1, 2, 0), 0);
+    assert_eq!(m.class_by_name(1, "main").unwrap().instance, 8);
+    assert_eq!(m.class_by_atom(1, atom).unwrap().style, 3);
+    assert!(m.create_window(1, 0u16, "", 0, 0, 1, 1, 0, 0, 22).is_none());
     let a = m
-        .create_window(atom, "First", -1, 2, 100, 200, 0x10000000, 0, 22)
+        .create_window(1, atom, "First", -1, 2, 100, 200, 0x10000000, 0, 22)
         .unwrap();
     let b = m
-        .create_window("main", "Second", 0, 0, 1, 2, 0, 0, 23)
+        .create_window(1, "main", "Second", 0, 0, 1, 2, 0, 0, 23)
         .unwrap();
     assert_eq!((a, b), (0x10000, 0x10010));
-    assert!(m.get(a).unwrap().visible);
+    assert!(m.get(a).unwrap().visible());
     assert_eq!(m.get(a).unwrap().wnd_proc, 12);
     m.get_mut(b).unwrap().user_data = 42;
     assert_eq!(m.get(b).unwrap().user_data, 42);

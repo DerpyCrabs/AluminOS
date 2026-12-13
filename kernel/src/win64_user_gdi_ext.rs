@@ -11,6 +11,9 @@ use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 use spin::Mutex;
+use aluminos_win64::user_objects::{DESKTOP_ALL, STATION_ALL, UserObjects};
+use aluminos_win64::window::{INPUT_DESKTOP, SESSION_SID, WINDOW_STATION};
+pub(crate) static USER_OBJECTS: Mutex<UserObjects> = Mutex::new(UserObjects::new());
 
 use crate::arch::win64::win64_fn;
 use crate::win64_extended::{copy, fail, get, kernel, put, wide, write_text};
@@ -38,6 +41,7 @@ static WIN32_TIMERS: Mutex<BTreeMap<(u64, u64), Win32Timer>> = Mutex::new(BTreeM
 /// Clear process-scoped window properties, registered message atoms, timers,
 /// and extended GDI handles between Win64 process runs.
 pub fn reset() {
+    *USER_OBJECTS.lock() = UserObjects::new();
     NEXT_WIN_MSG.store(0xC000, Ordering::Relaxed);
     REGISTERED_MSGS.lock().clear();
     WINDOW_PROPS.lock().clear();
@@ -48,6 +52,17 @@ pub fn reset() {
 }
 
 #[inline]
+pub(crate) fn register_message(name: Option<String>) -> u32 {
+    let Some(name) = name.filter(|s| !s.is_empty()) else { return fail(87); };
+    let mut map = REGISTERED_MSGS.lock();
+    if let Some(&id) = map.get(&name) { return id; }
+    let id = NEXT_WIN_MSG.load(Ordering::Relaxed);
+    if id > 0xffff { return fail(8); }
+    NEXT_WIN_MSG.store(id + 1, Ordering::Relaxed);
+    map.insert(name, id);
+    id
+}
+
 pub fn has_active_timers() -> bool {
     HAS_ACTIVE_TIMERS.load(Ordering::Acquire)
 }
@@ -93,7 +108,8 @@ pub fn peek_due_timer(
         if t.owner_tid != caller_tid || now_ns < t.next_fire_ns {
             continue;
         }
-        if hwnd_filter != 0 && hwnd_filter != u64::MAX && t.hwnd != hwnd_filter {
+        if (hwnd_filter == u64::MAX && t.hwnd != 0)
+            || (hwnd_filter != 0 && hwnd_filter != u64::MAX && t.hwnd != hwnd_filter) {
             continue;
         }
         if remove {
@@ -103,6 +119,36 @@ pub fn peek_due_timer(
         return Some((t.hwnd, t.id, t.cb));
     }
     None
+}
+
+pub(crate) fn retire_timers(hwnd: Option<u64>, tid: u64) {
+    let mut timers = WIN32_TIMERS.lock();
+    timers.retain(|_, t| hwnd.map_or(t.owner_tid != tid, |h| h != t.hwnd));
+    HAS_ACTIVE_TIMERS.store(!timers.is_empty(), Ordering::Release);
+}
+
+pub(crate) fn set_timer(hwnd: u64, id: u64, elapse: u32, cb: u64, tolerance: u32) -> u64 {
+    let tid = rt::tid();
+    if hwnd != 0 && rt::window_owner(hwnd).is_none_or(|(owner, _)| owner != tid) {
+        return u64::from(fail(1400));
+    }
+    let period = elapse.clamp(10, 0x7fff_ffff);
+    if tolerance != u32::MAX && tolerance > 0x7fff_ffff - period {
+        return u64::from(fail(87));
+    }
+    // Deliver at the start of the permitted coalescing interval.
+    let period_ns = u64::from(period) * 1_000_000;
+    let next_fire_ns = rt::now_ns().saturating_add(period_ns);
+    let owner_tid = u64::from(tid);
+    let mut timers = WIN32_TIMERS.lock();
+    let id = if hwnd == 0 && !timers.get(&(0, id)).is_some_and(|t| t.owner_tid == owner_tid) {
+        NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed)
+    } else { id };
+    timers.insert((hwnd, id), Win32Timer {
+        owner_tid, hwnd, id, period_ns, next_fire_ns, cb, seen: false,
+    });
+    HAS_ACTIVE_TIMERS.store(true, Ordering::Release);
+    id.max(1)
 }
 
 fn alloc_gdi_handle() -> u64 {
@@ -127,8 +173,73 @@ macro_rules! kwin64_fn {
     };
 }
 
+fn write_window_name(text:Option<String>,buf:u64,max:i32)->i32 {
+    if buf==0 || max<=0 {return 0;}
+    let Some(text)=text else {put(buf,0u16);return fail(1400) as i32;};
+    let mut count=0;
+    for unit in text.encode_utf16().take(max as usize-1) {
+        put(buf+2*count,unit);
+        count+=1;
+    }
+    put(buf+2*count,0u16);
+    count as i32
+}
+
+// Preserve ordered ACEs, including explicit denials for restricted tokens.
+fn user_acl(sa: u64, all: u32) -> Result<alloc::vec::Vec<u8>, u32> {
+    let default = || aluminos_win64::window::owner_acl(all);
+    if sa == 0 { return Ok(default()); }
+    if get::<u32>(sa) != Some(24) { return Err(87); }
+    if get::<u32>(sa + 16) != Some(0) { return Err(50); }
+    let sd = get::<u64>(sa + 8).ok_or(87u32)?;
+    if sd == 0 { return Ok(default()); }
+    let control = get::<u16>(sd + 2).ok_or(1338u32)?;
+    if get::<u8>(sd) != Some(1) || control & !0x800f != 0 { return Err(50); }
+    let part = |index: u64| -> Result<u64, u32> {
+        if control & 0x8000 == 0 { return get::<u64>(sd + 8 + index * 8).ok_or(1338); }
+        match get::<u32>(sd + 4 + index * 4) {
+            Some(0) => Ok(0),
+            Some(off) if off >= 20 && off % 4 == 0 => sd.checked_add(u64::from(off)).ok_or(1338),
+            _ => Err(1338),
+        }
+    };
+    for index in 0..2 {
+        let sid = part(index)?;
+        if sid != 0 && get::<[u8; 12]>(sid) != Some(SESSION_SID) { return Err(50); }
+    }
+    if control & 4 == 0 { return Ok(default()); }
+    crate::win64_security::read_acl(part(3)?)
+}
+
+fn create_user_object(desktop: bool, name: u64, flags: u32, access: u32, sa: u64) -> u64 {
+    let acl = user_acl(sa, if desktop { DESKTOP_ALL } else { STATION_ALL });
+    let result = acl.and_then(|dacl| {
+        if flags > 1 || (desktop && flags != 0) { return Err(50); }
+        let name = if name == 0 { None } else { Some(wide(name).ok_or(123u32)?) };
+        let pid = rt::pid();
+        USER_OBJECTS.lock().create_with_acl(pid, desktop, name, flags == 1, access, dacl, &crate::win64_security::session())
+    });
+    crate::browser_guest::wait_tracing::win64_event(format_args!(
+        "user-object create desktop={desktop} flags={flags:#x} access={access:#x} result={result:?}"
+    ));
+    result.unwrap_or_else(|code| u64::from(fail(code)))
+}
+
 kwin64_fn! {
 // --- user32.dll ---
+fn CreateWindowStationW(name: u64, flags: u32, access: u32, sa: u64) -> u64 {
+    create_user_object(false, name, flags, access, sa)
+}
+fn CreateDesktopW(name: u64, device: u64, mode: u64, flags: u32, access: u32, sa: u64) -> u64 {
+    if device != 0 || mode != 0 { return u64::from(fail(87)); }
+    create_user_object(true, name, flags, access, sa)
+}
+fn SetProcessWindowStation(h: u64) -> u32 {
+    USER_OBJECTS.lock().select(rt::pid(), h).map_or_else(fail, |_| 1)
+}
+fn CloseWindowStation(h: u64) -> u32 {
+    USER_OBJECTS.lock().close(rt::pid(), h, false).map_or_else(fail, |_| 1)
+}
 fn GetSysColor(index: i32) -> u32 {
     match index {
         0 => 0x00C8_C8C8,  // COLOR_SCROLLBAR
@@ -156,14 +267,7 @@ fn GetSysColor(index: i32) -> u32 {
 }
 fn SetSysColors(_count: i32, _elems: u64, _rgb: u64) -> u32 { 1 }
 fn RegisterWindowMessageW(name: u64) -> u32 {
-    let Some(s) = wide(name) else { return 0; };
-    let mut map = REGISTERED_MSGS.lock();
-    if let Some(&id) = map.get(&s) {
-        return id;
-    }
-    let id = NEXT_WIN_MSG.fetch_add(1, Ordering::Relaxed);
-    map.insert(s, id);
-    id
+    kernel(|_| register_message(wide(name)))
 }
 fn GetPropW(hwnd: u64, name: u64) -> u64 {
     WINDOW_PROPS.lock().get(&(hwnd, prop_key(name))).copied().unwrap_or(0)
@@ -232,22 +336,7 @@ fn PtInRect(r: u64, pt: u64) -> u32 {
     u32::from(x >= rc[0] && x < rc[2] && y >= rc[1] && y < rc[3])
 }
 fn MonitorFromRect(_rect: u64, _flags: u32) -> u64 { 1 }
-fn CharLowerW(s: u64) -> u64 {
-    if s < 0x10000 {
-        let ch = (s as u16) as u32;
-        return u64::from(char::from_u32(ch).map_or(ch, |c| c.to_ascii_lowercase() as u32));
-    }
-    let mut i = 0u64;
-    while i < 65536 {
-        let ch = get::<u16>(s + i * 2).unwrap_or(0);
-        if ch == 0 { break; }
-        if ch >= b'A' as u16 && ch <= b'Z' as u16 {
-            put(s + i * 2, ch + 32);
-        }
-        i += 1;
-    }
-    s
-}
+fn CharLowerW(s:u64)->u64 { crate::win64_extended::case_string(s,false) }
 fn wsprintfW(dst: u64, fmt: u64) -> i32 {
     if dst == 0 || fmt == 0 { return 0; }
     let s = wide(fmt).unwrap_or_default();
@@ -326,63 +415,43 @@ fn GetAutoRotationState(state: u64) -> u32 {
     1
 }
 fn SetTimer(hwnd: u64, id: u64, elapse: u32, cb: u64) -> u64 {
-    let owner_tid = u64::from(rt::tid());
-    let timer_id = if hwnd == 0 && id == 0 {
-        NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed)
-    } else if id != 0 {
-        id
-    } else {
-        1
-    };
-    let period_ms = elapse.clamp(10, 0x7FFF_FFFF);
-    let period_ns = u64::from(period_ms).saturating_mul(1_000_000);
-    let now_ns = rt::now_ns();
-    WIN32_TIMERS.lock().insert(
-        (hwnd, timer_id),
-        Win32Timer {
-            owner_tid,
-            hwnd,
-            id: timer_id,
-            period_ns,
-            next_fire_ns: now_ns.saturating_add(period_ns),
-            cb,
-            seen: false,
-        },
-    );
-    HAS_ACTIVE_TIMERS.store(true, Ordering::Release);
-    timer_id
+    set_timer(hwnd, id, elapse, cb, 0)
 }
 fn KillTimer(hwnd: u64, id: u64) -> u32 {
+    let tid = u64::from(rt::tid());
     let mut timers = WIN32_TIMERS.lock();
-    let removed = timers.remove(&(hwnd, id)).is_some();
+    let removed = timers.get(&(hwnd, id)).is_some_and(|t| t.owner_tid == tid)
+        && timers.remove(&(hwnd, id)).is_some();
     if timers.is_empty() {
         HAS_ACTIVE_TIMERS.store(false, Ordering::Release);
     }
     u32::from(removed)
 }
-fn GetWindowTextW(_hwnd: u64, buf: u64, max: i32) -> i32 {
-    if buf != 0 && max > 0 { put(buf, 0u16); }
-    0
+fn GetWindowTextW(hwnd:u64,buf:u64,max:i32)->i32 {
+    kernel(|_|write_window_name(rt::window_title(hwnd),buf,max))
 }
-fn GetWindowTextLengthW(_hwnd: u64) -> i32 { 0 }
-fn GetClassNameW(_hwnd: u64, buf: u64, max: i32) -> i32 {
-    if buf != 0 && max > 0 { let _ = write_text("MozillaWindowClass", buf, max as u32); }
-    18
+fn GetWindowTextLengthW(hwnd:u64)->i32 {
+    kernel(|_|rt::window_title(hwnd).map_or(0,|s|s.encode_utf16().count() as i32))
+}
+fn GetClassNameW(hwnd:u64,buf:u64,max:i32)->i32 {
+    kernel(|_|write_window_name(rt::window_class(hwnd),buf,max))
 }
 fn GetClassInfoW(_inst: u64, _name: u64, _wc: u64) -> u32 { 0 }
 fn GetClassLongPtrW(_hwnd: u64, _idx: i32) -> u64 { 0 }
 fn SetClassLongPtrW(_hwnd: u64, _idx: i32, _val: u64) -> u64 { 0 }
 fn GetClassWord(_hwnd: u64, _idx: i32) -> u16 { 0 }
-fn GetAncestor(hwnd: u64, _flags: u32) -> u64 { hwnd }
+fn GetAncestor(hwnd: u64, flags: u32) -> u64 { kernel(|_| rt::ancestor(hwnd, flags)) }
 fn EnableWindow(_hwnd: u64, _en: u32) -> u32 { 0 }
 fn IsWindowEnabled(_hwnd: u64) -> u32 { 1 }
 fn IsIconic(_hwnd: u64) -> u32 { 0 }
-fn IsChild(_parent: u64, _child: u64) -> u32 { 0 }
+fn IsChild(parent: u64, child: u64) -> u32 { kernel(|_| u32::from(rt::child_of(parent, child))) }
 fn BringWindowToTop(_hwnd: u64) -> u32 { 1 }
 fn AnimateWindow(_hwnd: u64, _time: u32, _flags: u32) -> u32 { 1 }
 fn BroadcastSystemMessageW(_flags: u32, _info: u64, _msg: u32, _w: u64, _l: u64) -> i32 { 1 }
 fn CallNextHookEx(_hhk: u64, _code: i32, _w: u64, _l: u64) -> i64 { 0 }
-fn CloseDesktop(_h: u64) -> u32 { 1 }
+fn CloseDesktop(h: u64) -> u32 {
+    USER_OBJECTS.lock().close(rt::pid(), h, true).map_or_else(fail, |_| 1)
+}
 fn CloseGestureInfoHandle(_h: u64) -> u32 { 1 }
 fn CloseTouchInputHandle(_h: u64) -> u32 { 1 }
 fn CreateCaret(_hwnd: u64, _hbmp: u64, _w: i32, _h: i32) -> u32 { 1 }
@@ -400,10 +469,10 @@ fn CreateSyntheticPointerDevice(_ty: u32, _max: u32, _mode: u32) -> u64 { 0 }
 fn InjectSyntheticPointerInput(_dev: u64, _info: u64, _cnt: u32) -> u32 { 0 }
 fn EnumChildWindows(_parent: u64, _cb: u64, _lparam: u64) -> u32 { 1 }
 fn EnumThreadWindows(_tid: u32, _cb: u64, _lparam: u64) -> u32 { 1 }
-fn FindWindowW(_cls: u64, _title: u64) -> u64 { 0 }
-fn FindWindowExW(_parent: u64, _after: u64, _cls: u64, _title: u64) -> u64 { 0 }
+fn FindWindowW(class:u64,title:u64)->u64 { FindWindowExW(0,0,class,title) }
+fn FindWindowExW(parent:u64,after:u64,class:u64,title:u64)->u64 { kernel(|_|rt::find_window(parent,after,class,title,true)) }
 fn FlashWindowEx(_info: u64) -> u32 { 0 }
-fn GetCapture() -> u64 { 0 }
+fn GetCapture() -> u64 { kernel(|_| rt::capture()) }
 fn GetClipboardFormatNameW(_fmt: u32, _buf: u64, _max: i32) -> i32 { 0 }
 fn GetClipboardSequenceNumber() -> u32 { 1 }
 fn GetOpenClipboardWindow() -> u64 { 0 }
@@ -423,7 +492,16 @@ fn SetGestureConfig(_hwnd: u64, _res: u32, _cnt: u32, _cfg: u64, _cb: u32) -> u3
 fn GetLayeredWindowAttributes(_hwnd: u64, _key: u64, _alpha: u64, _flags: u64) -> u32 { 0 }
 fn UpdateLayeredWindow(_hwnd: u64, _dst: u64, _pt_dst: u64, _sz: u64, _src: u64, _pt_src: u64, _key: u32, _blend: u64, _flags: u32) -> u32 { 1 }
 fn GetPointerFrameTouchInfo(_id: u32, _cnt: u64, _info: u64) -> u32 { 0 }
-fn GetPointerType(_id: u32, _ty: u64) -> u32 { 0 }
+fn GetPointerDevices(count: u64, _devices: u64) -> u32 {
+    // Mouse events arrive via raw input. No digitizers are enumerated yet.
+    if count == 0 { return fail(87); }
+    put(count, 0u32);
+    1
+}
+fn GetPointerDevice(_device: u64, _info: u64) -> u32 { fail(6) }
+fn GetPointerDeviceRects(_device: u64, _pointer: u64, _display: u64) -> u32 { fail(6) }
+fn GetPointerPenInfo(_id: u32, _info: u64) -> u32 { fail(232) }
+fn GetPointerType(_id: u32, _ty: u64) -> u32 { fail(232) }
 fn GetRawInputDeviceInfoA(_dev: u64, _cmd: u32, _data: u64, size: u64) -> u32 {
     if size != 0 { put(size, 0u32); }
     u32::MAX
@@ -439,21 +517,44 @@ fn GetRawInputDeviceList(_list: u64, num: u64, _cb: u32) -> u32 {
 fn GetSystemMenu(_hwnd: u64, _revert: u32) -> u64 { 0 }
 fn SetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: u32, _info: u64) -> u32 { 0 }
 fn TrackPopupMenu(_menu: u64, _flags: u32, _x: i32, _y: i32, _res: i32, _hwnd: u64, _rect: u64) -> u32 { 0 }
-fn GetThreadDesktop(_tid: u32) -> u64 { 0x5100_0001 }
-fn SetThreadDesktop(_hdesk: u64) -> u32 { 1 }
-fn OpenInputDesktop(_flags: u32, _inherit: u32, _access: u32) -> u64 { 0x5100_0001 }
+fn GetThreadDesktop(_tid: u32) -> u64 { aluminos_win64::window::INPUT_DESKTOP }
+fn SetThreadDesktop(h: u64) -> u32 {
+    if h == INPUT_DESKTOP && USER_OBJECTS.lock().station(rt::pid()) == WINDOW_STATION { 1 }
+    else { fail(50) }
+}
+fn OpenInputDesktop(flags: u32, inherit: u32, access: u32) -> u64 {
+    if flags != 0 || inherit != 0 || access & !0x0202_00c3 != 0
+        || USER_OBJECTS.lock().station(rt::pid()) != WINDOW_STATION { return u64::from(fail(5)); }
+    INPUT_DESKTOP
+}
 fn GetTouchInputInfo(_h: u64, _cnt: u32, _inputs: u64, _cb: i32) -> u32 { 0 }
+fn RegisterPointerDeviceNotifications(hwnd: u64, _notify_range: i32) -> u32 {
+    // The native input path does not deliver digitizer arrival/range events.
+    if rt::window_exists(hwnd) == 0 { fail(1400) } else { fail(50) }
+}
 fn RegisterTouchWindow(_hwnd: u64, _flags: u32) -> u32 { 1 }
-fn GetUpdateRect(_hwnd: u64, rect: u64, _erase: u32) -> u32 {
-    if rect != 0 { put(rect, [0i32; 4]); }
-    0
+fn GetUpdateRect(hwnd: u64, rect: u64, _erase: u32) -> u32 {
+    let damage = rt::update_rect(hwnd, false);
+    if rect != 0 && !put(rect, damage.unwrap_or_default().0) { return fail(87); }
+    u32::from(damage.is_some())
 }
 fn GetWindowRgn(_hwnd: u64, _hrgn: u64) -> i32 { 0 }
-fn MapWindowPoints(_from: u64, _to: u64, _pts: u64, _cnt: u32) -> i32 { 0 }
+fn MapWindowPoints(from:u64,to:u64,pts:u64,count:u32)->i32 {
+    kernel(|_|rt::translate(from,to,pts,count)).map_or_else(||fail(87) as i32,
+        |delta| i32::from(delta.x as u16) | (i32::from(delta.y as u16)<<16))
+}
 fn MessageBeep(_ty: u32) -> u32 { 1 }
 fn NotifyWinEvent(_evt: u32, _hwnd: u64, _id_obj: i32, _id_child: i32) {}
 fn PrintWindow(_hwnd: u64, _hdc: u64, _flags: u32) -> u32 { 0 }
-fn RedrawWindow(_hwnd: u64, _rc: u64, _rgn: u64, _flags: u32) -> u32 { 1 }
+fn RedrawWindow(hwnd: u64, rc: u64, rgn: u64, flags: u32) -> u32 {
+    if rgn != 0 { return fail(50); }
+    let rect = if rc == 0 { None } else { get(rc) };
+    if rc != 0 && rect.is_none() { return fail(87); }
+    if flags & 1 != 0 && !rt::invalidate(hwnd, rect, flags & 4 != 0) { return fail(1400); }
+    if flags & 8 != 0 && !rt::validate(hwnd, rect) { return fail(1400); }
+    if flags & 0x100 != 0 { return crate::win64_gdi::update_window(hwnd, rt::callback_teb()) as u32; }
+    rt::window_exists(hwnd) as u32
+}
 fn RegisterPowerSettingNotification(_rec: u64, _guid: u64, _flags: u32) -> u64 { 0x5100_0002 }
 fn UnregisterPowerSettingNotification(_h: u64) -> u32 { 1 }
 fn SendInput(_cnt: u32, _inputs: u64, _cb: i32) -> u32 { 0 }
@@ -467,46 +568,31 @@ fn SetWinEventHook(_min: u32, _max: u32, _hmod: u64, _proc: u64, _pid: u32, _tid
 fn UnhookWinEvent(_h: u64) -> u32 { 1 }
 fn SetWindowsHookExW(_id: i32, _proc: u64, _hmod: u64, _tid: u32) -> u64 { 0x5100_0004 }
 fn UnhookWindowsHookEx(_h: u64) -> u32 { 1 }
-fn WindowFromPoint(_pt: u64) -> u64 { 0 }
+fn WindowFromPoint(pt: u64) -> u64 {
+    kernel(|_| rt::window_from_point(pt as i32, (pt >> 32) as i32))
+}
 
 // --- gdi32.dll ---
 fn CreateDCW(_driver: u64, _dev: u64, _port: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
 fn CreateICW(_driver: u64, _dev: u64, _port: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
-fn CreateFontIndirectW(_lf: u64) -> u64 { alloc_gdi_handle() }
+fn CreateFontIndirectW(lf: u64) -> u64 { get::<i32>(lf).map_or(0, crate::win64_gdi::text::create) }
 fn CreateBitmap(_w: i32, _h: i32, _planes: u32, _bpp: u32, _bits: u64) -> u64 { alloc_gdi_handle() }
 fn CreateDIBitmap(_hdc: u64, _pbmih: u64, _init: u32, _bits: u64, _pbmi: u64, _usage: u32) -> u64 { alloc_gdi_handle() }
-fn CreateRectRgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 { alloc_gdi_handle() }
 fn ExtCreatePen(_style: u32, _w: u32, _lb: u64, _cnt: u32, _pat: u64) -> u64 { alloc_gdi_handle() }
-fn ExtCreateRegion(_xf: u64, _cnt: u32, _data: u64) -> u64 { alloc_gdi_handle() }
-fn GetTextMetricsW(_hdc: u64, tm: u64) -> u32 {
+fn GetTextMetricsW(hdc: u64, tm: u64) -> u32 {
     if tm == 0 { return 0; }
+    let Some((height, ascent, px)) = crate::win64_gdi::text::metrics(hdc) else { return 0 };
     copy(tm, &[0u8; 60]);
-    put(tm, 16i32);      // tmHeight
-    put(tm + 4, 13i32);  // tmAscent
-    put(tm + 8, 3i32);   // tmDescent
-    put(tm + 12, 2i32);  // tmInternalLeading
-    put(tm + 20, 8i32);  // tmAveCharWidth
-    put(tm + 24, 16i32); // tmMaxCharWidth
-    put(tm + 28, 400i32);// tmWeight
-    put(tm + 36, 96i32); // tmDigitizedAspectX
-    put(tm + 40, 96i32); // tmDigitizedAspectY
-    put(tm + 44, 32u16); // tmFirstChar
-    put(tm + 46, 0xFFFFu16); // tmLastChar
-    put(tm + 48, b'?' as u16); // tmDefaultChar
-    put(tm + 50, b' ' as u16); // tmBreakChar
+    put(tm, [height, ascent, height-ascent, (height-px).max(0), 0, (px*6+5)/10, px*2, 400, 0, 96, 96]);
+    put(tm + 44, [32u16, 0xffff, b'?' as u16, b' ' as u16]);
     1
 }
-fn GetTextMetricsA(_hdc: u64, tm: u64) -> u32 {
+fn GetTextMetricsA(hdc: u64, tm: u64) -> u32 {
     if tm == 0 { return 0; }
+    let Some((height, ascent, px)) = crate::win64_gdi::text::metrics(hdc) else { return 0 };
     copy(tm, &[0u8; 56]);
-    put(tm, 16i32);
-    put(tm + 4, 13i32);
-    put(tm + 8, 3i32);
-    put(tm + 20, 8i32);
-    put(tm + 24, 16i32);
-    put(tm + 28, 400i32);
-    put(tm + 36, 96i32);
-    put(tm + 40, 96i32);
+    put(tm, [height, ascent, height-ascent, (height-px).max(0), 0, (px*6+5)/10, px*2, 400, 0, 96, 96]);
+    put(tm + 44, [32u8, 255, b'?', b' ']);
     1
 }
 fn GetOutlineTextMetricsA(_hdc: u64, _cb: u32, _otm: u64) -> u32 { 0 }
@@ -546,7 +632,7 @@ fn SetGraphicsMode(_hdc: u64, _mode: i32) -> i32 { 1 }
 fn SetMapMode(_hdc: u64, _mode: i32) -> i32 { 1 }
 fn SetBkMode(_hdc: u64, _mode: i32) -> i32 { 1 }
 fn SetTextColor(_hdc: u64, _color: u32) -> u32 { 0 }
-fn SetTextAlign(_hdc: u64, _align: u32) -> u32 { 0 }
+fn SetTextAlign(hdc: u64, align: u32) -> u32 { crate::win64_gdi::text::align(hdc, align) }
 fn SetStretchBltMode(_hdc: u64, _mode: i32) -> i32 { 3 }
 fn SetPolyFillMode(_hdc: u64, _mode: i32) -> i32 { 1 }
 fn SetMiterLimit(_hdc: u64, _lim: f32, old: u64) -> u32 {
@@ -557,28 +643,12 @@ fn SetBrushOrgEx(_hdc: u64, _x: i32, _y: i32, pt: u64) -> u32 {
     if pt != 0 { put(pt, [0i32, 0]); }
     1
 }
-fn SaveDC(_hdc: u64) -> i32 { 1 }
-fn RestoreDC(_hdc: u64, _saved: i32) -> u32 { 1 }
 fn GdiFlush() -> u32 { 1 }
-fn GetClipBox(_hdc: u64, rc: u64) -> i32 {
-    let (w, h) = rt::physical_output_size();
-    if rc != 0 { put(rc, [0i32, 0, w as i32, h as i32]); }
-    2 // SIMPLEREGION
-}
-fn GetRgnBox(_rgn: u64, rc: u64) -> i32 {
-    let (w, h) = rt::physical_output_size();
-    if rc != 0 { put(rc, [0i32, 0, w as i32, h as i32]); }
-    2
-}
-fn GetClipRgn(_hdc: u64, _rgn: u64) -> i32 { 0 }
 fn GetRandomRgn(_hdc: u64, _rgn: u64, _i: i32) -> i32 { 0 }
-fn GetRegionData(_rgn: u64, _cnt: u32, _data: u64) -> u32 { 0 }
-fn SelectClipRgn(_hdc: u64, _rgn: u64) -> i32 { 2 }
-fn ExtSelectClipRgn(_hdc: u64, _rgn: u64, _mode: i32) -> i32 { 2 }
 fn SelectClipPath(_hdc: u64, _mode: i32) -> u32 { 1 }
-fn IntersectClipRect(_hdc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 2 }
-fn OffsetRgn(_rgn: u64, _dx: i32, _dy: i32) -> i32 { 2 }
-fn ExtTextOutW(_hdc: u64, _x: i32, _y: i32, _opts: u32, _rc: u64, _str: u64, _c: u32, _dx: u64) -> u32 { 1 }
+fn ExtTextOutW(hdc: u64, x: i32, y: i32, opts: u32, rc: u64, text: u64, count: u32, dx: u64) -> u32 {
+    crate::win64_gdi::text::out(hdc, x, y, opts, rc, text, count, dx, true) as u32
+}
 fn GetDIBits(_hdc: u64, _hbm: u64, _start: u32, _lines: u32, _bits: u64, _bmi: u64, _usage: u32) -> i32 { 0 }
 fn GetICMProfileW(_hdc: u64, _cch: u64, _name: u64) -> u32 { 0 }
 fn ChoosePixelFormat(_hdc: u64, _pfd: u64) -> i32 { 1 }
@@ -615,6 +685,10 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::BroadcastSystemMessageW => BroadcastSystemMessageW as *const (),
         ExtendedWin32Api::CallNextHookEx => CallNextHookEx as *const (),
         ExtendedWin32Api::CharLowerW => CharLowerW as *const (),
+        ExtendedWin32Api::CreateWindowStationW => CreateWindowStationW as *const (),
+        ExtendedWin32Api::CreateDesktopW => CreateDesktopW as *const (),
+        ExtendedWin32Api::SetProcessWindowStation => SetProcessWindowStation as *const (),
+        ExtendedWin32Api::CloseWindowStation => CloseWindowStation as *const (),
         ExtendedWin32Api::CloseDesktop => CloseDesktop as *const (),
         ExtendedWin32Api::CloseGestureInfoHandle => CloseGestureInfoHandle as *const (),
         ExtendedWin32Api::CloseTouchInputHandle => CloseTouchInputHandle as *const (),
@@ -658,6 +732,10 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetMessageTime => GetMessageTime as *const (),
         ExtendedWin32Api::GetOpenClipboardWindow => GetOpenClipboardWindow as *const (),
         ExtendedWin32Api::GetPointerFrameTouchInfo => GetPointerFrameTouchInfo as *const (),
+        ExtendedWin32Api::GetPointerDevice => GetPointerDevice as *const (),
+        ExtendedWin32Api::GetPointerDeviceRects => GetPointerDeviceRects as *const (),
+        ExtendedWin32Api::GetPointerDevices => GetPointerDevices as *const (),
+        ExtendedWin32Api::GetPointerPenInfo => GetPointerPenInfo as *const (),
         ExtendedWin32Api::GetPointerType => GetPointerType as *const (),
         ExtendedWin32Api::GetPropW => GetPropW as *const (),
         ExtendedWin32Api::GetQueueStatus => GetQueueStatus as *const (),
@@ -697,6 +775,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::PtInRect => PtInRect as *const (),
         ExtendedWin32Api::RedrawWindow => RedrawWindow as *const (),
         ExtendedWin32Api::RegisterPowerSettingNotification => RegisterPowerSettingNotification as *const (),
+        ExtendedWin32Api::RegisterPointerDeviceNotifications => RegisterPointerDeviceNotifications as *const (),
         ExtendedWin32Api::RegisterTouchWindow => RegisterTouchWindow as *const (),
         ExtendedWin32Api::RegisterWindowMessageW => RegisterWindowMessageW as *const (),
         ExtendedWin32Api::RemovePropW => RemovePropW as *const (),
@@ -737,22 +816,28 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CreateBitmap => CreateBitmap as *const (),
         ExtendedWin32Api::CreateDCW => CreateDCW as *const (),
         ExtendedWin32Api::CreateDIBitmap => CreateDIBitmap as *const (),
-        ExtendedWin32Api::CreateFontIndirectW => CreateFontIndirectW as *const (),
+        ExtendedWin32Api::CreateFontIndirectA | ExtendedWin32Api::CreateFontIndirectW => CreateFontIndirectW as *const (),
         ExtendedWin32Api::CreateICW => CreateICW as *const (),
-        ExtendedWin32Api::CreateRectRgn => CreateRectRgn as *const (),
+        ExtendedWin32Api::CreateRectRgnIndirect => crate::win64_gdi::region::CreateRectRgnIndirect as *const (),
+        ExtendedWin32Api::PtInRegion => crate::win64_gdi::region::PtInRegion as *const (),
+        ExtendedWin32Api::RectInRegion => crate::win64_gdi::region::RectInRegion as *const (),
+        ExtendedWin32Api::EqualRgn => crate::win64_gdi::region::EqualRgn as *const (),
+        ExtendedWin32Api::ExcludeClipRect => crate::win64_gdi::region::ExcludeClipRect as *const (),
+        ExtendedWin32Api::SetDCPenColor => crate::win64_gdi::region::SetDCPenColor as *const (),
+        ExtendedWin32Api::CreateRectRgn => crate::win64_gdi::region::CreateRectRgn as *const (),
         ExtendedWin32Api::EndDoc => EndDoc as *const (),
         ExtendedWin32Api::EndPage => EndPage as *const (),
         ExtendedWin32Api::EndPath => EndPath as *const (),
         ExtendedWin32Api::ExtCreatePen => ExtCreatePen as *const (),
-        ExtendedWin32Api::ExtCreateRegion => ExtCreateRegion as *const (),
+        ExtendedWin32Api::ExtCreateRegion => crate::win64_gdi::region::ExtCreateRegion as *const (),
         ExtendedWin32Api::ExtEscape => ExtEscape as *const (),
-        ExtendedWin32Api::ExtSelectClipRgn => ExtSelectClipRgn as *const (),
+        ExtendedWin32Api::ExtSelectClipRgn => crate::win64_gdi::region::ExtSelectClipRgn as *const (),
         ExtendedWin32Api::ExtTextOutW => ExtTextOutW as *const (),
         ExtendedWin32Api::FillPath => FillPath as *const (),
         ExtendedWin32Api::GdiFlush => GdiFlush as *const (),
         ExtendedWin32Api::GetCharWidth32A => GetCharWidth32A as *const (),
-        ExtendedWin32Api::GetClipBox => GetClipBox as *const (),
-        ExtendedWin32Api::GetClipRgn => GetClipRgn as *const (),
+        ExtendedWin32Api::GetClipBox => crate::win64_gdi::region::GetClipBox as *const (),
+        ExtendedWin32Api::GetClipRgn => crate::win64_gdi::region::GetClipRgn as *const (),
         ExtendedWin32Api::GetDIBits => GetDIBits as *const (),
         ExtendedWin32Api::GetFontData => GetFontData as *const (),
         ExtendedWin32Api::GetFontUnicodeRanges => GetFontUnicodeRanges as *const (),
@@ -762,22 +847,22 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetICMProfileW => GetICMProfileW as *const (),
         ExtendedWin32Api::GetOutlineTextMetricsA => GetOutlineTextMetricsA as *const (),
         ExtendedWin32Api::GetRandomRgn => GetRandomRgn as *const (),
-        ExtendedWin32Api::GetRegionData => GetRegionData as *const (),
-        ExtendedWin32Api::GetRgnBox => GetRgnBox as *const (),
+        ExtendedWin32Api::GetRegionData => crate::win64_gdi::region::GetRegionData as *const (),
+        ExtendedWin32Api::GetRgnBox => crate::win64_gdi::region::GetRgnBox as *const (),
         ExtendedWin32Api::GetTextMetricsA => GetTextMetricsA as *const (),
         ExtendedWin32Api::GetTextMetricsW => GetTextMetricsW as *const (),
         ExtendedWin32Api::GetWorldTransform => GetWorldTransform as *const (),
-        ExtendedWin32Api::IntersectClipRect => IntersectClipRect as *const (),
+        ExtendedWin32Api::IntersectClipRect => crate::win64_gdi::region::IntersectClipRect as *const (),
         ExtendedWin32Api::LineTo => LineTo as *const (),
         ExtendedWin32Api::ModifyWorldTransform => ModifyWorldTransform as *const (),
         ExtendedWin32Api::MoveToEx => MoveToEx as *const (),
-        ExtendedWin32Api::OffsetRgn => OffsetRgn as *const (),
+        ExtendedWin32Api::OffsetRgn => crate::win64_gdi::region::OffsetRgn as *const (),
         ExtendedWin32Api::PolyBezierTo => PolyBezierTo as *const (),
         ExtendedWin32Api::PolyDraw => PolyDraw as *const (),
-        ExtendedWin32Api::RestoreDC => RestoreDC as *const (),
-        ExtendedWin32Api::SaveDC => SaveDC as *const (),
+        ExtendedWin32Api::RestoreDC => crate::win64_gdi::region::RestoreDC as *const (),
+        ExtendedWin32Api::SaveDC => crate::win64_gdi::region::SaveDC as *const (),
         ExtendedWin32Api::SelectClipPath => SelectClipPath as *const (),
-        ExtendedWin32Api::SelectClipRgn => SelectClipRgn as *const (),
+        ExtendedWin32Api::SelectClipRgn => crate::win64_gdi::region::SelectClipRgn as *const (),
         ExtendedWin32Api::SetBkMode => SetBkMode as *const (),
         ExtendedWin32Api::SetBrushOrgEx => SetBrushOrgEx as *const (),
         ExtendedWin32Api::SetGraphicsMode => SetGraphicsMode as *const (),

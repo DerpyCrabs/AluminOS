@@ -9,6 +9,10 @@
 #![allow(non_camel_case_types, non_snake_case, non_upper_case_globals)]
 
 extern crate alloc;
+mod region;
+mod transfer;
+pub use region::Region;
+pub use transfer::Transfer;
 
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::mem::{offset_of, size_of};
@@ -175,14 +179,7 @@ pub struct BITMAP {
     pub bmBits: u64,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RECT {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
+pub use crate::window::WinRect as RECT;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -838,6 +835,14 @@ pub fn fill_rect(dst: &mut GdiSurface, rect: RECT, colorref: u32) -> bool {
     true
 }
 
+pub fn fill_clipped(dst:&mut GdiSurface, area:RECT, color:u32, clip:Option<&Region>)->bool {
+    match clip {
+        None => fill_rect(dst,area,color),
+        Some(region) => region.rectangles().iter().filter_map(|r| r.intersect(area))
+            .all(|piece| fill_rect(dst,piece,color)),
+    }
+}
+
 /// `BitBlt` between two distinct surfaces (or pattern-only ROPs when `src` is `None`).
 ///
 /// Clips both source and destination rects safely without arithmetic overflow.
@@ -1469,10 +1474,14 @@ pub struct HdcEntry {
     pub selected_font: u64,
     pub bk_color: u32,
     pub text_color: u32,
+    pub text_align: u32,
     pub bk_mode: i32,
     pub dc_brush_color: u32,
     pub dc_pen_color: u32,
     pub for_paint: bool,
+    pub origin: (i32,i32),
+    pub clip: Option<Region>,
+    saved: Vec<HdcEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1502,7 +1511,6 @@ pub struct HpenEntry {
 pub struct WindowSurfaceRecord {
     pub surface: GdiSurface,
     pub generation: u64,
-    pub dirty_rect: Option<RECT>,
 }
 
 /// Snapshot returned by `snapshot_window_surface` for presentation hooks.
@@ -1511,7 +1519,7 @@ pub struct WindowSurfaceSnapshot {
     pub hwnd: u64,
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u32>,
+    pub bgra: Vec<u8>,
     pub generation: u64,
 }
 
@@ -1542,6 +1550,10 @@ pub struct GdiState {
     pub brushes: BTreeMap<u64, HbrushEntry>,
     pub pens: BTreeMap<u64, HpenEntry>,
     pub stock_fonts: BTreeMap<u64, i32>,
+    font_sizes: BTreeMap<u64, u16>,
+    next_font: u64,
+    pub regions: BTreeMap<u64, Region>,
+    next_region: u64,
     pub window_surfaces: BTreeMap<u64, WindowSurfaceRecord>,
     next_dc: u64,
     next_bitmap: u64,
@@ -1563,6 +1575,10 @@ impl GdiState {
             brushes: BTreeMap::new(),
             pens: BTreeMap::new(),
             stock_fonts: BTreeMap::new(),
+            font_sizes: BTreeMap::new(),
+            next_font: 0x4950_0001,
+            regions: BTreeMap::new(),
+            next_region: 0x4960_0001,
             window_surfaces: BTreeMap::new(),
             next_dc: FIRST_DC_HANDLE,
             next_bitmap: FIRST_BITMAP_HANDLE,
@@ -1698,12 +1714,6 @@ impl GdiState {
             WindowSurfaceRecord {
                 surface,
                 generation: 0,
-                dirty_rect: Some(RECT {
-                    left: 0,
-                    top: 0,
-                    right: w as i32,
-                    bottom: h as i32,
-                }),
             },
         );
         true
@@ -1739,7 +1749,7 @@ impl GdiState {
     fn alloc_pen_handle(&mut self) -> u64 {
         let h = self.next_pen;
         self.next_pen = h.wrapping_add(1);
-        if self.next_pen < FIRST_PEN_HANDLE {
+        if self.next_pen < FIRST_PEN_HANDLE || self.next_pen >= 0x4950_0001 {
             self.next_pen = FIRST_PEN_HANDLE;
         }
         h
@@ -1761,13 +1771,25 @@ impl GdiState {
                 selected_font: stock_handle(SYSTEM_FONT),
                 bk_color: 0x00FF_FFFF,
                 text_color: 0x0000_0000,
+                text_align: 0,
                 bk_mode: OPAQUE,
                 dc_brush_color: 0x00FF_FFFF,
                 dc_pen_color: 0x0000_0000,
+                origin: (0,0),
+                clip: None,
+                saved: Vec::new(),
                 for_paint: false,
             },
         );
         hdc
+    }
+
+    pub fn window_from_dc(&self, hdc: u64) -> Option<u64> {
+        match self.dcs.get(&hdc)?.kind {
+            DcKind::Window { hwnd: 0 } => Some(crate::window::DESKTOP_WINDOW),
+            DcKind::Window { hwnd } => Some(hwnd),
+            DcKind::Memory => None,
+        }
     }
 
     /// Releases a Window DC (`ReleaseDC`). Returns `true` if released.
@@ -1788,21 +1810,16 @@ impl GdiState {
         }
     }
 
-    /// Starts a paint cycle (`BeginPaint`), populating `PAINTSTRUCT` and clearing dirty state.
+    pub fn forget_window(&mut self, hwnd: u64) {
+        self.window_surfaces.remove(&hwnd);
+        self.dcs.retain(|_, dc| !matches!(dc.kind, DcKind::Window { hwnd: h } if h == hwnd));
+    }
+
+    /// Damage is consumed by USER32 after the paint DC is available.
     pub fn begin_paint(&mut self, hwnd: u64, width: u32, height: u32) -> Option<PAINTSTRUCT> {
         if !self.ensure_window_surface(hwnd, width, height) {
             return None;
         }
-        let rc_paint = self
-            .window_surfaces
-            .get_mut(&hwnd)
-            .and_then(|rec| rec.dirty_rect.take())
-            .unwrap_or(RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
-            });
         let hdc = self.alloc_dc_handle();
         self.dcs.insert(
             hdc,
@@ -1814,16 +1831,20 @@ impl GdiState {
                 selected_font: stock_handle(SYSTEM_FONT),
                 bk_color: 0x00FF_FFFF,
                 text_color: 0x0000_0000,
+                text_align: 0,
                 bk_mode: OPAQUE,
                 dc_brush_color: 0x00FF_FFFF,
                 dc_pen_color: 0x0000_0000,
+                origin: (0,0),
+                clip: None,
+                saved: Vec::new(),
                 for_paint: true,
             },
         );
         Some(PAINTSTRUCT {
             hdc,
-            fErase: 1,
-            rcPaint: rc_paint,
+            fErase: 0,
+            rcPaint: RECT::default(),
             fRestore: 0,
             fIncUpdate: 0,
             rgbReserved: [0; 32],
@@ -1853,9 +1874,13 @@ impl GdiState {
                 selected_font: stock_handle(SYSTEM_FONT),
                 bk_color: 0x00FF_FFFF,
                 text_color: 0x0000_0000,
+                text_align: 0,
                 bk_mode: OPAQUE,
                 dc_brush_color: 0x00FF_FFFF,
                 dc_pen_color: 0x0000_0000,
+                origin: (0,0),
+                clip: None,
+                saved: Vec::new(),
                 for_paint: false,
             },
         );
@@ -1935,15 +1960,38 @@ impl GdiState {
         hpen
     }
 
+    pub fn create_font(&mut self, height: i32) -> u64 {
+        // Negative height specifies em size. Positive height includes the
+        // internal leading of the system typeface.
+        let px = match height {
+            0 => 13,
+            1.. => height.saturating_mul(100).saturating_add(58) / 116,
+            _ => height.saturating_abs(),
+        };
+        if !(1..=512).contains(&px) || self.next_font >= 0x4960_0000 { return 0; }
+        let font = self.next_font;
+        self.next_font += 1;
+        self.font_sizes.insert(font, px as u16);
+        font
+    }
+
+    pub fn font_size(&self, hdc: u64) -> Option<u16> {
+        let handle = self.dcs.get(&hdc)?.selected_font;
+        Some(self.font_sizes.get(&handle).copied().unwrap_or(13))
+    }
+
     /// Selects a GDI object into `hdc` (`SelectObject`), returning the previously selected handle.
     pub fn select_object(&mut self, hdc: u64, obj: u64) -> u64 {
         if obj == 0 {
             return 0;
         }
+        if self.regions.contains_key(&obj) {
+            return self.select_clip_region(hdc,obj,5).unwrap_or(0) as u64;
+        }
         let is_bitmap = self.bitmaps.contains_key(&obj);
         let is_brush = self.brushes.contains_key(&obj);
         let is_pen = self.pens.contains_key(&obj);
-        let is_font = self.stock_fonts.contains_key(&obj);
+        let is_font = self.stock_fonts.contains_key(&obj) || self.font_sizes.contains_key(&obj);
 
         let Some(dc) = self.dcs.get_mut(&hdc) else {
             return 0;
@@ -1979,6 +2027,15 @@ impl GdiState {
         }
         if self.is_stock_object(obj) {
             return DeleteObjectOutcome::StockProtected;
+        }
+        if self.regions.remove(&obj).is_some() {
+            return DeleteObjectOutcome::Deleted { dib_bits_ptr:None };
+        }
+        if self.font_sizes.remove(&obj).is_some() {
+            for dc in self.dcs.values_mut() {
+                if dc.selected_font == obj { dc.selected_font = stock_handle(SYSTEM_FONT); }
+            }
+            return DeleteObjectOutcome::Deleted { dib_bits_ptr: None };
         }
         if let Some(bmp) = self.bitmaps.remove(&obj) {
             for dc in self.dcs.values_mut() {
@@ -2025,6 +2082,7 @@ impl GdiState {
 
     /// Returns the `OBJ_*` type constant for a GDI handle (`GetObjectType`).
     pub fn get_object_type(&self, handle: u64) -> u32 {
+        if self.regions.contains_key(&handle) { return OBJ_REGION; }
         if let Some(dc) = self.dcs.get(&handle) {
             return match dc.kind {
                 DcKind::Window { .. } => OBJ_DC,
@@ -2040,7 +2098,7 @@ impl GdiState {
         if self.pens.contains_key(&handle) {
             return OBJ_PEN;
         }
-        if self.stock_fonts.contains_key(&handle) {
+        if self.stock_fonts.contains_key(&handle) || self.font_sizes.contains_key(&handle) {
             return OBJ_FONT;
         }
         if handle == stock_handle(DEFAULT_PALETTE) {
@@ -2140,57 +2198,6 @@ impl GdiState {
         prev
     }
 
-    pub fn invalidate_rect(&mut self, hwnd: u64, rect: Option<RECT>, width: u32, height: u32) -> bool {
-        if !self.ensure_window_surface(hwnd, width, height) {
-            return false;
-        }
-        let full = RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
-        };
-        let target = rect.unwrap_or(full);
-        if let Some(rec) = self.window_surfaces.get_mut(&hwnd) {
-            rec.dirty_rect = Some(match rec.dirty_rect {
-                Some(prev) => RECT {
-                    left: prev.left.min(target.left),
-                    top: prev.top.min(target.top),
-                    right: prev.right.max(target.right),
-                    bottom: prev.bottom.max(target.bottom),
-                },
-                None => target,
-            });
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn validate_rect(&mut self, hwnd: u64, rect: Option<RECT>) -> bool {
-        if let Some(rec) = self.window_surfaces.get_mut(&hwnd) {
-            if rect.is_none() {
-                rec.dirty_rect = None;
-            } else if let (Some(cur), Some(val)) = (rec.dirty_rect, rect)
-                && val.left <= cur.left
-                && val.top <= cur.top
-                && val.right >= cur.right
-                && val.bottom >= cur.bottom
-            {
-                rec.dirty_rect = None;
-            }
-            true
-        } else {
-            true
-        }
-    }
-
-    pub fn has_dirty_rect(&self, hwnd: u64) -> bool {
-        self.window_surfaces
-            .get(&hwnd)
-            .is_some_and(|rec| rec.dirty_rect.is_some())
-    }
-
     /// Resolves the target surface key for `hdc`.
     pub fn dc_target(&self, hdc: u64) -> Option<SurfaceTarget> {
         let dc = self.dcs.get(&hdc)?;
@@ -2280,82 +2287,8 @@ impl GdiState {
         src_y: i32,
         rop: u32,
     ) -> bool {
-        let Some(dst_target) = self.dc_target(hdc_dst) else {
-            return false;
-        };
-        let pat_color = self.dc_brush_color(hdc_dst).unwrap_or(0x00FF_FFFF);
-
-        if !rop_needs_source(rop) {
-            let ok = if let Some(dst) = self.surface_mut(dst_target) {
-                blit_rect(dst, dst_x, dst_y, width, height, None, 0, 0, rop, pat_color)
-            } else {
-                false
-            };
-            if ok && let SurfaceTarget::Window(hwnd) = dst_target {
-                self.bump_window_generation(hwnd);
-            }
-            return ok;
-        }
-
-        let Some(src_target) = self.dc_target(hdc_src) else {
-            return false;
-        };
-
-        let ok = if dst_target == src_target {
-            if let Some(surf) = self.surface_mut(dst_target) {
-                blit_rect_self(surf, dst_x, dst_y, width, height, src_x, src_y, rop, pat_color)
-            } else {
-                false
-            }
-        } else {
-            match (dst_target, src_target) {
-                (SurfaceTarget::Window(dh), SurfaceTarget::Bitmap(sb)) => {
-                    let src = self.bitmaps.get(&sb).map(|b| &b.surface);
-                    let dst = self.window_surfaces.get_mut(&dh).map(|w| &mut w.surface);
-                    match (dst, src) {
-                        (Some(d), Some(s)) => {
-                            blit_rect(d, dst_x, dst_y, width, height, Some(s), src_x, src_y, rop, pat_color)
-                        }
-                        _ => false,
-                    }
-                }
-                (SurfaceTarget::Bitmap(db), SurfaceTarget::Window(sh)) => {
-                    let src = self.window_surfaces.get(&sh).map(|w| &w.surface);
-                    let dst = self.bitmaps.get_mut(&db).map(|b| &mut b.surface);
-                    match (dst, src) {
-                        (Some(d), Some(s)) => {
-                            blit_rect(d, dst_x, dst_y, width, height, Some(s), src_x, src_y, rop, pat_color)
-                        }
-                        _ => false,
-                    }
-                }
-                (SurfaceTarget::Bitmap(db), SurfaceTarget::Bitmap(sb)) => {
-                    let Some(src_clone) = self.bitmaps.get(&sb).map(|b| b.surface.clone()) else {
-                        return false;
-                    };
-                    if let Some(d) = self.bitmaps.get_mut(&db).map(|b| &mut b.surface) {
-                        blit_rect(d, dst_x, dst_y, width, height, Some(&src_clone), src_x, src_y, rop, pat_color)
-                    } else {
-                        false
-                    }
-                }
-                (SurfaceTarget::Window(dh), SurfaceTarget::Window(sh)) => {
-                    let Some(src_clone) = self.window_surfaces.get(&sh).map(|w| w.surface.clone()) else {
-                        return false;
-                    };
-                    if let Some(d) = self.window_surfaces.get_mut(&dh).map(|w| &mut w.surface) {
-                        blit_rect(d, dst_x, dst_y, width, height, Some(&src_clone), src_x, src_y, rop, pat_color)
-                    } else {
-                        false
-                    }
-                }
-            }
-        };
-
-        if ok && let SurfaceTarget::Window(hwnd) = dst_target {
-            self.bump_window_generation(hwnd);
-        }
-        ok
+        self.transfer(hdc_dst, [dst_x,dst_y,width,height], hdc_src,
+            [src_x,src_y,width,height], Transfer::Raster(rop))
     }
 
     /// Performs `StretchBlt` between two DCs in `GdiState`.
@@ -2374,128 +2307,17 @@ impl GdiState {
         src_h: i32,
         rop: u32,
     ) -> bool {
-        let Some(dst_target) = self.dc_target(hdc_dst) else {
-            return false;
-        };
-        let pat_color = self.dc_brush_color(hdc_dst).unwrap_or(0x00FF_FFFF);
-
-        if !rop_needs_source(rop) {
-            let ok = if let Some(dst) = self.surface_mut(dst_target) {
-                stretch_blit_rect(
-                    dst, dst_x, dst_y, dst_w, dst_h, None, 0, 0, 0, 0, rop, pat_color, false,
-                )
-            } else {
-                false
-            };
-            if ok && let SurfaceTarget::Window(hwnd) = dst_target {
-                self.bump_window_generation(hwnd);
-            }
-            return ok;
-        }
-
-        let Some(src_target) = self.dc_target(hdc_src) else {
-            return false;
-        };
-
-        let ok = if dst_target == src_target {
-            let Some(src_clone) = self.surface(src_target).cloned() else {
-                return false;
-            };
-            if let Some(dst) = self.surface_mut(dst_target) {
-                stretch_blit_rect(
-                    dst,
-                    dst_x,
-                    dst_y,
-                    dst_w,
-                    dst_h,
-                    Some(&src_clone),
-                    src_x,
-                    src_y,
-                    src_w,
-                    src_h,
-                    rop,
-                    pat_color,
-                    false,
-                )
-            } else {
-                false
-            }
-        } else {
-            match (dst_target, src_target) {
-                (SurfaceTarget::Window(dh), SurfaceTarget::Bitmap(sb)) => {
-                    let src = self.bitmaps.get(&sb).map(|b| &b.surface);
-                    let dst = self.window_surfaces.get_mut(&dh).map(|w| &mut w.surface);
-                    match (dst, src) {
-                        (Some(d), Some(s)) => stretch_blit_rect(
-                            d, dst_x, dst_y, dst_w, dst_h, Some(s), src_x, src_y, src_w, src_h, rop,
-                            pat_color, false,
-                        ),
-                        _ => false,
-                    }
-                }
-                (SurfaceTarget::Bitmap(db), SurfaceTarget::Window(sh)) => {
-                    let src = self.window_surfaces.get(&sh).map(|w| &w.surface);
-                    let dst = self.bitmaps.get_mut(&db).map(|b| &mut b.surface);
-                    match (dst, src) {
-                        (Some(d), Some(s)) => stretch_blit_rect(
-                            d, dst_x, dst_y, dst_w, dst_h, Some(s), src_x, src_y, src_w, src_h, rop,
-                            pat_color, false,
-                        ),
-                        _ => false,
-                    }
-                }
-                _ => {
-                    let Some(src_clone) = self.surface(src_target).cloned() else {
-                        return false;
-                    };
-                    if let Some(dst) = self.surface_mut(dst_target) {
-                        stretch_blit_rect(
-                            dst,
-                            dst_x,
-                            dst_y,
-                            dst_w,
-                            dst_h,
-                            Some(&src_clone),
-                            src_x,
-                            src_y,
-                            src_w,
-                            src_h,
-                            rop,
-                            pat_color,
-                            false,
-                        )
-                    } else {
-                        false
-                    }
-                }
-            }
-        };
-
-        if ok && let SurfaceTarget::Window(hwnd) = dst_target {
-            self.bump_window_generation(hwnd);
-        }
-        ok
+        self.transfer(hdc_dst, [dst_x,dst_y,dst_w,dst_h], hdc_src,
+            [src_x,src_y,src_w,src_h], Transfer::Raster(rop))
     }
 
     /// Performs `PatBlt` on `hdc` using its currently selected brush.
     pub fn pat_blt(&mut self, hdc: u64, x: i32, y: i32, w: i32, h: i32, rop: u32) -> bool {
-        let Some(target) = self.dc_target(hdc) else {
-            return false;
-        };
-        let pat_color = self.dc_brush_color(hdc).unwrap_or(0x00FF_FFFF);
-        let eff_rop = match rop {
+        let rop = match rop {
             BLACKNESS | WHITENESS | PATCOPY | PATINVERT | DSTINVERT => rop,
             _ => PATCOPY,
         };
-        let ok = if let Some(dst) = self.surface_mut(target) {
-            blit_rect(dst, x, y, w, h, None, 0, 0, eff_rop, pat_color)
-        } else {
-            false
-        };
-        if ok && let SurfaceTarget::Window(hwnd) = target {
-            self.bump_window_generation(hwnd);
-        }
-        ok
+        self.bit_blt(hdc,x,y,w,h,0,0,0,rop)
     }
 
     /// Performs `FillRect(hdc, rect, hbr)` on `hdc`.
@@ -2507,8 +2329,11 @@ impl GdiState {
             // Hollow brush succeeds as a no-op if handle was NULL_BRUSH, else fails.
             return self.brushes.contains_key(&hbr);
         };
+        let dc = &self.dcs[&hdc];
+        let Some(rect) = rect.offset(dc.origin.0,dc.origin.1) else {return false};
+        let clip=dc.clip.clone();
         let ok = if let Some(dst) = self.surface_mut(target) {
-            fill_rect(dst, rect, colorref)
+            fill_clipped(dst,rect,colorref,clip.as_ref())
         } else {
             false
         };
@@ -2520,6 +2345,9 @@ impl GdiState {
 
     /// Sets a single pixel on `hdc` (`SetPixel`), returning the written `COLORREF` or `CLR_INVALID`.
     pub fn set_pixel_dc(&mut self, hdc: u64, x: i32, y: i32, colorref: u32) -> u32 {
+        let Some(dc)=self.dcs.get(&hdc) else {return CLR_INVALID};
+        let (x,y)=(x.saturating_add(dc.origin.0),y.saturating_add(dc.origin.1));
+        if !dc.allows(x,y) {return CLR_INVALID}
         let Some(target) = self.dc_target(hdc) else {
             return CLR_INVALID;
         };
@@ -2539,6 +2367,9 @@ impl GdiState {
 
     /// Reads a single pixel on `hdc` (`GetPixel`), returning `COLORREF` or `CLR_INVALID`.
     pub fn get_pixel_dc(&self, hdc: u64, x: i32, y: i32) -> u32 {
+        let Some(dc)=self.dcs.get(&hdc) else {return CLR_INVALID};
+        let (x,y)=(x.saturating_add(dc.origin.0),y.saturating_add(dc.origin.1));
+        if !dc.allows(x,y) {return CLR_INVALID}
         let Some(target) = self.dc_target(hdc) else {
             return CLR_INVALID;
         };
@@ -2554,7 +2385,8 @@ impl GdiState {
             hwnd,
             width: rec.surface.width,
             height: rec.surface.height,
-            pixels: rec.surface.pixels.clone(),
+            bgra: rec.surface.pixels.iter().map(|px| px.to_le_bytes())
+                .collect::<Vec<_>>().into_flattened(),
             generation: rec.generation,
         })
     }
@@ -2859,9 +2691,9 @@ mod tests {
         let snap = gdi.snapshot_window_surface(hwnd).unwrap();
         assert_eq!(snap.width, 8);
         assert_eq!(snap.height, 8);
-        assert_eq!(snap.pixels[2 * 8 + 2], 0xFFFF_0000);
-        assert_eq!(snap.pixels[5 * 8 + 5], 0xFFFF_0000);
-        assert_eq!(snap.pixels[0], 0xFF00_0000);
+        assert_eq!(snap.bgra.chunks_exact(4).nth(2 * 8 + 2).unwrap(), [0, 0, 255, 255]);
+        assert_eq!(snap.bgra.chunks_exact(4).nth(5 * 8 + 5).unwrap(), [0, 0, 255, 255]);
+        assert_eq!(snap.bgra.chunks_exact(4).nth(0).unwrap(), [0, 0, 0, 255]);
 
         // Delete dynamic objects & DC
         assert_eq!(
@@ -2950,24 +2782,42 @@ mod tests {
     }
 
     #[test]
+    fn window_from_dc_distinguishes_desktop_window_memory_and_released_dcs() {
+        let mut state = GdiState::new();
+        let screen = state.get_dc(0, 64, 32);
+        let app = state.get_dc(17, 16, 16);
+        let memory = state.create_compatible_dc(screen);
+        assert_eq!(state.window_from_dc(screen), Some(crate::window::DESKTOP_WINDOW));
+        assert_eq!(state.window_from_dc(app), Some(17));
+        assert_eq!(state.window_from_dc(memory), None);
+        assert!(state.release_dc(0, screen));
+        assert_eq!(state.window_from_dc(screen), None);
+        state.forget_window(17);
+        assert_eq!(state.window_from_dc(app), None);
+    }
+
+    #[test]
+    fn font_selection_and_deletion_are_dc_local() {
+        let mut gdi = GdiState::new();
+        let a = gdi.get_dc(1, 8, 8);
+        let b = gdi.get_dc(2, 8, 8);
+        let font = gdi.create_font(-17);
+        assert_eq!(gdi.get_object_type(font), OBJ_FONT);
+        assert_eq!(gdi.select_object(a, font), stock_handle(SYSTEM_FONT));
+        assert_eq!(gdi.font_size(a), Some(17));
+        assert_eq!(gdi.font_size(b), Some(13));
+        assert_eq!(gdi.delete_object(font), DeleteObjectOutcome::Deleted { dib_bits_ptr: None });
+        assert_eq!(gdi.font_size(a), Some(13));
+        assert_eq!(gdi.create_font(i32::MIN), 0);
+    }
+
+    #[test]
     fn begin_paint_end_paint_and_get_object_info() {
         let mut gdi = GdiState::new();
         let hwnd = 0x0001_0010;
         let ps = gdi.begin_paint(hwnd, 16, 12).unwrap();
         assert_ne!(ps.hdc, 0);
-        assert_eq!(ps.rcPaint, RECT { left: 0, top: 0, right: 16, bottom: 12 });
-        assert!(!gdi.has_dirty_rect(hwnd));
-
-        // Invalidate partial rect and verify dirty tracking
-        assert!(gdi.invalidate_rect(
-            hwnd,
-            Some(RECT { left: 2, top: 3, right: 10, bottom: 9 }),
-            16,
-            12
-        ));
-        assert!(gdi.has_dirty_rect(hwnd));
-        assert!(gdi.validate_rect(hwnd, None));
-        assert!(!gdi.has_dirty_rect(hwnd));
+        assert_eq!(ps.rcPaint, RECT::default());
         assert!(gdi.end_paint(hwnd, ps.hdc));
         assert_eq!(gdi.get_object_type(ps.hdc), 0);
 

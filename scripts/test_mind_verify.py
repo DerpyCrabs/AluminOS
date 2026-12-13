@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import struct
 import subprocess
@@ -64,11 +65,31 @@ class MindVerifyTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in guest.journal.call_args_list],
                          [verify.TAIL, cursor, cursor + 2])
 
+    def test_boot_fault_and_incomplete_final_check_fail(self):
+        guest = Mock(boot=bytes([1]) * 16)
+        guest.query.return_value = b"ready"
+        guest.journal.return_value = (0, b"", "terminal")
+        with patch.object(verify, "Guest", return_value=guest), patch("builtins.print") as output:
+            self.assertEqual(verify.main([]), 1)
+            guest.query.side_effect = [b"ready", b"", b"ok", b"queued\n", b"ok", b"queued\n", TimeoutError()]
+            guest.journal.side_effect = [(0,b"",None),(0,b"",None),(0,b"A PASS",None),
+                                         (6,b"",None),(6,b"B PASS",None)]
+            with tempfile.TemporaryDirectory() as directory:
+                log = verify.Path(directory)/"journal"
+                self.assertEqual(verify.main(["--save-log", str(log), "--step", "name=a|app=win64|expect=PASS",
+                                              "--step", "name=b|app=win64|expect=PASS"]), 1)
+                self.assertEqual(log.read_bytes(), b"A PASSB PASS")
+                report = json.loads(output.call_args.args[0])
+                self.assertEqual(report["boot_id"], guest.boot.hex())
+                self.assertFalse(report["passed"])
+                self.assertEqual([(r["log_offset"], r["log_bytes"]) for r in report["steps"]],
+                                 [(0, 6), (6, 6)])
+
     def test_keepalive_before_each_launch(self):
-        guest = Mock()
+        guest = Mock(boot=bytes([1]) * 16)
         guest.query.side_effect = [b"ready", b"", TimeoutError(), b"queued\n", b"ok", b"queued\n", b"final"]
         guest.journal.side_effect = [(0, b"", None), (0, b"", None), (0, b"PASS", None),
-                                     (4, b"", None), (4, b"PASS", None)]
+                                     (4, b"", None), (4, b"PASS", None), (8, b"", None)]
         with patch.object(verify, "Guest", return_value=guest), patch("builtins.print"):
             result = verify.main(["--step", "name=first|app=win64|expect=PASS",
                                   "--step", "name=second|app=win64|expect=PASS"])
@@ -142,7 +163,7 @@ sudo() {
         ok_deploy = subprocess.CompletedProcess([], 0, b'{"verified": true}\n', b"")
 
         # Default --deploy runs build before deploy-physical.
-        guest = Mock()
+        guest = Mock(boot=bytes([1]) * 16)
         guest.query.side_effect = [b"ready", b"", b"final"]
         guest.journal.return_value = (0, b"", None)
         with patch.object(verify, "Guest", return_value=guest), \
@@ -169,7 +190,7 @@ sudo() {
     def test_custom_physical_machine_arguments(self):
         ok_build = subprocess.CompletedProcess([], 0, b"ok\n", b"")
         ok_deploy = subprocess.CompletedProcess([], 0, b'{"verified": true}\n', b"")
-        guest = Mock()
+        guest = Mock(boot=bytes([1]) * 16)
         guest.query.side_effect = [b"ready", b"", b"final", b"reboot\n"]
         guest.journal.return_value = (0, b"", None)
         ssh_calls = []

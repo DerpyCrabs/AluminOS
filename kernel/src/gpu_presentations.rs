@@ -18,6 +18,12 @@ impl<T> Queue<T> {
         if previous.checked_add(1)!=Some(frame) {return Err(());}
         *previous=frame;Ok(())
     }
+    /// WSI timelines are independent. The input stream still uses FIFO below.
+    pub fn take_independent(&mut self) -> Option<Pending<T>> {
+        let index = self.pending.iter().position(|p|
+            p.outputs.iter().all(|&(i, n)| self.completed[i] >= n))?;
+        self.pending.remove(index)
+    }
     pub fn take_ready(&mut self)->Option<Pending<T>> {
         let first=self.pending.front()?;
         first.outputs.iter().all(|&(output,frame)|self.completed[output]>=frame).then(||self.pending.pop_front().unwrap())

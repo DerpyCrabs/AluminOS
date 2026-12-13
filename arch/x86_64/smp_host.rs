@@ -453,13 +453,15 @@ fn idle_inner(
     primary: bool,
 ) -> Result<(), &'static str> {
     let cpu = current_cpu_index().ok_or("idle CPU")?;
-    if (cpu == 0) != primary
-        || dispatcher_stack().is_none()
-        || super::super::runtime::host_mask_depth() != 0
-        || !WORK.load(Ordering::Acquire)
-        || STOP.load(Ordering::Acquire)
-    {
-        return Err("idle dispatcher admission");
+    if (cpu == 0) != primary { return Err("idle dispatcher CPU mismatch"); }
+    if dispatcher_stack().is_none() {
+        return Err(if primary { "primary idle stack or TLS" } else { "secondary idle stack or TLS" });
+    }
+    if super::super::runtime::host_mask_depth() != 0 {
+        return Err(if primary { "primary idle with host mask" } else { "secondary idle with host mask" });
+    }
+    if !WORK.load(Ordering::Acquire) || STOP.load(Ordering::Acquire) {
+        return Err("idle outside dispatcher lifetime");
     }
     super::super::hwp::sample_if_requested(cpu);
     let pre_now = host.now_ns();

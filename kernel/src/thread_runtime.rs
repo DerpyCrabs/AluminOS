@@ -69,6 +69,7 @@ unsafe impl Host for ClockIrq<'_> {
     fn task_running(&self,running:bool) {
         if crate::mesa_runtime::panicking() { crate::component_runtime::fatal("mesa-unwind-schedule"); }
         if !running {
+            debug_assert_eq!(crate::arch::runtime::host_mask_depth(), 1, "task suspended with outer IRQ mask on CPU {}", self.cpu);
             debug_assert_eq!(crate::arch::win64::current_teb_raw(), 0, "switch out with Win64 TEB in GS");
         }
         self.check_home();

@@ -85,7 +85,13 @@ def summarize(evidence, runner, remote, exit_code, kernel_elf=None):
             prior_manifests[command] = read_json(Path(invocation['source_manifest']))
     invocations = []
     for invocation in sorted((evidence/'logs').glob('run-*')):
+        # VFIO writes an aggregate 'passed' at the root and a 'success'
+        # for each cycle. A flat system VM writes its own 'success' at root.
         guest_paths = {p.parent for name in ('qmp.jsonl', 'outcome.json') for p in invocation.glob('*/'+name)}
+        root_outcome = read_json(invocation/'outcome.json')
+        aggregate = isinstance(root_outcome, dict) and 'passed' in root_outcome and 'success' not in root_outcome
+        if (invocation/'qmp.jsonl').exists() or ((invocation/'outcome.json').exists() and not aggregate):
+            guest_paths.add(invocation)
         guests = []
         for directory in sorted(guest_paths):
             outcome = read_json(directory/'outcome.json')
@@ -106,9 +112,14 @@ def summarize(evidence, runner, remote, exit_code, kernel_elf=None):
                          for p in sorted(directory.rglob('*')) if p.is_file() and not p.is_symlink()}
             failure_state = read_json(directory/'failure-state.json')
             if not isinstance(failure_state, dict): failure_state = None
+            relative = directory.relative_to(invocation)
+            remote_guest = f'{remote}/target/xtask/logs/{invocation.name}'
+            if relative.parts:
+                remote_guest += '/' + str(relative)
             guests.append({
-                'directory': str(directory), 'remote_directory': f'{remote}/target/xtask/logs/{invocation.name}/{directory.name}',
+                'directory': str(directory), 'remote_directory': remote_guest,
                 'outcome': outcome,
+                'image_identity': outcome.get('image_identity') if outcome else None,
                 'verification_complete': outcome is not None and outcome.get('success') is True,
                 'result': result, 'acceptance_note': tail(directory/'diagnostic-outcome.txt')['text'],
                 'timings': read_json(directory/'timings.json'),
@@ -128,6 +139,7 @@ def summarize(evidence, runner, remote, exit_code, kernel_elf=None):
                        'changed': sorted(name for name in old.keys() & new.keys() if old[name] != new[name])}
         invocations.append({
             'directory': str(invocation), 'remote_directory': f'{remote}/target/xtask/logs/{invocation.name}',
+            'aggregate_outcome': root_outcome if aggregate else None,
             'requested_command': requested, 'source_changes_since_previous_matching_command': changes,
             'timings': read_json(invocation/'timings.json'), 'host_result': tail(invocation/'host-result.txt')['text'],
             'source_manifest': str(invocation/'source-manifest.json'),

@@ -57,4 +57,30 @@ control sample-display
 control launch vkquake -- -current -timedemo-quit -nosound -pinnedworkers 0,1,2,3 +vid_vsync 0 +host_maxfps 0 +r_rtshadows 0 +timedemo demo1
 ```
 
+For interactive debugging, use `control trace-waits` and launch an installed
+program with `control launch win64 -- /native/win64/gdi_input.exe`. Input
+can be sent at any time after launch.
+
+```sh
+control screenshot --out target/desktop.png
+control screenshot --region 100 100 360 240 --out target/window.png
+control pointer --position 4800 7400 --button press
+control pointer --position 4800 7400 --button release
+control keypress --chord tab
+control status
+```
+
+Pointer positions use 0..65535 on each axis. A screenshot region uses
+physical pixels in X, Y, width, height order and preserves native resolution.
+Adjust the click to the visible window. Use `control stop-win64` to stop the
+application tree and wait for `running:false live_workers:0` before restarting.
+
+For a short offline trial, run `control control-only` from the supervising
+machine on the same subnet. Confirm `network-mode=control-only` with
+`control status` before launch. The network owner then permits only ARP and
+the control TCP port with this peer until reboot. Run supervision and journal
+collection on that same peer. Complete the trial before the DHCP lease expires.
+This mode leaves local IPC and disk writes enabled. It provides no process
+or memory isolation.
+
 Use `control reboot` for clean shutdown and reboot. Firmware consumes `BootNext` once, so the next boot follows the Linux-first order. If supervision drops after AluminOS arms the Intel TCO hardware watchdog, lease expiry resets Mind back to Linux. Earlier firmware and kernel startup are outside watchdog coverage. Reserve `control force-reset` for emergencies because it can lose unflushed writes.

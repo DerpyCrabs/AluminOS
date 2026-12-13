@@ -433,6 +433,10 @@ pub fn needs_throttle() -> bool {
     dirty_bytes() >= policy().hard_limit
 }
 
+pub fn has_failed_writeback(mount: u64) -> bool {
+    SHARDS.iter().any(|shard| shard.read().has_failed_writeback(mount))
+}
+
 pub fn should_background_writeback(now_ns: u64) -> bool {
     if !has_any_dirty() {
         return false;
@@ -672,11 +676,6 @@ pub fn is_dirty(key: InodeKey) -> bool {
     }
     let (key, shard) = read_shard_resolved(key);
     shard.is_dirty(key)
-}
-
-pub fn is_unlinked(key: InodeKey) -> bool {
-    let (key, shard) = read_shard_resolved(key);
-    shard.is_unlinked(key)
 }
 
 pub fn is_writeback_in_flight(key: InodeKey) -> bool {
@@ -934,21 +933,17 @@ pub fn stage_append(
 }
 
 pub fn truncate(key: InodeKey, new_size: u64, now_ns: u64) {
-    let (key, mut shard) = write_shard_resolved(key);
-    let was_dirty = shard.is_dirty(key);
-    let (dd, cd) = shard.truncate(key, new_size, now_ns);
-    let now_dirty = shard.is_dirty(key);
-    bump_clean_inval_epoch_for(key);
-    drop(shard);
-    track_dirty_inode(was_dirty, now_dirty);
-    apply_delta(&DIRTY_BYTES, dd);
-    apply_delta(&CLEAN_BYTES, cd);
+    resize(key, |shard, key| shard.truncate(key, new_size, now_ns));
 }
 
 pub fn trim_dirty_tail(key: InodeKey, new_size: u64) {
+    resize(key, |shard, key| shard.trim_dirty_tail(key, new_size));
+}
+
+fn resize(key: InodeKey, change: impl FnOnce(&mut FileCacheShard, InodeKey) -> (isize, isize)) {
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
-    let (dd, cd) = shard.trim_dirty_tail(key, new_size);
+    let (dd, cd) = change(&mut shard, key);
     let now_dirty = shard.is_dirty(key);
     bump_clean_inval_epoch_for(key);
     drop(shard);
@@ -957,7 +952,6 @@ pub fn trim_dirty_tail(key: InodeKey, new_size: u64) {
     apply_delta(&CLEAN_BYTES, cd);
 }
 
-#[allow(dead_code)]
 pub fn mark_unlinked(key: InodeKey) {
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
@@ -1017,11 +1011,22 @@ pub fn on_write_through(key: InodeKey, offset: u64, len: usize) {
     apply_delta(&CLEAN_BYTES, cd);
 }
 
+pub use aluminos_filesystem::page_cache::Drain;
+
 pub fn take_inode_plan(key: InodeKey) -> Option<WritebackPlan> {
+    match drain_step(key) {
+        Drain::Flush(plan) => Some(plan),
+        _ => None,
+    }
+}
+
+pub fn drain_step(key: InodeKey) -> Drain {
     let pol = policy();
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);
-    let (plan, taken) = shard.take_writeback_plan(key, pol.per_inode_pass_bytes)?;
+    let step = shard.drain_step(key, pol.per_inode_pass_bytes);
+    let Drain::Flush(plan) = &step else { return step; };
+    let taken = plan.taken_bytes;
     let now_dirty = shard.is_dirty(key);
     // Increment IN_FLIGHT_INODES before releasing the shard lock so concurrent
     // readers/stat callers can never observe a gap where both dirty and
@@ -1032,7 +1037,7 @@ pub fn take_inode_plan(key: InodeKey) -> Option<WritebackPlan> {
     apply_delta(&DIRTY_BYTES, -(taken as isize));
     STAT_WB_PLANS.fetch_add(1, Ordering::Relaxed);
     STAT_WB_BYTES.fetch_add(taken as u64, Ordering::Relaxed);
-    Some(plan)
+    step
 }
 
 #[allow(dead_code)]
@@ -1097,7 +1102,10 @@ pub fn finish_writeback_and_recycle(
 ) {
     let allow_promote = CLEAN_BYTES.load(Ordering::Relaxed) < policy().clean_limit;
     let mut shard = SHARDS[key.shard_index()].write();
+    let was_dirty = shard.is_dirty(key);
     let outcome = shard.finish_writeback_and_promote(key, result, allow_promote);
+    track_dirty_inode(was_dirty, shard.is_dirty(key));
+    apply_delta(&DIRTY_BYTES, outcome.restored_bytes as isize);
     // Update the single inode's icache entry (or invalidate it on error/still-dirty)
     // and bump `writeback_seq` while still holding the file_cache shard lock, so no
     // concurrent `stat()` can observe `!pending` with a stale pre-writeback size

@@ -40,6 +40,9 @@ allow = ["drivers/audio", "drivers/input", "drivers/block", "drivers/net", "spin
 path = "xtask"
 # Host-only CLOCK_MONOTONIC timestamps for matching QMP observations to perf.
 allow = ["serde_json", "libc"]
+[[layer]]
+path = "xtask/win64-audit"
+allow = ["personality/win64", "serde_json"]
 
 # Source-only quarantine, not blanket permission for firmware/ or foreign code.
 [[vendor]]

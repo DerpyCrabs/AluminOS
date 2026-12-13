@@ -17,7 +17,7 @@ struct presenter {
    VkExtent2D extent;
    struct aluminos_nvk_scene *scene;
    struct aluminos_nvk_surface *surface;
-   uint64_t submitted,completed;
+   uint64_t submitted,completed,presented;
    bool flip_pending,failed;
    struct aluminos_nvk_event_handle event;
 };
@@ -85,7 +85,7 @@ static VkResult wait_output(struct presenter *p)
       if (result==VK_SUCCESS && p->flip_pending) {
          uint64_t stamp;
          result=aluminos_nvk_scene_poll_output(p->scene,p->output,&stamp);
-         if (result==VK_SUCCESS) p->flip_pending=false;
+         if (result==VK_SUCCESS) {p->flip_pending=false;p->presented=p->submitted;}
       }
       if (result==VK_SUCCESS) return result;
       if (result!=VK_NOT_READY || os_time_get_nano()>=deadline) {
@@ -95,6 +95,26 @@ static VkResult wait_output(struct presenter *p)
       uint64_t check=now+UINT64_C(100000000);
       p->event.ops->wait(p->event.owner,epoch,check<(uint64_t)deadline?check:(uint64_t)deadline);
    }
+}
+/* The dispatch mutex serializes this scene's single command buffer with submit. */
+static VkResult wait_presented(void *context,uint64_t receipt,uint64_t timeout)
+{
+   struct presenter *p=context;
+   if (!receipt || receipt>p->submitted) return VK_ERROR_INITIALIZATION_FAILED;
+   uint64_t end=os_time_get_nano()+(timeout<UINT64_C(100000000)?timeout:UINT64_C(100000000));
+   while (receipt>p->presented) {
+      uint64_t epoch=p->event.ops->snapshot(p->event.owner);
+      VkResult result=retire_reader(p);
+      if (result==VK_SUCCESS && p->flip_pending) {
+         uint64_t stamp;
+         result=aluminos_nvk_scene_poll_output(p->scene,p->output,&stamp);
+         if (result==VK_SUCCESS) {p->flip_pending=false;p->presented=p->submitted;break;}
+      }
+      if (result<0) return result;
+      if (!timeout || (uint64_t)os_time_get_nano()>=end) return VK_NOT_READY;
+      p->event.ops->wait(p->event.owner,epoch,end);
+   }
+   return VK_SUCCESS;
 }
 static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *receipt)
 {
@@ -150,7 +170,7 @@ VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
    result=aluminos_nvk_completion_acquire(nvk_device_from_handle(device)->nvkmd,&p->event);
    if(result!=VK_SUCCESS){free(p);return result;}
    p->device=device;p->output=output;p->extent=info->imageExtent;p->mode=info->presentMode;
-   *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect,.wait_retired=wait_retired,.prepare_destroy=prepare_destroy};
+   *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect,.wait_retired=wait_retired,.wait_presented=wait_presented,.serialize_present_wait=true,.prepare_destroy=prepare_destroy};
    return VK_SUCCESS;
 }
 

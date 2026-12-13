@@ -6,7 +6,7 @@ import tempfile
 import time
 from system_interaction import button_center, COLORS, exercise, verify_movie_audio
 from runtime_diagnostics import verify_terminal
-from system_vm import validate_shutdown, check_guest, primary_browser_ready
+from system_vm import capture_interactive_stacks, finish_run, offline_desktop, finish_desktop_volume, wait_for_interactive_shutdown, interactive_session, staged_identity, validate_shutdown, check_guest, primary_browser_ready
 
 
 def scanout(color=None, bounds=(200, 300, 240, 100)):
@@ -19,6 +19,102 @@ def scanout(color=None, bounds=(200, 300, 240, 100)):
 
 
 class Interaction(unittest.TestCase):
+    def test_stack_request_is_consumed_once_and_detaches_after_timeout(self):
+        import subprocess
+        from unittest.mock import Mock, patch
+        qmp = Mock()
+        with tempfile.TemporaryDirectory() as tmp, patch('system_vm.subprocess.run') as run:
+            root = Path(tmp)
+            (root/'request-backtrace').touch()
+            run.side_effect = subprocess.TimeoutExpired('gdb', 12)
+            for _ in range(2):
+                capture_interactive_stacks(root, {'arch': 'x86_64'}, root, qmp)
+            run.assert_called_once()
+            self.assertIn('thread apply all bt 24', run.call_args.args[0])
+            self.assertIn(str(root/'target/x86_64-unknown-none/release/aluminos-kernel'), run.call_args.args[0])
+            self.assertEqual(len(list(root.glob('cpu-stacks-*.txt'))), 1)
+            self.assertEqual(qmp.call.call_count, 2)
+            qmp.call.assert_called_with('human-monitor-command', {'command-line': 'gdbserver none'})
+
+    def test_recovery_failure_preserves_negative_outcome_and_removes_staged_credentials(self):
+        from unittest.mock import Mock, patch
+        with tempfile.TemporaryDirectory() as tmp, patch('system_vm.nvme_fixture.close') as close:
+            root = Path(tmp)
+            (root/'esp').mkdir()
+            (root/'esp/journal-key').touch()
+            (root/'esp/wifi-profile').touch()
+            assignment = Mock()
+            assignment.close.side_effect = RuntimeError('host GPU unavailable')
+            with self.assertRaisesRegex(RuntimeError, 'host GPU unavailable'):
+                finish_run(root, assignment, {'success': True}, True, True)
+            self.assertEqual(list((root/'esp').iterdir()), [])
+            close.assert_called_once_with(root)
+            self.assertEqual(json.loads((root/'outcome.json').read_text()),
+                             {'success': False, 'recovery_error': 'host GPU unavailable'})
+
+    def test_interactive_wait_detects_guest_failure_before_deadline(self):
+        import subprocess
+        from unittest.mock import Mock
+        proc, log = Mock(), Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired('qemu', 0.5)
+        log.read.return_value = 'AluminOS: TEST FAIL'
+        with self.assertRaisesRegex(RuntimeError, 'TEST FAIL'):
+            wait_for_interactive_shutdown(proc, log, time.monotonic() + 10)
+        proc.wait.assert_called_once()
+        proc.poll.return_value = proc.returncode = 0
+        log.read.return_value = 'shutdown'
+        self.assertEqual(wait_for_interactive_shutdown(proc, log, time.monotonic()), 'shutdown')
+
+    def test_interactive_desktop_requires_control_and_excludes_scripted_work(self):
+        self.assertFalse(interactive_session('0', True, None, None, None))
+        self.assertTrue(interactive_session('1', True, None, None, None))
+        for args in [('1', False, None, None, None), ('1', True, 'audio', None, None),
+                     ('1', True, None, 'image', None), ('1', True, None, None, 0),
+                     ('typo', True, None, None, None)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                interactive_session(*args)
+
+    def test_offline_control_preserves_verification_without_publishing(self):
+        from unittest.mock import Mock
+        self.assertTrue(interactive_session('offline', True, None, None, None))
+        net = 'user,id=net0,hostfwd=tcp:127.0.0.1:1234-:1234'
+        for extra in (['-netdev', 'user,id=other'], ['-device', 'vfio-pci,host=1'], ['-nic', 'user']):
+            with self.assertRaises(ValueError):
+                offline_desktop(['-nic', 'none', '-netdev', net, *extra], 1234)
+        args = ['-nic', 'none', '-netdev', net]
+        offline_desktop(args, 1234)
+        self.assertEqual(args[3], net + ',restrict=on')
+        volume = Mock()
+        finish_desktop_volume(volume, 'run', True)
+        volume.verify.assert_called_once_with('run')
+        volume.commit.assert_not_called()
+        finish_desktop_volume(volume, 'run', False)
+        volume.commit.assert_called_once_with()
+
+    def test_offline_intel_allows_only_the_assigned_gpu(self):
+        from intel_gpu_fixture import gpu_device
+        args = ['-nic', 'none', '-netdev', 'user,id=net0,hostfwd=tcp:127.0.0.1:1234-:1234']
+        gpu = ['-device', gpu_device()]
+        for extra in ([], gpu + gpu, ['-device', 'vfio-pci,host=0000:01:00.0'],
+                      gpu + ['-device', 'vfio-pci,host=0000:02:00.0']):
+            with self.assertRaises(ValueError):
+                offline_desktop(args + extra, 1234, intel=True)
+        args += gpu
+        offline_desktop(args, 1234, intel=True)
+        self.assertTrue(args[3].endswith(',restrict=on'))
+
+    def test_identifies_the_actual_staged_image(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            esp = Path(directory)
+            (esp/'kernel').write_bytes(b'current')
+            receipt = dict(source_digest='source', files={'kernel': hashlib.sha256(b'current').hexdigest()})
+            self.assertEqual(staged_identity(esp, receipt)['source_digest'], 'source')
+            (esp/'kernel').write_bytes(b'stale')
+            with self.assertRaisesRegex(ValueError, 'image mismatch'):
+                staged_identity(esp, receipt)
+
     def test_startup_reports_packaged_shell_navigation_failure(self):
         navigation = 'AluminOS: current-browser title=resource://ladybird/desktop/index.html#output=1\n'
         error = 'AluminOS: current-browser title=Can’t reach ladybird\n'

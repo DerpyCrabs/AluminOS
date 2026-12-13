@@ -27,6 +27,13 @@ class MachineConfiguration(unittest.TestCase):
             digest = m.kernel_source_digest(root, build_dir / 'source-digests.json')
             m.write_json(build_dir / 'build.json', dict(files={}, source_digest=digest))
             self.original_fresh(root, 'spark-3')
+            for name in ('ui/scene/src/lib.rs', 'toolchains/mesa/nvk_native_wsi.h'):
+                edit = root/name
+                edit.parent.mkdir(parents=True)
+                edit.write_text('changed')
+                with self.assertRaisesRegex(ValueError, 'stale'):
+                    self.original_fresh(root, 'spark-3')
+                edit.unlink()
             src.write_text('fn main() { /* edited */ }\n')
             with self.assertRaisesRegex(ValueError, 'stale'):
                 self.original_fresh(root, 'spark-3')
@@ -76,6 +83,21 @@ class MachineConfiguration(unittest.TestCase):
             command=launch.call_args.args[0]
             self.assertIn('--game-assets',command)
             self.assertIn('ALUMINOS_INTEL_GPU=1',command)
+
+    def test_interactive_intel_preserves_only_requested_vm_options(self):
+        from machine_config import configuration
+        options = dict(ALUMINOS_INTEL_GPU='1', ALUMINOS_VM_INTERACTIVE='offline',
+                       ALUMINOS_VM_MEMORY_MIB='24576')
+        with patch.dict(os.environ, options, clear=True), patch.object(os, 'geteuid', return_value=1000), patch.object(m.subprocess, 'run') as launch:
+            for peer in (None, '192.0.2.1:1234'):
+                with self.assertRaises(ValueError):
+                    m.run_system(configuration('thinkpad'), 'browser', 90, gpu='intel', journal_peer=peer)
+            launch.assert_not_called()
+            m.run_system(configuration('thinkpad'), 'browser', 90, gpu='intel', journal_peer='127.0.0.1:1234')
+            command = launch.call_args.args[0]
+            self.assertEqual(command[command.index('--gpu')+1], 'intel')
+            for name, value in options.items():
+                self.assertIn(f'{name}={value}', command)
 
     def test_intel_offscreen_is_an_explicit_runtime_application(self):
         from machine_config import configuration

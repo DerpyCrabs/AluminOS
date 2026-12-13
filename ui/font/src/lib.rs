@@ -93,6 +93,16 @@ pub struct Line {
     pub metrics: LineMetrics,
 }
 
+/// Ink rectangle relative to the baseline in top-down pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphMetrics {
+    pub left: i32,
+    pub top: i32,
+    pub width: usize,
+    pub height: usize,
+    pub advance: f32,
+}
+
 impl Font {
     pub fn embedded() -> Result<Self> {
         let mut font = Self::parse(EMBEDDED_FONT)?;
@@ -106,6 +116,61 @@ impl Font {
         fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default())
             .map(|font| Self(font, false))
             .map_err(|_| Error::InvalidFont)
+    }
+
+    pub fn units_per_em(&self) -> u16 {
+        self.0.units_per_em() as u16
+    }
+
+    pub fn glyph_metrics(&self, id: u16, px: f32) -> Result<GlyphMetrics> {
+        if id >= self.0.glyph_count() { return Err(Error::MissingGlyph); }
+        if !(0.0 < px && px <= 16384.0) { return Err(Error::InvalidSize); }
+        let m = self.0.metrics_indexed(id, px);
+        validate_glyph(&m)?;
+        Ok(GlyphMetrics {
+            left: m.xmin,
+            top: m.ymin.checked_add(m.height as i32).and_then(i32::checked_neg)
+                .ok_or(Error::InvalidMetrics)?,
+            width: m.width,
+            height: m.height,
+            advance: m.advance_width,
+        })
+    }
+
+    /// One grayscale byte or three horizontal coverage samples per pixel.
+    pub fn glyph_coverage(&self, id: u16, px: f32, lcd: bool) -> Result<Vec<u8>> {
+        let m = self.glyph_metrics(id, px)?;
+        if m.width.saturating_mul(m.height) > 1024 * 1024 {
+            return Err(Error::LimitExceeded);
+        }
+        if m.width == 0 || m.height == 0 { return Ok(Vec::new()); }
+        Ok(if lcd {
+            self.0.rasterize_indexed_subpixel(id, px).1
+        } else {
+            self.0.rasterize_indexed(id, px).1
+        })
+    }
+
+    /// Glyph ID in the source font. Zero is the missing-glyph entry.
+    pub fn glyph_index(&self, ch: char) -> u16 {
+        self.0.lookup_glyph_index(ch)
+    }
+
+    /// Integer left bearing, ink width and trailing space in device pixels.
+    /// No glyph bitmap is allocated when a caller is measuring text.
+    pub fn spacing(&self, ch: char, size: u16) -> Result<[i32; 3]> {
+        if size == 0 { return Err(Error::InvalidSize); }
+        if !self.0.has_glyph(ch) {
+            let record = cjk_glyph(ch).filter(|_| self.1).ok_or(Error::MissingGlyph)?;
+            return Ok([0, (u32::from(record[0]) * u32::from(size)).div_ceil(16) as i32, 0]);
+        }
+        let m = self.0.metrics(ch, f32::from(size));
+        validate_glyph(&m)?;
+        let advance = (m.advance_width + 0.5) as i32;
+        let width = m.width as i32;
+        let trailing = advance.checked_sub(m.xmin).and_then(|v| v.checked_sub(width))
+            .ok_or(Error::InvalidMetrics)?;
+        Ok([m.xmin, width, trailing])
     }
 
     /// Rasterize one scalar-LTR line at a positive pixels/em size onto RGBA.

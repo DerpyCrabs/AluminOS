@@ -43,7 +43,7 @@ struct direct_presenter {
    struct direct_image *images;
    VkQueue queue;
    VkPresentModeKHR mode;
-   uint64_t submitted,completed;
+   uint64_t submitted,completed,presented;
    bool closing;
 };
 static once_flag registry_once=ONCE_FLAG_INIT;
@@ -82,6 +82,10 @@ static VkResult progress(struct direct_output *o)
       }
       if(r!=VK_SUCCESS)return fail(o);
       retired(o->current);o->current=o->flipping;o->flipping=NULL;o->restoring=false;
+      if (o->current) {
+         o->current->owner->presented=o->current->receipt;
+         cnd_broadcast(&o->changed);
+      }
       /* Acquire may observe and acknowledge the notifier before its IRQ is
        * delivered. Publish that software progress to an already parked worker. */
       o->event.ops->notify(o->event.owner);
@@ -216,14 +220,15 @@ static VkResult poll(void *context,uint64_t receipt)
    if(r>=0)r=receipt<=p->completed?VK_SUCCESS:VK_NOT_READY;
    mtx_unlock(&o->mutex);return r;
 }
-static VkResult wait_retired(void *context,uint64_t receipt,uint64_t timeout)
+static VkResult direct_wait_receipt(void *context,uint64_t receipt,uint64_t timeout,bool presentation)
 {
    struct direct_presenter *p=context;struct direct_output *o=p->output;
    mtx_lock(&o->mutex);
    VkResult r=VK_SUCCESS;
+   const uint64_t *progress_value=presentation ? &p->presented : &p->completed;
    if(!receipt || receipt>p->submitted)r=VK_ERROR_INITIALIZATION_FAILED;
    else if(p->closing)r=VK_ERROR_OUT_OF_DATE_KHR;
-   else if(!o->failed && p->completed<receipt && timeout) {
+   else if(!o->failed && *progress_value<receipt && timeout) {
       struct timespec until;
       if(timespec_get(&until,TIME_UTC)!=TIME_UTC)r=fail(o);
       else {
@@ -235,9 +240,13 @@ static VkResult wait_retired(void *context,uint64_t receipt,uint64_t timeout)
       }
    }
    if(o->failed)r=VK_ERROR_DEVICE_LOST;
-   else if(r==VK_SUCCESS && p->completed<receipt)r=VK_NOT_READY;
+   else if(r==VK_SUCCESS && *progress_value<receipt)r=VK_NOT_READY;
    mtx_unlock(&o->mutex);return r;
 }
+static VkResult wait_retired(void *context,uint64_t receipt,uint64_t timeout)
+{return direct_wait_receipt(context,receipt,timeout,false);}
+static VkResult wait_presented(void *context,uint64_t receipt,uint64_t timeout)
+{return direct_wait_receipt(context,receipt,timeout,true);}
 static VkResult prepare_destroy(void *context)
 {
    struct direct_presenter *p=context;struct direct_output *o=p->output;
@@ -301,6 +310,6 @@ VkResult aluminos_nvk_wsi_direct(VkDevice device,uint32_t output,const VkSwapcha
    o->users++;p->output=o;p->mode=info->presentMode;
    mtx_unlock(&registry_mutex);
    *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect,
-      .create_image=create_image,.destroy_image=destroy_image,.prepare_destroy=prepare_destroy,.wait_retired=wait_retired};
+      .create_image=create_image,.destroy_image=destroy_image,.prepare_destroy=prepare_destroy,.wait_retired=wait_retired,.wait_presented=wait_presented};
    return VK_SUCCESS;
 }

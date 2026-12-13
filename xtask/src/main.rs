@@ -1189,9 +1189,28 @@ fn run_python_scripts_parallel(root: &Path, scripts: &[(&str, &[&str])], filter:
     Ok(())
 }
 
+fn host_fixture_suite(filter: Option<&str>) -> Option<&'static str> {
+    match filter {
+        // The native tests need the five image and journal paths created
+        // together by this runner. Cargo alone cannot supply those fixtures.
+        Some("ext4" | "aluminos-ext4") => Some("toolchains/ext4/check.py"),
+        _ => None,
+    }
+}
+
+#[test]
+fn ext4_host_filter_selects_fixture_preparation() {
+    assert_eq!(host_fixture_suite(Some("aluminos-ext4")), Some("toolchains/ext4/check.py"));
+    assert_eq!(host_fixture_suite(Some("aluminos-block")), None);
+    assert_eq!(host_fixture_suite(None), None);
+}
+
 fn host_checks(root: &Path) -> Result<()> {
     let filter = std::env::var("ALUMINOS_HOST_TEST_FILTER").ok().filter(|s| !s.is_empty());
     let filter = filter.as_deref();
+    if let Some(script) = host_fixture_suite(filter) {
+        return checked(Command::new("python3").arg("-B").arg(root.join(script)).current_dir(root));
+    }
     let rust = matches_filter(filter, "rust");
     let discovery: &[&str] = &["-m", "unittest", "discover", "-s"];
     let mut scripts: Vec<(&str, &[&str])> = vec![

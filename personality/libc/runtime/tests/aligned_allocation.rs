@@ -61,8 +61,13 @@ fn pinned_owner_keeps_slot_across_other_owner_retirement_and_reuse() {
     assert_eq!(l.pin(kept.as_ptr() as usize+4096,2),Err(Error::Invalid));
     l.unpin(pin).unwrap();
     for p in pointers {unsafe{l.free(p,4097)}.unwrap();}
-    assert_eq!(l.outstanding(),0);assert_eq!(b.pages.get(),223);
-    drop(l.retire_cached());assert_eq!(b.pages.get(),239);
+    // The second wave reuses the retained backing from the first wave.
+    let reused = 127.min(CACHE_ENTRIES);
+    let allocated = 128 + 127 - reused;
+    assert_eq!(l.outstanding(), 0);
+    assert_eq!(b.pages.get(), allocated - 128.min(CACHE_ENTRIES));
+    drop(l.retire_cached());
+    assert_eq!(b.pages.get(), allocated);
 }
 
 #[test]
@@ -94,7 +99,7 @@ fn retired_backing_reuses_exact_pages_and_alignment_with_full_zeroing() {
 
 #[test]
 fn entry_bound_evicts_oldest_without_consuming_live_capacity_or_aliasing() {
-    let b=Backend::new();let mut l=Ledger::<Pages,32>::default();
+    let b=Backend::new();let mut l=Ledger::<Pages,{ CACHE_ENTRIES + 1 }>::default();
     let pointers=(0..CACHE_ENTRIES+1).map(|_|l.allocate(&b,PAGE_BYTES).unwrap()).collect::<Vec<_>>();
     for p in &pointers {unsafe {l.free(*p,PAGE_BYTES).unwrap();}}
     assert_eq!(l.outstanding(),0);assert_eq!(b.pages.get(),1);

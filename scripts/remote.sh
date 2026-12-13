@@ -80,6 +80,10 @@ if [[ "$action" == build || "$action" == run ]]; then
     graphics=$(python3 "$root/scripts/machine_config.py" "$machine" graphics)
     if [[ "$action" == build && -n "$image_case" ]]; then echo 'select applications at runtime, not during build' >&2; exit 2; fi
     if [[ "$action" == run ]]; then
+        if [[ -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then
+            echo 'ALUMINOS_CURRENT_ENGINE is a build input, not a runtime selection' >&2
+            exit 2
+        fi
         case "$image_case" in ""|browser|browser-nvidia) image_case=browser ;; boot-console|boot-network|boot-reboot|boot-recovery|boot-watchdog|vkquake|intel-offscreen) ;; *) echo 'unknown runtime application' >&2; exit 2 ;; esac
     fi
 elif [[ -n "$machine" ]]; then
@@ -257,7 +261,7 @@ if hashlib.sha256(payload).hexdigest() == digest:
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine" "$usb_ethernet" "$gpu_selection" "$journal_peer" "$boot_media" "$stress_seed"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_VFIO_LPSS_I2C ALUMINOS_VFIO_WIFI ALUMINOS_WIFI_PROFILE ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_VM_MEMORY_MIB ALUMINOS_VM_INTERACTIVE ALUMINOS_DEPLOY_EXT4 ALUMINOS_DEPLOY_ESP ALUMINOS_DEPLOY_BOOTNEXT ALUMINOS_DEPLOY_VERIFY_ONLY ALUMINOS_DEPLOY_REBOOT ALUMINOS_HOST_TEST_FILTER ALUMINOS_DESKTOP_MEDIA_FIXTURE ALUMINOS_STRESS_CIPHER ALUMINOS_SNTP_SERVER ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_VFIO_LPSS_I2C ALUMINOS_VFIO_WIFI ALUMINOS_WIFI_PROFILE ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -376,6 +380,19 @@ if [[ "$2" == system-check ]]; then
     python3 -B scripts/test-machine.py
     python3 -B -m unittest discover -s tests/build-pipeline
     python3 -B scripts/test-system-vm.py
+    python3 -BS -m unittest scripts.test_mind_verify
+    python3 -B scripts/test-compositor-batch.py
+    python3 -B scripts/test-compositor-stop.py
+    python3 -B scripts/test-compositor-async.py
+    python3 -B tests/desktop-ux/test_shell_refresh.py
+    python3 -B tests/desktop-ux/test_gpu_scheduling.py
+    python3 -B tests/desktop-ux/test_browser_animation.py
+    python3 -B tests/desktop-ux/test_gpu_samples.py
+    python3 -B tests/desktop-ux/test_architecture_metrics.py
+    cargo +nightly-2026-10-26 test -p aluminos-block --test cache
+    cargo +nightly-2026-10-26 test --manifest-path personality/libc/runtime/Cargo.toml --test boundary fcntl
+    python3 -B toolchains/mesa/test_present_wait.py
+    cargo +nightly-2026-10-26 test --manifest-path services/executor/Cargo.toml
     python3 -B scripts/test-vfio-gpu.py
     python3 -B tests/x86-platform/test_clock_evidence.py
     python3 -B tests/desktop-ux/test_mesa_runtime.py
@@ -385,7 +402,7 @@ if [[ "$2" == system-check ]]; then
     python3 -B toolchains/cxx/current/test_freeze.py
     python3 -B toolchains/git/test_build.py
     cargo +nightly-2026-10-26 test -p aluminos-memory --test owned_tables partial_retirement_preserves_neighbors_and_translation_identity
-    cargo +nightly-2026-10-26 test -p xtask --lib --bin xtask
+    cargo +nightly-2026-10-26 test -p xtask --lib --bin xtask --test block
     exit
 fi
 cargo_command=(cargo +nightly-2026-10-26)
@@ -424,7 +441,7 @@ REMOTE
     local collection_status=0
     local -a reader=()
     # Passthrough runs create root-owned fixture directories on the runner.
-    if [[ "$usb_ethernet" == hub || -n "$boot_media" ]]; then
+    if [[ "$usb_ethernet" == hub || -n "$boot_media" || "$gpu_selection" == intel ]]; then
         reader=(--rsync-path='sudo -n rsync')
     fi
     # Fetch only this invocation's results, never the accumulated run history.

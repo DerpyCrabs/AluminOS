@@ -46,6 +46,12 @@ KERNEL_SOURCE_ROOTS = (
     'services',
     'arch',
     'personality',
+    'ui',
+    'toolchains/mesa',
+    'toolchains/cxx/current',
+    'toolchains/sdl',
+    'apps',
+    'board',
     'Cargo.toml',
     'Cargo.lock',
 )
@@ -269,6 +275,23 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
         raise ValueError('Intel physical qualification requires an x86_64 runner')
     if application=='intel-offscreen' and not intel_gpu_fixture.enabled():
         raise ValueError('Intel offscreen requires an admitted Intel GPU')
+    session = os.environ.get('ALUMINOS_VM_INTERACTIVE', '0')
+    if session != '0' and gpu == 'intel':
+        if (not intel_gpu_fixture.enabled() or application != 'browser' or diagnostic
+                or usb_ethernet or boot_media or not journal_peer or not journal_peer.startswith('127.0.0.1:')):
+            raise ValueError('interactive Intel desktop requires loopback control and no extra fixtures')
+        verify_fresh_published_image(ROOT, config['name'])
+        if os.geteuid() != 0:
+            command = ['sudo', '-n', 'env', 'ALUMINOS_INTEL_GPU=1',
+                       'ALUMINOS_VM_INTERACTIVE=' + session,
+                       'ALUMINOS_VM_MEMORY_MIB=' + os.environ.get('ALUMINOS_VM_MEMORY_MIB', '8192'),
+                       sys.executable, '-B', __file__, 'run', '--machine', config['name'],
+                       '--application', application, '--gpu', gpu, '--timeout', str(timeout),
+                       '--journal-peer', journal_peer]
+            subprocess.run(command, check=True)
+            return
+        from system_vm import run as run_virtual
+        return run_virtual(ROOT, config, application, timeout, journal_peer, intel=True)
     if (gpu or config['graphics']) == 'virtio':
         if usb_ethernet: raise ValueError('USB Ethernet passthrough requires the physical-device runner')
         verify_fresh_published_image(ROOT, config['name'])

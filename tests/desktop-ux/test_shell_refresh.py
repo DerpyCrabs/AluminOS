@@ -29,7 +29,7 @@ template<class T>struct HashTable:std::set<T>{void set(T x){this->insert(x);}voi
 template<class T>struct Vector:std::vector<T>{void append(T x){this->push_back(x);}};
 struct Map:std::map<u64,u64>{std::optional<u64> get(u64 x){auto i=find(x);return i==end()?std::nullopt:std::optional<u64>(i->second);}};
 HashTable<u64> frame_captures_pending;Map decoration_windows;
-struct Window{u64 id;u32 width,height;bool closing;};
+struct Window{u64 id;u32 header_width,header_height;bool closing;};
 bool secondary_closed=false;
 Window window_by_id(u64 id){assert(id==2);return {id,800,560,secondary_closed};}
 #define VERIFY(x) assert(x)
@@ -42,13 +42,16 @@ struct ShellSnapshot {unsigned output_width=1920,output_height=1280;u64 viewport
 ShellSnapshot aluminos_shell_snapshot_v1(){return {1920,1280,viewport_revision};}
 void refresh_metadata(ShellSnapshot const&){metadata_revision=requested_revision;}
 bool sync_decoration_surfaces(ShellSnapshot const&){return decorations_ready;}
-void poll_menus(){}void poll_browser_stops(){}
+void poll_desktop_applets(u64){}
+void sync_desktop_preferences(ShellSnapshot const&){}
+HashTable<u64> applet_views;
 namespace AluminOSShell {void report_notification_counts(){}void refresh_desktop();}
 int aluminos_shell_v1_resize(u64 view,unsigned w,unsigned h){assert(view==19 || (view==5 && w==800 && h==560));++resizes;return resize_status;}
-void aluminos_shell_v1_notify(u64 view){
+bool publish_desktop_state(u64 view){
     assert(view==19);++notifications;
     // A nested owner loop can receive another render pulse during notification.
     AluminOSShell::refresh_desktop();
+    return true;
 }
 '''+tick+'\nnamespace AluminOSShell {\n'+refresh+r'''
 }

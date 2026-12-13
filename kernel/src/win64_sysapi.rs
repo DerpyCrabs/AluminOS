@@ -15,7 +15,56 @@ use alloc::{format, string::String, vec::Vec};
 use aluminos_win64::system_abi::SystemWin32Api;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
+fn set_descriptor_part(sd: u64, offset: u64, value: u64, mask: u16, flags: u16) -> u32 {
+    if get::<u8>(sd) != Some(1) { return fail(1338); }
+    let control = get::<u16>(sd + 2).unwrap_or(0);
+    if control & 0x8000 != 0 { return fail(1338); }
+    put(sd + offset, value);
+    put(sd + 2, (control & !mask) | flags);
+    1
+}
+
+pub(crate) fn descriptor_part(sd: u64, index: u64, present: u64, out: u64, defaulted: u64) -> u32 {
+    if sd == 0 || get::<u8>(sd) != Some(1) || out == 0 || (index >= 2 && present == 0) {
+        return fail(87);
+    }
+    let control = get::<u16>(sd + 2).unwrap_or(0);
+    let (presence, default_mask) = match index {
+        0 => (0, 1), 1 => (0, 2), 2 => (16, 32), 3 => (4, 8), _ => return fail(87),
+    };
+    let exists = presence == 0 || control & presence != 0;
+    let addr = if !exists {
+        0
+    } else if control & 0x8000 != 0 {
+        match get::<u32>(sd + 4 + index * 4).unwrap_or(0) {
+            0 => 0,
+            off if off >= 20 && off % 4 == 0 => sd.checked_add(u64::from(off)).unwrap_or(0),
+            _ => return fail(1338),
+        }
+    } else {
+        get::<u64>(sd + 8 + index * 8).unwrap_or(0)
+    };
+    put(present, u32::from(exists));
+    put(defaulted, u32::from(control & default_mask != 0));
+    put(out, addr);
+    1
+}
+
+pub(crate) fn acl_info(acl: u64) -> Option<[u32; 3]> {
+    if acl == 0 || !matches!(get::<u8>(acl), Some(2..=4)) { return None; }
+    let size = u32::from(get::<u16>(acl + 2)?);
+    let count = u32::from(get::<u16>(acl + 4)?);
+    if size < 8 || size % 4 != 0 { return None; }
+    let mut used = 8u32;
+    for _ in 0..count {
+        if used + 4 > size { return None; }
+        let len = u32::from(get::<u16>(acl + u64::from(used) + 2)?);
+        if len < 4 || len % 4 != 0 || used + len > size { return None; }
+        used += len;
+    }
+    Some([count, used, size - used])
+}
+
 const PROFILE_DIR: &str = r"C:\home\browser\win64";
 const COMPUTER_NAME: &str = "ALUMINOS";
 const POWER_PLAN_NAME: &str = "High performance";
@@ -25,14 +74,12 @@ const HIGH_PERF_GUID: [u8; 16] = [
 ];
 
 static EXEC_STATE: AtomicU32 = AtomicU32::new(0x8000_0000);
-static NEXT_JOB_HANDLE: AtomicU64 = AtomicU64::new(0x3500_0004);
-static NEXT_WAIT_HANDLE: AtomicU64 = AtomicU64::new(0x4510_0001);
 static PROCESS_START_FILETIME: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_process_state() {
+    crate::win64_security::reset();
     EXEC_STATE.store(0x8000_0000, Ordering::Release);
-    NEXT_JOB_HANDLE.store(0x3500_0004, Ordering::Release);
-    NEXT_WAIT_HANDLE.store(0x4510_0001, Ordering::Release);
+    crate::win64_jobs::reset();
     PROCESS_START_FILETIME.store(0, Ordering::Release);
 }
 
@@ -157,37 +204,85 @@ fn skip_root_offset(units: &[u16]) -> Option<usize> {
     None
 }
 
-fn fill_version_info_w(info: u64) -> bool {
-    let Some(size) = get::<u32>(info) else {
-        return false;
-    };
-    if size < 276 {
-        return false;
-    }
-    put(info + 4, 10u32); // dwMajorVersion
-    put(info + 8, 0u32); // dwMinorVersion
-    put(info + 12, 19045u32); // dwBuildNumber
-    put(info + 16, 2u32); // VER_PLATFORM_WIN32_NT
-    put(info + 20, 0u16); // szCSDVersion = ""
-    if size >= 284 {
-        put(info + 276, 0u16); // wServicePackMajor
-        put(info + 278, 0u16); // wServicePackMinor
-        put(info + 280, 0u16); // wSuiteMask
-        put(info + 282, 1u8); // VER_NT_WORKSTATION
-        put(info + 283, 0u8);
+fn version_info(path: u64, unicode: bool, handle: u64, output: Option<(u64, u32)>) -> u32 {
+    if handle != 0 { put(handle, 0u32); }
+    kernel(|_| {
+        let Some(name) = (if unicode { wide(path) } else { ansi(path) }) else { return fail(87); };
+        let resource = match crate::win64_runtime::file_version_resource(&name) {
+            Ok(bytes) => bytes,
+            Err(error) => return fail(error),
+        };
+        // Reserve a second area for ANSI queries. W queries point directly
+        // into the original resource and never see converted strings.
+        let size = resource.len() * 2 + 4;
+        let Some((data, capacity)) = output else { return size as u32; };
+        if data == 0 || data.checked_add(size as u64).is_none() { return fail(87); }
+        if (capacity as usize) < size { return fail(122); }
+        copy(data, &resource);
+        put(data + resource.len() as u64, *b"AWin");
+        1
+    })
+}
+
+fn query_version(block: u64, sub: u64, data: u64, length: u64, unicode: bool) -> u32 {
+    if data == 0 || length == 0 || block == 0 { return fail(87); }
+    kernel(|_| {
+        let Some(path) = (if unicode { wide(sub) } else { ansi(sub) }) else { return fail(87); };
+        let size = get::<u16>(block).unwrap_or_default() as usize;
+        if size < 6 || block.checked_add((2*size+4) as u64).is_none() { return fail(13); }
+        let mut bytes = alloc::vec![0; size];
+        if !crate::win64_extended::read_bytes(block, &mut bytes) { return fail(13); }
+        let Some(value) = aluminos_win64::version::query(&bytes, &path) else {
+            put(length, 0u32);
+            return fail(1813);
+        };
+        let mut address = block + value.range.start as u64;
+        let mut count = value.range.len();
+        if value.text && unicode {
+            count /= 2;
+        } else if value.text {
+            if get::<[u8;4]>(block + size as u64) != Some(*b"AWin") { return fail(13); }
+            let units: Vec<u16> = bytes[value.range].chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0],pair[1]])).collect();
+            let text = aluminos_win64::registry::encode_ansi_raw(&String::from_utf16_lossy(&units));
+            address += size as u64 + 4;
+            count = text.len();
+            copy(address, &text);
+        }
+        put(data, address);
+        put(length, count as u32);
+        1
+    })
+}
+
+fn fill_version_info(info: u64, wide:bool) -> bool {
+    use aluminos_win64::startup::VERSION;
+    let base=if wide {276} else {148};
+    let Some(size)=get::<u32>(info) else {return false;};
+    if size<base {return false;}
+    put(info+4,[VERSION[1],VERSION[0],VERSION[2],VERSION[3]]);
+    put(info+20,0u16);
+    if size>=base+8 {
+        let extra=info+u64::from(base);
+        put(extra,[VERSION[5] as u16,VERSION[4] as u16,VERSION[6] as u16]);
+        put(extra+6,[VERSION[7] as u8,0]);
     }
     true
 }
 
-fn write_find_data_a(data: u64, name: &str, attr: u32, len: u64) -> bool {
-    put(data, [0u8; 320]);
-    put(data, attr);
-    put(data + 4, DEFAULT_FILETIME);
-    put(data + 12, DEFAULT_FILETIME);
-    put(data + 20, DEFAULT_FILETIME);
-    put(data + 28, (len >> 32) as u32);
-    put(data + 32, len as u32);
-    write_ansi(name, data + 44, 260) != 0
+pub(crate) fn verify_version_info(info:u64,types:u32,conditions:u64,wide:bool)->u32 {
+    let extra=if wide {276} else {148};
+    if get::<u32>(info)!=Some(extra+8) {return fail(87);}
+    let [major,minor,build,platform]=get::<[u32;4]>(info+4).unwrap_or_default();
+    let extra=info+u64::from(extra);
+    let [sp_major,sp_minor,suite]=get::<[u16;3]>(extra).unwrap_or_default();
+    let product=get::<u8>(extra+6).unwrap_or_default();
+    let wanted=[minor,major,build,platform,sp_minor as u32,sp_major as u32,suite as u32,product as u32];
+    match aluminos_win64::startup::verify_version(wanted,types,conditions) {
+        Ok(true)=>1,
+        Ok(false)=>fail(1150),
+        Err(code)=>fail(code),
+    }
 }
 
 fn search_file_candidate(search_dirs: Option<&str>, file_name: &str, ext: Option<&str>) -> Option<String> {
@@ -425,8 +520,8 @@ fn CreateSemaphoreExA(
     rt::semaphore(sec, initial, max, name)
 }
 
-fn OpenMutexW(_access: u32, _inherit: i32, _name: u64) -> u64 {
-    fail(2) as u64
+fn OpenMutexW(_access: u32, _inherit: i32, name: u64) -> u64 {
+    rt::open_sync(name, true, aluminos_win64::sync::SyncKind::Mutex)
 }
 
 fn QueueUserWorkItem(func: u64, ctx: u64, _flags: u32) -> u32 {
@@ -587,10 +682,12 @@ pub(crate) fn FindNextFileA(handle: u64, data: u64) -> u32 {
         return fail(87);
     }
     let ok = kernel(|_| {
-        let Some((name, attr, len)) = rt::find_next(handle) else {
+        let Some((name, attr, len, times)) = rt::find_next(handle) else {
             return false;
         };
-        write_find_data_a(data, &name, attr, len)
+        put(data, [0u8; 320]);
+        crate::win64_extended::put_file_attributes(data, attr, len, times);
+        write_ansi(&name, data + 44, 260) != 0
     });
     if ok { 1 } else { fail(18) }
 }
@@ -813,8 +910,14 @@ fn NeedCurrentDirectoryForExePathW(_exe: u64) -> u32 {
     1
 }
 
-fn SetFileCompletionNotificationModes(_h: u64, _flags: u8) -> u32 {
-    1
+fn SetFileCompletionNotificationModes(handle: u64, flags: u8) -> u32 {
+    kernel(|_| {
+        if crate::win64_multiprocess::is_named_pipe_handle_range(handle) {
+            crate::win64_multiprocess::notification_modes(handle, flags)
+        } else {
+            crate::win64_winsock::notification_modes(handle, flags)
+        }
+    }).map_or_else(fail, |_| 1)
 }
 
 fn CancelSynchronousIo(_thread: u64) -> u32 {
@@ -900,34 +1003,16 @@ fn GenerateConsoleCtrlEvent(_event: u32, _group: u32) -> u32 {
 
 // --- Version / System / Power ---
 fn GetVersion() -> u32 {
-    // Windows 10.0 build 19045
-    (19045u32 << 16) | 10u32
+    use aluminos_win64::startup::VERSION;
+    (VERSION[2]<<16) | (VERSION[0]<<8) | VERSION[1]
 }
 
-fn GetVersionExA(info: u64) -> u32 {
-    let Some(size) = get::<u32>(info) else {
-        return fail(87);
-    };
-    if size < 148 {
-        return fail(87);
-    }
-    put(info + 4, 10u32);
-    put(info + 8, 0u32);
-    put(info + 12, 19045u32);
-    put(info + 16, 2u32);
-    put(info + 20, 0u8);
-    if size >= 156 {
-        put(info + 148, 0u16);
-        put(info + 150, 0u16);
-        put(info + 152, 0u16);
-        put(info + 154, 1u8); // VER_NT_WORKSTATION
-        put(info + 155, 0u8);
-    }
-    1
+fn GetVersionExA(info:u64)->u32 {
+    if fill_version_info(info,false) {1} else {fail(87)}
 }
 
 fn GetVersionExW(info: u64) -> u32 {
-    if fill_version_info_w(info) {
+    if fill_version_info(info,true) {
         1
     } else {
         fail(87)
@@ -935,7 +1020,7 @@ fn GetVersionExW(info: u64) -> u32 {
 }
 
 fn RtlGetVersion(info: u64) -> u32 {
-    if fill_version_info_w(info) {
+    if fill_version_info(info,true) {
         0 // STATUS_SUCCESS
     } else {
         0xc000_000d // STATUS_INVALID_PARAMETER
@@ -967,7 +1052,7 @@ fn GetSystemPowerStatus(status: u64) -> u32 {
 }
 
 // --- Process / Job / Modules / Snapshot / Pipes / Wait ---
-fn K32EnumProcessModulesEx(
+pub(crate) fn K32EnumProcessModulesEx(
     _proc: u64,
     modules_out: u64,
     cb: u32,
@@ -978,7 +1063,10 @@ fn K32EnumProcessModulesEx(
         return fail(87);
     }
     kernel(|_| {
-        let mods = rt::modules();
+        let owner = match crate::win64_multiprocess::process_target(_proc, 0x410) {
+            Ok(pid) => pid, Err(e) => return fail(e),
+        };
+        let mods = rt::modules(owner);
         let needed = (mods.len() * 8) as u32;
         put(needed_out, needed);
         if modules_out != 0 {
@@ -991,12 +1079,17 @@ fn K32EnumProcessModulesEx(
     })
 }
 
-fn Process32First(_snap: u64, _entry: u64) -> u32 {
-    fail(18)
+fn Process32First(h: u64, dst: u64) -> u32 {
+    crate::win64_multiprocess::info::next(h, dst, true, false)
 }
-
-fn Process32Next(_snap: u64, _entry: u64) -> u32 {
-    fail(18)
+fn Process32Next(h: u64, dst: u64) -> u32 {
+    crate::win64_multiprocess::info::next(h, dst, false, false)
+}
+fn Process32FirstW(h: u64, dst: u64) -> u32 {
+    crate::win64_multiprocess::info::next(h, dst, true, true)
+}
+fn Process32NextW(h: u64, dst: u64) -> u32 {
+    crate::win64_multiprocess::info::next(h, dst, false, true)
 }
 
 fn PssCaptureSnapshot(_proc: u64, _flags: u32, _ctx_flags: u32, out: u64) -> u32 {
@@ -1012,43 +1105,63 @@ fn PssFreeSnapshot(_proc: u64, _snap: u64) -> u32 {
     0
 }
 
-fn CreateJobObjectW(_sec: u64, _name: u64) -> u64 {
-    NEXT_JOB_HANDLE.fetch_add(1, Ordering::Relaxed)
+pub(crate) fn CreateJobObjectW(sec:u64,name:u64)->u64 {
+    kernel(|_|crate::win64_jobs::create(sec,name)).unwrap_or_else(|e|u64::from(fail(e)))
+}
+fn SetInformationJobObject(h:u64,class:u32,info:u64,len:u32)->u32 {
+    kernel(|_|{
+        let result=crate::win64_jobs::set(h,class,info,len);
+        if let Err(code)=result {crate::win64_extended::trace_api_error("kernel32.dll","SetInformationJobObject",class as u64,code);}
+        result
+    }).map_or_else(fail,|_|1)
+}
+fn AssignProcessToJobObject(h:u64,process:u64)->u32 {
+    kernel(|_|crate::win64_jobs::assign(h,process)).map_or_else(fail,|_|1)
 }
 
-fn SetInformationJobObject(_job: u64, _class: u32, _info: u64, _len: u32) -> u32 {
-    1
-}
-
-fn AssignProcessToJobObject(_job: u64, _proc: u64) -> u32 {
-    1
-}
-
-fn InitializeProcThreadAttributeList(list: u64, _count: u32, _flags: u32, size: u64) -> u32 {
-    if size == 0 {
-        return fail(87);
-    }
-    let cap = get::<usize>(size).unwrap_or(0);
-    put(size, 64usize);
-    if list == 0 || cap < 64 {
-        return fail(122);
-    }
-    1
+fn InitializeProcThreadAttributeList(list:u64,count:u32,flags:u32,size:u64)->u32 {
+    use aluminos_win64::startup::Attributes;
+    if size==0 || flags!=0 {return fail(87);}
+    let attrs=match Attributes::new(count) {Ok(v)=>v,Err(code)=>return fail(code)};
+    let capacity=get::<usize>(size).unwrap_or(0);
+    let needed=core::mem::size_of::<Attributes>();
+    put(size,needed);
+    if list==0 || capacity<needed {return fail(122);}
+    put(list,attrs) as u32
 }
 
 fn UpdateProcThreadAttribute(
-    _list: u64,
-    _flags: u32,
-    _attr: usize,
-    _val: u64,
-    _cb: usize,
-    _prev: u64,
-    _ret: u64,
+    list: u64, flags: u32, attr: usize, val: u64, cb: usize, prev: u64, ret: u64,
 ) -> u32 {
-    1
+    use aluminos_win64::startup::{Attributes,HANDLE_LIST,JOB_LIST};
+    if list == 0 || flags != 0 || val == 0 || prev != 0 || ret != 0 || val.checked_add(cb as u64).is_none() {
+        return fail(87);
+    }
+    let Some(mut attrs)=get::<Attributes>(list) else {return fail(87);};
+    let value=match (attr,cb) {
+        (HANDLE_LIST|JOB_LIST,_)=>[val,0],
+        (_,4)=>match get::<u32>(val) {Some(n)=>[u64::from(n),0],None=>return fail(87)},
+        (_,8)=>match get::<u64>(val) {Some(n)=>[n,0],None=>return fail(87)},
+        (_,16)=>match get::<[u64;2]>(val) {Some(pair)=>pair,None=>return fail(87)},
+        _=>[0;2],
+    };
+    let result=attrs.update(attr,cb,value);
+    kernel(|_| {
+        if let Err(code)=result {crate::win64_extended::trace_api_error("kernel32.dll","UpdateProcThreadAttribute",attr as u64,code);}
+        if crate::browser_guest::wait_tracing::enabled() {
+            if attr==aluminos_win64::startup::MITIGATION {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-mitigation pid={} options={:#x}/{:#x}",rt::pid(),value[0],value[1]));
+            }
+            crate::application_runtime::log_line(format_args!("AluminOS: win64-process-attribute pid={} type={attr:#x} size={cb} error={}",rt::pid(),result.err().unwrap_or(0)));
+        }
+    });
+    result.map_or_else(fail,|_|put(list,attrs) as u32)
 }
 
-fn DeleteProcThreadAttributeList(_list: u64) {}
+fn DeleteProcThreadAttributeList(list:u64) {
+    put(list,aluminos_win64::startup::Attributes::default());
+}
 
 fn CreateNamedPipeA(
     name: u64,
@@ -1067,7 +1180,7 @@ fn CreateNamedPipeA(
         };
         let pid = rt::pid();
         match crate::win64_multiprocess::create_named_pipe(
-            &pipe_name, pid, pipe_mode, max_inst, out_buf, in_buf,
+            &pipe_name, pid, _open_mode, _sec!=0 && get::<u32>(_sec+16)==Some(1), pipe_mode, max_inst, out_buf, in_buf,
         ) {
             Ok(h) => h,
             Err(code) => {
@@ -1095,7 +1208,7 @@ fn CreateNamedPipeW(
         };
         let pid = rt::pid();
         match crate::win64_multiprocess::create_named_pipe(
-            &pipe_name, pid, pipe_mode, max_inst, out_buf, in_buf,
+            &pipe_name, pid, _open_mode, _sec!=0 && get::<u32>(_sec+16)==Some(1), pipe_mode, max_inst, out_buf, in_buf,
         ) {
             Ok(h) => h,
             Err(code) => {
@@ -1111,16 +1224,8 @@ fn ConnectNamedPipe(pipe: u64, overlapped: u64) -> u32 {
         return fail(6); // ERROR_INVALID_HANDLE
     }
     kernel(|_| {
-        let overlapped_event = if overlapped != 0 {
-            Some(get::<u64>(overlapped + 24).unwrap_or(0))
-        } else {
-            None
-        };
-        match crate::win64_multiprocess::connect_named_pipe(pipe, overlapped_event, |ms| {
-            rt::sleep(ms);
-        }) {
-            Ok(true) => 1,
-            Ok(false) => 0,
+        match crate::win64_multiprocess::connect_named_pipe(pipe,overlapped,rt::sleep) {
+            Ok(()) => 1,
             Err(code) => fail(code),
         }
     })
@@ -1193,26 +1298,19 @@ fn WaitNamedPipeW(name: u64, timeout: u32) -> u32 {
 }
 
 fn RegisterWaitForSingleObject(
-    out_handle: u64,
-    _obj: u64,
-    _cb: u64,
-    _ctx: u64,
-    _ms: u32,
-    _flags: u32,
+    out: u64, object: u64, cb: u64, ctx: u64, ms: u32, flags: u32,
 ) -> u32 {
-    if out_handle == 0 {
-        return fail(87);
-    }
-    put(out_handle, NEXT_WAIT_HANDLE.fetch_add(1, Ordering::Relaxed));
-    1
+    kernel(|_| crate::win64_runtime::registered_wait::register(out, object, cb, ctx, ms, flags))
+        .map_or_else(fail, |_| 1)
 }
 
-fn UnregisterWait(_handle: u64) -> u32 {
-    1
+fn UnregisterWait(handle: u64) -> u32 {
+    UnregisterWaitEx(handle, 0)
 }
 
-fn UnregisterWaitEx(_handle: u64, _completion_event: u64) -> u32 {
-    1
+fn UnregisterWaitEx(handle: u64, completion: u64) -> u32 {
+    kernel(|_| crate::win64_runtime::registered_wait::unregister(handle, completion))
+        .map_or_else(fail, |_| 1)
 }
 
 // --- ADVAPI32: Registry & Security ---
@@ -1229,15 +1327,6 @@ fn RegSaveKeyW(_key: u64, _file: u64, _sec: u64) -> u32 {
     5
 }
 
-fn OpenProcessToken(_proc: u64, _access: u32, out_token: u64) -> u32 {
-    static NEXT_TOKEN_HANDLE: AtomicU64 = AtomicU64::new(0x3600_0004);
-    if out_token == 0 {
-        return fail(87);
-    }
-    let h = NEXT_TOKEN_HANDLE.fetch_add(4, Ordering::Relaxed);
-    put(out_token, h);
-    1
-}
 
 fn LookupPrivilegeValueA(_sys: u64, _name: u64, luid_out: u64) -> u32 {
     if luid_out == 0 {
@@ -1284,7 +1373,8 @@ fn AllocateAndInitializeSid(
     if sid_out == 0 {
         return fail(87);
     }
-    let n = usize::from(count.min(8));
+    if count > 8 || auth == 0 { return fail(87); }
+    let n = usize::from(count);
     let ptr = rt::alloc(8 + 4 * n, true);
     if ptr == 0 {
         return fail(8);
@@ -1314,36 +1404,82 @@ fn FreeSid(sid: u64) -> u64 {
 }
 
 fn GetSecurityInfo(
-    _handle: u64,
-    _obj_type: u32,
-    _sec_info: u32,
-    owner: u64,
-    group: u64,
-    dacl: u64,
-    sacl: u64,
-    sd: u64,
+    handle: u64, obj_type: u32, fields: u32, owner: u64, group: u64,
+    dacl: u64, sacl: u64, sd: u64,
 ) -> u32 {
-    for out in [owner, group, dacl, sacl, sd] {
-        put(out, 0u64);
+    for out in [owner, group, dacl, sacl, sd] { put(out, 0u64); }
+    if obj_type != 7 {
+        kernel(|_| {
+            if crate::browser_guest::wait_tracing::enabled() {
+                crate::application_runtime::log_line(format_args!("AluminOS: win64-security pid={} op=object class={obj_type} fields={fields:#x} error=50",rt::pid()));
+            }
+        });
+        return 50;
+    } // SE_WINDOW_OBJECT
+    let descriptor = kernel(|_| crate::win64_user_gdi_ext::USER_OBJECTS.lock()
+        .descriptor(rt::pid(), handle, fields));
+    kernel(|_| crate::browser_guest::wait_tracing::win64_event(format_args!(
+        "user-object query handle={handle:#x} fields={fields:#x} error={}",
+        descriptor.as_ref().err().copied().unwrap_or(0)
+    )));
+    let bytes = match descriptor { Ok(bytes) => bytes, Err(code) => return code };
+    if sd == 0 && owner == 0 && group == 0 && dacl == 0 { return 87; }
+    let base = rt::alloc(bytes.len(), false);
+    if base == 0 { return 8; }
+    copy(base, &bytes);
+    put(sd, base);
+    for (out, index) in [(owner, 4), (group, 8), (dacl, 16)] {
+        if bytes[index] != 0 { put(out, base + u64::from(bytes[index])); }
     }
-    50
-}
-
-fn SetSecurityInfo(
-    _handle: u64,
-    _obj_type: u32,
-    _sec_info: u32,
-    _owner: u64,
-    _group: u64,
-    _dacl: u64,
-    _sacl: u64,
-) -> u32 {
     0
 }
 
-fn SetEntriesInAclA(_count: u32, _entries: u64, _old_acl: u64, new_acl: u64) -> u32 {
-    put(new_acl, 0u64);
-    50
+fn GetSecurityDescriptorControl(sd: u64, control: u64, revision: u64) -> u32 {
+    if IsValidSecurityDescriptor(sd) == 0 || control == 0 || revision == 0 { return fail(87); }
+    put(control, get::<u16>(sd + 2).unwrap_or(0));
+    put(revision, 1u32);
+    1
+}
+fn GetSecurityDescriptorOwner(sd: u64, out: u64, defaulted: u64) -> u32 {
+    descriptor_part(sd, 0, 0, out, defaulted)
+}
+fn GetSecurityDescriptorGroup(sd: u64, out: u64, defaulted: u64) -> u32 {
+    descriptor_part(sd, 1, 0, out, defaulted)
+}
+fn GetSecurityDescriptorSacl(sd: u64, present: u64, out: u64, defaulted: u64) -> u32 {
+    descriptor_part(sd, 2, present, out, defaulted)
+}
+fn IsValidAcl(acl: u64) -> u32 {
+    u32::from(acl_info(acl).is_some())
+}
+
+fn SetSecurityInfo(
+    handle: u64, obj_type: u32, fields: u32, owner: u64, _group: u64, dacl: u64, _sacl: u64,
+) -> u32 {
+    if obj_type != 7 {
+        kernel(|_| {
+            if crate::browser_guest::wait_tracing::enabled() {
+                crate::application_runtime::log_line(format_args!("AluminOS: win64-security pid={} op=object class={obj_type} fields={fields:#x} error=50",rt::pid()));
+            }
+        });
+        return 50;
+    }
+    let result = (|| {
+        if fields == 0 || fields & !5 != 0 { return Err(50u32); }
+        let sid = if fields & 1 != 0 { Some(get::<[u8; 12]>(owner).ok_or(1337u32)?) } else { None };
+        kernel(|_| {
+            let acl = if fields & 4 != 0 { Some(crate::win64_security::read_acl(dacl)?) } else { None };
+            crate::win64_user_gdi_ext::USER_OBJECTS.lock().set_security(rt::pid(), handle, sid, acl)
+        })
+    })();
+    kernel(|_| crate::browser_guest::wait_tracing::win64_event(format_args!(
+        "user-object set handle={handle:#x} fields={fields:#x} result={result:?}"
+    )));
+    result.err().unwrap_or(0)
+}
+
+fn SetEntriesInAclA(count:u32, list:u64, old:u64, out:u64) -> u32 {
+    crate::win64_security::merge_acl(count,list,old,out)
 }
 
 fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1509,25 +1645,45 @@ fn SHFileOperationW(_op: u64) -> i32 {
 }
 
 // --- IPHLPAPI.DLL ---
-fn GetAdaptersAddresses(
-    _family: u32,
-    _flags: u32,
-    _reserved: u64,
-    _buf: u64,
-    size_ptr: u64,
-) -> u32 {
-    put(size_ptr, 0u32);
-    232 // ERROR_NO_DATA
+fn GetAdaptersAddresses(family: u32, flags: u32, reserved: u64, buf: u64, size_ptr: u64) -> u32 {
+    use aluminos_win64::winsock::adapters;
+    if size_ptr == 0 || reserved != 0 || !matches!(family, 0 | 2 | 23) { return 87; }
+    if family == 23 && flags & 0x100 == 0 { return 232; }
+    kernel(|_| {
+        let config = crate::win64_winsock::adapter();
+        let size = adapters::required(config) as u32;
+        let capacity = get::<u32>(size_ptr).unwrap_or(0);
+        put(size_ptr, size);
+        if buf == 0 || capacity < size { return 111; }
+        let Some(bytes) = adapters::encode(config, buf, flags) else { return 87; };
+        crate::win64_extended::copy(buf, &bytes);
+        0
+    })
 }
 
 // --- VERSION.dll ---
-fn GetFileVersionInfoSizeW(_path: u64, handle_out: u64) -> u32 {
-    put(handle_out, 0u32);
-    fail(1812) // ERROR_RESOURCE_DATA_NOT_FOUND
+fn GetFileVersionInfoSizeW(path: u64, handle: u64) -> u32 {
+    version_info(path, true, handle, None)
 }
 
-fn GetFileVersionInfoW(_path: u64, _handle: u32, _len: u32, _data: u64) -> u32 {
-    fail(1812)
+pub(crate) fn GetFileVersionInfoSizeA(path: u64, handle: u64) -> u32 {
+    version_info(path, false, handle, None)
+}
+
+fn GetFileVersionInfoW(path: u64, _handle: u32, len: u32, data: u64) -> u32 {
+    version_info(path, true, 0, Some((data, len)))
+}
+
+pub(crate) fn GetFileVersionInfoA(path: u64, _handle: u32, len: u32, data: u64) -> u32 {
+    version_info(path, false, 0, Some((data, len)))
+}
+
+pub(crate) fn VerQueryValueW(block: u64, sub: u64, data: u64, length: u64) -> u32 {
+    query_version(block, sub, data, length, true)
+}
+
+pub(crate) fn VerQueryValueA(block: u64, sub: u64, data: u64, length: u64) -> u32 {
+    query_version(block, sub, data, length, false)
 }
 
 // --- SETUPAPI.dll ---
@@ -1549,8 +1705,9 @@ fn SetupDiGetDeviceInterfaceDetailA(
 }
 
 // --- ole32.dll ---
-fn CoInitialize(_reserved: u64) -> u32 {
-    0
+fn CoInitialize(reserved: u64) -> u32 {
+    if reserved != 0 { return 0x80070057; }
+    crate::win64_shell_net::init_apartment(false) as u32
 }
 
 fn OleRun(_unknown: u64) -> u32 {
@@ -1641,9 +1798,8 @@ fn CompareStringA(_locale: u32, flags: u32, s1: u64, c1: i32, s2: u64, c2: i32) 
     if len1 < len2 { 1 } else if len1 > len2 { 3 } else { 2 }
 }
 
-fn OpenMutexA(_access: u32, _inherit: u32, _name: u64) -> u64 {
-    fail(2);
-    0
+fn OpenMutexA(_access: u32, _inherit: u32, name: u64) -> u64 {
+    rt::open_sync(name, false, aluminos_win64::sync::SyncKind::Mutex)
 }
 
 fn SetDllDirectoryA(_path: u64) -> u32 {
@@ -1701,16 +1857,16 @@ fn IsValidSecurityDescriptor(sd: u64) -> u32 {
     u32::from(sd != 0 && get::<u8>(sd) == Some(1))
 }
 
-fn SetSecurityDescriptorDacl(sd: u64, _present: u32, _dacl: u64, _defaulted: u32) -> u32 {
-    u32::from(sd != 0)
+fn SetSecurityDescriptorDacl(sd: u64, present: u32, dacl: u64, defaulted: u32) -> u32 {
+    if present != 0 && dacl != 0 && acl_info(dacl).is_none() { return fail(1336); }
+    let flags = if present == 0 { 0 } else { 4 | (u16::from(defaulted != 0) << 3) };
+    set_descriptor_part(sd, 32, if present == 0 { 0 } else { dacl }, 12, flags)
 }
-
-fn SetSecurityDescriptorGroup(sd: u64, _grp: u64, _defaulted: u32) -> u32 {
-    u32::from(sd != 0)
+fn SetSecurityDescriptorGroup(sd: u64, group: u64, defaulted: u32) -> u32 {
+    set_descriptor_part(sd, 16, group, 2, u16::from(defaulted != 0) << 1)
 }
-
-fn SetSecurityDescriptorOwner(sd: u64, _owner: u64, _defaulted: u32) -> u32 {
-    u32::from(sd != 0)
+fn SetSecurityDescriptorOwner(sd: u64, owner: u64, defaulted: u32) -> u32 {
+    set_descriptor_part(sd, 8, owner, 1, u16::from(defaulted != 0))
 }
 
 fn GetLengthSid(sid: u64) -> u32 {
@@ -1730,7 +1886,7 @@ fn GetSidSubAuthority(sid: u64, idx: u32) -> u64 {
 }
 
 fn InitializeAcl(acl: u64, len: u32, rev: u32) -> u32 {
-    if acl == 0 || len < 8 {
+    if acl == 0 || !(8..=65535).contains(&len) || len % 4 != 0 || !matches!(rev, 2..=4) {
         return fail(87);
     }
     put(acl, rev as u8);
@@ -1740,113 +1896,7 @@ fn InitializeAcl(acl: u64, len: u32, rev: u32) -> u32 {
     1
 }
 
-fn AddAccessAllowedAce(_acl: u64, _rev: u32, _mask: u32, _sid: u64) -> u32 {
-    1
-}
 
-fn GetTokenInformation(_tok: u64, class: u32, buf: u64, len: u32, ret_len: u64) -> u32 {
-    match class {
-        1 | 4 | 5 => {
-            // TokenUser (1): SID_AND_ATTRIBUTES + 12-byte user SID
-            // TokenOwner (4) / TokenPrimaryGroup (5): PSID + 12-byte SID
-            let needed = 28u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122); // ERROR_INSUFFICIENT_BUFFER
-            }
-            put(buf, buf + 16);
-            put(buf + 8, 0u64);
-            let mut sid = [0u8; 12];
-            sid[0] = 1;
-            sid[1] = 1;
-            sid[7] = 5;
-            sid[8..12].copy_from_slice(&1001u32.to_le_bytes());
-            crate::win64_extended::copy(buf + 16, &sid);
-            1
-        }
-        2 => {
-            // TokenGroups: GroupCount = 0 (standard unprivileged user)
-            let needed = 8u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, 0u64);
-            1
-        }
-        12 => {
-            // TokenSessionId = 1
-            let needed = 4u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, 1u32);
-            1
-        }
-        18 => {
-            // TokenElevationType = TokenElevationTypeLimited (3)
-            let needed = 4u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, 3u32);
-            1
-        }
-        20 => {
-            // TokenElevation: TokenIsElevated = 0
-            let needed = 4u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, 0u32);
-            1
-        }
-        25 => {
-            // TokenIntegrityLevel: TOKEN_MANDATORY_LABEL (SID_AND_ATTRIBUTES) + Medium Mandatory Level SID (S-1-16-8192)
-            let needed = 28u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, buf + 16);
-            put(buf + 8, 0x0000_0060u64); // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
-            let mut sid = [0u8; 12];
-            sid[0] = 1;
-            sid[1] = 1;
-            sid[7] = 16; // SECURITY_MANDATORY_LABEL_AUTHORITY
-            sid[8..12].copy_from_slice(&0x2000u32.to_le_bytes()); // SECURITY_MANDATORY_MEDIUM_RID
-            crate::win64_extended::copy(buf + 16, &sid);
-            1
-        }
-        29 => {
-            // TokenIsAppContainer = 0
-            let needed = 4u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, 0u32);
-            1
-        }
-        31 => {
-            // TokenAppContainerSid: PSID = NULL
-            let needed = 8u32;
-            put(ret_len, needed);
-            if buf == 0 || len < needed {
-                return fail(122);
-            }
-            put(buf, 0u64);
-            1
-        }
-        _ => {
-            put(ret_len, 0u32);
-            fail(50)
-        }
-    }
-}
 
 fn CreateDCA(_driver: u64, _device: u64, _port: u64, _devmode: u64) -> u64 {
     0
@@ -2124,8 +2174,96 @@ pub(crate) fn wbem_locator_object() -> u64 {
     wbem_com::locator_object()
 }
 
+win64_fn! {
+fn GetFirmwareType(out: u64) -> u32 {
+    if !put(out, 2u32) { return fail(87); }
+    1
+}
+fn RegDisablePredefinedCache() -> u32 {
+    // Predefined hives are resolved on every access in the in-memory registry.
+    0
+}
+fn MapGenericMask(access: u64, mapping: u64) {
+    if let (Some(mask), Some(grants)) = (get::<u32>(access), get::<[u32; 4]>(mapping)) {
+        let mut expanded = mask;
+        for (index, rights) in grants.iter().enumerate() {
+            if mask & (0x8000_0000 >> index) != 0 { expanded |= rights; }
+        }
+        put(access, expanded & 0x0fff_ffff);
+    }
+}
+fn CertVerifyTimeValidity(time: u64, info: u64) -> i32 {
+    if info == 0 { return -1; }
+    let now = get::<u64>(time).unwrap_or_else(rt::clock);
+    // CERT_INFO on Win64 stores NotBefore and NotAfter after the issuer blob.
+    let Some([start, end]) = get::<[u64; 2]>(info + 64) else { return -1 };
+    if now < start { -1 } else if now > end { 1 } else { 0 }
+}
+fn CreateEnvironmentBlock(out: u64, token: u64, _inherit: u32) -> u32 {
+    if out == 0 { return fail(87); }
+    if token != 0 { return fail(50); }
+    let block = crate::win64_extended::GetEnvironmentStringsW();
+    if block == 0 { return fail(8); }
+    put(out, block);
+    1
+}
+fn DestroyEnvironmentBlock(block: u64) -> u32 {
+    crate::win64_extended::FreeEnvironmentStringsW(block)
+}
+
+// These return only the absence/error value for their API family. The
+// caller owns the Win64 argument area and no output buffer is consumed.
+fn unavailable_win32() -> u64 { u64::from(fail(120)) }
+fn enumeration_end() -> u64 { u64::from(fail(18)) }
+fn not_supported() -> u32 { 50 }
+fn absent_value() -> u32 { 0 }
+fn bad_device() -> u32 { 2 }
+fn bad_device_handle() -> u32 { 5 }
+fn no_network_data() -> u32 { 232 }
+fn no_app_container() -> u32 { 0x8000_4001 }
+fn no_security_package() -> u32 { 0x8009_0302 }
+fn no_namespace_provider() -> i32 { WSASetLastError(10045); -1 }
+fn no_proxy_callback() -> u64 { fail(120); u64::MAX }
+fn no_proxy_result() {}
+}
+
+pub(crate) fn unavailable_entry(kind: aluminos_win64::system_abi::Unavailable) -> u64 {
+    use aluminos_win64::system_abi::Unavailable::*;
+    let entry = match kind {
+        Win32 | NoDebugSymbols => unavailable_win32 as *const (),
+        NoMoreFiles => enumeration_end as *const (),
+        NotSupported => not_supported as *const (),
+        NoDevices | UnspecifiedRole => absent_value as *const (),
+        BadDevice => bad_device as *const (),
+        BadDeviceHandle => bad_device_handle as *const (),
+        NoNetworkData => no_network_data as *const (),
+        AppContainer => no_app_container as *const (),
+        SecurityPackage => no_security_package as *const (),
+        NamespaceProvider => no_namespace_provider as *const (),
+        NoProxyCallback => no_proxy_callback as *const (),
+        NoResult => no_proxy_result as *const (),
+    };
+    entry as u64
+}
+
 pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
     let ptr: *const () = match api {
+        SystemWin32Api::LocalFileTimeToFileTime => crate::win64_extended::FileTimeToLocalFileTime as *const (),
+        SystemWin32Api::GetThreadPreferredUILanguages => crate::win64_shell_net::GetUserPreferredUILanguages as *const (),
+        SystemWin32Api::GetSystemDefaultLCID => crate::win64_extended::GetUserDefaultLCID as *const (),
+        SystemWin32Api::GetUserDefaultUILanguage => crate::win64_extended::GetThreadUILanguage as *const (),
+        SystemWin32Api::GetFirmwareType => GetFirmwareType as *const (),
+        SystemWin32Api::RegDisablePredefinedCache => RegDisablePredefinedCache as *const (),
+        SystemWin32Api::MapGenericMask => MapGenericMask as *const (),
+        SystemWin32Api::NtCreateKey => crate::win64_shell_net::NtCreateKey as *const (),
+        SystemWin32Api::NtOpenKeyEx => crate::win64_shell_net::NtOpenKeyEx as *const (),
+        SystemWin32Api::NtSetValueKey => crate::win64_shell_net::NtSetValueKey as *const (),
+        SystemWin32Api::NtQueryValueKey => crate::win64_shell_net::NtQueryValueKey as *const (),
+        SystemWin32Api::NtDeleteKey => crate::win64_shell_net::NtDeleteKey as *const (),
+        SystemWin32Api::RtlFormatCurrentUserKeyPath => crate::win64_shell_net::RtlFormatCurrentUserKeyPath as *const (),
+        SystemWin32Api::CreateEnvironmentBlock => CreateEnvironmentBlock as *const (),
+        SystemWin32Api::DestroyEnvironmentBlock => DestroyEnvironmentBlock as *const (),
+        SystemWin32Api::CertVerifyTimeValidity => CertVerifyTimeValidity as *const (),
         SystemWin32Api::AssignProcessToJobObject => AssignProcessToJobObject as *const (),
         SystemWin32Api::CancelSynchronousIo => CancelSynchronousIo as *const (),
         SystemWin32Api::CompareStringOrdinal => CompareStringOrdinal as *const (),
@@ -2197,6 +2335,8 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
         SystemWin32Api::OpenEventW => OpenEventW as *const (),
         SystemWin32Api::OpenMutexW => OpenMutexW as *const (),
         SystemWin32Api::PathCchSkipRoot => PathCchSkipRoot as *const (),
+        SystemWin32Api::Process32FirstW => Process32FirstW as *const (),
+        SystemWin32Api::Process32NextW => Process32NextW as *const (),
         SystemWin32Api::Process32First => Process32First as *const (),
         SystemWin32Api::Process32Next => Process32Next as *const (),
         SystemWin32Api::PssCaptureSnapshot => PssCaptureSnapshot as *const (),
@@ -2235,10 +2375,15 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
             ConvertStringSecurityDescriptorToSecurityDescriptorW as *const ()
         }
         SystemWin32Api::FreeSid => FreeSid as *const (),
+        SystemWin32Api::GetSecurityDescriptorControl => GetSecurityDescriptorControl as *const (),
+        SystemWin32Api::GetSecurityDescriptorOwner => GetSecurityDescriptorOwner as *const (),
+        SystemWin32Api::GetSecurityDescriptorGroup => GetSecurityDescriptorGroup as *const (),
+        SystemWin32Api::GetSecurityDescriptorSacl => GetSecurityDescriptorSacl as *const (),
+        SystemWin32Api::IsValidAcl => IsValidAcl as *const (),
         SystemWin32Api::GetSecurityInfo => GetSecurityInfo as *const (),
         SystemWin32Api::LookupPrivilegeValueA => LookupPrivilegeValueA as *const (),
         SystemWin32Api::LookupPrivilegeValueW => LookupPrivilegeValueW as *const (),
-        SystemWin32Api::OpenProcessToken => OpenProcessToken as *const (),
+        SystemWin32Api::OpenProcessToken => crate::win64_security::OpenProcessToken as *const (),
         SystemWin32Api::RegConnectRegistryW => RegConnectRegistryW as *const (),
         SystemWin32Api::RegCreateKeyExA => crate::win64_registry::RegCreateKeyExA as *const (),
         SystemWin32Api::RegCreateKeyExW => crate::win64_registry::RegCreateKeyExW as *const (),
@@ -2310,13 +2455,14 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
         SystemWin32Api::SizeofResource => SizeofResource as *const (),
         SystemWin32Api::lstrcmpiA => lstrcmpiA as *const (),
         SystemWin32Api::lstrlenA => lstrlenA as *const (),
-        SystemWin32Api::AddAccessAllowedAce => AddAccessAllowedAce as *const (),
+        SystemWin32Api::AddMandatoryAce => crate::win64_security::AddMandatoryAce as *const (),
+        SystemWin32Api::AddAccessAllowedAce => crate::win64_security::AddAccessAllowedAce as *const (),
         SystemWin32Api::CreateServiceW => CreateServiceW as *const (),
         SystemWin32Api::DeleteService => DeleteService as *const (),
         SystemWin32Api::GetLengthSid => GetLengthSid as *const (),
         SystemWin32Api::GetSidSubAuthority => GetSidSubAuthority as *const (),
         SystemWin32Api::GetSidSubAuthorityCount => GetSidSubAuthorityCount as *const (),
-        SystemWin32Api::GetTokenInformation => GetTokenInformation as *const (),
+        SystemWin32Api::GetTokenInformation => crate::win64_security::GetTokenInformation as *const (),
         SystemWin32Api::InitializeAcl => InitializeAcl as *const (),
         SystemWin32Api::InitializeSecurityDescriptor => InitializeSecurityDescriptor as *const (),
         SystemWin32Api::IsValidSecurityDescriptor => IsValidSecurityDescriptor as *const (),

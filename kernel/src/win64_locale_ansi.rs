@@ -2,6 +2,9 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::arch::win64::win64_fn;
+use crate::win64_user_gdi_ext::USER_OBJECTS;
+use crate::win64_runtime::cp2077 as rt;
+use crate::win64_extended::kernel;
 use crate::win64_extended::{
     GetLocaleInfoW, WSASetLastError, copy, fail, get, put, read_bytes, recvfrom, sendto, wide,
     write_ansi, write_text,
@@ -173,13 +176,23 @@ win64_fn! {
         put(out + 164, 5u32);
         1
     }
-    pub(crate) fn GetProcessWindowStation() -> u64 { 0x10 }
-    pub(crate) fn GetUserObjectInformationW(_obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
+    pub(crate) fn GetProcessWindowStation() -> u64 {
+        kernel(|_| USER_OBJECTS.lock().station(rt::pid()))
+    }
+    pub(crate) fn GetUserObjectInformationW(obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
+        let (desktop, object_name) = match kernel(|_| USER_OBJECTS.lock().info(rt::pid(), obj)) {
+            Ok(info) => info, Err(code) => return fail(code),
+        };
+        let visible = u32::from(obj == aluminos_win64::window::WINDOW_STATION);
         if index == 1 {
             put(needed, 12u32);
-            if len < 12 || !copy(info, &[0u32, 0, 1]) { return fail(122); }
+            if len < 12 || !copy(info, &[0u32, 0, visible]) { return fail(122); }
         } else {
-            let name = match index { 2 => "WinSta0", 3 => "WindowStation", _ => return fail(87) };
+            let name = match (index, desktop) {
+                (2, _) => object_name.as_str(),
+                (3, false) => "WindowStation", (3, true) => "Desktop",
+                _ => return fail(87),
+            };
             let bytes = 2 * write_text(name, 0, 0);
             put(needed, bytes);
             if len < bytes || write_text(name, info, len / 2) == 0 { return fail(122); }

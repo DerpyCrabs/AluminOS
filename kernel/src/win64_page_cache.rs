@@ -938,6 +938,8 @@ pub enum StatMetaLookup {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedDirEntry {
+    /// Creation, last access and last write in WIN32_FIND_DATA order.
+    pub times: [u64; 3],
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
@@ -2019,18 +2021,21 @@ mod tests {
         let meta_gen = fs_meta_generation();
         let entries = Arc::new(vec![
             CachedDirEntry {
+                times: [0; 3],
                 name: String::from("."),
                 is_dir: true,
                 size: 4096,
                 inode: 10,
             },
             CachedDirEntry {
+                times: [0; 3],
                 name: String::from("lib.rs"),
                 is_dir: false,
                 size: 420,
                 inode: 11,
             },
             CachedDirEntry {
+                times: [0; 3],
                 name: String::from("SubDir"),
                 is_dir: true,
                 size: 4096,
@@ -2116,6 +2121,7 @@ mod tests {
         put_dir_and_child_stats(
             sub,
             Arc::new(vec![CachedDirEntry {
+                times: [0; 3],
                 name: String::from("a.txt"),
                 is_dir: false,
                 size: 3,

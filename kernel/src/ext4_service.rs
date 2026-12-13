@@ -353,13 +353,25 @@ impl WritebackJob {
                 match reply {
                     Ok(aluminos_ext4::SessionEvent::Opened(file, meta)) => {
                         item.file = Some(file);
+                        // OpenInode may have raced the last unlink and reuse.
+                        // Close the new handle without ever writing an old plan.
+                        if item.plan.ext4_gen.is_some_and(|generation| generation != meta.generation) {
+                            item.error = Some(aluminos_filesystem::Error::Io);
+                        }
                         item.disk_size = meta.size;
                         item.max_end = meta.size;
                     }
                     Err(Error::NotFound) => {
-                        // Inode was unlinked before writeback opened it; drop cleanly (W4).
+                        // The unlink reply can still be in transit. Preserve
+                        // the overlay for any open orphan before retiring it.
                         item.finished = true;
-                        crate::file_cache::finish_writeback(item.plan.key, Ok(()));
+                        let result = if let Some(generation) = item.plan.ext4_gen {
+                            crate::file_cache::mark_unlinked_if_gen(item.plan.key, generation);
+                            Ok(())
+                        } else {
+                            Err(aluminos_filesystem::Error::Io)
+                        };
+                        crate::file_cache::finish_writeback(item.plan.key, result);
                     }
                     Err(e) => {
                         crate::application_runtime::log_line(format_args!(
@@ -753,6 +765,9 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             peak_device_reads: DIAG_PEAK_DEV_READS.load(Ordering::Relaxed),
         }
     }
+    pub fn failure(&self) -> Option<(&'static str, Error)> {
+        self.worker.borrow().as_ref().and_then(Worker::failure)
+    }
     pub fn channel(&self)->&Channel<'h>{&self.channel}
     /// Installed only after retained publication. Moving/dropping this owner
     /// while its channel can invoke it is prevented by the borrow lifetime.
@@ -826,6 +841,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         let had_reply = worker.internal_active();
                         if job.step(worker) {
                             wb_job = None;
+                            self.channel.writeback_done(thread);
                             blocked_since = None;
                         } else if had_reply && !worker.internal_active() {
                             blocked_since = None;
@@ -987,6 +1003,12 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         idle_since = None;
                         continue;
                     }
+                    if {
+                        let _mask = crate::ext4_channel::Mask::new(self.host);
+                        crate::file_cache::has_failed_writeback(mount_id)
+                    } {
+                        return Err(Error::State);
+                    }
                     if uncheckpointed {
                         let started = {
                             let _mask = crate::ext4_channel::Mask::new(self.host);
@@ -1002,11 +1024,10 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                 }
                 let now = self.host.now_ns();
                 let mut wake_at: Option<u64> = None;
+                let idle_epoch = self.channel.request_epoch();
                 let has_pending_ns_now = crate::vfs_cache::has_linked_pending_nodes(Some(mount_id));
                 if crate::file_cache::has_any_dirty() || has_pending_ns_now {
                     if now >= next_wb_tick
-                        || crate::file_cache::needs_throttle()
-                        || crate::file_cache::bg_writeback_needed()
                         || crate::vfs_cache::pending_namespace_count()
                             >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4
                     {
@@ -1042,9 +1063,6 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     let mut woke_early = false;
                     while self.host.now_ns() < spin_until {
                         if self.channel.request_epoch() != req_before
-                            || (crate::file_cache::has_any_dirty()
-                                && (crate::file_cache::needs_throttle()
-                                    || crate::file_cache::bg_writeback_needed()))
                             || crate::vfs_cache::pending_namespace_count()
                                 >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4
                         {
@@ -1063,8 +1081,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         || (sleep_without_wb_timer
                             && (crate::file_cache::has_any_dirty()
                                 || crate::vfs_cache::has_linked_pending_nodes(Some(mount_id))))
-                        || crate::file_cache::needs_throttle()
-                        || crate::file_cache::bg_writeback_needed()
+                        || self.channel.request_epoch() != idle_epoch
                         || crate::vfs_cache::pending_namespace_count()
                             >= (crate::vfs_cache::MAX_PENDING_NODES * 3) / 4
                 });

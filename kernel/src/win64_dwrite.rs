@@ -9,7 +9,7 @@
 
 extern crate alloc;
 
-use alloc::string::String;
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -24,6 +24,47 @@ const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 
 // Known IIDs (little-endian 16-byte GUIDs)
+const IID_IDWRITE_FACTORY1: [u8; 16] = [
+    0x99, 0x2f, 0x57, 0x30, 0xc6, 0xda, 0xdb, 0x41,
+    0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a,
+];
+const IID_IDWRITE_FACTORY2: [u8; 16] = [
+    0x60, 0xfc, 0x39, 0x04, 0x44, 0xca, 0x94, 0x49,
+    0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec,
+];
+const IID_IDWRITE_FACTORY3: [u8; 16] = [
+    0xc3, 0x41, 0x1b, 0x9a, 0xbb, 0xd3, 0x6a, 0x46,
+    0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65,
+];
+const IID_IDWRITE_FONT_COLLECTION1: [u8; 16] = [
+    0x41, 0x51, 0x58, 0x53, 0xf8, 0xd9, 0x95, 0x40,
+    0x83, 0x21, 0xd7, 0x3c, 0xf6, 0xbd, 0x11, 0x6c,
+];
+const IID_IDWRITE_FONT_SET: [u8; 16] = [
+    0x41, 0x51, 0x58, 0x53, 0xf8, 0xd9, 0x95, 0x40,
+    0x83, 0x21, 0xd7, 0x3c, 0xf6, 0xbd, 0x11, 0x6b,
+];
+const IID_IDWRITE_FONT_FACE_REFERENCE: [u8; 16] = [
+    0xca, 0xa7, 0x7f, 0x5e, 0xe3, 0xdd, 0x4c, 0x42,
+    0x89, 0xf0, 0x9f, 0xcd, 0x6f, 0xed, 0x58, 0xcd,
+];
+const IID_IDWRITE_FONT_FAMILY1: [u8; 16] = [
+    0xef, 0xd8, 0x20, 0xda, 0x2a, 0x81, 0x43, 0x4c,
+    0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdf,
+];
+const IID_IDWRITE_FONT_FACE1: [u8; 16] = [
+    0xb4, 0xfd, 0x1e, 0xa7, 0xdb, 0x9f, 0x38, 0x48,
+    0xad, 0x90, 0xcf, 0xc3, 0xbe, 0x8c, 0x3d, 0xaf,
+];
+const IID_IDWRITE_FONT_FACE2: [u8; 16] = [
+    0xff, 0x68, 0xb7, 0xd8, 0xbc, 0x64, 0x66, 0x4e,
+    0x98, 0x2b, 0xec, 0x8e, 0x87, 0xf6, 0x93, 0xf7,
+];
+const IID_IDWRITE_FONT_FACE3: [u8; 16] = [
+    0x98, 0x75, 0x7d, 0xd3, 0xbe, 0x09, 0x22, 0x42,
+    0xa2, 0x36, 0x20, 0x81, 0x34, 0x1c, 0xc1, 0xf2,
+];
+
 const IID_IUNKNOWN: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -57,8 +98,8 @@ const IID_IDWRITE_FONT_FILE: [u8; 16] = [
     0x87, 0x69, 0x1A, 0x8B, 0x41, 0xBE, 0xBB, 0xB0,
 ];
 const IID_IDWRITE_FONT_FILE_LOADER: [u8; 16] = [
-    0x4E, 0xAD, 0x7E, 0x72, 0x7A, 0xD7, 0x4D, 0x40,
-    0xAC, 0x03, 0x08, 0x16, 0xC1, 0x61, 0x4B, 0x5F,
+    0x4e, 0xad, 0x7c, 0x72, 0xaf, 0xd6, 0x9e, 0x4c,
+    0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49,
 ];
 const IID_IDWRITE_LOCAL_FONT_FILE_LOADER: [u8; 16] = [
     0xEC, 0xF3, 0xD9, 0xB2, 0xFE, 0xC9, 0x11, 0x4A,
@@ -91,12 +132,18 @@ struct FontFamilyDef {
     guest_key: u64,
     key_bytes: u32,
     glyph_count: u16,
+    parsed: Arc<aluminos_font::Font>,
     tables: Vec<(u32, u32, u32)>, // (tag_le, offset, length)
 }
 
 #[derive(Default)]
 struct DWriteState {
-    pid: u32,
+    analyses: analysis::Analyses,
+    loaders: custom::Loaders,
+    vt_fallback: u64,
+    vt_number: u64,
+    vt_set: u64,
+    vt_reference: u64,
     vt_factory: u64,
     vt_collection: u64,
     vt_family: u64,
@@ -112,43 +159,28 @@ struct DWriteState {
     strings: Vec<String>,
 }
 
-static DWRITE: Mutex<DWriteState> = Mutex::new(DWriteState {
-    pid: 0,
-    vt_factory: 0,
-    vt_collection: 0,
-    vt_family: 0,
-    vt_font: 0,
-    vt_face: 0,
-    vt_file: 0,
-    vt_loader: 0,
-    vt_stream: 0,
-    vt_strings: 0,
-    vt_params: 0,
-    vt_gdi: 0,
-    families: Vec::new(),
-    strings: Vec::new(),
-});
-
-/// Clear process-scoped DirectWrite COM vtables and cached font tables between
-/// Win64 process runs so guest VA pointers from a previous process are never
-/// reused after its address space is torn down.
-pub fn reset() {
-    let mut st = DWRITE.lock();
-    st.pid = 0;
-    st.vt_factory = 0;
-    st.vt_collection = 0;
-    st.vt_family = 0;
-    st.vt_font = 0;
-    st.vt_face = 0;
-    st.vt_file = 0;
-    st.vt_loader = 0;
-    st.vt_stream = 0;
-    st.vt_strings = 0;
-    st.vt_params = 0;
-    st.vt_gdi = 0;
-    st.families.clear();
-    st.strings.clear();
+// A second PE process must not replace the first process's string indices,
+// vtables or font buffers while it still has live COM objects.
+static STATES: Mutex<BTreeMap<u32, DWriteState>> = Mutex::new(BTreeMap::new());
+struct CurrentState {
+    states: spin::MutexGuard<'static, BTreeMap<u32, DWriteState>>,
+    pid: u32,
 }
+impl core::ops::Deref for CurrentState {
+    type Target = DWriteState;
+    fn deref(&self) -> &DWriteState { &self.states[&self.pid] }
+}
+impl core::ops::DerefMut for CurrentState {
+    fn deref_mut(&mut self) -> &mut DWriteState { self.states.get_mut(&self.pid).unwrap() }
+}
+fn state() -> CurrentState {
+    let pid = rt::pid();
+    let mut states = STATES.lock();
+    states.entry(pid).or_default();
+    CurrentState { states, pid }
+}
+pub fn reset() { STATES.lock().clear(); }
+pub(crate) fn retire(pid: u32) { STATES.lock().remove(&pid); }
 
 fn alloc_vtable(slots: &[u64]) -> u64 {
     let mem = rt::alloc(slots.len() * 8, true);
@@ -203,10 +235,9 @@ fn parse_sfnt_tables(data: &[u8]) -> (u16, Vec<(u32, u32, u32)>) {
 }
 
 fn ensure_init_unlocked() {
-    let pid = rt::pid();
     {
-        let st = DWRITE.lock();
-        if st.pid == pid && st.vt_factory != 0 {
+        let st = state();
+        if st.vt_factory != 0 {
             return;
         }
     }
@@ -221,13 +252,15 @@ fn ensure_init_unlocked() {
         (0, 0, 512, Vec::new()),
         (0, 0, 512, Vec::new()),
     ];
+    let mut parsed = [None, None, None];
     for (idx, &ext4_path) in FONT_FILES.iter().enumerate() {
         if let Some(bytes) = crate::win64_runtime::read_ext4_file_opt(ext4_path) {
-            if !bytes.is_empty() {
+            if let Ok(font) = aluminos_font::Font::parse(&bytes) {
                 let (gc, tbls) = parse_sfnt_tables(&bytes);
                 let mem = rt::alloc(bytes.len(), false);
                 if mem != 0 {
                     copy(mem, &bytes);
+                    parsed[idx] = Some(Arc::new(font));
                     loaded[idx] = (mem, bytes.len(), gc, tbls);
                 }
             }
@@ -238,17 +271,17 @@ fn ensure_init_unlocked() {
         com_addref as *const () as u64,
         com_release as *const () as u64,
         factory_get_system_font_collection as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
-        stub_ok_2 as *const () as u64,
-        stub_ok_2 as *const () as u64,
+        custom::custom_collection as *const () as u64,
+        custom::register_collection as *const () as u64,
+        custom::unregister_collection as *const () as u64,
         factory_create_font_file_ref as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
+        custom::custom_file as *const () as u64,
         factory_create_font_face as *const () as u64,
         factory_create_rendering_params as *const () as u64,
         factory_create_monitor_rendering_params as *const () as u64,
         factory_create_custom_rendering_params as *const () as u64,
-        stub_ok_2 as *const () as u64,
-        stub_ok_2 as *const () as u64,
+        custom::register_file as *const () as u64,
+        custom::unregister_file as *const () as u64,
         stub_notimpl_5 as *const () as u64,
         stub_notimpl_5 as *const () as u64,
         factory_get_gdi_interop as *const () as u64,
@@ -256,8 +289,24 @@ fn ensure_init_unlocked() {
         stub_notimpl_5 as *const () as u64,
         stub_notimpl_5 as *const () as u64,
         stub_notimpl_5 as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
+        create_number_substitution as *const () as u64,
+        analysis::create as *const () as u64,
+        stub_notimpl_5 as *const () as u64, // GetEudcFontCollection
+        stub_notimpl_5 as *const () as u64, // IDWriteFactory1_CreateCustomRenderingParams
+        get_system_fallback as *const () as u64,
+        stub_notimpl_5 as *const () as u64, // CreateFontFallbackBuilder
+        stub_notimpl_5 as *const () as u64, // TranslateColorGlyphRun
+        stub_notimpl_5 as *const () as u64, // IDWriteFactory2_CreateCustomRenderingParams
+        analysis::create2 as *const () as u64, // IDWriteFactory2_CreateGlyphRunAnalysis
+        analysis::create2 as *const () as u64, // IDWriteFactory3_CreateGlyphRunAnalysis
+        stub_notimpl_5 as *const () as u64, // IDWriteFactory3_CreateCustomRenderingParams
+        reference_from_file as *const () as u64, // CreateFontFaceReference_
+        reference_from_path as *const () as u64, // CreateFontFaceReference
+        get_font_set as *const () as u64, // GetSystemFontSet
+        stub_notimpl_5 as *const () as u64, // CreateFontSetBuilder
+        stub_notimpl_5 as *const () as u64, // CreateFontCollectionFromFontSet
+        factory_get_collection1 as *const () as u64, // IDWriteFactory3_GetSystemFontCollection
+        stub_notimpl_5 as *const () as u64, // GetFontDownloadQueue
     ]);
     let vt_collection = alloc_vtable(&[
         collection_qi as *const () as u64,
@@ -267,6 +316,8 @@ fn ensure_init_unlocked() {
         collection_get_family as *const () as u64,
         collection_find_family_name as *const () as u64,
         collection_get_font_from_face as *const () as u64,
+        get_font_set as *const () as u64, // GetFontSet
+        collection_get_family as *const () as u64, // IDWriteFontCollection1_GetFontFamily
     ]);
     let vt_family = alloc_vtable(&[
         family_qi as *const () as u64,
@@ -278,6 +329,9 @@ fn ensure_init_unlocked() {
         family_get_family_names as *const () as u64,
         family_get_first_matching_font as *const () as u64,
         family_get_matching_fonts as *const () as u64,
+        family_locality as *const () as u64, // GetFontLocality
+        stub_notimpl_5 as *const () as u64, // IDWriteFontFamily1_GetFont
+        family_reference as *const () as u64, // GetFontFaceReference
     ]);
     let vt_font = alloc_vtable(&[
         font_qi as *const () as u64,
@@ -314,11 +368,42 @@ fn ensure_init_unlocked() {
         face_get_recommended_rendering_mode as *const () as u64,
         face_get_gdi_compatible_metrics as *const () as u64,
         face_get_gdi_compatible_glyph_metrics as *const () as u64,
+        face_metrics1 as *const () as u64, // IDWriteFontFace1_GetMetrics
+        stub_notimpl_5 as *const () as u64, // IDWriteFontFace1_GetGdiCompatibleMetrics
+        face_caret as *const () as u64, // GetCaretMetrics
+        stub_notimpl_5 as *const () as u64, // GetUnicodeRanges
+        face_monospace as *const () as u64, // IsMonospacedFont
+        stub_notimpl_5 as *const () as u64, // GetDesignGlyphAdvances
+        stub_notimpl_5 as *const () as u64, // GetGdiCompatibleGlyphAdvances
+        stub_notimpl_5 as *const () as u64, // GetKerningPairAdjustments
+        face_is_symbol as *const () as u64, // HasKerningPairs
+        stub_notimpl_5 as *const () as u64, // IDWriteFontFace1_GetRecommendedRenderingMode
+        stub_notimpl_5 as *const () as u64, // GetVerticalGlyphVariants
+        face_is_symbol as *const () as u64, // HasVerticalGlyphVariants
+        face_is_symbol as *const () as u64, // IsColorFont
+        face_get_index as *const () as u64, // GetColorPaletteCount
+        face_get_index as *const () as u64, // GetPaletteEntryCount
+        stub_notimpl_5 as *const () as u64, // GetPaletteEntries
+        stub_notimpl_5 as *const () as u64, // IDWriteFontFace2_GetRecommendedRenderingMode
+        face_reference as *const () as u64, // GetFontFaceReference
+        face_panose as *const () as u64, // GetPanose
+        font_get_weight as *const () as u64, // GetWeight
+        font_get_stretch as *const () as u64, // GetStretch
+        font_get_style as *const () as u64, // GetStyle
+        family_get_family_names as *const () as u64, // GetFamilyNames
+        font_get_face_names as *const () as u64, // GetFaceNames
+        font_get_info_strings as *const () as u64, // GetInformationalStrings
+        face_has_character as *const () as u64, // HasCharacter
+        stub_notimpl_5 as *const () as u64, // IDWriteFontFace3_GetRecommendedRenderingMode
+        face_has_character as *const () as u64, // IsCharacterLocal
+        face_is_glyph_local as *const () as u64, // IsGlyphLocal
+        stub_notimpl_5 as *const () as u64, // AreCharactersLocal
+        stub_notimpl_5 as *const () as u64, // AreGlyphsLocal
     ]);
     let vt_file = alloc_vtable(&[
         file_qi as *const () as u64,
-        com_addref as *const () as u64,
-        com_release as *const () as u64,
+        custom::file_addref as *const () as u64,
+        custom::file_release as *const () as u64,
         file_get_ref_key as *const () as u64,
         file_get_loader as *const () as u64,
         file_analyze as *const () as u64,
@@ -352,6 +437,51 @@ fn ensure_init_unlocked() {
         strings_get_string_len as *const () as u64,
         strings_get_string as *const () as u64,
     ]);
+    let vt_fallback = alloc_vtable(&[
+        fallback_qi as *const () as u64,
+        com_addref as *const () as u64,
+        com_release as *const () as u64,
+        map_characters as *const () as u64,
+    ]);
+    let vt_number = alloc_vtable(&[
+        number_qi as *const () as u64,
+        com_addref as *const () as u64,
+        com_release as *const () as u64,
+    ]);
+    let vt_set = alloc_vtable(&[
+        set_qi as *const () as u64, // QueryInterface
+        com_addref as *const () as u64, // AddRef
+        com_release as *const () as u64, // Release
+        set_count as *const () as u64, // GetFontCount
+        set_reference as *const () as u64, // GetFontFaceReference
+        set_find as *const () as u64, // FindFontFaceReference
+        set_find as *const () as u64, // FindFontFace
+        stub_notimpl_5 as *const () as u64, // GetPropertyValues__
+        stub_notimpl_5 as *const () as u64, // GetPropertyValues_
+        stub_notimpl_5 as *const () as u64, // GetPropertyValues
+        stub_notimpl_5 as *const () as u64, // GetPropertyOccurrenceCount
+        set_family as *const () as u64, // GetMatchingFonts_
+        set_properties as *const () as u64, // GetMatchingFonts
+    ]);
+    let vt_reference = alloc_vtable(&[
+        reference_qi as *const () as u64, // QueryInterface
+        com_addref as *const () as u64, // AddRef
+        com_release as *const () as u64, // Release
+        font_create_font_face as *const () as u64, // CreateFontFace
+        reference_face as *const () as u64, // CreateFontFaceWithSimulations
+        reference_equals as *const () as u64, // Equals
+        face_get_index as *const () as u64, // GetFontFaceIndex
+        face_get_simulations as *const () as u64, // GetSimulations
+        reference_file as *const () as u64, // GetFontFile
+        reference_size as *const () as u64, // GetLocalFileSize
+        reference_size as *const () as u64, // GetFileSize
+        stub_notimpl_5 as *const () as u64, // GetFileTime
+        reference_locality as *const () as u64, // GetLocality
+        stub_notimpl_5 as *const () as u64, // EnqueueFontDownloadRequest
+        stub_notimpl_5 as *const () as u64, // EnqueueCharacterDownloadRequest
+        stub_notimpl_5 as *const () as u64, // EnqueueGlyphDownloadRequest
+        stub_notimpl_5 as *const () as u64, // EnqueueFileFragmentDownloadRequest
+    ]);
     let vt_params = alloc_vtable(&[
         params_qi as *const () as u64,
         com_addref as *const () as u64,
@@ -378,9 +508,12 @@ fn ensure_init_unlocked() {
         ("Times New Roman", r"C:\res\fonts\LiberationSerif-Regular.ttf", "/res/fonts/LiberationSerif-Regular.ttf", 1),
         ("Courier New", r"C:\res\fonts\LiberationMono-Regular.ttf", "/res/fonts/LiberationMono-Regular.ttf", 2),
         ("Liberation Sans", r"C:\res\fonts\LiberationSans-Regular.ttf", "/res/fonts/LiberationSans-Regular.ttf", 0),
+        ("Liberation Serif", r"C:\res\fonts\LiberationSerif-Regular.ttf", "/res/fonts/LiberationSerif-Regular.ttf", 1),
+        ("Liberation Mono", r"C:\res\fonts\LiberationMono-Regular.ttf", "/res/fonts/LiberationMono-Regular.ttf", 2),
     ];
     let mut families = Vec::with_capacity(SPECS.len());
     for &(name, win_path, ext4_path, slot) in SPECS {
+        let Some(parsed) = parsed[slot].clone() else { continue };
         let wchars: Vec<u16> = win_path.encode_utf16().chain(core::iter::once(0)).collect();
         let key_bytes = (wchars.len() * 2) as u32;
         let guest_key = rt::alloc(key_bytes as usize, true);
@@ -393,6 +526,7 @@ fn ensure_init_unlocked() {
             name,
             win_path,
             ext4_path,
+            parsed,
             guest_ttf: loaded[slot].0,
             ttf_len: loaded[slot].1,
             guest_key,
@@ -401,12 +535,17 @@ fn ensure_init_unlocked() {
             tables: loaded[slot].3.clone(),
         });
     }
-    let mut st = DWRITE.lock();
-    if st.pid == pid && st.vt_factory != 0 {
+    let mut st = state();
+    if st.vt_factory != 0 {
         return;
     }
     *st = DWriteState {
-        pid,
+        analyses: analysis::init(),
+        loaders: custom::Loaders::default(),
+        vt_fallback,
+        vt_number,
+        vt_set,
+        vt_reference,
         vt_factory,
         vt_collection,
         vt_family,
@@ -464,19 +603,23 @@ fn make_localized_strings(st: &mut DWriteState, text: &str) -> u64 {
 }
 
 macro_rules! kwin64_fn {
-    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
+    ($($vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
         win64_fn! {
-            $(fn $name($($arg: $ty),*) $(-> $ret)? {
+            $($vis fn $name($($arg: $ty),*) $(-> $ret)? {
                 kernel(|_| $body)
             })*
         }
     };
 }
 
+mod analysis;
+mod custom;
+mod font_set;
+use font_set::*;
+
 kwin64_fn! {
 fn com_addref(_this: u64) -> u32 { 2 }
 fn com_release(_this: u64) -> u32 { 1 }
-fn stub_ok_2(_this: u64, _a: u64) -> i32 { S_OK }
 fn stub_notimpl_5(_this: u64, _a: u64, _b: u64, _c: u64, _d: u64) -> i32 { E_NOTIMPL }
 
 // Entrypoint: dwrite.dll!DWriteCreateFactory
@@ -485,13 +628,13 @@ fn DWriteCreateFactory(_factory_type: u32, riid: u64, out_factory: u64) -> i32 {
         return E_INVALIDARG;
     }
     ensure_init_unlocked();
-    let vt = DWRITE.lock().vt_factory;
+    let vt = state().vt_factory;
     let obj = alloc_com_obj(vt, 0);
     if obj == 0 {
         put(out_factory, 0u64);
         return E_FAIL;
     }
-    let hr = check_qi(obj, riid, out_factory, &[IID_IDWRITE_FACTORY]);
+    let hr = check_qi(obj, riid, out_factory, &[IID_IDWRITE_FACTORY, IID_IDWRITE_FACTORY1, IID_IDWRITE_FACTORY2, IID_IDWRITE_FACTORY3]);
     if hr != S_OK {
         put(out_factory, 0u64);
         return hr;
@@ -501,12 +644,12 @@ fn DWriteCreateFactory(_factory_type: u32, riid: u64, out_factory: u64) -> i32 {
 
 // IDWriteFactory
 fn factory_qi(this: u64, riid: u64, ppv: u64) -> i32 {
-    check_qi(this, riid, ppv, &[IID_IDWRITE_FACTORY])
+    check_qi(this, riid, ppv, &[IID_IDWRITE_FACTORY, IID_IDWRITE_FACTORY1, IID_IDWRITE_FACTORY2, IID_IDWRITE_FACTORY3])
 }
 fn factory_get_system_font_collection(_this: u64, out_col: u64, _check_updates: u32) -> i32 {
     if out_col == 0 { return E_INVALIDARG; }
     ensure_init_unlocked();
-    let vt = DWRITE.lock().vt_collection;
+    let vt = state().vt_collection;
     put(out_col, alloc_com_obj(vt, 0));
     S_OK
 }
@@ -515,7 +658,7 @@ fn factory_create_font_file_ref(_this: u64, path: u64, _lwt: u64, out_file: u64)
     ensure_init_unlocked();
     let wanted = wide(path).unwrap_or_default();
     let (vt, idx) = {
-        let st = DWRITE.lock();
+        let st = state();
         let idx = st
             .families
             .iter()
@@ -537,13 +680,13 @@ fn factory_create_font_face(
     } else {
         0
     };
-    let vt = DWRITE.lock().vt_face;
+    let vt = state().vt_face;
     put(out_face, alloc_com_obj(vt, idx));
     S_OK
 }
 fn factory_create_rendering_params(_this: u64, out_params: u64) -> i32 {
     if out_params == 0 { return E_INVALIDARG; }
-    let vt = DWRITE.lock().vt_params;
+    let vt = state().vt_params;
     put(out_params, alloc_com_obj(vt, 0));
     S_OK
 }
@@ -557,38 +700,38 @@ fn factory_create_custom_rendering_params(
 }
 fn factory_get_gdi_interop(_this: u64, out_gdi: u64) -> i32 {
     if out_gdi == 0 { return E_INVALIDARG; }
-    let vt = DWRITE.lock().vt_gdi;
+    let vt = state().vt_gdi;
     put(out_gdi, alloc_com_obj(vt, 0));
     S_OK
 }
 
 // IDWriteFontCollection
 fn collection_qi(this: u64, riid: u64, ppv: u64) -> i32 {
-    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_COLLECTION])
+    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_COLLECTION, IID_IDWRITE_FONT_COLLECTION1])
 }
-fn collection_get_family_count(_this: u64) -> u32 {
-    DWRITE.lock().families.len() as u32
+fn collection_get_family_count(this: u64) -> u32 {
+    custom::mask(this,&state()).count_ones()
 }
-fn collection_get_family(_this: u64, index: u32, out_family: u64) -> i32 {
-    if out_family == 0 { return E_INVALIDARG; }
-    let (vt, count) = {
-        let st = DWRITE.lock();
-        (st.vt_family, st.families.len() as u32)
+fn collection_get_family(this: u64, index: u32, out_family: u64) -> i32 {
+    if !put(out_family,0u64) { return E_INVALIDARG; }
+    let (vt, idx) = {
+        let st=state();
+        (st.vt_family,font_set::nth(custom::mask(this,&st),index))
     };
-    if index >= count {
-        put(out_family, 0u64);
-        return E_INVALIDARG;
-    }
-    put(out_family, alloc_com_obj(vt, u64::from(index)));
+    let Some(idx)=idx else {return E_INVALIDARG};
+    let family=alloc_com_obj(vt,idx as u64);
+    if family==0{return E_FAIL}
+    if obj_tag(this)!=0 {state().loaders.family_sources.insert(family,this);}
+    put(out_family,family);
     S_OK
 }
-fn collection_find_family_name(_this: u64, name: u64, out_idx: u64, out_exists: u64) -> i32 {
+fn collection_find_family_name(this: u64, name: u64, out_idx: u64, out_exists: u64) -> i32 {
     let wanted = wide(name).unwrap_or_default();
     let found = {
-        let st = DWRITE.lock();
-        st.families
-            .iter()
-            .position(|f| f.name.eq_ignore_ascii_case(&wanted))
+        let st = state();
+        let mask=custom::mask(this,&st);
+        st.families.iter().enumerate().filter(|(i,_)|mask&(1<<i)!=0)
+            .position(|(_,f)| f.name.eq_ignore_ascii_case(&wanted))
     };
     match found {
         Some(i) => {
@@ -602,21 +745,28 @@ fn collection_find_family_name(_this: u64, name: u64, out_idx: u64, out_exists: 
     }
     S_OK
 }
-fn collection_get_font_from_face(_this: u64, face: u64, out_font: u64) -> i32 {
+fn collection_get_font_from_face(this: u64, face: u64, out_font: u64) -> i32 {
     if out_font == 0 { return E_INVALIDARG; }
     let idx = obj_tag(face);
-    let vt = DWRITE.lock().vt_font;
+    if idx>=63 || custom::mask(this,&state()) & (1<<idx)==0 {
+        put(out_font,0u64);
+        return E_FAIL;
+    }
+    let vt = state().vt_font;
     put(out_font, alloc_com_obj(vt, idx));
     S_OK
 }
 
 // IDWriteFontFamily (inherits IDWriteFontList)
 fn family_qi(this: u64, riid: u64, ppv: u64) -> i32 {
-    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_FAMILY, IID_IDWRITE_FONT_LIST])
+    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_FAMILY, IID_IDWRITE_FONT_FAMILY1, IID_IDWRITE_FONT_LIST])
 }
-fn family_get_collection(_this: u64, out_col: u64) -> i32 {
+fn family_get_collection(this: u64, out_col: u64) -> i32 {
+    if let Some(&col)=state().loaders.family_sources.get(&this) {
+        return if put(out_col,col) {S_OK} else {E_INVALIDARG};
+    }
     if out_col == 0 { return E_INVALIDARG; }
-    let vt = DWRITE.lock().vt_collection;
+    let vt = state().vt_collection;
     put(out_col, alloc_com_obj(vt, 0));
     S_OK
 }
@@ -624,7 +774,7 @@ fn family_get_font_count(_this: u64) -> u32 { 1 }
 fn family_get_font(this: u64, index: u32, out_font: u64) -> i32 {
     if out_font == 0 || index != 0 { return E_INVALIDARG; }
     let idx = obj_tag(this);
-    let vt = DWRITE.lock().vt_font;
+    let vt = state().vt_font;
     put(out_font, alloc_com_obj(vt, idx));
     S_OK
 }
@@ -632,7 +782,7 @@ fn family_get_family_names(this: u64, out_names: u64) -> i32 {
     if out_names == 0 { return E_INVALIDARG; }
     let idx = obj_tag(this) as usize;
     let obj = {
-        let mut st = DWRITE.lock();
+        let mut st = state();
         let name = st.families.get(idx).map_or("Arial", |f| f.name);
         make_localized_strings(&mut st, name)
     };
@@ -659,7 +809,7 @@ fn font_qi(this: u64, riid: u64, ppv: u64) -> i32 {
 fn font_get_family(this: u64, out_family: u64) -> i32 {
     if out_family == 0 { return E_INVALIDARG; }
     let idx = obj_tag(this);
-    let vt = DWRITE.lock().vt_family;
+    let vt = state().vt_family;
     put(out_family, alloc_com_obj(vt, idx));
     S_OK
 }
@@ -670,7 +820,7 @@ fn font_is_symbol(_this: u64) -> i32 { 0 }
 fn font_get_face_names(_this: u64, out_names: u64) -> i32 {
     if out_names == 0 { return E_INVALIDARG; }
     let obj = {
-        let mut st = DWRITE.lock();
+        let mut st = state();
         make_localized_strings(&mut st, "Regular")
     };
     put(out_names, obj);
@@ -679,7 +829,7 @@ fn font_get_face_names(_this: u64, out_names: u64) -> i32 {
 fn font_get_info_strings(this: u64, id: u32, out_strings: u64, out_exists: u64) -> i32 {
     let idx = obj_tag(this) as usize;
     let obj = {
-        let mut st = DWRITE.lock();
+        let mut st = state();
         let fam = st.families.get(idx).map_or("Arial", |f| f.name);
         let text = match id {
             1 | 4 | 6 => fam, // FULL_NAME / WIN32_FAMILY_NAMES / POSTSCRIPT_NAME
@@ -693,21 +843,22 @@ fn font_get_info_strings(this: u64, id: u32, out_strings: u64, out_exists: u64) 
 }
 fn font_get_simulations(_this: u64) -> u32 { 0 }
 fn font_get_metrics(_this: u64, out_metrics: u64) { write_font_metrics(out_metrics); }
-fn font_has_character(_this: u64, _cp: u32, out_exists: u64) -> i32 {
-    if out_exists != 0 { put(out_exists, 1u32); }
+fn font_has_character(this: u64, cp: u32, out_exists: u64) -> i32 {
+    if out_exists == 0 { return E_INVALIDARG; }
+    put(out_exists, face_has_character(this, cp));
     S_OK
 }
 fn font_create_font_face(this: u64, out_face: u64) -> i32 {
     if out_face == 0 { return E_INVALIDARG; }
     let idx = obj_tag(this);
-    let vt = DWRITE.lock().vt_face;
+    let vt = state().vt_face;
     put(out_face, alloc_com_obj(vt, idx));
     S_OK
 }
 
 // IDWriteFontFace
 fn face_qi(this: u64, riid: u64, ppv: u64) -> i32 {
-    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_FACE])
+    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_FACE, IID_IDWRITE_FONT_FACE1, IID_IDWRITE_FONT_FACE2, IID_IDWRITE_FONT_FACE3])
 }
 fn face_get_type(_this: u64) -> u32 { 1 } // DWRITE_FONT_FACE_TYPE_TRUETYPE
 fn face_get_files(this: u64, num_files: u64, out_files: u64) -> i32 {
@@ -722,7 +873,7 @@ fn face_get_files(this: u64, num_files: u64, out_files: u64) -> i32 {
         return 0x8007_007Au32 as i32; // ERROR_INSUFFICIENT_BUFFER
     }
     let idx = obj_tag(this);
-    let vt = DWRITE.lock().vt_file;
+    let vt = state().vt_file;
     put(out_files, alloc_com_obj(vt, idx));
     S_OK
 }
@@ -732,30 +883,17 @@ fn face_is_symbol(_this: u64) -> i32 { 0 }
 fn face_get_metrics(_this: u64, out_metrics: u64) { write_font_metrics(out_metrics); }
 fn face_get_glyph_count(this: u64) -> u16 {
     let idx = obj_tag(this) as usize;
-    DWRITE.lock().families.get(idx).map_or(512, |f| f.glyph_count)
+    state().families.get(idx).map_or(512, |f| f.glyph_count)
 }
-fn face_get_design_glyph_metrics(_this: u64, _glyphs: u64, count: u32, out: u64, _sideways: u32) -> i32 {
-    if out != 0 {
-        for i in 0..u64::from(count.min(4096)) {
-            let p = out + i * 28;
-            put(p, 0i32);       // leftSideBearing
-            put(p + 4, 1024u32);// advanceWidth
-            put(p + 8, 0i32);   // rightSideBearing
-            put(p + 12, 0i32);  // topSideBearing
-            put(p + 16, 2048u32);// advanceHeight
-            put(p + 20, 0i32);  // bottomSideBearing
-            put(p + 24, 1854i32);// verticalOriginY
-        }
-    }
-    S_OK
+fn face_get_design_glyph_metrics(this: u64, glyphs: u64, count: u32, out: u64, _sideways: u32) -> i32 {
+    analysis::design(this, glyphs, count, out)
 }
-fn face_get_glyph_indices(_this: u64, cps: u64, count: u32, out_glyphs: u64) -> i32 {
-    if cps != 0 && out_glyphs != 0 {
-        for i in 0..u64::from(count.min(4096)) {
-            let cp = get::<u32>(cps + i * 4).unwrap_or(32);
-            let gid = if cp >= 32 && cp < 127 { (cp - 29) as u16 } else { 3u16 };
-            put(out_glyphs + i * 2, gid);
-        }
+fn face_get_glyph_indices(this: u64, cps: u64, count: u32, out_glyphs: u64) -> i32 {
+    if count > 0 && (cps == 0 || out_glyphs == 0) { return E_INVALIDARG; }
+    let Some(font) = state().families.get(obj_tag(this) as usize).map(|f| f.parsed.clone()) else { return E_FAIL };
+    for i in 0..u64::from(count) {
+        let cp = get::<u32>(cps + i * 4).and_then(char::from_u32);
+        put(out_glyphs + i * 2, cp.map_or(0, |ch| font.glyph_index(ch)));
     }
     S_OK
 }
@@ -764,7 +902,7 @@ fn face_try_get_font_table(
 ) -> i32 {
     let idx = obj_tag(this) as usize;
     let found = {
-        let st = DWRITE.lock();
+        let st = state();
         st.families.get(idx).and_then(|f| {
             if f.guest_ttf == 0 {
                 return None;
@@ -813,12 +951,17 @@ fn face_get_gdi_compatible_glyph_metrics(
 
 // IDWriteFontFile
 fn file_qi(this: u64, riid: u64, ppv: u64) -> i32 {
-    check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_FILE])
+    let hr=check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_FILE]);
+    if hr==S_OK {custom::file_addref(this);}
+    hr
 }
 fn file_get_ref_key(this: u64, out_key: u64, out_size: u64) -> i32 {
+    if let Some(f)=state().loaders.files.get(&this) {
+        return if put(out_key,f.key) && put(out_size,f.size){S_OK}else{E_INVALIDARG}
+    }
     let idx = obj_tag(this) as usize;
     let (ptr, bytes) = {
-        let st = DWRITE.lock();
+        let st = state();
         st.families.get(idx).map_or((0, 0), |f| (f.guest_key, f.key_bytes))
     };
     if out_key != 0 { put(out_key, ptr); }
@@ -827,8 +970,14 @@ fn file_get_ref_key(this: u64, out_key: u64, out_size: u64) -> i32 {
 }
 fn file_get_loader(this: u64, out_loader: u64) -> i32 {
     if out_loader == 0 { return E_INVALIDARG; }
+    let custom=state().loaders.files.get(&this).map(|f| f.loader);
+    if let Some(loader)=custom {
+        if let Err(hr)=custom::retain(loader){return hr}
+        put(out_loader,loader);
+        return S_OK;
+    }
     let idx = obj_tag(this);
-    let vt = DWRITE.lock().vt_loader;
+    let vt = state().vt_loader;
     put(out_loader, alloc_com_obj(vt, idx));
     S_OK
 }
@@ -853,7 +1002,7 @@ fn loader_create_stream_from_key(this: u64, key: u64, _key_size: u32, out_stream
     if out_stream == 0 { return E_INVALIDARG; }
     let wanted = wide(key).unwrap_or_default();
     let (vt, idx) = {
-        let st = DWRITE.lock();
+        let st = state();
         let idx = st
             .families
             .iter()
@@ -868,7 +1017,7 @@ fn loader_get_file_path_length(this: u64, key: u64, _key_size: u32, out_len: u64
     if out_len == 0 { return E_INVALIDARG; }
     let path = wide(key).unwrap_or_else(|| {
         let idx = obj_tag(this) as usize;
-        String::from(DWRITE.lock().families.get(idx).map_or(r"C:\res\fonts\LiberationSans-Regular.ttf", |f| f.win_path))
+        String::from(state().families.get(idx).map_or(r"C:\res\fonts\LiberationSans-Regular.ttf", |f| f.win_path))
     });
     put(out_len, path.encode_utf16().count() as u32);
     S_OK
@@ -877,7 +1026,7 @@ fn loader_get_file_path(this: u64, key: u64, _key_size: u32, out_buf: u64, buf_l
     if out_buf == 0 || buf_len == 0 { return E_INVALIDARG; }
     let path = wide(key).unwrap_or_else(|| {
         let idx = obj_tag(this) as usize;
-        String::from(DWRITE.lock().families.get(idx).map_or(r"C:\res\fonts\LiberationSans-Regular.ttf", |f| f.win_path))
+        String::from(state().families.get(idx).map_or(r"C:\res\fonts\LiberationSans-Regular.ttf", |f| f.win_path))
     });
     let _ = write_text(&path, out_buf, buf_len);
     S_OK
@@ -896,7 +1045,7 @@ fn stream_read_fragment(
 ) -> i32 {
     let idx = obj_tag(this) as usize;
     let (base, len) = {
-        let st = DWRITE.lock();
+        let st = state();
         st.families.get(idx).map_or((0, 0), |f| (f.guest_ttf, f.ttf_len as u64))
     };
     if base == 0 || offset.saturating_add(size) > len {
@@ -913,7 +1062,7 @@ fn stream_release_fragment(_this: u64, _ctx: u64) {}
 fn stream_get_file_size(this: u64, out_size: u64) -> i32 {
     if out_size == 0 { return E_INVALIDARG; }
     let idx = obj_tag(this) as usize;
-    let len = DWRITE.lock().families.get(idx).map_or(0, |f| f.ttf_len as u64);
+    let len = state().families.get(idx).map_or(0, |f| f.ttf_len as u64);
     put(out_size, len);
     S_OK
 }
@@ -944,8 +1093,7 @@ fn strings_get_locale(_this: u64, _idx: u32, out_buf: u64, size: u32) -> i32 {
 }
 fn strings_get_string_len(this: u64, _idx: u32, out_len: u64) -> i32 {
     let tag = obj_tag(this) as usize;
-    let len = DWRITE
-        .lock()
+    let len = state()
         .strings
         .get(tag)
         .map_or(0, |s| s.encode_utf16().count() as u32);
@@ -954,8 +1102,7 @@ fn strings_get_string_len(this: u64, _idx: u32, out_len: u64) -> i32 {
 }
 fn strings_get_string(this: u64, _idx: u32, out_buf: u64, size: u32) -> i32 {
     let tag = obj_tag(this) as usize;
-    let text = DWRITE
-        .lock()
+    let text = state()
         .strings
         .get(tag)
         .cloned()
@@ -982,7 +1129,7 @@ fn gdi_qi(this: u64, riid: u64, ppv: u64) -> i32 {
 }
 fn gdi_create_font_from_logfont(_this: u64, _lf: u64, out_font: u64) -> i32 {
     if out_font == 0 { return E_INVALIDARG; }
-    let vt = DWRITE.lock().vt_font;
+    let vt = state().vt_font;
     put(out_font, alloc_com_obj(vt, 0));
     S_OK
 }
@@ -992,7 +1139,7 @@ fn gdi_convert_font_to_logfont(_this: u64, font: u64, out_lf: u64, out_sys: u64)
         put(out_lf, -16i32);
         put(out_lf + 16, 400i32);
         let idx = obj_tag(font) as usize;
-        let name = DWRITE.lock().families.get(idx).map_or("Arial", |f| f.name);
+        let name = state().families.get(idx).map_or("Arial", |f| f.name);
         let _ = write_text(name, out_lf + 28, 32);
     }
     if out_sys != 0 { put(out_sys, 1u32); }
@@ -1003,7 +1150,7 @@ fn gdi_convert_face_to_logfont(this: u64, face: u64, out_lf: u64) -> i32 {
 }
 fn gdi_create_face_from_hdc(_this: u64, _hdc: u64, out_face: u64) -> i32 {
     if out_face == 0 { return E_INVALIDARG; }
-    let vt = DWRITE.lock().vt_face;
+    let vt = state().vt_face;
     put(out_face, alloc_com_obj(vt, 0));
     S_OK
 }

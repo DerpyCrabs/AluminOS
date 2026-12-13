@@ -16,7 +16,7 @@ mapping authorization.
 CPL0 bootstrap CPU with IF=0, current permanent owned fatal IDT/GDT/TSS, and
 stable code/storage/stack mappings. Parent must already mask the legacy PIC,
 resolve any ACPI routing overrides, and establish direct APIC message routing
-without interrupt remapping. CPL0 is retained throughout. CPUID selects x2APIC
+without interrupt remapping. CPL0 is retained throughout bootstrap. CPUID selects x2APIC
 MSRs where offered, otherwise xAPIC UC MMIO; IOAPIC/direct MSI destinations
 remain restricted to eight-bit physical APIC IDs and reject truncation. Native
 SMP admission below is the sole supported later descriptor handoff. Existing memory/fault verification expecting IF=0 and
@@ -25,7 +25,13 @@ its original IDT must finish before this explicit IRQ-phase handoff.
 The backend validates the enabled LAPIC and APIC-base MSR against the supplied PA,
 masks controller sources, copies all exception gates 0..31 unchanged (including
 IST fault paths), and installs IRQ gates 32..255 into permanent image storage.
-GSI pins (max 120) use vectors 32..151; MSI vectors 160..223; timer vector 240;
+Vector 41 retains the synchronous Win64 INT 29h trap. Vectors 3, 31 and
+41 allow software calls from trusted CPL1 Win64 code. Vector 31 is reserved
+for the Win64 ABI stub in kernel text. Its short entry uses the current
+CPU's RSP0 stack with interrupts masked. The scheduler tail runs at CPL0
+and restores the interrupted selectors with the complete original frame.
+The Win64 code and data descriptors follow the TSS in the GDT.
+GSI pins (max 120) use vectors 32..40 and 42..152, MSI vectors 160..223; timer vector 240;
 spurious vector 255. The relative-offset stub table also links in PIE fixtures.
 
 `bind(gsi, trigger, polarity)` installs a masked IOAPIC route. Use MADT overrides

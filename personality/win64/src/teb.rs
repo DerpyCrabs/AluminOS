@@ -49,11 +49,12 @@ pub struct Teb {
     pub tls_expansion_slots: u64,
     _reserved_1788: [u8; 248],
     pub home_cpu: u32,
-    _pad_1884: u32,
+    pub dpi_context: i32,
     pub heap_cache: TebHeapCache,
-    _pad_1998: [u8; 8],
+    pub apartment: Apartment,
     pub fls_slot_gens: [u32; TEB_FLS_SLOTS],
     pub fls_slots: [u64; TEB_FLS_SLOTS],
+    pub user_queue: u32,
 }
 const _: () = {
     assert!(core::mem::offset_of!(Teb, exception_list) == 0);
@@ -110,11 +111,12 @@ impl Teb {
             tls_expansion_slots: 0,
             _reserved_1788: [0; 248],
             home_cpu: u32::MAX,
-            _pad_1884: 0,
+            dpi_context: 0,
             heap_cache: TebHeapCache::zeroed(),
-            _pad_1998: [0; 8],
+            apartment: Apartment::default(),
             fls_slot_gens: [0; TEB_FLS_SLOTS],
             fls_slots: [0; TEB_FLS_SLOTS],
+            user_queue: 0,
         }
     }
 }
@@ -234,3 +236,119 @@ const _: () = {
     assert!(core::mem::offset_of!(RtlUserProcessParameters, command_line) == 112);
     assert!(core::mem::offset_of!(RtlUserProcessParameters, environment) == 128);
 };
+
+/// DLL data and slot assignments are process-local. Values live in each TEB.
+pub struct FlsTable {
+    pub generations: [u32; TEB_FLS_SLOTS],
+    pub callbacks: [Option<u64>; TEB_FLS_SLOTS],
+    pub values: alloc::collections::BTreeMap<(u32, u32), u64>,
+}
+
+impl FlsTable {
+    pub const fn new() -> Self {
+        Self {
+            generations: [0; TEB_FLS_SLOTS],
+            callbacks: [None; TEB_FLS_SLOTS],
+            values: alloc::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn allocate(&mut self, callback: u64) -> Option<usize> {
+        let index = self.callbacks.iter().position(Option::is_none)?;
+        self.callbacks[index] = Some(callback);
+        Some(index)
+    }
+
+    pub fn allocated(&self, slot: u32) -> bool {
+        self.callbacks.get(slot as usize).is_some_and(Option::is_some)
+    }
+}
+
+#[test]
+fn each_process_has_its_own_fls_capacity_and_destructors() {
+    let mut parent = FlsTable::new();
+    let mut child = FlsTable::new();
+    for index in 0..TEB_FLS_SLOTS {
+        assert_eq!(parent.allocate(0x1234), Some(index));
+        assert_eq!(child.allocate(0x5678), Some(index));
+    }
+    assert_eq!(child.allocate(0), None);
+    child.callbacks[0] = None;
+    assert_eq!(child.allocate(0x4321), Some(0));
+    assert_eq!(parent.callbacks[0], Some(0x1234));
+    assert_eq!(parent.allocate(0), None);
+}
+
+pub const TEB_DPI_CONTEXT: u64 = core::mem::offset_of!(Teb, dpi_context) as u64;
+
+pub fn dpi_awareness(context: i32) -> Option<u32> {
+    match context {
+        -1 | -5 => Some(0),
+        -2 => Some(1),
+        -3 | -4 => Some(2),
+        _ => None,
+    }
+}
+
+pub fn effective_dpi_context(thread: i32, process: i32) -> i32 {
+    if dpi_awareness(thread).is_some() { thread } else { process }
+}
+
+#[test]
+fn dpi_override_is_thread_local_and_does_not_survive_worker_reuse() {
+    let mut first = Teb::init(0, 0, 0, 0, 100, 1001);
+    let next = Teb::init(0, 0, 0, 0, 100, 1002);
+    first.dpi_context = -2;
+    assert_eq!(effective_dpi_context(first.dpi_context, -4), -2);
+    assert_eq!(effective_dpi_context(next.dpi_context, -4), -4);
+    assert_eq!(dpi_awareness(-4), Some(2));
+    assert_eq!(dpi_awareness(-5), Some(0));
+    assert_eq!(dpi_awareness(0), None);
+}
+
+pub const TEB_APARTMENT: u64 = core::mem::offset_of!(Teb, apartment) as u64;
+
+// COM, OLE and WinRT share the calling thread's apartment. Keep its
+// refcount inline so thread retirement requires no global registry.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct Apartment {
+    kind: u32,
+    count: u32,
+}
+
+impl Apartment {
+    pub fn initialize(&mut self, multi: bool) -> i32 {
+        if self.count != 0 && self.kind != u32::from(multi) {
+            return 0x80010106u32 as i32; // RPC_E_CHANGED_MODE
+        }
+        let Some(count) = self.count.checked_add(1) else { return 0x8007000eu32 as i32 };
+        self.kind = u32::from(multi);
+        self.count = count;
+        i32::from(count > 1)
+    }
+
+    pub fn uninitialize(&mut self) {
+        self.count = self.count.saturating_sub(1);
+    }
+
+    pub fn kind(&self) -> Option<u32> {
+        (self.count != 0).then_some(self.kind)
+    }
+}
+
+#[test]
+fn apartment_rejects_mode_changes_until_balanced_and_does_not_leak_between_threads() {
+    let mut a = Teb::init(0, 0, 0, 0, 100, 1001);
+    let b = Teb::init(0, 0, 0, 0, 100, 1002);
+    assert_eq!(a.apartment.initialize(true), 0);
+    assert_eq!(a.apartment.initialize(true), 1);
+    a.apartment.uninitialize();
+    assert_eq!(a.apartment.initialize(false), 0x80010106u32 as i32);
+    assert_eq!(a.apartment.kind(), Some(1));
+    assert_eq!(b.apartment.kind(), None);
+    a.apartment.uninitialize();
+    assert_eq!(a.apartment.kind(), None);
+    assert_eq!(a.apartment.initialize(false), 0);
+    assert_eq!(a.apartment.kind(), Some(0));
+}

@@ -108,6 +108,8 @@ pub(crate) struct State {
     gpu_revision:u64,
     gpu_observed_revision:u64,
     gpu_receipts:gpu_presentations::Queue<FrameSignals>,
+    window_publications: Vec<(aluminos_desktop::WindowId, usize, u64)>,
+    window_receipts: gpu_presentations::Queue<(usize, u64)>,
     gpu_signals:FrameSignals,
     output_valid: bool,
     accelerated:bool,
@@ -272,6 +274,8 @@ impl State {
             gpu_revision:0,
             gpu_observed_revision:0,
             gpu_receipts:gpu_presentations::Queue::new(output_count),
+            window_publications: Vec::new(),
+            window_receipts: gpu_presentations::Queue::new(output_count),
             gpu_signals:FrameSignals {publications:Vec::new(),inputs:Vec::new()},
             output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
@@ -806,6 +810,12 @@ impl State {
             Ok(())
         }
     }
+    pub(crate) fn capture_software_output(&self) {
+        if let Some(frame) = &self.output {
+            crate::browser_gpu::capture_software(frame);
+        }
+    }
+
     /// A single bounded device observation; no State borrow survives the tick.
     pub(crate) fn poll_pending_output(&mut self)->Result<bool,()> {
         if self.accelerated {
@@ -864,6 +874,10 @@ impl State {
     pub(crate) fn gpu_publication(&mut self,view:u64,revision:u64) {
         self.gpu_signals.publications.push((view,revision));self.gpu_dirty=true;
     }
+    pub(crate) fn window_publication(&mut self, window: aluminos_desktop::WindowId, chain: usize, receipt: u64) {
+        self.window_publications.push((window, chain, receipt));
+    }
+
     pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64,aluminos_scene::DamageRegion)>,()> {
         if self.output_suspended {return Ok(None);}
         // Keep initial damage and receipts until the WebUI supplies its first
@@ -884,6 +898,17 @@ impl State {
                     self.gpu_needed[index].include(region);
                     outputs.push((index,self.gpu_frame[index].checked_add(1).ok_or(())?));
                 }
+            }
+            // Bind to the next submission of each affected output, never the
+            // flip already in flight. A fully hidden publication is a no-op.
+            for (window, chain, receipt) in self.window_publications.drain(..) {
+                let bounds = self.desktop.bounds(window);
+                let covered = self.desktop.window_is_occluded(window);
+                let affected = outputs.iter().copied().filter(|&(i, _)| {
+                    !covered && bounds.is_some_and(|r| !aluminos_scene::DamageRegion::clipped(
+                        self.desktop.output_layout().outputs()[i], r).is_clean())
+                }).collect();
+                self.window_receipts.push(affected, (chain, receipt))?;
             }
             self.gpu_revision=self.gpu_revision.checked_add(1).ok_or(())?;
             let signals=core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),inputs:Vec::new()});
@@ -935,10 +960,15 @@ impl State {
             crate::ux_trace::record(ns,58,index as u64,self.gpu_frame[index],revision);
             self.observe_output_layout(ns,layout);self.gpu_observed_revision=revision;
         }
+        self.window_receipts.complete(index,self.gpu_frame[index])?;
         self.gpu_receipts.complete(index,self.gpu_frame[index])?;
         self.complete_gpu_receipts(ns);Ok(())
     }
     fn complete_gpu_receipts(&mut self,ns:u64) {
+        while let Some(receipt) = self.window_receipts.take_independent() {
+            let (chain, serial) = receipt.value;
+            crate::desktop_window::presented(chain, serial);
+        }
         while let Some(receipt)=self.gpu_receipts.take_ready() {receipt.value.complete_outputs(ns,&receipt.outputs);}
     }
     fn output_layout(&self)->OutputLayout {

@@ -233,8 +233,28 @@ impl<'a> PeImage<'a> {
         self.imports_dlls.clone()
     }
 
+    /// Inspect the file without allocating SizeOfImage or running any initializer.
+    pub fn file_imports(&self, delayed: bool) -> R<Vec<ImportDescriptor<'a>>> {
+        let dir = self.directories[if delayed { 13 } else { 1 }];
+        if dir.size == 0 { return Ok(Vec::new()); }
+        let table = slice(self.raw(dir.rva)?, 0, dir.size as usize)?;
+        decode_imports(table, delayed, |rva| self.raw(rva))
+    }
+
+    /// Size the TLS block before reserving a worker's address space. The
+    /// loaded directory is checked again after relocation.
+    pub fn tls_storage(&self) -> R<usize> {
+        let dir = self.directories[9];
+        if dir.size == 0 { return Ok(0); }
+        if dir.size < 40 { return Err(PeError::Invalid); }
+        let bytes = self.raw(dir.rva)?;
+        let size = quad(bytes, 8)?.checked_sub(quad(bytes, 0)?).ok_or(PeError::Invalid)?;
+        if size > u64::from(self.size_of_image) { return Err(PeError::Bounds); }
+        (size as usize).checked_add(long(bytes, 32)? as usize).ok_or(PeError::Bounds)
+    }
+
     // Translate an RVA to the remaining file-backed bytes of its section.
-    fn raw(&self, rva: u32) -> R<&[u8]> {
+    fn raw(&self, rva: u32) -> R<&'a [u8]> {
         if rva < self.size_of_headers {
             return Ok(&self.bytes[rva as usize..self.size_of_headers as usize]);
         }
@@ -251,6 +271,28 @@ impl<'a> PeImage<'a> {
             }
         }
         Err(PeError::Bounds)
+    }
+
+    /// Find a numeric resource in a file image without mapping its sections.
+    /// The three directory levels are type, name, and language.
+    pub fn resource(&self, kind: u16, name: u16) -> Option<&'a [u8]> {
+        let dir = self.directories[2];
+        let b = self.raw(dir.rva).ok()?.get(..dir.size as usize)?;
+        let mut at = 0;
+        for key in [Some(kind), Some(name), None] {
+            let named = word(b, at+12).ok()? as usize;
+            let ids = word(b, at+14).ok()? as usize;
+            let first = at+16+named*8;
+            let entries = b.get(first..first+ids*8)?;
+            let entry = entries.chunks_exact(8).find(|e| key.is_none_or(|id| {
+                e[..4] == u32::from(id).to_le_bytes()
+            }))?;
+            let next = long(entry,4).ok()?;
+            if (next >> 31 != 0) != key.is_some() { return None; }
+            at = (next & 0x7fff_ffff) as usize;
+        }
+        let size = long(b,at+4).ok()? as usize;
+        self.raw(long(b,at).ok()?).ok()?.get(..size)
     }
 
     fn dependencies(&self) -> R<Vec<String>> {
@@ -424,51 +466,55 @@ pub struct ImportDescriptor<'a> {
     pub symbols: Vec<ImportSymbol<'a>>,
 }
 pub fn imports(image: &[u8], dir: DataDirectory) -> R<Vec<ImportDescriptor<'_>>> {
-    let mut result = Vec::new();
-    if dir.size == 0 {
-        return Ok(result);
+    if dir.size == 0 { return Ok(Vec::new()); }
+    let descriptors = decode_imports(image.get(dir.range()?).ok_or(PeError::Bounds)?, false, |rva| {
+        image.get(rva as usize..).ok_or(PeError::Bounds)
+    })?;
+    for d in &descriptors {
+        slice(image, d.first_thunk as usize, (d.symbols.len() + 1) * 8)?;
     }
-    for d in image
-        .get(dir.range()?)
-        .ok_or(PeError::Bounds)?
-        .chunks_exact(20)
-    {
-        if d.iter().all(|v| *v == 0) {
-            return Ok(result);
-        }
-        let original_first_thunk = long(d, 0)?;
-        let first_thunk = long(d, 16)?;
-        if first_thunk == 0 || long(d, 12)? == 0 {
+    Ok(descriptors)
+}
+
+fn decode_imports<'a>(
+    table: &'a [u8],
+    delayed: bool,
+    at: impl Fn(u32) -> R<&'a [u8]>,
+) -> R<Vec<ImportDescriptor<'a>>> {
+    let mut result = Vec::new();
+    for d in table.chunks_exact(if delayed { 32 } else { 20 }) {
+        if d.iter().all(|v| *v == 0) { return Ok(result); }
+        let (name_rva, original_first_thunk, first_thunk) = if delayed {
+            // ImgDelayDescr with dlattrRva. A legacy VA descriptor cannot
+            // represent a general PE32+ image and must not be read as RVAs.
+            if long(d, 0)? != 1 { return Err(PeError::Unsupported); }
+            (long(d, 4)?, long(d, 16)?, long(d, 12)?)
+        } else {
+            (long(d, 12)?, long(d, 0)?, long(d, 16)?)
+        };
+        if first_thunk == 0 || name_rva == 0 || (delayed && original_first_thunk == 0) {
             return Err(PeError::Invalid);
         }
-        let mut at = if original_first_thunk == 0 {
-            first_thunk
-        } else {
-            original_first_thunk
-        } as usize;
+        let lookup = at(if original_first_thunk == 0 { first_thunk } else { original_first_thunk })?;
         let mut symbols = Vec::new();
         loop {
-            let v = quad(image, at)?;
-            slice(image, first_thunk as usize + symbols.len() * 8, 8)?;
-            if v == 0 {
-                break;
-            }
+            let v = quad(lookup, symbols.len() * 8)?;
+            if v == 0 { break; }
             symbols.push(if v >> 63 != 0 {
                 ImportSymbol::Ordinal(v as u16)
             } else {
-                ImportSymbol::Name(name(
-                    image,
-                    u32::try_from(v).map_err(|_| PeError::Invalid)? as usize + 2,
-                )?)
+                let rva = u32::try_from(v).map_err(|_| PeError::Invalid)?;
+                ImportSymbol::Name(name(at(rva)?, 2)?)
             });
-            at += 8
         }
+        // A file's writable IAT can be zero-fill. The actual loader must
+        // additionally check the mapped destination including the terminator.
         result.push(ImportDescriptor {
-            dll: name(image, long(d, 12)? as usize)?,
+            dll: name(at(name_rva)?, 0)?,
             original_first_thunk,
             first_thunk,
             symbols,
-        })
+        });
     }
     Err(PeError::Invalid)
 }

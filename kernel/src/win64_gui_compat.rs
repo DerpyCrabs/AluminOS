@@ -6,7 +6,7 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_extended::{get, put};
+use crate::win64_extended::{get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 
@@ -39,14 +39,14 @@ fn DrawIconEx(
     _hdc: u64, _x: i32, _y: i32, _hicon: u64, _cx: i32, _cy: i32,
     _step: u32, _flicker: u64, _flags: u32,
 ) -> i32 { 1 }
-fn FindWindowA(_class: u64, _name: u64) -> u64 { 0 }
+fn FindWindowA(class:u64,name:u64)->u64 { kernel(|_|rt::find_window(0,0,class,name,false)) }
 fn FlashWindow(_hwnd: u64, _invert: i32) -> i32 { 0 }
 fn GetCursor() -> u64 { 0x1001 }
 fn GetPointerInfo(_id: u32, _info: u64) -> i32 { 0 }
 fn LoadImageA(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
 fn RegisterDeviceNotificationA(_recipient: u64, _filter: u64, _flags: u32) -> u64 { 0x4600_0001 }
-fn SetCoalescableTimer(_hwnd: u64, id: u64, _elapse: u32, _proc: u64, _tol: u32) -> u64 {
-    if id != 0 { id } else { 1 }
+fn SetCoalescableTimer(hwnd: u64, id: u64, elapse: u32, proc: u64, tol: u32) -> u64 {
+    kernel(|_| crate::win64_user_gdi_ext::set_timer(hwnd, id, elapse, proc, tol))
 }
 fn SetWindowLongA(hwnd: u64, index: i32, new_val: i32) -> i32 {
     rt::set_window_long_ptr(hwnd, index, i64::from(new_val)) as i32
@@ -55,7 +55,7 @@ fn ShutdownBlockReasonCreate(_hwnd: u64, _reason: u64) -> i32 { 1 }
 fn VkKeyScanExW(ch: u16, _hkl: u64) -> i16 {
     if ch < 128 { (ch as u8).to_ascii_uppercase() as i16 } else { -1 }
 }
-fn WindowFromDC(_hdc: u64) -> u64 { 0 }
+fn WindowFromDC(hdc: u64) -> u64 { kernel(|_| crate::win64_gdi::window_from_dc(hdc)) }
 
 // --- gdi32 ---
 fn AddFontResourceA(_file: u64) -> i32 { 1 }
@@ -65,51 +65,33 @@ fn CreateFontA(
     _h: i32, _w: i32, _esc: i32, _ori: i32, _weight: i32, _italic: u32,
     _under: u32, _strike: u32, _charset: u32, _out: u32, _clip: u32,
     _qual: u32, _pitch: u32, _face: u64,
-) -> u64 { 0x3100_0001 }
-fn EnumFontFamiliesExA(_hdc: u64, _lf: u64, _proc: u64, _param: u64, _flags: u32) -> i32 { 1 }
-fn ExtTextOutA(
-    _hdc: u64, _x: i32, _y: i32, _opts: u32, _rect: u64, _str: u64, _cnt: u32, _dx: u64,
-) -> i32 { 1 }
-fn GetCharABCWidthsW(_hdc: u64, first: u32, last: u32, out: u64) -> i32 {
-    if out == 0 || last < first {
-        return 0;
-    }
-    let count = (last - first + 1).min(65536);
-    for i in 0..count {
-        let base = out.wrapping_add(u64::from(i) * 12);
-        put(base, 0i32);      // abcA
-        put(base + 4, 8u32);  // abcB
-        put(base + 8, 0i32);  // abcC
-    }
-    1
+) -> u64 { kernel(|_| crate::win64_gdi::text::create(_h)) }
+fn EnumFontFamiliesExA(hdc: u64, lf: u64, proc: u64, param: u64, flags: u32) -> i32 {
+    kernel(|teb| crate::win64_gdi::text::enumerate(hdc, lf, proc, param, flags, teb))
 }
-fn GetViewportOrgEx(_hdc: u64, pt: u64) -> i32 {
-    if pt != 0 {
-        put(pt, 0i32);
-        put(pt + 4, 0i32);
-    }
-    1
+fn ExtTextOutA(hdc: u64, x: i32, y: i32, opts: u32, rc: u64, text: u64, count: u32, dx: u64) -> i32 {
+    kernel(|_| crate::win64_gdi::text::out(hdc, x, y, opts, rc, text, count, dx, false))
 }
-fn SetViewportOrgEx(_hdc: u64, _x: i32, _y: i32, prev: u64) -> i32 {
-    if prev != 0 {
-        put(prev, 0i32);
-        put(prev + 4, 0i32);
-    }
-    1
+fn GetCharABCWidthsW(hdc: u64, first: u32, last: u32, out: u64) -> i32 {
+    kernel(|_| crate::win64_gdi::text::widths(hdc, first, last, out))
 }
 fn Polyline(_hdc: u64, _pts: u64, _cnt: i32) -> i32 { 1 }
-fn SetDCBrushColor(_hdc: u64, color: u32) -> u32 { color }
-fn SetRectRgn(_hrgn: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 1 }
 
 // --- msimg32 ---
 fn AlphaBlend(
-    _dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32,
-    _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _blend: u32,
-) -> i32 { 1 }
+    dst: u64, dx: i32, dy: i32, dw: i32, dh: i32,
+    src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32,
+) -> i32 {
+    let Some(op)=aluminos_win64::gdi::Transfer::blend_function(blend) else {return 0};
+    kernel(|_| crate::win64_gdi::transfer(dst,[dx,dy,dw,dh],src,[sx,sy,sw,sh],op))
+}
 fn TransparentBlt(
-    _dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32,
-    _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _transparent: u32,
-) -> i32 { 1 }
+    dst: u64, dx: i32, dy: i32, dw: i32, dh: i32,
+    src: u64, sx: i32, sy: i32, sw: i32, sh: i32, transparent: u32,
+) -> i32 {
+    let op=aluminos_win64::gdi::Transfer::ColorKey(transparent);
+    kernel(|_| crate::win64_gdi::transfer(dst,[dx,dy,dw,dh],src,[sx,sy,sw,sh],op))
+}
 fn GradientFill(_hdc: u64, _vert: u64, _nvert: u32, _mesh: u64, _nmesh: u32, _mode: u32) -> i32 { 1 }
 
 // --- imm32 ---
@@ -257,13 +239,13 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::EnumFontFamiliesExA => EnumFontFamiliesExA as *const (),
         ExtendedWin32Api::ExtTextOutA => ExtTextOutA as *const (),
         ExtendedWin32Api::GetCharABCWidthsW => GetCharABCWidthsW as *const (),
-        ExtendedWin32Api::GetViewportOrgEx => GetViewportOrgEx as *const (),
-        ExtendedWin32Api::SetViewportOrgEx => SetViewportOrgEx as *const (),
+        ExtendedWin32Api::GetViewportOrgEx => crate::win64_gdi::region::GetViewportOrgEx as *const (),
+        ExtendedWin32Api::SetViewportOrgEx => crate::win64_gdi::region::SetViewportOrgEx as *const (),
         ExtendedWin32Api::Polyline => Polyline as *const (),
-        ExtendedWin32Api::SetDCBrushColor => SetDCBrushColor as *const (),
-        ExtendedWin32Api::SetRectRgn => SetRectRgn as *const (),
-        ExtendedWin32Api::AlphaBlend => AlphaBlend as *const (),
-        ExtendedWin32Api::TransparentBlt => TransparentBlt as *const (),
+        ExtendedWin32Api::SetDCBrushColor => crate::win64_gdi::region::SetDCBrushColor as *const (),
+        ExtendedWin32Api::SetRectRgn => crate::win64_gdi::region::SetRectRgn as *const (),
+        ExtendedWin32Api::GdiAlphaBlend | ExtendedWin32Api::AlphaBlend => AlphaBlend as *const (),
+        ExtendedWin32Api::GdiTransparentBlt | ExtendedWin32Api::TransparentBlt => TransparentBlt as *const (),
         ExtendedWin32Api::GradientFill => GradientFill as *const (),
         ExtendedWin32Api::ImmCreateContext => ImmCreateContext as *const (),
         ExtendedWin32Api::ImmDestroyContext => ImmDestroyContext as *const (),

@@ -131,7 +131,7 @@ impl Frame {
         ctx[Arch::SP] = ctx[Arch::SP].wrapping_add(size as usize);
     }
 
-    pub fn unwind(&self, ctx: &Context) -> Result<Context, gimli::Error> {
+    pub fn unwind<const BACKTRACE: bool>(&self, ctx: &Context) -> Result<Context, gimli::Error> {
         let row = &self.row;
         let mut new_ctx = ctx.clone();
 
@@ -146,6 +146,13 @@ impl Frame {
         new_ctx[Arch::RA] = 0;
 
         for (reg, rule) in row.registers() {
+            // Win64 saves nonvolatile XMM registers even when the kernel uses
+            // SysV. A read-only stack walk needs the CFA and return address,
+            // not vector state. Context only holds machine-word registers.
+            #[cfg(target_arch = "x86_64")]
+            if BACKTRACE && matches!(reg, Register(17..=32)) {
+                continue;
+            }
             let value = match *rule {
                 // For most registers, `Undefined` indicates the value does not need to
                 // be preserved so the value content does not matter. However when RA is

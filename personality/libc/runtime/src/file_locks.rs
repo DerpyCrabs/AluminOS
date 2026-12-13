@@ -1,5 +1,5 @@
-//! POSIX lock translation. Native lock operations never schedule; SEEK_END
-//! metadata is fetched before descriptor serialization, with identity recheck.
+//! Resolve lazy inodes and SEEK_END before descriptor serialization.
+//! Only the identity recheck and nonblocking lock operation run under the mask.
 use crate::{abi,activation::Runtime,boundary::valid,native::*};
 impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T>{
     pub(crate) unsafe fn file_lock(&self,fd:i32,command:i32,arg:usize)->Result<()> {
@@ -9,7 +9,9 @@ impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T
         let kind=match request.kind{0=>Some(FileLockKind::Read),1=>Some(FileLockKind::Write),2 if command==6=>None,_=>return Err(Error::Invalid)};
         if !(0..=2).contains(&request.whence){return Err(Error::Invalid)}
         let pin=self.state(|s|s.fds.pin(fd))?;
-        let size=if request.whence==2{self.backend.metadata(&pin).map(|m|m.length)}else{Ok(0)};
+        let size = self.backend.prepare_file_lock(&pin).and_then(|()| {
+            if request.whence == 2 { self.backend.metadata(&pin).map(|m| m.length) } else { Ok(0) }
+        });
         let result=size.and_then(|size|self.state(|s|{
             let file=s.fds.file(fd)?;
             if !core::ptr::eq(file,pin.as_ref()){return Err(Error::BadHandle)}

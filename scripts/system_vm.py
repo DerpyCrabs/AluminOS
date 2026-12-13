@@ -5,6 +5,7 @@ VFIO. It never builds a workload-specific kernel or publishes failed state.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -17,6 +18,7 @@ from runtime_diagnostics import SMP_ROOT_DIAGNOSTICS, SMP_HTTP_DIAGNOSTICS, BENC
 from remote_control import decode_journal, control, query_peer, MonitorPeers, renew_boot
 import subprocess
 import sys
+import tempfile
 import time
 import usb_input
 import nvme_fixture
@@ -317,7 +319,130 @@ def assign_wifi_device():
             pass
 
 
-def run(root, config, application, timeout, journal_peer=None, physical_hub=False, boot_media=None, usb_image=False, stress_seed=None, workload=None):
+def staged_identity(esp, receipt):
+    # Verify the actual boot payload before adding per-run fixtures and commands.
+    files = receipt['files']
+    for name, expected in files.items():
+        with (esp/name).open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+                raise ValueError(f'published image mismatch: {name}')
+    if not files or not receipt.get('source_digest'):
+        raise ValueError('incomplete published image identity')
+    return dict(source_digest=receipt['source_digest'],
+                image_digest=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
+                engine=receipt.get('engine'))
+
+
+def capture_interactive_stacks(root, config, directory, qmp):
+    """The host can request a bounded stack sample even if all guest CPUs spin."""
+    try:
+        (directory/'request-backtrace').unlink()
+    except FileNotFoundError:
+        return
+    report = directory/f'cpu-stacks-{time.monotonic_ns()}.txt'
+    elf = root/'target'/f"{config['arch']}-unknown-none"/'release'/'aluminos-kernel'
+    with tempfile.TemporaryDirectory(prefix='aluminos-gdb-', dir='/tmp') as tmp:
+        endpoint = Path(tmp)/'cpu'
+        try:
+            qmp.call('human-monitor-command', {'command-line':
+                     f'gdbserver unix:{endpoint},server=on,wait=off'})
+            # No startup files, auto-loaded scripts, guest calls or memory writes.
+            args = ['gdb', '-nx', '-q', '-batch', '-iex', 'set auto-load off',
+                    '-iex', 'set debuginfod enabled off', '-ex', 'set remotetimeout 3',
+                    '-ex', 'set print frame-arguments none', '-ex', f'target remote {endpoint}',
+                    '-ex', 'thread apply all bt 24']
+            if config['arch'] == 'x86_64':
+                # The terminal IST stack ends in the hardware frame. For an
+                # instruction fetch fault recover the interrupted PC and walk
+                # only plausible frame links, without dumping stack contents.
+                observer = Path(tmp)/'fault.gdb'
+                observer.write_text("""set language c
+define fault-frame
+  if $pc >= (unsigned long long)&aluminos_x86_fatal && $pc < (unsigned long long)&aluminos_x86_fatal+64
+    set $obs_frame = (unsigned long long *)$rsp
+    if $obs_frame[1] == 14 && ($obs_frame[2] & 16)
+      set $obs_ip = $obs_frame[3]
+      printf "Fetch fault pc=%#llx flags=%#llx sp=%#llx\\n", $obs_ip, $obs_frame[5], $obs_frame[6]
+      if ($obs_ip & 4095) != 0 && ($obs_ip & 4095) < 16
+        disassemble $obs_ip & ~4095ULL, $obs_ip
+      end
+      x/5i $obs_ip
+      set $obs_fp = (unsigned long long)$rbp
+      set $obs_lo = $obs_frame[6]
+      set $obs_n = 0
+      while $obs_fp >= $obs_lo && $obs_fp - $obs_frame[6] < 1048576 && !($obs_fp & 7) && $obs_n < 12
+        printf "Caller %d pc=%#llx\\n", $obs_n, ((unsigned long long *)$obs_fp)[1]
+        set $obs_lo = $obs_fp + 16
+        set $obs_fp = *(unsigned long long *)$obs_fp
+        set $obs_n = $obs_n + 1
+      end
+    end
+  end
+end
+thread apply all -c fault-frame
+""")
+                args += ['-x', str(observer)]
+            args += ['-ex', 'detach', str(elf)]
+            result = subprocess.run(args, timeout=12, capture_output=True)
+            report.write_bytes(result.stdout + result.stderr)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            report.write_text(str(error) + '\n')
+        finally:
+            qmp.call('human-monitor-command', {'command-line': 'gdbserver none'})
+
+
+def wait_for_interactive_shutdown(proc, chronology, deadline, sample=None):
+    while proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('interactive VM deadline expired before guest reboot')
+        try:
+            proc.wait(timeout=min(remaining, 0.5))
+        except subprocess.TimeoutExpired:
+            failure = guest_failure(chronology.read())
+            if failure:
+                raise RuntimeError('interactive guest failure: ' + failure)
+            if sample and remaining > 15:
+                sample()
+    if proc.returncode != 0:
+        raise ValueError("interactive VM exited abnormally")
+    return chronology.read()
+
+
+def interactive_session(value, verify_control, diagnostic, boot_media, stress_seed):
+    if value not in ('0', '1', 'offline'):
+        raise ValueError('ALUMINOS_VM_INTERACTIVE must be 0, 1 or offline')
+    if value == '0':
+        return False
+    if not verify_control or diagnostic or boot_media or stress_seed is not None:
+        raise ValueError('interactive VM requires a desktop and loopback --journal-peer without scripted diagnostics')
+    return True
+
+
+def offline_desktop(args, port, *, intel=False):
+    # Keep only the explicit host-to-guest control connection. No NIC
+    # passthrough or second backend can provide an alternate route.
+    net = f'user,id=net0,hostfwd=tcp:127.0.0.1:{int(port)}-:{int(port)}'
+    backends = [args[i+1:i+2] for i, arg in enumerate(args) if arg == '-netdev']
+    nics = [args[i+1:i+2] for i, arg in enumerate(args) if arg == '-nic']
+    passthrough = [arg for arg in args if str(arg).startswith('vfio-')]
+    expected = []
+    if intel:
+        from intel_gpu_fixture import gpu_device
+        expected = [gpu_device()]
+    if (backends != [[net]] or nics != [['none']] or '-net' in args
+            or passthrough != expected):
+        raise ValueError('offline VM requires one loopback-controlled user network')
+    args[args.index(net)] = net + ',restrict=on'
+
+
+def finish_desktop_volume(volume, directory, offline):
+    volume.verify(directory)
+    if not offline:
+        volume.commit()
+
+
+def run(root, config, application, timeout, journal_peer=None, physical_hub=False, boot_media=None, usb_image=False, stress_seed=None, workload=None, *, intel=False):
     v = vfio_helpers(root)
     diagnostic = v.diagnostic_request()
     maximum = {"smp-deadlines": 1260, "smp-http-stress": 2400}.get(diagnostic, 300) if application == "browser" else 300
@@ -332,8 +457,22 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         application = 'boot-network'
     early_control = reboot_test and not physical_hub and journal_peer.rsplit(":", 1)[0] == "127.0.0.1"
     verify_control = application == "browser" and journal_peer is not None
+    session = os.environ.get('ALUMINOS_VM_INTERACTIVE', '0')
+    offline = session == 'offline'
+    interactive = interactive_session(session,
+                                      verify_control and not watchdog_test, diagnostic, boot_media, stress_seed)
+    memory_mib = int(os.environ.get('ALUMINOS_VM_MEMORY_MIB', '8192'))
+    if memory_mib != 8192 and (not interactive or not 8192 <= memory_mib <= 65536):
+        raise ValueError('custom memory requires interactive mode and 8192..65536 MiB')
     early_boot = application in ('boot-console', 'boot-network')
     x86 = config["arch"] == "x86_64"
+    if intel:
+        import fcntl
+        import intel_gpu_fixture as igd
+        if not (x86 and interactive and igd.enabled() and not igd.lpss_i2c_enabled()
+                and journal_peer.rsplit(':', 1)[0] == '127.0.0.1' and 1 <= int(journal_peer.rsplit(':', 1)[1]) <= 65535):
+            raise ValueError('expected an interactive Intel GPU and loopback control')
+        igd.preflight()
     inputs = vm_inputs(root, config["arch"], v, diagnostic)
     deployment = root/'target/system'/config['name']
     published = deployment/'fat'
@@ -343,9 +482,10 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             run(root,config,application,timeout,journal_peer,physical_hub,boot_media,usb_image,stress_seed,workload)
         return
     directory = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, mode=0o700 if interactive else 0o777)
     print('Invocation: '+str(directory), flush=True)
-    outcome = dict(success=False, machine=dict(config, graphics='virtio'), application=application)
+    outcome = dict(success=False, machine=dict(config, graphics='intel' if intel else 'virtio'), application=application)
+    outcome.update(invocation=directory.name, diagnostic=diagnostic, stress_seed=stress_seed)
     assignment = ExitStack()
     proc = fixture = qmp = None
     try:
@@ -360,6 +500,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         else:
             esp = directory/'esp'
             subprocess.run(['cp', '-a', '--reflink=auto', str(published)+'/.', str(esp)], check=True)
+            outcome['image_identity'] = staged_identity(esp, json.loads((deployment/'build.json').read_text()))
             for path in esp.rglob('*'):
                 if path.is_file(): path.chmod(path.stat().st_mode | 0o200)
             fixture_dir = directory/'https'
@@ -385,7 +526,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 if reboot_test or verify_control:
                     key=os.urandom(32) if verify_control or early_control else (deployment/'journal.key').read_bytes()
                     if len(key)!=32: raise ValueError("expected a 32-byte journal key")
-                    (esp/'journal-key').write_bytes(key)
+                    with (esp/'journal-key').open('xb') as keyfile:
+                        os.fchmod(keyfile.fileno(), 0o600)
+                        keyfile.write(key)
                     with (esp/'limine.conf').open('a') as config_file:
                         config_file.write('    module_path: boot():/journal-key\n    module_string: aluminos-journal-key-v1\n')
                 (esp/'journal-peer').write_bytes(IPv4Address(address).packed + int(port).to_bytes(2, 'big'))
@@ -413,6 +556,12 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 volume.desktop_media_origin = 'https://aluminos.test'
             volume.workload=workload
             v.stage_sntp(esp)
+            if intel:
+                lock = assignment.enter_context(open('/run/lock/aluminos-vfio.lock', 'w'))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assignment.enter_context(igd.assignment(directory, timeout))
+                v.dma_environment()
+                igd.stage_wiring(esp)
             volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
             disk_args = volume.arguments()
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
@@ -441,7 +590,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             fixture = subprocess.Popen(command, stdout=requests, stderr=fixture_log, env=fixture_env)
         qmp_path = directory/'qmp.sock'
         args = [str(inputs['qemu']), '-machine', 'q35' if x86 else 'virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
-                '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce' if x86 else 'host', '-m', '8192M', '-smp', '4',
+                '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce' if x86 else 'host', '-m', f'{memory_mib}M', '-smp', '4',
                 '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-nic', 'none',
                 '-no-reboot', '-L', str(directory/'roms'),
                 '-drive', f'if=pflash,format=raw,readonly=on,file={inputs["code"]}',
@@ -509,6 +658,13 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 outcome['wifi_bdf'] = wifi_bdf
                 args += ['-device', f'vfio-pci,host={wifi_bdf},rombar=0']
             args = v.uart_arguments(args, directory) + ['-vga', 'none']
+        if intel:
+            args[0] = str(igd.QEMU)
+            index = next(i for i, arg in enumerate(args) if arg.startswith('virtio-gpu-pci,'))
+            args[index-1:index+1] = igd.arguments() + ['-mem-prealloc']
+        if offline:
+            offline_desktop(args, port, intel=intel)
+            outcome.update(network_restricted=True, publish_root=False)
         (directory/'command.json').write_text(json.dumps(args, indent=2)+'\n')
         env = dict(os.environ, LD_LIBRARY_PATH=str(inputs['slirp'].parent))
         if usb_input.audio_enabled():
@@ -517,6 +673,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         with (directory/'serial.log').open('w') as serial, (directory/'qemu.stderr.log').open('w') as errors, (directory/'qmp.jsonl').open('w') as qmp_log:
             deadline = time.monotonic()+timeout
             proc = subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=serial, stderr=errors)
+            if intel:
+                igd.started(proc)
+                assignment.callback(igd.reaped, proc)
             chronology = v.SerialChronology(directory)
             if diagnostic in TERMINAL_DIAGNOSTICS:
                 if diagnostic == 'smp-foreign':
@@ -537,6 +696,8 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 outcome.update(success=True, shutdown=verify_root, root_verified=verify_root)
                 return
             def progress():
+                if interactive and qmp is not None:
+                    capture_interactive_stacks(root, config, directory, qmp)
                 text = chronology.read()
                 check_guest(text, proc.poll(), fixture.poll() if fixture else None)
                 return text
@@ -726,6 +887,9 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 subprocess.run([root/'target/debug/xtask', 'verify-speedometer-result', result], check=True)
                 outcome['speedometer'] = json.loads(result.read_text())['resultsWithStatistics']
                 capture()
+            elif interactive:
+                print(f'Interactive desktop ready at {address}:{port} (key in {esp}/journal-key)', flush=True)
+                outcome['interactive'] = True
             elif boot_media:
                 capture()
             else:
@@ -803,7 +967,13 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                     raise RuntimeError('Physical Wi-Fi did not associate')
                 if not outcome['wifi_ipv4_lease']:
                     raise RuntimeError('Physical Wi-Fi did not acquire an IPv4 DHCP lease')
-            if verify_control:
+            if interactive:
+                # The operator drives the normal guest protocol up to reboot.
+                # A clean QEMU exit alone is insufficient to publish a root.
+                text = wait_for_interactive_shutdown(
+                    proc, chronology, deadline,
+                    lambda: capture_interactive_stacks(root, config, directory, qmp))
+            elif verify_control:
                 def request(command):
                     return query_peer((address, int(port)), key, command)
                 if query_peer((address, int(port)), key, "launch", application="derpbird") != b"queued\n":
@@ -861,6 +1031,11 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                         for key in group]})
                 text = await_stage(lambda text: 'system-shutdown completed' in text)
             validate_shutdown(text)
+            if intel:
+                outcome['intel'] = igd.verify(text, qualification=False)
+                v.dma_environment()
+                # Release and validate the host GPU before publishing the root.
+                assignment.close()
             if os.environ.get('ALUMINOS_VFIO_WIFI', '0') == '1':
                 if 'AluminOS: Wi-Fi shutdown master-disabled=true reset=Ok(())' not in text:
                     raise RuntimeError('Physical Wi-Fi shutdown was not verified')
@@ -893,15 +1068,17 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         outcome['usb_storage']=usb_input.verify_storage(directory)
         outcome['nvme']=nvme_fixture.verify(directory, (directory/'serial.log').read_text())
         if not boot_media:
-            volume.verify(directory)
             if diagnostic == 'derpbird-engine':
+                volume.verify(directory)
                 from browser_volume import debug
                 path = f'/home/browser/Downloads/derpbird-{nonce}.txt'
                 payload = debug(directory/'root-after.raw', 'cat '+path)
                 if payload != ('DerpBird download '+nonce+'\n').encode():
                     raise ValueError('Downloaded fixture on ext4 differs from the HTTPS response')
                 outcome['derpbird_download'] = {'path':path,'bytes':len(payload)}
-            volume.commit()
+                volume.commit()
+            else:
+                finish_desktop_volume(volume, directory, offline)
             outcome['root_verified'] = True
         outcome.update(success=True, shutdown=True)
         if not boot_media and read_diagnostic: outcome['ext4_smp_clients_verified'] = True
@@ -946,11 +1123,22 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 child.terminate()
                 try: child.wait(timeout=5)
                 except subprocess.TimeoutExpired: child.kill(); child.wait()
+        finish_run(directory, assignment, outcome, interactive, intel)
+
+
+def finish_run(directory, assignment, outcome, interactive, intel):
+    try:
         assignment.close()
-        nvme_fixture.close(directory)
-        (directory/'outcome.json').write_text(json.dumps(outcome, indent=2)+'\n')
-        wifi_staged = directory/'esp/wifi-profile'
-        if wifi_staged.exists():
-            wifi_staged.unlink()
-        if os.geteuid() == 0:
+    except Exception as error:
+        outcome.update(success=False, recovery_error=str(error))
+        raise
+    finally:
+        if interactive:
+            (directory/'esp/journal-key').unlink(missing_ok=True)
+        (directory/'esp/wifi-profile').unlink(missing_ok=True)
+        try:
+            nvme_fixture.close(directory)
+        finally:
+            (directory/'outcome.json').write_text(json.dumps(outcome, indent=2)+'\n')
+        if os.geteuid() == 0 and not intel:
             subprocess.run(['chmod', '-R', 'a+rX', str(directory)], check=False)

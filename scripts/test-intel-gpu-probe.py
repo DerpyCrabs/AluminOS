@@ -52,7 +52,26 @@ class RuntimeLifecycle(unittest.TestCase):
         with patch.object(fixture,'verify',return_value={'enabled':False}):
             with self.assertRaises(ValueError):fixture.verify_runtime(33,serial)
 
-class Evidence(unittest.TestCase):
+class IntelFixture(unittest.TestCase):
+    def setUp(self):
+        # The synthetic serial and recovery receipts use an i915 host by default.
+        pci = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(p, 'PCI', pci))
+        (pci/'device').write_text('0x7d51')
+
+class Evidence(IntelFixture):
+    def test_xe_recovery_uses_the_captured_driver_and_display_manager(self):
+        (p.PCI/'device').write_text('0xb080')
+        (p.PCI/'config').write_bytes(bytes.fromhex('868080b0'))
+        p.check_live_identity(p.PCI)
+        _, driver, manager, _ = p.host_igd_profile()
+        self.assertEqual((driver, manager), ('xe', 'sddm.service'))
+        p.write_json(p.PCI/'host-before.json', dict(gdm=True,host_driver=driver,dm_service=manager))
+        with patch.object(p,'driver',return_value='xe'), patch.object(p,'syswrite'), patch.object(p,'run') as run, patch.object(p,'active',return_value=True), patch.object(p,'validate_serial',return_value={}):
+            p.recover(p.PCI)
+            self.assertEqual(run.call_args_list[0].args, ('systemctl','start','sddm.service'))
+
+
     def test_live_identity_rejects_post_flr_all_ones_and_short_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
             device = Path(tmp)
@@ -204,7 +223,7 @@ class Assignment(unittest.TestCase):
         self.assertEqual(outcome['recovery_error'],error)
         self.assertEqual(events[-1][0],'recover')
 
-class RetainedOwnership(unittest.TestCase):
+class RetainedOwnership(IntelFixture):
     def test_interrupted_hold_before_receipt_restores_linux(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(p,'HOLD',Path(tmp)/'absent.json'):
             directory=Path(tmp)

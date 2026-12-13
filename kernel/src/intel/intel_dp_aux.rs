@@ -1196,7 +1196,18 @@ impl Connection {
         result
     }
 
-    fn stop_stream<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe)
+    // A standalone swapchain can go away while the trained stream stays up.
+    pub fn retire_plane<B: Bus>(&mut self, bus: &mut B)
+        -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
+        use super::intel_c10_bus::Error;
+        let pipe = self.transport.ok_or(Error::Active)?;
+        super::intel_dmc::acquire_wakelock(bus, self.port.display30).map_err(Error::Io)?;
+        let result = self.disable_plane(bus, pipe);
+        let release = super::intel_dmc::release_wakelock(bus, self.port.display30).map_err(Error::Io);
+        result.and(release)
+    }
+
+    fn disable_plane<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe)
         -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         use super::intel_c10_bus::poll_register;
         self.disable_panel_replay(bus, pipe);
@@ -1214,6 +1225,13 @@ impl Connection {
             self.plane_armed = false;
             self.surface_format=None;
         }
+        Ok(())
+    }
+
+    fn stop_stream<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe)
+        -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
+        use super::intel_c10_bus::poll_register;
+        self.disable_plane(bus, pipe)?;
         if self.stream_requested {
             poll_register(bus, 0x70180 + pipe.offset(), 1 << 31, 0, 0)?;
             update_phy(bus, 0x70008 + pipe.offset(), 1 << 31, 0)?;

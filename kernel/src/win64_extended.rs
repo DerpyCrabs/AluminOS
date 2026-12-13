@@ -1,7 +1,7 @@
 //! Additional builtin Win64 entry points used by Cyberpunk 2077.
 #![allow(non_snake_case, dead_code)]
 use crate::{
-    arch::win64::{call_win64_callback, win64_fn, with_kernel_gs},
+    arch::win64::{call_win64_entry, win64_fn, with_kernel_gs},
     win64_crypto::*,
     win64_locale_ansi::*,
     win64_runtime::cp2077 as rt,
@@ -18,7 +18,7 @@ use alloc::{
 };
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // Win64 supplies addresses in the active process's shared address space.
 // ABI output structures may be packed, including FILETIME and WIN32_FIND_DATA.
@@ -68,8 +68,11 @@ pub(crate) fn kernel<R>(f: impl FnOnce(u64) -> R) -> R {
     unsafe { with_kernel_gs(f) }
 }
 #[allow(unused_unsafe)]
-pub(crate) fn callback(proc: u64, args: [u64; 4], teb: u64) -> u64 {
-    unsafe { call_win64_callback(proc, args[0], args[1], args[2], args[3], teb) }
+pub(crate) fn callback<const N: usize>(proc: u64, args: [u64; N], teb: u64) -> u64 {
+    const { assert!(N <= 5); }
+    let mut call = [0; 5];
+    call[..N].copy_from_slice(&args);
+    unsafe { call_win64_entry(proc, call, teb) }
 }
 pub(crate) fn wide(p: u64) -> Option<String> {
     unsafe { crate::win64_runtime::read_wide_string_pub(p as *const u16, 32768) }
@@ -200,21 +203,30 @@ fn filetime(date: [u16; 8]) -> Option<u64> {
     let ticks = millis.checked_mul(10000)?;
     (calendar(ticks)?[3] == day).then_some(ticks)
 }
-struct FlsTable {
-    pid: u32,
-    callbacks: [Option<u64>; 128],
-    values: alloc::collections::BTreeMap<(u32, u32), u64>,
-}
+use aluminos_win64::teb::{FlsTable, TEB_FLS_SLOTS};
 
 const SLIST_SHARDS: usize = 64;
-
-static FLS: spin::Mutex<FlsTable> = spin::Mutex::new(FlsTable {
-    pid: 0,
-    callbacks: [None; 128],
-    values: alloc::collections::BTreeMap::new(),
-});
+static FLS: spin::Mutex<BTreeMap<u32, Box<FlsTable>>> = spin::Mutex::new(BTreeMap::new());
 static FLS_NEXT_GEN: AtomicU32 = AtomicU32::new(1);
-static FLS_SLOT_GEN: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+// Cache the generation with its PID so common FlsGet/Set operations need no
+// lock. Colliding processes always consult their own table on a tag miss.
+const FLS_BANKS: usize = 32;
+static FLS_SLOT_GEN: [[AtomicU64; TEB_FLS_SLOTS]; FLS_BANKS] =
+    [const { [const { AtomicU64::new(0) }; TEB_FLS_SLOTS] }; FLS_BANKS];
+
+fn fls_publish(pid: u32, slot: usize, generation: u32) {
+    FLS_SLOT_GEN[pid as usize % FLS_BANKS][slot].store(
+        (u64::from(pid) << 32) | u64::from(generation), Ordering::Release,
+    );
+}
+
+fn fls_generation(teb: u64, slot: usize) -> u32 {
+    let pid = get::<u32>(teb + 0x40).unwrap_or_default();
+    let cached = FLS_SLOT_GEN[pid as usize % FLS_BANKS][slot].load(Ordering::Acquire);
+    if cached >> 32 == u64::from(pid) { return cached as u32; }
+    kernel(|_| FLS.lock().get(&pid).map_or(0, |table| table.generations[slot]))
+}
+
 static SLIST_LOCKS: [spin::Mutex<()>; SLIST_SHARDS] =
     [const { spin::Mutex::new(()) }; SLIST_SHARDS];
 
@@ -231,34 +243,32 @@ fn slist_lock(head: u64) -> spin::MutexGuard<'static, ()> {
     SLIST_LOCKS[((head >> 4) as usize) & (SLIST_SHARDS - 1)].lock()
 }
 
-impl FlsTable {
-    fn select_process(&mut self, pid: u32) {
-        if self.pid != pid {
-            self.pid = pid;
-            self.callbacks.fill(None);
-            self.values.clear();
-            for slot in &FLS_SLOT_GEN {
-                slot.store(0, Ordering::Release);
-            }
-        }
-    }
-
-    fn allocated(&self, slot: u32) -> bool {
-        self.callbacks
-            .get(slot as usize)
-            .is_some_and(Option::is_some)
+pub(crate) fn reset_fls() {
+    FLS.lock().clear();
+    for slot in FLS_SLOT_GEN.iter().flatten() {
+        slot.store(0, Ordering::Release);
     }
 }
 
-pub(crate) fn take_fls_callbacks_for_thread(pid: u32, tid: u32, teb_va: u64) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    let mut table = FLS.lock();
-    if table.pid != pid || tid == 0 {
-        return out;
+pub(crate) fn retire_fls(pid: u32) {
+    let mut tables = FLS.lock();
+    tables.remove(&pid);
+    for slot in &FLS_SLOT_GEN[pid as usize % FLS_BANKS] {
+        if slot.load(Ordering::Relaxed) >> 32 == u64::from(pid) {
+            slot.store(0, Ordering::Release);
+        }
     }
+}
+
+pub(crate) fn take_fls_callbacks_for_thread(tid: u32, teb_va: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if tid == 0 { return out; }
+    let pid = if teb_va != 0 { get::<u32>(teb_va + 0x40).unwrap_or_default() } else { rt::pid() };
+    let mut tables = FLS.lock();
+    let Some(table) = tables.get_mut(&pid) else { return out; };
     if teb_va != 0 {
-        for slot in 0..128usize {
-            let expected = FLS_SLOT_GEN[slot].load(Ordering::Acquire);
+        for slot in 0..TEB_FLS_SLOTS {
+            let expected = table.generations[slot];
             if expected == 0 {
                 continue;
             }
@@ -302,9 +312,9 @@ pub(crate) fn take_fls_callbacks_for_thread(pid: u32, tid: u32, teb_va: u64) -> 
     out
 }
 
-pub(crate) fn clear_fls_for_thread(pid: u32, tid: u32, teb_va: u64) {
+pub(crate) fn clear_fls_for_thread(tid: u32, teb_va: u64) {
     if teb_va != 0 {
-        for slot in 0..128usize {
+        for slot in 0..TEB_FLS_SLOTS {
             let gen_addr =
                 teb_va + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + (slot as u64) * 4;
             if get::<u32>(gen_addr).unwrap_or(0) != 0 {
@@ -316,11 +326,11 @@ pub(crate) fn clear_fls_for_thread(pid: u32, tid: u32, teb_va: u64) {
             }
         }
     }
-    let mut table = FLS.lock();
-    if table.pid != pid || tid == 0 {
-        return;
+    if tid != 0 {
+        for table in FLS.lock().values_mut() {
+            table.values.retain(|&(_, t), _| t != tid);
+        }
     }
-    table.values.retain(|&(_, t), _| t != tid);
 }
 
 fn unlink_slist(head: u64, flush: bool) -> u64 {
@@ -348,18 +358,96 @@ fn unlink_slist(head: u64, flush: bool) -> u64 {
     first
 }
 
+// One task allocator identity per process. The process owns the final
+// reference and the interface and vtable share one heap allocation.
+static TASK_ALLOCATORS: spin::Mutex<BTreeMap<u32, (u64, u32)>> = spin::Mutex::new(BTreeMap::new());
+
+pub(crate) fn retire_allocator(pid: u32) {
+    TASK_ALLOCATORS.lock().remove(&pid);
+}
+
+fn cancel_io(handle: u64, over: u64, current_thread: bool) -> Result<(), u32> {
+    if crate::win64_multiprocess::is_named_pipe_handle_range(handle) {
+        crate::win64_multiprocess::cancel_io(handle, over, current_thread)
+    } else {
+        crate::win64_winsock::overlapped::cancel(handle, over, current_thread)
+    }
+}
+
 win64_fn! {
 fn LocalAlloc(flags: u32, size: usize) -> u64 {
     rt::alloc(size, flags & 0x40 != 0)
 }
-fn GlobalFree(p: u64) -> u64 {
+pub(crate) fn GlobalFree(p: u64) -> u64 {
     if rt::free(p) { 0 } else { p }
 }
 fn GlobalLock(p: u64) -> u64 {
     p
 }
+fn CoGetMalloc(context: u32, out: u64) -> u32 {
+    if !put(out, 0u64) { return 0x80004003; }
+    if context != 1 { return 0x80070057; }
+    kernel(|_| {
+        let mut allocators = TASK_ALLOCATORS.lock();
+        let (obj, refs) = allocators.entry(rt::pid()).or_default();
+        if *obj == 0 {
+            let ptr = alloc_copy(&[
+                0u64, task_query as *const () as u64, task_addref as *const () as u64,
+                task_release as *const () as u64, task_alloc as *const () as u64,
+                task_realloc as *const () as u64, task_free as *const () as u64,
+                task_size as *const () as u64, task_did_alloc as *const () as u64,
+                task_minimize as *const () as u64,
+            ]);
+            if ptr == 0 { return 0x8007000e; }
+            put(ptr, ptr + 8);
+            *obj = ptr;
+            *refs = 1;
+        }
+        *refs = refs.saturating_add(1);
+        put(out, *obj);
+        0
+    })
+}
+fn task_query(this: u64, iid: u64, out: u64) -> u32 {
+    if !put(out, 0u64) || iid == 0 { return 0x80004003; }
+    // IID_IUnknown and IID_IMalloc share the standard COM GUID tail.
+    if !matches!(get::<[u64; 2]>(iid), Some([0 | 2, 0x4600_0000_0000_00c0])) {
+        return 0x80004002;
+    }
+    task_addref(this);
+    put(out, this);
+    0
+}
+fn task_addref(this: u64) -> u32 {
+    kernel(|_| {
+        let mut table = TASK_ALLOCATORS.lock();
+        let Some((_, refs)) = table.get_mut(&rt::pid()).filter(|v| v.0 == this) else { return 0 };
+        *refs = refs.saturating_add(1);
+        *refs
+    })
+}
+fn task_release(this: u64) -> u32 {
+    kernel(|_| {
+        let mut table = TASK_ALLOCATORS.lock();
+        let Some((_, refs)) = table.get_mut(&rt::pid()).filter(|v| v.0 == this) else { return 0 };
+        *refs = refs.saturating_sub(1).max(1);
+        *refs
+    })
+}
+fn task_alloc(_this: u64, size: usize) -> u64 { CoTaskMemAlloc(size) }
+fn task_realloc(_this: u64, p: u64, size: usize) -> u64 { CoTaskMemRealloc(p, size) }
+fn task_free(_this: u64, p: u64) { CoTaskMemFree(p); }
+fn task_size(_this: u64, p: u64) -> usize { rt::heap_size(p) }
+// Task and non-COM allocations share a heap. IMalloc permits unknown ownership.
+fn task_did_alloc(_this: u64, _p: u64) -> i32 { -1 }
+fn task_minimize(_this: u64) { kernel(|teb| crate::win64_heap::flush_teb(teb)); }
+fn CoTaskMemRealloc(p: u64, size: usize) -> u64 {
+    if p == 0 { return CoTaskMemAlloc(size); }
+    if size == 0 { CoTaskMemFree(p); return 0; }
+    rt::realloc(p, size, 0)
+}
 fn CoTaskMemAlloc(size: usize) -> u64 {
-    rt::alloc(size, false)
+    rt::alloc(size.max(1), false)
 }
 fn CoTaskMemFree(p: u64) {
     rt::free(p);
@@ -383,6 +471,65 @@ fn SysAllocString(s: u64) -> u64 {
         core::ptr::copy_nonoverlapping(s as *const u8, (base + 4) as *mut u8, bytes as usize + 2)
     };
     base + 4
+}
+fn SysAllocStringLen(src: u64, chars: u32) -> u64 {
+    chars.checked_mul(2).map_or(0, |bytes| SysAllocStringByteLen(src, bytes))
+}
+fn VarBstrCat(a: u64, b: u64, out: u64) -> u32 {
+    if out == 0 { return 0x80070057; }
+    let left = SysStringLen(a);
+    let right = SysStringLen(b);
+    let Some(total) = left.checked_add(right) else { return 0x8007000e };
+    let result = SysAllocStringLen(0, total);
+    put(out, result);
+    if result == 0 { return 0x8007000e; }
+    for (src, count, offset) in [(a, left, 0), (b, right, left)] {
+        for i in 0..u64::from(count) {
+            let ch = get::<u16>(src + 2 * i).unwrap_or(0);
+            put(result + 2 * (u64::from(offset) + i), ch);
+        }
+    }
+    0
+}
+fn VarBstrCmp(a: u64, b: u64, _locale: u32, flags: u32) -> u32 {
+    let (na, nb) = (SysStringLen(a), SysStringLen(b));
+    if na == 0 || nb == 0 {
+        return if na == nb { 1 } else if na == 0 { 0 } else { 2 };
+    }
+    match CompareStringEx(0, flags, a, na as i32, b, nb as i32, 0, 0, 0) {
+        0 => 0x80070057,
+        result => result - 1,
+    }
+}
+fn VarUI4FromStr(src: u64, _locale: u32, _flags: u32, out: u64) -> u32 {
+    if src == 0 || out == 0 { return 0x80070057; }
+    kernel(|_| {
+        let Some(text) = wide(src) else { return 0x80020005 };
+        match text.trim().parse::<u32>() {
+            Ok(value) => { put(out, value); 0 }
+            Err(err) if matches!(err.kind(), core::num::IntErrorKind::PosOverflow) => 0x8002000a,
+            Err(_) => 0x80020005,
+        }
+    })
+}
+fn VariantTimeToSystemTime(value: f64, out: u64) -> u32 {
+    // OLE DATE counts days from 1899-12-30. Its fraction is always a positive time of day.
+    if !(-109206.0..2958466.0).contains(&value) || out == 0 { return 0; }
+    let whole = value as i64;
+    let ms = ((value - whole as f64).abs() * 86_400_000.0 + 0.5) as u64;
+    let ticks = ((whole + 109205) as u64 * 86_400_000 + ms) * 10_000;
+    u32::from(calendar(ticks).is_some_and(|date| put(out, date)))
+}
+fn LoadTypeLib(_file: u64, out: u64) -> u32 {
+    if !put(out, 0u64) { return 0x80070057; }
+    0x80029c4a // TYPE_E_CANTLOADLIBRARY
+}
+fn LoadRegTypeLib(_id: u64, _major: u16, _minor: u16, _lcid: u32, out: u64) -> u32 {
+    if !put(out, 0u64) { return 0x80070057; }
+    0x8002801d // TYPE_E_LIBNOTREGISTERED
+}
+fn GetDefaultPrinterW(_name: u64, _size: u64) -> u32 {
+    fail(2) // No default printer configured.
 }
 fn SysFreeString(p: u64) {
     if p >= 4 {
@@ -562,21 +709,21 @@ fn CreateEventExA(sec: u64, name: u64, flags: u32, _access: u32) -> u64 {
     rt::event(sec, name, flags)
 }
 fn FlsAlloc(proc: u64) -> u32 {
-    let pid = rt::pid();
     let slot = kernel(|_| {
-        let mut table = FLS.lock();
-        table.select_process(pid);
-        let index = table.callbacks.iter().position(Option::is_none)?;
-        table.callbacks[index] = Some(proc);
-        FLS_SLOT_GEN[index].store(next_fls_gen(), Ordering::Release);
+        let pid = rt::pid();
+        let mut tables = FLS.lock();
+        let table = tables.entry(pid).or_insert_with(|| Box::new(FlsTable::new()));
+        let index = table.allocate(proc)?;
+        table.generations[index] = next_fls_gen();
+        fls_publish(pid, index, table.generations[index]);
         Some(index as u32)
     });
     slot.unwrap_or_else(|| { fail(8); u32::MAX })
 }
 fn FlsSetValue(slot: u32, value: u64) -> i32 {
     let teb = rt::teb_va();
-    if teb != 0 && slot < 128 {
-        let expected = FLS_SLOT_GEN[slot as usize].load(Ordering::Acquire);
+    if teb != 0 && slot < TEB_FLS_SLOTS as u32 {
+        let expected = fls_generation(teb, slot as usize);
         if expected == 0 {
             return fail(87) as i32;
         }
@@ -588,11 +735,11 @@ fn FlsSetValue(slot: u32, value: u64) -> i32 {
         put(gen_addr, expected);
         return 1;
     }
-    let pid = rt::pid();
     let tid = rt::tid();
     let ok = kernel(|_| {
-        let mut table = FLS.lock();
-        table.select_process(pid);
+        let pid = rt::pid();
+        let mut tables = FLS.lock();
+        let Some(table) = tables.get_mut(&pid) else { return false; };
         if !table.allocated(slot) { return false; }
         if value == 0 {
             table.values.remove(&(slot, tid));
@@ -605,8 +752,8 @@ fn FlsSetValue(slot: u32, value: u64) -> i32 {
 }
 fn FlsGetValue(slot: u32) -> u64 {
     let teb = rt::teb_va();
-    if teb != 0 && slot < 128 {
-        let expected = FLS_SLOT_GEN[slot as usize].load(Ordering::Acquire);
+    if teb != 0 && slot < TEB_FLS_SLOTS as u32 {
+        let expected = fls_generation(teb, slot as usize);
         if expected == 0 {
             rt::error(87);
             return 0;
@@ -621,31 +768,28 @@ fn FlsGetValue(slot: u32) -> u64 {
         }
         return 0;
     }
-    let pid = rt::pid();
     let tid = rt::tid();
     let value = kernel(|_| {
-        let mut table = FLS.lock();
-        table.select_process(pid);
+        let pid = rt::pid();
+        let tables = FLS.lock();
+        let table = tables.get(&pid)?;
         table.allocated(slot).then(|| table.values.get(&(slot, tid)).copied().unwrap_or(0))
     });
     rt::error(if value.is_some() { 0 } else { 87 });
     value.unwrap_or(0)
 }
 fn FlsFree(slot: u32) -> i32 {
-    let pid = rt::pid();
     let ok = kernel(|teb| {
-        let mut table = FLS.lock();
-        table.select_process(pid);
+        let pid = rt::pid();
+        let mut tables = FLS.lock();
+        let Some(table) = tables.get_mut(&pid) else { return false; };
         let Some(proc) = table.callbacks.get_mut(slot as usize).and_then(Option::take) else {
             return false;
         };
-        let old_gen = if (slot as usize) < 128 {
-            FLS_SLOT_GEN[slot as usize].swap(0, Ordering::AcqRel)
-        } else {
-            0
-        };
+        let old_gen = core::mem::take(&mut table.generations[slot as usize]);
+        fls_publish(pid, slot as usize, 0);
         let mut pending = Vec::new();
-        if teb != 0 && (slot as usize) < 128 && old_gen != 0 {
+        if teb != 0 && (slot as usize) < TEB_FLS_SLOTS && old_gen != 0 {
             let gen_addr =
                 teb + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + u64::from(slot) * 4;
             if get::<u32>(gen_addr) == Some(old_gen) {
@@ -664,7 +808,7 @@ fn FlsFree(slot: u32) -> i32 {
             if proc != 0 { pending.push(*value); }
             false
         });
-        drop(table);
+        drop(tables);
         for value in pending { callback(proc, [value, 0, 0, 0], teb); }
         true
     });
@@ -704,6 +848,12 @@ fn GlobalMemoryStatus(out: u64) {
     }
     put(out, memory_status(56));
 }
+fn VerifyVersionInfoW(info:u64,types:u32,conditions:u64)->u32 {
+    crate::win64_sysapi::verify_version_info(info,types,conditions,true)
+}
+fn VerifyVersionInfoA(info:u64,types:u32,conditions:u64)->u32 {
+    crate::win64_sysapi::verify_version_info(info,types,conditions,false)
+}
 fn VerSetConditionMask(mut_mask: u64, types: u32, cond: u8) -> u64 {
     let mut mask = mut_mask;
     for i in 0..8 {
@@ -713,10 +863,10 @@ fn VerSetConditionMask(mut_mask: u64, types: u32, cond: u8) -> u64 {
     }
     mask
 }
-fn GetEnvironmentStringsW() -> u64 {
+pub(crate) fn GetEnvironmentStringsW() -> u64 {
     kernel(|_| rt::environment().map_or(0, |v| alloc_copy(&v)))
 }
-fn FreeEnvironmentStringsW(p: u64) -> u32 {
+pub(crate) fn FreeEnvironmentStringsW(p: u64) -> u32 {
     rt::free(p) as u32
 }
 fn SetEnvironmentVariableW(name: u64, value: u64) -> u32 {
@@ -812,7 +962,7 @@ fn SystemTimeToFileTime(src: u64, out: u64) -> u32 {
         .and_then(filetime)
         .is_some_and(|ticks| put(out, ticks)) as u32
 }
-fn FileTimeToLocalFileTime(src: u64, out: u64) -> u32 {
+pub(crate) fn FileTimeToLocalFileTime(src: u64, out: u64) -> u32 {
     get::<u64>(src).is_some_and(|v| put(out, v)) as u32
 }
 fn GetTimeZoneInformation(out: u64) -> u32 {
@@ -985,11 +1135,19 @@ fn path_a(path: &str, out: u64, size: u32) -> u32 {
 pub(crate) fn find_close_address() -> u64 {
     FindClose as *const () as u64
 }
-const DEFAULT_FILETIME: u64 = 133_800_000_000_000_000;
-fn put_filetimes(data: u64) {
-    put(data + 4, DEFAULT_FILETIME);
-    put(data + 12, DEFAULT_FILETIME);
-    put(data + 20, DEFAULT_FILETIME);
+/// Shared prefix of WIN32_FILE_ATTRIBUTE_DATA and both WIN32_FIND_DATA layouts.
+pub(crate) fn put_file_attributes(data: u64, attr: u32, len: u64, times: [u64; 3]) {
+    put(data, attr);
+    put(data + 4, times);
+    put(data + 28, (len >> 32) as u32);
+    put(data + 32, len as u32);
+}
+
+pub(crate) fn file_attributes_ex(path: &str, data: u64) -> u32 {
+    let Some((attr, len)) = rt::file_metadata(path) else { return fail(2) };
+    let [created, accessed, modified, _] = rt::file_times(path);
+    put_file_attributes(data, attr, len, [created, accessed, modified]);
+    1
 }
 win64_fn! {
 fn PathFileExistsW(path: u64) -> u32 {
@@ -999,15 +1157,7 @@ fn GetFileAttributesExW(path: u64, level: u32, data: u64) -> u32 {
     if level != 0 || data == 0 {
         return fail(87);
     }
-    let Some((attr, len)) = kernel(|_| wide(path).and_then(|p| rt::file_metadata(&p))) else {
-        return fail(2);
-    };
-    put(data, [0u32; 9]);
-    put(data, attr);
-    put_filetimes(data);
-    put(data + 28, (len >> 32) as u32);
-    put(data + 32, len as u32);
-    1
+    kernel(|_| wide(path).map_or_else(|| fail(87), |p| file_attributes_ex(&p, data)))
 }
 fn FindFirstFileExW(path: u64, level: u32, data: u64, op: u32, _filter: u64, _flags: u32) -> u64 {
     if data == 0 || level > 1 || op != 0 {
@@ -1029,14 +1179,11 @@ fn FindNextFileW(handle: u64, data: u64) -> u32 {
         return fail(87);
     }
     let ok = kernel(|_| {
-        let Some((name, attr, len)) = rt::find_next(handle) else {
+        let Some((name, attr, len, times)) = rt::find_next(handle) else {
             return false;
         };
         put(data, [0u8; 592]);
-        put(data, attr);
-        put_filetimes(data);
-        put(data + 28, (len >> 32) as u32);
-        put(data + 32, len as u32);
+        put_file_attributes(data, attr, len, times);
         write_text(&name, data + 44, 260) != 0
     });
     if ok { 1 } else { fail(18) }
@@ -1185,14 +1332,37 @@ fn GetUserNameA(out: u64, size: u64) -> u32 {
 fn GetUserNameW(out: u64, size: u64) -> u32 {
     user_name(out, size, true)
 }
-fn GetOverlappedResult(_handle: u64, over: u64, count: u64, _wait: u32) -> u32 {
-    if over == 0 {
-        return fail(87);
-    }
-    put(count, get::<u64>(over + 8).unwrap_or(0) as u32) as u32
+fn CancelIo(handle:u64)->u32 {
+    kernel(|_|cancel_io(handle,0,true)).map_or_else(fail,|_|1)
 }
-fn GetOverlappedResultEx(handle: u64, over: u64, count: u64, ms: u32, _alert: u32) -> u32 {
-    GetOverlappedResult(handle, over, count, ms)
+fn CancelIoEx(handle:u64,over:u64)->u32 {
+    kernel(|_|cancel_io(handle,over,false)).map_or_else(fail,|_|1)
+}
+fn GetOverlappedResult(handle: u64, over: u64, count: u64, wait: u32) -> u32 {
+    GetOverlappedResultEx(handle, over, count, if wait==0 {0} else {u32::MAX}, 0)
+}
+fn GetOverlappedResultEx(handle: u64, over: u64, count: u64, ms: u32, alert: u32) -> u32 {
+    if over==0 || count==0 {return fail(87);}
+    let pipe = crate::win64_multiprocess::is_named_pipe_handle_range(handle);
+    if !pipe && !kernel(|_| crate::win64_winsock::is_socket(handle)) {
+        return put(count,get::<u64>(over+8).unwrap_or(0) as u32) as u32;
+    }
+    if alert!=0 {return fail(50);}
+    let start=rt::clock();
+    loop {
+        match kernel(|_| if pipe {
+            crate::win64_multiprocess::io_status(over)
+        } else {
+            crate::win64_winsock::overlapped::status(handle, over).map_err(|e| e as u32)
+        }) {
+            Ok(n)=>return put(count,n) as u32,
+            Err(996) if ms!=0=>{
+                if ms!=u32::MAX && rt::clock().saturating_sub(start)>=u64::from(ms)*10000 {return fail(258);}
+                rt::sleep(1);
+            }
+            Err(code)=>return fail(code),
+        }
+    }
 }
 fn RtlPcToFileHeader(pc: u64, out: u64) -> u64 {
     let base = kernel(|_| rt::module_base(pc));
@@ -1238,7 +1408,7 @@ fn GetErrorMode() -> u32 {
 fn SetErrorMode(mode: u32) -> u32 {
     kernel(|_| rt::error_mode(Some(mode)))
 }
-fn SendMessageW(hwnd: u64, msg: u32, w: u64, l: u64) -> i64 {
+pub(crate) fn SendMessageW(hwnd: u64, msg: u32, w: u64, l: u64) -> i64 {
     let proc = kernel(|_| rt::wndproc(hwnd));
     CallWindowProcW(proc, hwnd, msg, w, l)
 }
@@ -1262,8 +1432,8 @@ fn SetForegroundWindow(hwnd: u64) -> i32 {
     kernel(|_| rt::focus(hwnd))
 }
 fn GetWindowThreadProcessId(hwnd: u64, pid: u64) -> u32 {
-    let Some((tid, _)) = kernel(|_| rt::window_owner(hwnd)) else { return 0; };
-    put(pid, rt::pid());
+    let Some((tid, owner)) = kernel(|_| rt::window_process(hwnd)) else { return 0; };
+    put(pid, owner);
     tid
 }
 fn GetWindowTextA(hwnd: u64, out: u64, size: i32) -> i32 {
@@ -1281,15 +1451,6 @@ fn GetWindowTextA(hwnd: u64, out: u64, size: i32) -> i32 {
 fn GetMessagePos() -> u32 {
     let pos = rt::cursor();
     (pos.x as u16 as u32) | ((pos.y as u16 as u32) << 16)
-}
-fn BeginPaint(hwnd: u64, out: u64) -> u64 {
-    if out == 0 || rt::window_exists(hwnd) == 0 {
-        return 0;
-    }
-    put(out, [0u8; 72]);
-    put(out, hwnd);
-    rt::rect(hwnd, (out + 12) as *mut _);
-    hwnd
 }
 fn MapVirtualKeyW(code: u32, mode: u32) -> u32 {
     const KEYS: &[u8] =
@@ -1509,7 +1670,10 @@ fn EnumerateLoadedModules64(_process: u64, proc: u64, ctx: u64) -> u32 {
         return fail(87);
     }
     kernel(|teb| {
-        for (mut name, base, len) in rt::modules() {
+        let owner = match crate::win64_multiprocess::process_target(_process, 0x410) {
+            Ok(pid) => pid, Err(e) => return fail(e),
+        };
+        for (mut name, base, len) in rt::modules(owner) {
             name.push('\0');
             if callback(proc, [name.as_ptr() as u64, base, len, ctx], teb) == 0 {
                 break;
@@ -1551,74 +1715,23 @@ fn GetExitCodeProcess(handle: u64, out: u64) -> u32 {
         }
     })
 }
+fn CreateToolhelp32Snapshot(flags: u32, _pid: u32) -> u64 {
+    crate::win64_multiprocess::info::snapshot(flags)
+}
 fn K32EnumProcesses(buf: u64, size: u32, used: u64) -> u32 {
-    if size < 4 || !put(buf, rt::pid()) {
-        return fail(122);
-    }
-    put(used, 4u32) as u32
+    crate::win64_multiprocess::info::enumerate(buf,size,used)
 }
-fn K32EnumProcessModules(_proc: u64, buf: u64, size: u32, needed: u64) -> u32 {
-    kernel(|_| {
-        let modules = rt::modules();
-        if !put(needed, (modules.len() * 8) as u32) {
-            return 0;
-        }
-        for (i, (_, base, _)) in modules.into_iter().take((size / 8) as usize).enumerate() {
-            if buf == 0 {
-                return 0;
-            }
-            put(buf + 8 * i as u64, base);
-        }
-        1
-    })
+fn K32EnumProcessModules(process: u64, buf: u64, size: u32, needed: u64) -> u32 {
+    crate::win64_sysapi::K32EnumProcessModulesEx(process,buf,size,needed,0)
 }
-fn K32GetModuleBaseNameA(_proc: u64, module: u64, buf: u64, size: u32) -> u32 {
-    kernel(|_| {
-        rt::modules()
-            .into_iter()
-            .find(|(_, base, _)| *base == module)
-            .map_or(0, |(name, _, _)| {
-                if buf == 0 || size == 0 {
-                    return 0;
-                }
-                let n = name.len().min(size as usize - 1);
-                copy(buf, &name.as_bytes()[..n]);
-                put(buf + n as u64, 0u8);
-                n as u32
-            })
-    })
+fn K32GetModuleBaseNameA(process: u64, module: u64, dst: u64, size: u32) -> u32 {
+    crate::win64_multiprocess::info::module_name(process,module,dst,size,false,true)
 }
-fn K32GetModuleBaseNameW(_proc: u64, module: u64, buf: u64, size: u32) -> u32 {
-    kernel(|_| {
-        rt::modules()
-            .into_iter()
-            .find(|(_, base, _)| *base == module)
-            .map_or(0, |(name, _, _)| {
-                if buf == 0 || size == 0 {
-                    return 0;
-                }
-                let units: Vec<_> = name.encode_utf16().take(size as usize - 1).collect();
-                copy(buf, &units);
-                put(buf + units.len() as u64 * 2, 0u16);
-                units.len() as u32
-            })
-    })
+fn K32GetModuleBaseNameW(process: u64, module: u64, dst: u64, size: u32) -> u32 {
+    crate::win64_multiprocess::info::module_name(process,module,dst,size,true,true)
 }
-fn K32GetModuleFileNameExA(_process: u64, module: u64, dst: u64, size: u32) -> u32 {
-    if dst == 0 || size == 0 {
-        return fail(87);
-    }
-    kernel(|_| {
-        let Some(path) = rt::module_path(module) else {
-            return Err(126);
-        };
-        let path = format!("C:{}", path.replace('/', r"\"));
-        let n = path.len().min(size as usize - 1);
-        copy(dst, &path.as_bytes()[..n]);
-        put(dst + n as u64, 0u8);
-        Ok(n as u32)
-    })
-    .unwrap_or_else(fail)
+fn K32GetModuleFileNameExA(process: u64, module: u64, dst: u64, size: u32) -> u32 {
+    crate::win64_multiprocess::info::module_name(process,module,dst,size,false,false)
 }
 fn K32GetModuleInformation(_proc: u64, module: u64, info: u64, cb: u32) -> u32 {
     if info == 0 {
@@ -1628,7 +1741,8 @@ fn K32GetModuleInformation(_proc: u64, module: u64, info: u64, cb: u32) -> u32 {
         return fail(122);
     }
     kernel(|_| {
-        let Some((base, size, entry)) = rt::module_info(module) else {
+        let target = crate::win64_multiprocess::process_target(_proc, 0x410)?;
+        let Some((base, size, entry)) = rt::module_info(target, module) else {
             return Err(6);
         };
         // MODULEINFO on x64 (24 bytes): lpBaseOfDll (u64), SizeOfImage (u32), pad (u32), EntryPoint (u64).
@@ -1862,12 +1976,19 @@ fn GetDpiForMonitor(_monitor: u64, _dpi_type: u32, dpi_x: u64, dpi_y: u64) -> u3
     }
     0
 }
-fn GetProcessDpiAwareness(_proc: u64, value: u64) -> u32 {
-    if value == 0 {
-        return 0x8007_0057;
-    }
-    put(value, 2u32); // PROCESS_PER_MONITOR_DPI_AWARE
-    0
+fn SetProcessDpiAwareness(value: u32) -> u32 {
+    if value > 2 { return 0x8007_0057; }
+    if crate::win64_shell_net::set_process_dpi_context(-1 - value as i32) { 0 } else { 0x8007_0005 }
+}
+fn GetProcessDpiAwareness(handle: u64, value: u64) -> u32 {
+    let ctx = if handle == 0 || handle == u64::MAX {
+        crate::win64_shell_net::process_dpi_context()
+    } else {
+        let Some(ctx) = kernel(|_| crate::win64_multiprocess::process_handle_pid(handle)
+            .map(crate::win64_multiprocess::dpi_context)) else { return 0x8007_0006 };
+        ctx
+    };
+    if put(value, aluminos_win64::teb::dpi_awareness(ctx).unwrap_or(0)) { 0 } else { 0x8007_0057 }
 }
 fn GetScaleFactorForMonitor(_monitor: u64, scale: u64) -> u32 {
     if scale == 0 {
@@ -1897,44 +2018,11 @@ fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32
 }
 }
 pub(crate) fn extra_symbol(dll: &str, name: &str) -> Option<u64> {
-    let canonical = aluminos_win64::extended_abi::canonical_system_dll(dll);
-    if canonical.eq_ignore_ascii_case("kernel32") {
-        return Some(match name {
-            "GetCurrentPackageId" => GetCurrentPackageId as *const (),
-            "AppPolicyGetThreadInitializationType" => AppPolicyGetThreadInitializationType as *const (),
-            "SetDefaultDllDirectories" => SetDefaultDllDirectories as *const (),
-            "AddDllDirectory" => AddDllDirectory as *const (),
-            "RemoveDllDirectory" => RemoveDllDirectory as *const (),
-            "IsValidLocaleName" => IsValidLocaleName as *const (),
-            "EnumSystemLocalesEx" => EnumSystemLocalesEx as *const (),
-            _ => return None,
-        } as u64);
-    }
-    if canonical.eq_ignore_ascii_case("iphlpapi") {
-        return match name {
-            "if_nametoindex" => Some(if_nametoindex as *const () as u64),
-            _ => None,
-        };
-    }
-    if canonical.eq_ignore_ascii_case("secur32") || canonical.eq_ignore_ascii_case("security") {
-        return match name {
-            "InitSecurityInterfaceW" => Some(InitSecurityInterfaceW as *const () as u64),
-            "InitSecurityInterfaceA" => Some(InitSecurityInterfaceA as *const () as u64),
-            _ => None,
-        };
-    }
-    if !dll.eq_ignore_ascii_case("ws2_32") && !dll.eq_ignore_ascii_case("ws2_32.dll") {
-        return None;
-    }
-    match name {
-        "WSASetLastError" => Some(WSASetLastError as *const () as u64),
-        "gethostname" => Some(gethostname as *const () as u64),
-        _ => None,
-    }
+    aluminos_win64::win64_extended_exports!(native_address, aluminos_win64::extended_abi::canonical_system_dll(dll), name)
 }
 win64_fn! {
 fn GetDesktopWindow() -> u64 {
-    0x7fff_0000_0001
+    aluminos_win64::window::DESKTOP_WINDOW
 }
 fn GetParent(hwnd: u64) -> u64 {
     kernel(|_| rt::window_owner(hwnd).map_or(0, |(_, parent)| parent))
@@ -1955,19 +2043,15 @@ fn ReadConsoleW(handle: u64, _buf: u64, _size: u32, count: u64, _control: u64) -
     }
     fail(6)
 }
-fn OpenFileMappingW(_access: u32, _inherit: u32, name: u64) -> u64 {
-    let h = kernel(|_| wide(name).map_or(0, |n| rt::open_file_mapping(&n)));
-    if h == 0 {
-        fail(2);
-    }
-    h
+fn OpenFileMappingW(access: u32, inherit: u32, name: u64) -> u64 {
+    kernel(|_| wide(name).ok_or(87u32)
+        .and_then(|n| rt::open_file_mapping(&n, access, inherit != 0)))
+        .unwrap_or_else(|err| u64::from(fail(err)))
 }
-fn OpenFileMappingA(_access: u32, _inherit: u32, name: u64) -> u64 {
-    let h = kernel(|_| ansi(name).map_or(0, |n| rt::open_file_mapping(&n)));
-    if h == 0 {
-        fail(2);
-    }
-    h
+fn OpenFileMappingA(access: u32, inherit: u32, name: u64) -> u64 {
+    kernel(|_| ansi(name).ok_or(87u32)
+        .and_then(|n| rt::open_file_mapping(&n, access, inherit != 0)))
+        .unwrap_or_else(|err| u64::from(fail(err)))
 }
 fn MapViewOfFileEx(handle: u64, access: u32, off_hi: u32, off_lo: u32, bytes: usize, _base: u64) -> u64 {
     rt::map_view_of_file(handle, access, off_hi, off_lo, bytes)
@@ -2014,19 +2098,25 @@ fn GetThreadLocale() -> u32 {
 fn IsDBCSLeadByteEx(_codepage: u32, _ch: u8) -> u32 {
     0
 }
-fn CheckTokenMembership(_token: u64, _sid: u64, is_member: u64) -> u32 {
-    put(is_member, 0u32);
+fn GetAce(acl: u64, index: u32, out: u64) -> u32 {
+    let Some([count, _, _]) = crate::win64_sysapi::acl_info(acl) else { return fail(1336) };
+    if index >= count || out == 0 { return fail(87); }
+    let mut ace = acl + 8;
+    for _ in 0..index { ace += u64::from(get::<u16>(ace + 2).unwrap_or(0)); }
+    put(out, ace);
     1
 }
-fn GetAclInformation(_acl: u64, info: u64, len: u32, class: u32) -> u32 {
+
+fn GetAclInformation(acl: u64, info: u64, len: u32, class: u32) -> u32 {
+    let Some(sizes) = crate::win64_sysapi::acl_info(acl) else { return fail(1336) };
     if info == 0 {
         return fail(87);
     }
     if class == 2 && len >= 12 {
-        put(info, [0u32, 8u32, 0u32]); // AclSizeInformation: AceCount=0, BytesInUse=8, BytesFree=0
+        put(info, sizes);
         1
     } else if class == 1 && len >= 4 {
-        put(info, 2u32); // AclRevisionInformation: ACL_REVISION
+        put(info, u32::from(get::<u8>(acl).unwrap_or(0)));
         1
     } else {
         fail(87)
@@ -2066,9 +2156,10 @@ fn LookupAccountSidA(
     put(pe_use, 1u32); // SidTypeUser
     1
 }
-fn OpenThread(_access: u32, _inherit: u32, _tid: u32) -> u64 {
-    fail(50);
-    0
+fn OpenThread(access: u32, inherit: u32, tid: u32) -> u64 {
+    if inherit != 0 { return u64::from(fail(50)); }
+    let pid = rt::pid();
+    kernel(|_| rt::open_thread(pid, tid, access)).unwrap_or_else(|code| u64::from(fail(code)))
 }
 fn GetConsoleOutputCP() -> u32 {
     65001
@@ -2076,10 +2167,10 @@ fn GetConsoleOutputCP() -> u32 {
 fn GetOEMCP() -> u32 {
     437
 }
-fn GetUserDefaultLCID() -> u32 {
+pub(crate) fn GetUserDefaultLCID() -> u32 {
     0x0409
 }
-fn GetThreadUILanguage() -> u16 {
+pub(crate) fn GetThreadUILanguage() -> u16 {
     0x0409
 }
 fn TrackMouseEvent(info: u64) -> u32 {
@@ -2088,19 +2179,11 @@ fn TrackMouseEvent(info: u64) -> u32 {
     }
     rt::window_exists(get(info + 8).unwrap_or(0)) as u32
 }
-fn EndPaint(hwnd: u64, _paint: u64) -> i32 {
-    rt::window_exists(hwnd)
+fn CoInitializeEx(reserved: u64, mode: u32) -> i32 {
+    if reserved != 0 || mode & !14 != 0 { return 0x80070057u32 as i32; }
+    crate::win64_shell_net::init_apartment(mode & 2 == 0)
 }
-fn InvalidateRect(hwnd: u64, _rect: u64, _erase: u32) -> i32 {
-    rt::window_exists(hwnd)
-}
-fn ValidateRect(hwnd: u64, _rect: u64) -> i32 {
-    rt::window_exists(hwnd)
-}
-fn FillRect(_hdc: u64, _rect: u64, _brush: u64) -> i32 {
-    fail(50) as i32
-}
-fn CoUninitialize() {}
+fn CoUninitialize() { crate::win64_shell_net::uninit_apartment(); }
 fn DisableProcessWindowsGhosting() {}
 fn ReleaseStgMedium(_medium: u64) {}
 }
@@ -2198,6 +2281,7 @@ impl LoopbackSockets {
 static LOOPBACK: spin::Mutex<LoopbackSockets> = spin::Mutex::new(LoopbackSockets::new(0));
 
 pub(crate) fn reset_process_state() {
+    TASK_ALLOCATORS.lock().clear();
     *LOOPBACK.lock() = LoopbackSockets::new(0);
     *CLIPBOARD.lock() = ClipboardState::new();
 }
@@ -2616,16 +2700,8 @@ fn GetTimeFormatEx(_locale: u64, _flags: u32, time: u64, fmt: u64, out: u64, siz
     if size < 0 { return fail(87); }
     format_date_time(time, fmt, out, size as u32, true)
 }
-fn K32GetModuleFileNameExW(_process: u64, module: u64, dst: u64, size: u32) -> u32 {
-    if dst == 0 || size == 0 { return fail(87); }
-    kernel(|_| {
-        let Some(path) = rt::module_path(module) else { return Err(126) };
-        let path = format!("C:{}", path.replace('/', r"\"));
-        let units: Vec<_> = path.encode_utf16().take(size as usize - 1).collect();
-        copy(dst, &units);
-        put(dst + units.len() as u64 * 2, 0u16);
-        Ok(units.len() as u32)
-    }).unwrap_or_else(fail)
+fn K32GetModuleFileNameExW(process: u64, module: u64, dst: u64, size: u32) -> u32 {
+    crate::win64_multiprocess::info::module_name(process,module,dst,size,true,false)
 }
 fn PathRemoveFileSpecW(path: u64) -> u32 {
     if path == 0 { return 0; }
@@ -2649,16 +2725,10 @@ fn GetTopWindow(parent: u64) -> u64 {
     kernel(|_| rt::window_handles().first().copied().unwrap_or(0))
 }
 fn IsWindowVisible(hwnd: u64) -> i32 {
-    if hwnd == GetDesktopWindow() { 1 } else { rt::window_exists(hwnd) }
+    if hwnd == GetDesktopWindow() { 1 } else { kernel(|_| i32::from(rt::window_visible(hwnd))) }
 }
-fn GetWindowLongA(hwnd: u64, index: i32) -> i32 {
-    kernel(|_| match index {
-        -4 => rt::wndproc(hwnd) as i32,
-        -8 => rt::window_owner(hwnd).map_or(0, |(_, parent)| parent as i32),
-        -16 if rt::window_owner(hwnd).is_some() => 0x10cf0000,
-        _ => 0,
-    })
-}
+fn GetWindowLongA(hwnd:u64,index:i32)->i32 { rt::window_long(hwnd,index) as i32 }
+
 fn GetDiskFreeSpaceW(_path: u64, sectors: u64, bytes: u64, free: u64, total: u64) -> u32 {
     let (total_bytes, free_bytes) = crate::ext4_mount::volume_space_bytes();
     let cluster = 4096u64;
@@ -2714,8 +2784,8 @@ fn IntersectRect(dst: u64, lhs: u64, rhs: u64) -> u32 {
     if rect[0] >= rect[2] || rect[1] >= rect[3] { put(dst, [0i32; 4]); return 0; }
     put(dst, rect) as u32
 }
-fn CreateEventExW(sec: u64, name: u64, flags: u32, access: u32) -> u64 {
-    CreateEventExA(sec, name, flags, access)
+fn CreateEventExW(sec: u64, name: u64, flags: u32, _access: u32) -> u64 {
+    rt::event_w(sec, name, flags)
 }
 fn SHGetFolderPathW(hwnd: u64, folder: u32, _token: u64, _flags: u32, out: u64) -> u32 {
     if SHGetSpecialFolderPathW(hwnd, out, folder, 0) != 0 { 0 } else { 0x80070057 }
@@ -2758,88 +2828,73 @@ fn RtlUTF8ToUnicodeN(dst: u64, capacity: u32, used: u64, src: u64, length: u32) 
 
 // These entry points have fixed results on this host. Keep each export's
 // Win64 argument count explicit, including parameters passed on the stack.
-macro_rules! fixed_result {
-    ($result:expr; $( $name:ident($($arg:ident),*) ),+ $(,)?) => {
-        win64_fn! { $(fn $name($($arg:u64),*) -> u64 { $result })+ }
+#[inline]
+pub(crate) fn trace_api_error(dll:&str,name:&str,selector:u64,error:u32) {
+    if crate::browser_guest::wait_tracing::enabled() {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-api-error dll={dll} name={name} selector={selector} error={error}"));
+    }
+}
+
+fn trace_fixed_call(last: &core::sync::atomic::AtomicU64, name: &'static str) {
+    let generation = crate::browser_guest::wait_tracing::generation();
+    if generation != 0 && last.load(Ordering::Relaxed) != generation
+        && last.swap(generation, Ordering::Relaxed) != generation {
+        kernel(|_| {
+            if crate::browser_guest::wait_tracing::enabled() {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-fixed-call name={name} pid={}", rt::pid()));
+            }
+        });
+    }
+}
+macro_rules! define_fixed_exports {
+    ($(($result:expr; $( $name:ident($($arg:ident),*) ),+ $(,)? ))*) => {
+        $(win64_fn! { $(pub(crate) fn $name($($arg:u64),*) -> u64 {
+            static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            trace_fixed_call(&LAST, stringify!($name));
+            $result
+        })+ })*
     };
 }
-fixed_result!(1;
-    CancelIo(_a),
-    CancelIoEx(_a, _b),
-    SetConsoleCtrlHandler(_a, _b),
-    SetThreadIdealProcessor(_a, _b),
-    SetThreadInformation(_a, _b, _c, _d),
-    SetThreadSelectedCpuSets(_a, _b, _c),
-    SetThreadStackGuarantee(_a),
-    TerminateThread(_a, _b),
-    VerifyVersionInfoW(_a, _b, _c),
-    IsValidLocale(_a, _b),
-    SetupDiDestroyDeviceInfoList(_a),
-    VirtualLock(_a, _b),
-    VirtualUnlock(_a, _b),
-    RtlAddFunctionTable(_a, _b, _c),
-    SetSystemTime(_a),
-    AddAccessAllowedAceEx(_a, _b, _c, _d, _e),
-    AddAce(_a, _b, _c, _d, _e),
-    SetTokenInformation(_a, _b, _c, _d),
-    ReportEventA(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    RegisterEventSourceA(_a, _b),
-);
-fixed_result!(0;
-    GlobalUnlock(_a),
-    CoInitializeEx(_a, _b),
-    CoInitializeSecurity(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    CoSetProxyBlanket(_a, _b, _c, _d, _e, _f, _g, _h),
-    RegisterDragDrop(_a, _b),
-    WSACleanup(),
-    HidD_FreePreparsedData(_a),
-    HidD_GetAttributes(_a, _b),
-    HidD_GetFeature(_a, _b, _c),
-    HidD_GetManufacturerString(_a, _b, _c),
-    HidD_GetPreparsedData(_a, _b),
-    HidD_GetProductString(_a, _b, _c),
-    HidD_GetSerialNumberString(_a, _b, _c),
-    HidD_SetFeature(_a, _b, _c),
-    DwmExtendFrameIntoClientArea(_a, _b),
-    DwmFlush(),
-    DwmSetWindowAttribute(_a, _b, _c, _d),
-    SetProcessDpiAwareness(_a),
-    ImmAssociateContext(_a, _b),
-    ImmGetCompositionStringW(_a, _b, _c, _d),
-    ImmGetContext(_a),
-    CloseThemeData(_a),
-    IsAppThemed(),
-    IsThemeActive(),
-    OpenThemeData(_a, _b),
-    SetWindowTheme(_a, _b, _c),
-    WinVerifyTrust(_a, _b, _c),
-    WTSFreeMemory(_a),
-);
-fixed_result!(1;
-    ImmAssociateContextEx(_a, _b, _c),
-    ImmReleaseContext(_a, _b),
-    ImmSetCompositionWindow(_a, _b),
-    WTSRegisterSessionNotification(_a, _b),
-    WTSUnRegisterSessionNotification(_a),
-    AvRevertMmThreadCharacteristics(_a),
-    AvSetMmThreadPriority(_a, _b),
-);
-fixed_result!(0x8000_4001;
-    DwmGetWindowAttribute(_a, _b, _c, _d),
-);
-fixed_result!(0x8000_4002;
-    DXCoreCreateAdapterFactory(_a, _b),
-);
-fixed_result!(fail(50) as u64;
-    WTSEnumerateSessionsW(_a, _b, _c, _d, _e),
-    WTSQuerySessionInformationA(_a, _b, _c, _d, _e),
-    WTSQuerySessionInformationW(_a, _b, _c, _d, _e),
-);
-fixed_result!(fail(50) as u64;
-    RegisterDeviceNotificationW(_a, _b, _c),
-    UnregisterDeviceNotification(_a),
-);
+aluminos_win64::win64_fixed_exports!(define_fixed_exports);
+
+fn case_buffer(buf:u64,len:u32,upper:bool,terminated:bool)->u32 {
+    if buf==0 || buf.checked_add(u64::from(len)*2).is_none() {return 0;}
+    for i in 0..len {
+        let address=buf+2*u64::from(i);
+        let unit=get::<u16>(address).unwrap_or(0);
+        if unit==0 && terminated {return i;}
+        let converted=aluminos_win64::abi::case_unit(unit,upper);
+        if converted!=unit {put(address,converted);}
+    }
+    len
+}
+pub(crate) fn case_string(buf:u64,upper:bool)->u64 {
+    if buf<=65535 {return u64::from(aluminos_win64::abi::case_unit(buf as u16,upper));}
+    case_buffer(buf,65536,upper,true);
+    buf
+}
+
+pub(crate) fn create_as_user(
+    token: u64, app: u64, cmd: u64, inherit: bool, flags: u32,
+    cwd: u64, startup: u64, info: u64, unicode: bool,
+) -> u32 {
+    kernel(|_| {
+        let api = if unicode { "CreateProcessAsUserW" } else { "CreateProcessAsUserA" };
+        let identity = match crate::win64_security::check_primary(token, startup, api) {
+            Ok(identity) => identity,
+            Err(error) => return fail(error),
+        };
+        let text = if unicode {wide} else {ansi};
+        create_process_common(Some(api), identity, inherit, text(app), text(cmd), flags, text(cwd), startup, info)
+    })
+}
+
 fn create_process_common(
+    api: Option<&str>,
+    identity: Option<aluminos_win64::security::Token>,
+    inherit: bool,
     app: Option<String>,
     cmd: Option<String>,
     flags: u32,
@@ -2851,6 +2906,8 @@ fn create_process_common(
     if pi == 0 {
         return fail(87);
     }
+    // Child startup only supports the interactive default desktop.
+    if si != 0 && get::<u64>(si + 16).unwrap_or(0) != 0 { return fail(50); }
     let std_handles = if si != 0 {
         let si_flags = get::<u32>(si + 60).unwrap_or(0);
         if (si_flags & STARTF_USESTDHANDLES) != 0 {
@@ -2865,12 +2922,45 @@ fn create_process_common(
     } else {
         None
     };
+    let mut handles = None;
+    let mut deny_children = false;
+    let mut jobs=Vec::new();
+    if flags & 0x80000 != 0 {
+        if si == 0 || get::<u32>(si).unwrap_or(0) < 112 { return fail(87); }
+        let list = get::<u64>(si + 104).unwrap_or(0);
+        if let Some(attrs)=get::<aluminos_win64::startup::Attributes>(list) {
+            let (array,restricted)=match attrs.launch(inherit) {
+                Ok(pair)=>pair,
+                Err(code)=>return fail(code),
+            };
+            deny_children=restricted;
+            let addresses=match attrs.jobs(){Ok(a)=>a,Err(e)=>return fail(e)};
+            for p in addresses {
+                let Some(h)=get::<u64>(p) else {return fail(6);};
+                jobs.push(h);
+            }
+            if let Some((ptr,count))=array {
+                let mut selected=Vec::new();
+                for i in 0..u64::from(count) {
+                    let Some(h)=get::<u64>(ptr+i*8) else {return fail(87);};
+                    if matches!(h,0|u64::MAX) {return fail(6);}
+                    selected.push(h);
+                }
+                handles=Some(selected);
+            }
+        }
+    }
     match rt::spawn_child_process(
+        identity,
         app.as_deref(),
         cmd.as_deref(),
         cwd.as_deref(),
         std_handles,
         flags,
+        inherit,
+        handles.as_deref(),
+        deny_children,
+        &jobs,
     ) {
         Ok((h_proc, h_thread, pid, tid)) => {
             put(pi, h_proc);
@@ -2879,7 +2969,10 @@ fn create_process_common(
             put(pi + 20, tid);
             1
         }
-        Err(code) => fail(code),
+        Err(code) => {
+            if let Some(api) = api {trace_api_error("advapi32.dll", api, 0, code);}
+            fail(code)
+        }
     }
 }
 win64_fn! {
@@ -2891,24 +2984,24 @@ fn DisconnectNamedPipe(pipe: u64) -> u64 {
         }
     })
 }
-fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+pub(crate) fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
     kernel(|_| {
         let a = wide(app);
         let c = wide(cmd);
         let d = wide(cwd);
-        create_process_common(a, c, flags, d, si, pi)
+        create_process_common(None, None, inh != 0, a, c, flags, d, si, pi)
     })
 }
-fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, _inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
     kernel(|_| {
         let a = ansi(app);
         let c = ansi(cmd);
         let d = ansi(cwd);
-        create_process_common(a, c, flags, d, si, pi)
+        create_process_common(None, None, inh != 0, a, c, flags, d, si, pi)
     })
 }
-fn CreateProcessAsUserA(_tok: u64, app: u64, cmd: u64, pa: u64, ta: u64, inh: u32, flags: u32, env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
-    CreateProcessA(app, cmd, pa, ta, inh, flags, env, cwd, si, pi)
+fn CreateProcessAsUserA(token: u64, app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+    create_as_user(token, app, cmd, inh != 0, flags, cwd, si, pi, false)
 }
 }
 
@@ -2943,27 +3036,11 @@ fn CloseClipboard() -> u64 {
         1
     })
 }
-fn CharLowerBuffW(buf: u64, len: u32) -> u32 {
-    if buf == 0 || len == 0 {
-        return 0;
-    }
-    for i in 0..len {
-        let addr = buf.wrapping_add(u64::from(i) * 2);
-        let Some(ch) = get::<u16>(addr) else {
-            return i;
-        };
-        let lower = if (b'A' as u16..=b'Z' as u16).contains(&ch) {
-            ch + 32
-        } else if (0x00C0..=0x00D6).contains(&ch) || (0x00D8..=0x00DE).contains(&ch) {
-            ch + 32
-        } else {
-            ch
-        };
-        if lower != ch {
-            put(addr, lower);
-        }
-    }
-    len
+fn CharLowerBuffW(buf:u64,len:u32)->u32 { case_buffer(buf,len,false,false) }
+fn CharUpperBuffW(buf:u64,len:u32)->u32 { case_buffer(buf,len,true,false) }
+fn CharUpperW(s:u64)->u64 { case_string(s,true) }
+fn CharNextW(s:u64)->u64 {
+    if get::<u16>(s).unwrap_or(0) == 0 { s } else { s.saturating_add(2) }
 }
 fn EmptyClipboard() -> u64 {
     kernel(|_| {
@@ -3061,225 +3138,6 @@ fn RegisterClipboardFormatW(name: u64) -> u64 {
     })
 }
 }
-fixed_result!({fail(50); u64::MAX};
-    CreateToolhelp32Snapshot(_a, _b),
-);
-fixed_result!(fail(259) as u64;
-    SetupDiEnumDeviceInfo(_a, _b, _c),
-    SetupDiGetDeviceRegistryPropertyW(_a, _b, _c, _d, _e, _f, _g),
-);
-fixed_result!(fail(18) as u64;
-    Thread32First(_a, _b),
-    Thread32Next(_a, _b),
-);
-fixed_result!(31;
-    ShellExecuteA(_a, _b, _c, _d, _e, _f),
-);
-fixed_result!(1167;
-    XInputGetBatteryInformation(_a, _b, _c),
-    XInputGetCapabilities(_a, _b, _c),
-    XInputGetDSoundAudioDeviceGuids(_a, _b, _c),
-    XInputGetState(_a, _b),
-    XInputSetState(_a, _b),
-);
-fixed_result!(4306;
-    XInputGetKeystroke(_a, _b, _c),
-);
-fixed_result!(0;
-    XInputEnable(_a),
-);
-fixed_result!(0xc0110001;
-    HidP_GetCaps(_a, _b),
-    HidP_GetValueCaps(_a, _b, _c, _d),
-);
-fixed_result!(0xc0000002;
-    CallNtPowerInformation(_a, _b, _c, _d, _e),
-);
-fixed_result!({WSASetLastError(10050);u64::MAX};
-    accept(_a, _b, _c),
-    listen(_a, _b),
-);
-fixed_result!({WSASetLastError(10050);0};
-    gethostbyaddr(_a, _b, _c),
-    gethostbyname(_a),
-    getprotobyname(_a),
-    getprotobynumber(_a),
-);
-
-fixed_result!(fail(50) as u64;
-    CloseServiceHandle(_a),
-    ControlService(_a, _b, _c),
-    CryptDecrypt(_a, _b, _c, _d, _e, _f),
-    CryptDestroyKey(_a),
-    CryptEncrypt(_a, _b, _c, _d, _e, _f, _g),
-    CryptEnumProvidersW(_a, _b, _c, _d, _e, _f),
-    CryptExportKey(_a, _b, _c, _d, _e, _f),
-    CryptGetProvParam(_a, _b, _c, _d, _e),
-    CryptGetUserKey(_a, _b, _c),
-    CryptImportKey(_a, _b, _c, _d, _e, _f),
-    CryptSetHashParam(_a, _b, _c, _d),
-    CryptSignHashW(_a, _b, _c, _d, _e, _f),
-    DeregisterEventSource(_a),
-    OpenSCManagerA(_a, _b, _c),
-    OpenServiceA(_a, _b, _c),
-    QueryServiceStatus(_a, _b),
-    RegisterEventSourceW(_a, _b),
-    ReportEventW(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    StartServiceA(_a, _b, _c),
-    AccessCheck(_a, _b, _c, _d, _e, _f, _g, _h),
-    ImpersonateSelf(_a),
-    RevertToSelf(),
-    GetFileSecurityW(_a, _b, _c, _d, _e),
-    CertCreateCertificateChainEngine(_a, _b),
-    CertFindCertificateInStore(_a, _b, _c, _d, _e, _f),
-    CertFindExtension(_a, _b, _c),
-    CertGetCertificateContextProperty(_a, _b, _c, _d),
-    CertGetNameStringA(_a, _b, _c, _d, _e, _f),
-    CertGetNameStringW(_a, _b, _c, _d, _e, _f),
-    CertCreateSelfSignCertificate(_a, _b, _c, _d, _e, _f, _g, _h),
-    CertSetCertificateContextProperty(_a, _b, _c, _d),
-    CertStrToNameA(_a, _b, _c, _d, _e, _f, _g),
-    CryptBinaryToStringA(_a, _b, _c, _d, _e),
-    CryptDecodeObjectEx(_a, _b, _c, _d, _e, _f, _g, _h),
-    CryptEncodeObjectEx(_a, _b, _c, _d, _e, _f, _g),
-    CryptHashCertificate2(_a, _b, _c, _d, _e, _f, _g),
-    CryptQueryObject(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k),
-    CryptStringToBinaryA(_a, _b, _c, _d, _e, _f, _g),
-    CryptStringToBinaryW(_a, _b, _c, _d, _e, _f, _g),
-    PFXImportCertStore(_a, _b, _c),
-    MiniDumpWriteDump(_a, _b, _c, _d, _e, _f, _g),
-    SymCleanup(_a),
-    SymGetLineFromAddr64(_a, _b, _c, _d),
-    SymGetSymFromAddr64(_a, _b, _c, _d),
-    SymInitialize(_a, _b, _c),
-    IcmpSendEcho(_a, _b, _c, _d, _e, _f, _g, _h),
-    AllocConsole(),
-    Beep(_a, _b),
-    ConvertFiberToThread(),
-    ConvertThreadToFiber(_a),
-    CreateFiber(_a, _b, _c),
-    CreateHardLinkW(_a, _b, _c),
-    CreateSymbolicLinkW(_a, _b, _c),
-    HeapWalk(_a, _b),
-    PeekConsoleInputA(_a, _b, _c, _d),
-    ReadConsoleA(_a, _b, _c, _d, _e),
-    ReadConsoleInputA(_a, _b, _c, _d),
-    ReadConsoleInputW(_a, _b, _c, _d),
-    SetConsoleTextAttribute(_a, _b),
-    SetConsoleTitleA(_a),
-    SetHandleCount(_a),
-    SetLocalTime(_a),
-    IdnToAscii(_a, _b, _c, _d, _e),
-    SetupGetInfDriverStoreLocationW(_a, _b, _c, _d, _e, _f),
-    GetWindow(_a, _b),
-    LoadStringA(_a, _b, _c, _d),
-    MessageBoxIndirectA(_a),
-);
-fixed_result!(0xc0000002;
-    BCryptDeriveKey(_a, _b, _c, _d, _e, _f, _g),
-    BCryptDestroySecret(_a),
-    BCryptExportKey(_a, _b, _c, _d, _e, _f, _g),
-    BCryptFinalizeKeyPair(_a, _b),
-    BCryptGenerateKeyPair(_a, _b, _c, _d),
-    BCryptImportKeyPair(_a, _b, _c, _d, _e, _f, _g),
-    BCryptSecretAgreement(_a, _b, _c, _d),
-    BCryptSignHash(_a, _b, _c, _d, _e, _f, _g, _h),
-    BCryptVerifySignature(_a, _b, _c, _d, _e, _f, _g),
-);
-fixed_result!(0x34;
-    CM_Get_DevNode_PropertyW(_a, _b, _c, _d, _e, _f),
-    CM_Get_Device_ID_ListW(_a, _b, _c, _d),
-    CM_Get_Device_ID_List_SizeW(_a, _b, _c),
-    CM_Locate_DevNodeW(_a, _b, _c),
-);
-fixed_result!(0;
-    CertFreeCertificateChainEngine(_a),
-    DeleteFiber(_a),
-    FreeLibraryWhenCallbackReturns(_a, _b),
-    RtlCaptureStackBackTrace(_a, _b, _c, _d),
-    SwitchToFiber(_a),
-    ldap_init(_a, _b),
-    ldap_memfree(_a),
-    ldap_sslinit(_a, _b, _c),
-    ldap_err2string(_a),
-    ldap_first_entry(_a, _b),
-    ldap_next_entry(_a, _b),
-    ldap_get_dn(_a, _b),
-    ber_free(_a, _b),
-    ldap_first_attribute(_a, _b, _c),
-    ldap_next_attribute(_a, _b, _c),
-    ldap_get_values_len(_a, _b, _c),
-    ldap_msgfree(_a),
-    ldap_value_free_len(_a),
-    ldap_unbind(_a),
-    ldap_bind(_a, _b, _c, _d),
-    ldap_result(_a, _b, _c, _d, _e),
-    ldap_search_st(_a, _b, _c, _d, _e, _f, _g, _h),
-    ldap_start_tls_sA(_a, _b, _c, _d, _e),
-    ldap_get_option(_a, _b, _c),
-    ldap_sasl_bind_sA(_a, _b, _c, _d, _e, _f, _g),
-    CreateFiberEx(_a, _b, _c, _d, _e),
-    EnumSystemLocalesA(_a, _b),
-    GetNLSVersionEx(_a, _b, _c),
-    CallNamedPipeA(_a, _b, _c, _d, _e, _f, _g),
-    EnumResourceLanguagesA(_a, _b, _c, _d, _e),
-    GetAce(_a, _b, _c),
-    TranslateNameA(_a, _b, _c, _d, _e),
-    DeleteSecurityContext(_a),
-    FreeContextBuffer(_a),
-    FreeCredentialsHandle(_a),
-    EnterSynchronizationBarrier(_a, _b),
-);
-win64_fn! {
-fn CreateRestrictedToken(
-    existing: u64, _flags: u32, _disable_cnt: u32, _disable_sids: u64,
-    _del_priv_cnt: u32, _del_privs: u64, _restrict_cnt: u32, _restrict_sids: u64,
-    new_token: u64,
-) -> u32 {
-    if new_token == 0 { return fail(87); }
-    put(new_token, if existing != 0 { existing } else { 0x7001u64 });
-    1
-}
-}
-fixed_result!(1;
-    CreateTimerQueueTimer(_a, _b, _c, _d, _e, _f, _g),
-    InitializeSynchronizationBarrier(_a, _b, _c),
-);
-fixed_result!(0x4500_0001u64;
-    CreateTimerQueue(),
-);
-fixed_result!(0x8009_0302u64; // SEC_E_UNSUPPORTED_FUNCTION
-    AcceptSecurityContext(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    AcquireCredentialsHandleA(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-    ApplyControlToken(_a, _b),
-    DecryptMessage(_a, _b, _c, _d),
-    EncryptMessage(_a, _b, _c, _d),
-    InitializeSecurityContextA(_a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l),
-    QueryContextAttributesA(_a, _b, _c),
-    QuerySecurityContextToken(_a, _b),
-    SetContextAttributesA(_a, _b, _c, _d),
-);
-fixed_result!({fail(50); u64::MAX};
-    IcmpCreateFile(),
-    WaitForInputIdle(_a, _b),
-);
-fixed_result!(1;
-    AreFileApisANSI(),
-    DisableThreadLibraryCalls(_a),
-);
-fixed_result!(4;
-    GetLogicalDrives(),
-);
-fixed_result!({WSASetLastError(10050);0};
-    AcceptEx(_a, _b, _c, _d, _e, _f, _g, _h),
-);
-fixed_result!(92;
-    ldap_set_option(_a, _b, _c),
-    ldap_bind_s(_a, _b, _c, _d),
-    ldap_unbind_s(_a),
-    ldap_search_s(_a, _b, _c, _d, _e, _f, _g),
-    ldap_simple_bind_s(_a, _b, _c),
-);
 
 pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
     let handler = match api {
@@ -3318,7 +3176,7 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::RegisterEventSourceW => RegisterEventSourceW as *const (),
         ExtendedWin32Api::ReportEventW => ReportEventW as *const (),
         ExtendedWin32Api::StartServiceA => StartServiceA as *const (),
-        ExtendedWin32Api::AccessCheck => AccessCheck as *const (),
+        ExtendedWin32Api::AccessCheck => crate::win64_security::AccessCheck as *const (),
         ExtendedWin32Api::ImpersonateSelf => ImpersonateSelf as *const (),
         ExtendedWin32Api::RevertToSelf => RevertToSelf as *const (),
         ExtendedWin32Api::GetFileSecurityW => GetFileSecurityW as *const (),
@@ -3481,13 +3339,14 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::SetLocalTime => SetLocalTime as *const (),
         ExtendedWin32Api::SetThreadpoolTimer => SetThreadpoolTimer as *const (),
         ExtendedWin32Api::SetThreadpoolWait => SetThreadpoolWait as *const (),
+        ExtendedWin32Api::CancelWaitableTimer => CancelWaitableTimer as *const (),
         ExtendedWin32Api::SetWaitableTimer => SetWaitableTimer as *const (),
         ExtendedWin32Api::SubmitThreadpoolWork => SubmitThreadpoolWork as *const (),
         ExtendedWin32Api::SwitchToFiber => SwitchToFiber as *const (),
         ExtendedWin32Api::SystemTimeToTzSpecificLocalTime => SystemTimeToTzSpecificLocalTime as *const (),
         ExtendedWin32Api::TzSpecificLocalTimeToSystemTime => TzSpecificLocalTimeToSystemTime as *const (),
         ExtendedWin32Api::UnlockFileEx => UnlockFileEx as *const (),
-        ExtendedWin32Api::VerifyVersionInfoA => VerifyVersionInfoW as *const (),
+        ExtendedWin32Api::VerifyVersionInfoA => VerifyVersionInfoA as *const (),
         ExtendedWin32Api::WaitForThreadpoolTimerCallbacks => WaitForThreadpoolTimerCallbacks as *const (),
         ExtendedWin32Api::WriteFileEx => WriteFileEx as *const (),
         ExtendedWin32Api::AcceptEx => AcceptEx as *const (),
@@ -3576,6 +3435,7 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::VirtualProtectEx => VirtualProtectEx as *const (),
         ExtendedWin32Api::VirtualQueryEx => VirtualQueryEx as *const (),
         ExtendedWin32Api::CreateFiberEx => CreateFiberEx as *const (),
+        ExtendedWin32Api::RtlDeleteFunctionTable => RtlDeleteFunctionTable as *const (),
         ExtendedWin32Api::RtlAddFunctionTable => RtlAddFunctionTable as *const (),
         ExtendedWin32Api::GetSystemTimeAdjustment => GetSystemTimeAdjustment as *const (),
         ExtendedWin32Api::GetThreadLocale => GetThreadLocale as *const (),
@@ -3586,17 +3446,17 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::CallNamedPipeA => CallNamedPipeA as *const (),
         ExtendedWin32Api::EnumResourceLanguagesA => EnumResourceLanguagesA as *const (),
         ExtendedWin32Api::SetSystemTime => SetSystemTime as *const (),
-        ExtendedWin32Api::AddAccessAllowedAceEx => AddAccessAllowedAceEx as *const (),
-        ExtendedWin32Api::AddAce => AddAce as *const (),
-        ExtendedWin32Api::CheckTokenMembership => CheckTokenMembership as *const (),
+        ExtendedWin32Api::AddAccessAllowedAceEx => crate::win64_security::AddAccessAllowedAceEx as *const (),
+        ExtendedWin32Api::AddAce => crate::win64_security::AddAce as *const (),
+        ExtendedWin32Api::CheckTokenMembership => crate::win64_security::CheckTokenMembership as *const (),
         ExtendedWin32Api::CreateProcessAsUserA => CreateProcessAsUserA as *const (),
-        ExtendedWin32Api::CreateRestrictedToken => CreateRestrictedToken as *const (),
+        ExtendedWin32Api::CreateRestrictedToken => crate::win64_security::CreateRestrictedToken as *const (),
         ExtendedWin32Api::GetAce => GetAce as *const (),
         ExtendedWin32Api::GetAclInformation => GetAclInformation as *const (),
         ExtendedWin32Api::LookupAccountSidA => LookupAccountSidA as *const (),
         ExtendedWin32Api::RegisterEventSourceA => RegisterEventSourceA as *const (),
         ExtendedWin32Api::ReportEventA => ReportEventA as *const (),
-        ExtendedWin32Api::SetTokenInformation => SetTokenInformation as *const (),
+        ExtendedWin32Api::SetTokenInformation => crate::win64_security::SetTokenInformation as *const (),
         ExtendedWin32Api::getservbyname => crate::win64_winsock::getservbyname as *const (),
         ExtendedWin32Api::getservbyport => crate::win64_winsock::getservbyport as *const (),
         ExtendedWin32Api::WSACreateEvent => crate::win64_winsock::WSACreateEvent as *const (),
@@ -3719,17 +3579,20 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::VerifyVersionInfoW => VerifyVersionInfoW as *const (),
         ExtendedWin32Api::WriteConsoleW => WriteConsoleW as *const (),
         ExtendedWin32Api::lstrcmpA => lstrcmpA as *const (),
-        ExtendedWin32Api::BeginPaint => BeginPaint as *const (),
-        ExtendedWin32Api::CallWindowProcW => CallWindowProcW as *const (),
+        ExtendedWin32Api::BeginPaint => crate::win64_gdi::BeginPaint as *const (),
+        ExtendedWin32Api::CallWindowProcW | ExtendedWin32Api::CallWindowProcA => CallWindowProcW as *const (),
+        ExtendedWin32Api::CharUpperBuffW => CharUpperBuffW as *const (),
+        ExtendedWin32Api::CharUpperW => CharUpperW as *const (),
+        ExtendedWin32Api::CharNextW => CharNextW as *const (),
         ExtendedWin32Api::CharLowerBuffW => CharLowerBuffW as *const (),
         ExtendedWin32Api::CloseClipboard => CloseClipboard as *const (),
         ExtendedWin32Api::CopyRect => CopyRect as *const (),
         ExtendedWin32Api::DisableProcessWindowsGhosting => DisableProcessWindowsGhosting as *const (),
         ExtendedWin32Api::EmptyClipboard => EmptyClipboard as *const (),
-        ExtendedWin32Api::EndPaint => EndPaint as *const (),
+        ExtendedWin32Api::EndPaint => crate::win64_gdi::EndPaint as *const (),
         ExtendedWin32Api::EnumDisplayDevicesW => EnumDisplayDevicesW as *const (),
         ExtendedWin32Api::EnumWindows => EnumWindows as *const (),
-        ExtendedWin32Api::FillRect => FillRect as *const (),
+        ExtendedWin32Api::FillRect => crate::win64_gdi::FillRect as *const (),
         ExtendedWin32Api::GetClipboardData => GetClipboardData as *const (),
         ExtendedWin32Api::GetDesktopWindow => GetDesktopWindow as *const (),
         ExtendedWin32Api::GetKeyNameTextA => GetKeyNameTextA as *const (),
@@ -3737,7 +3600,7 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::GetParent => GetParent as *const (),
         ExtendedWin32Api::GetWindowTextA => GetWindowTextA as *const (),
         ExtendedWin32Api::GetWindowThreadProcessId => GetWindowThreadProcessId as *const (),
-        ExtendedWin32Api::InvalidateRect => InvalidateRect as *const (),
+        ExtendedWin32Api::InvalidateRect => crate::win64_gdi::InvalidateRect as *const (),
         ExtendedWin32Api::IsClipboardFormatAvailable => IsClipboardFormatAvailable as *const (),
         ExtendedWin32Api::LoadStringW => LoadStringW as *const (),
         ExtendedWin32Api::MapVirtualKeyW => MapVirtualKeyW as *const (),
@@ -3750,7 +3613,7 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::SystemParametersInfoW => SystemParametersInfoW as *const (),
         ExtendedWin32Api::TrackMouseEvent => TrackMouseEvent as *const (),
         ExtendedWin32Api::UnregisterDeviceNotification => UnregisterDeviceNotification as *const (),
-        ExtendedWin32Api::ValidateRect => ValidateRect as *const (),
+        ExtendedWin32Api::ValidateRect => crate::win64_gdi::ValidateRect as *const (),
         ExtendedWin32Api::SHGetKnownFolderPath => SHGetKnownFolderPath as *const (),
         ExtendedWin32Api::SHGetSpecialFolderPathA => SHGetSpecialFolderPathA as *const (),
         ExtendedWin32Api::SHGetSpecialFolderPathW => SHGetSpecialFolderPathW as *const (),
@@ -3771,6 +3634,9 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::CoInitializeEx => CoInitializeEx as *const (),
         ExtendedWin32Api::CoInitializeSecurity => CoInitializeSecurity as *const (),
         ExtendedWin32Api::CoSetProxyBlanket => CoSetProxyBlanket as *const (),
+        ExtendedWin32Api::CoGetMalloc => CoGetMalloc as *const (),
+        ExtendedWin32Api::CoTaskMemRealloc => CoTaskMemRealloc as *const (),
+        ExtendedWin32Api::VarBstrCat => VarBstrCat as *const (),
         ExtendedWin32Api::CoTaskMemAlloc => CoTaskMemAlloc as *const (),
         ExtendedWin32Api::CoTaskMemFree => CoTaskMemFree as *const (),
         ExtendedWin32Api::CoUninitialize => CoUninitialize as *const (),
@@ -3838,6 +3704,22 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::HidD_SetFeature => HidD_SetFeature as *const (),
         ExtendedWin32Api::HidP_GetCaps => HidP_GetCaps as *const (),
         ExtendedWin32Api::HidP_GetValueCaps => HidP_GetValueCaps as *const (),
+        ExtendedWin32Api::SysAllocStringLen => SysAllocStringLen as *const (),
+        ExtendedWin32Api::SafeArrayDestroy => SafeArrayDestroy as *const (),
+        ExtendedWin32Api::SafeArrayGetDim => SafeArrayGetDim as *const (),
+        ExtendedWin32Api::SafeArrayGetUBound => SafeArrayGetUBound as *const (),
+        ExtendedWin32Api::SafeArrayGetLBound => SafeArrayGetLBound as *const (),
+        ExtendedWin32Api::SafeArrayAccessData => SafeArrayAccessData as *const (),
+        ExtendedWin32Api::SafeArrayUnaccessData => SafeArrayUnaccessData as *const (),
+        ExtendedWin32Api::SafeArrayPutElement => SafeArrayPutElement as *const (),
+        ExtendedWin32Api::SafeArrayGetVartype => SafeArrayGetVartype as *const (),
+        ExtendedWin32Api::LoadTypeLib => LoadTypeLib as *const (),
+        ExtendedWin32Api::LoadRegTypeLib => LoadRegTypeLib as *const (),
+        ExtendedWin32Api::VariantTimeToSystemTime => VariantTimeToSystemTime as *const (),
+        ExtendedWin32Api::VarUI4FromStr => VarUI4FromStr as *const (),
+        ExtendedWin32Api::VarBstrCmp => VarBstrCmp as *const (),
+        ExtendedWin32Api::SafeArrayCreateVector => SafeArrayCreateVector as *const (),
+        ExtendedWin32Api::GetDefaultPrinterW => GetDefaultPrinterW as *const (),
         ExtendedWin32Api::SysAllocString => SysAllocString as *const (),
         ExtendedWin32Api::SysFreeString => SysFreeString as *const (),
         ExtendedWin32Api::SysStringLen => SysStringLen as *const (),

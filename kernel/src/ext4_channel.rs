@@ -247,6 +247,16 @@ impl<'c, 'h> File<'c, 'h> {
     pub(crate) fn host(&self) -> &'h BootstrapHost { self.channel.host }
     pub(crate) fn thread(&self) -> &'c dyn Thread { self.thread }
     pub(crate) fn mount_id(&self) -> u64 { self.channel.mount_id() }
+    pub(crate) fn wait_writeback(&self, key: crate::file_cache::InodeKey) {
+        self.notify_owner();
+        self.thread.wait(&self.channel.writeback, None, &mut || {
+            let _mask = Mask::new(self.channel.host);
+            !self.channel.sealed.load(Ordering::Acquire) && crate::file_cache::is_writeback_in_flight(key)
+        });
+    }
+
+    pub(crate) fn writeback_done(&self) { self.channel.writeback_done(self.thread); }
+
     pub(crate) fn notify_owner(&self) { self.channel.notify_owner(self.thread); }
     pub(super) fn with_locks<T>(&self,operation:impl FnOnce(&mut aluminos_filesystem::locks::Table<128>)->aluminos_native_services::Result<T>)->aluminos_native_services::Result<T>{
         let _mask=Mask::new(self.channel.host);
@@ -477,6 +487,10 @@ impl Drop for File<'_, '_> {
             let _mask = Mask::new(self.channel.host);
             let mut retirement = self.channel.retirement.lock();
             assert!(matches!(retirement.slots[slot], Lease::Live(cur) if cur == id));
+            if self.channel.sealed.load(Ordering::Acquire) {
+                retirement.slots[slot] = Lease::Vacant;
+                return;
+            }
             retirement.slots[slot] = Lease::Closing(id);
             self.channel.pending_close_count.fetch_add(1, Ordering::AcqRel);
         }
@@ -534,6 +548,7 @@ pub struct Channel<'a> {
     locks: spin::Mutex<aluminos_filesystem::locks::Table<128>>,
     has_locks: AtomicBool,
     requests: WaitToken,
+    writeback: WaitToken,
     completion:Option<alloc::sync::Arc<crate::completion_event::Event>>,
     reply_lanes: [WaitToken; 8],
     reply_lane_waiters: [AtomicUsize; 8],
@@ -565,6 +580,7 @@ impl<'a> Channel<'a> {
             locks: spin::Mutex::new(Default::default()),
             has_locks: AtomicBool::new(false),
             completion:None,
+            writeback: WaitToken::new().map_err(|_| Error::State)?,
             requests: WaitToken::new().map_err(|_| Error::State)?,
             reply_lanes,
             reply_lane_waiters: core::array::from_fn(|_| AtomicUsize::new(0)),
@@ -612,10 +628,28 @@ impl<'a> Channel<'a> {
     }
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
+    #[track_caller]
     pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
         self.call_with_meta(thread, request).0
     }
-    pub fn call_with_meta(&self, thread: &dyn Thread, mut request: Request) -> (Result<SessionEvent, Error>, aluminos_ext4::ReplyMeta) {
+    #[track_caller]
+    pub fn call_with_meta(&self, thread: &dyn Thread, request: Request) -> (Result<SessionEvent, Error>, aluminos_ext4::ReplyMeta) {
+        let _trace = crate::browser_guest::wait_tracing::enter_wait(
+            "ext4", thread.id().get(), core::panic::Location::caller(),
+        );
+        let (reply, meta) = self.submit_with_meta(thread, request);
+        if matches!(reply, Ok(SessionEvent::Unlinked { .. } | SessionEvent::Renamed { .. })) {
+            if let Some((inode, generation)) = meta.last_unlinked {
+                let _mask = Mask::new(self.host);
+                crate::file_cache::mark_unlinked_if_gen(
+                    crate::file_cache::InodeKey::new(self.mount_id, inode), generation,
+                );
+            }
+        }
+        (reply, meta)
+    }
+
+    fn submit_with_meta(&self, thread: &dyn Thread, mut request: Request) -> (Result<SessionEvent, Error>, aluminos_ext4::ReplyMeta) {
         let _pin = aluminos_scheduler::MigrationGuard::new(thread);
         let is_local = thread.scheduler_id() == self.home;
         struct LocalGuard<'c>(&'c AtomicUsize, bool);
@@ -661,10 +695,8 @@ impl<'a> Channel<'a> {
                     self.notify_owner(thread);
                     self.waits.fetch_add(1, Ordering::Relaxed);
                     thread.wait(&self.capacity, None, &mut || {
-                        if self.sealed.load(Ordering::Acquire) {
-                            return false;
-                        }
                         let mb = self.mailbox.lock();
+                        if self.sealed.load(Ordering::Acquire) { return false; }
                         mb.temporarily_full(&request) || self.close_backpressure(&mb)
                     });
                 }
@@ -853,6 +885,41 @@ impl<'a> Channel<'a> {
         }
     }
     pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); !self.pending_closes() && self.mailbox.lock().outstanding() == 0 }
+    /// The owner task is exiting permanently. Stop admission under the
+    /// mailbox lock before releasing any parked clients on other CPUs.
+    pub(super) fn owner_failed(&self, thread: &dyn Thread, error: Error) {
+        {
+            let _mask = Mask::new(self.host);
+            let mut retirement = self.retirement.lock();
+            let _mailbox = self.mailbox.lock();
+            self.sealed.store(true, Ordering::Release);
+            retirement.error.get_or_insert(error);
+        }
+        loop {
+            let _mask = Mask::new(self.host);
+            let failed = self.mailbox.lock().fail_next(error);
+            if failed.is_none() { break; }
+        }
+        {
+            let _mask = Mask::new(self.host);
+            let mut retirement = self.retirement.lock();
+            let mut mailbox = self.mailbox.lock();
+            for slot in &mut retirement.slots {
+                if let Lease::Submitted(_, ticket) = *slot {
+                    let _ = mailbox.take(ticket);
+                }
+                if matches!(slot, Lease::Closing(_) | Lease::Submitted(..)) {
+                    *slot = Lease::Vacant;
+                }
+            }
+            self.pending_close_count.store(0, Ordering::Release);
+        }
+        self.reply_epoch.fetch_add(1, Ordering::SeqCst);
+        for lane in &self.reply_lanes { thread.wake(lane, true); }
+        thread.wake(&self.capacity, true);
+        self.writeback_done(thread);
+    }
+
     /// Permanently close admission before the caller joins the device owner.
     /// Idle alone is insufficient: a live file can submit more I/O or queue a
     /// deferred close. Failure leaves admission open and ownership unchanged.
@@ -1169,6 +1236,10 @@ impl<'a> Channel<'a> {
             _ => {}
         }
     }
+    pub(crate) fn writeback_done(&self, thread: &dyn Thread) {
+        thread.wake(&self.writeback, true);
+    }
+
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
 
     pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }

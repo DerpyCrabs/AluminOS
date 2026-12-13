@@ -124,6 +124,7 @@ impl Owner{
  fn check(&self){}
  fn die(&self)->!{panic!("owner mismatch")}
  fn retire_compositor(&self)->bool{self.compositor_stop.load(Ordering::Acquire)==2}
+ fn idle_deadline(&self,_:u64)->Option<u64>{compositor_deadline::next(self.host.now_ns(),0)}
  fn poll_input(&self)->bool{
   POLLS.fetch_add(1,Ordering::Relaxed);
   if ARRIVAL.load(Ordering::Relaxed){self.compositor_epoch.fetch_add(1,Ordering::Release);}

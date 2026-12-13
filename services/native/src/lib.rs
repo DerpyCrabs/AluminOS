@@ -197,6 +197,8 @@ pub struct Timestamp {
 /// the object kind remains authoritative. Allocation is in 512-byte sectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoredMetadata {
+    /// Birth time when recorded by the filesystem, distinct from inode change time.
+    pub created: Option<Timestamp>,
     pub owner: u32,
     pub group: u32,
     pub mode: u16,
@@ -443,6 +445,10 @@ pub unsafe trait NativeServices {
     /// scheduling, allocation, failure or callback into the adapter is allowed.
     /// Providers without lock support have nothing to release.
     fn descriptor_closed(&self, _file:&Self::OwnedFile) {}
+    /// Resolve a deferred file identity before taking the descriptor lock.
+    /// This step may schedule. The adapter pins the file and rechecks the fd
+    /// afterwards, before querying or mutating any lock.
+    fn prepare_file_lock(&self, _file: &Self::OwnedFile) -> Result<()> { Ok(()) }
     /// Atomic nonblocking lock operations. Zero length extends through future
     /// EOF. These run under descriptor serialization: no allocation, scheduling
     /// or I/O. Conflict on setting returns CompareMismatch; None unlocks.

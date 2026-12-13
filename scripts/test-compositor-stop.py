@@ -47,6 +47,7 @@ impl Owner {
  fn notify_compositor(&self){note("wake");}
  fn with_gpu<R>(&self,f:impl FnOnce(&mut Gpu)->R)->R{f(&mut self.gpu.borrow_mut())}
  fn state<R>(&self,f:impl FnOnce(&mut State)->R)->R{f(&mut self.state.borrow_mut())}
+ fn idle_deadline(&self,_:u64)->Option<u64>{compositor_deadline::next(self.host.now_ns(),0)}
  fn poll_input(&self)->bool{note("input");true}
 '''+methods+r'''
 }
@@ -146,6 +147,9 @@ print('Compositor ownership: session-before-device, pending rejection and exactl
 # The NVIDIA desktop needs demand growth for a larger multi-monitor shell too.
 s=(root/'kernel/src/browser_owner.rs').read_text();a=s.index('    pub(crate) fn ensure_heap(')
 ensure=s[a:s.index('    /// Runtime must have',a)]
+heap=(root/'kernel/src/heap_growth.rs').read_text()
+a=heap.index('pub(crate) fn ensure_bytes(')
+admit=heap[a:heap.index('\n}',a)+2]
 fixture=r'''
 use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
 static AVAILABLE:AtomicUsize=AtomicUsize::new(0);
@@ -158,9 +162,16 @@ impl Heap {
  fn capacity_bytes(&self)->usize {AVAILABLE.load(Ordering::Relaxed)}
 }
 struct Frames;impl Frames {fn availability(&self)->(usize,usize,usize){(0,100,100)}}
-mod heap_growth {pub unsafe fn grow(_: &super::Heap,_:&super::Frames,bytes:usize)->Result<(),()> {
+mod arch {pub mod runtime {pub fn with_local_interrupts_masked<T>(f:impl FnOnce()->T)->T{f()}}}
+mod heap_growth {
+use super::Frames;
+pub enum GrowError {InvalidRange}
+pub enum Error {Heap(GrowError)}
+'''+admit+r'''
+pub unsafe fn grow(_: &super::Heap,_:&super::Frames,bytes:usize,masked:bool)->Result<(),Error> {
+ assert!(masked);
  super::GROWTH.fetch_add(1,super::Ordering::Relaxed);
- if super::FAIL.load(super::Ordering::Relaxed){return Err(());}
+ if super::FAIL.load(super::Ordering::Relaxed){return Err(Error::Heap(GrowError::InvalidRange));}
  super::AVAILABLE.store(bytes,super::Ordering::Relaxed);Ok(())
 }}
 mod browser_guest {pub fn native_failure(_:std::fmt::Arguments){}}

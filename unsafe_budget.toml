@@ -162,7 +162,7 @@ version = 1
 "personality/libc/runtime/src/boundary.rs" = 48
 "personality/libc/runtime/src/exports.rs" = 273 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
 "personality/libc/runtime/src/memory.rs" = 4
-"personality/libc/runtime/tests/boundary.rs" = 29 # ADR0137 plus owned allocation-cache shutdown fixture.
+"personality/libc/runtime/tests/boundary.rs" = 30 # ADR0137 plus owned allocation-cache shutdown fixture.
 "personality/libc/runtime/tests/core.rs" = 7
 "personality/libc/runtime/tests/aligned_allocation.rs" = 22 # Owned synthetic leases: bounded byte access, pin rejection and exact retirement.
 "personality/libc/runtime/tests/metadata_construction.rs" = 4 # Retained mock startup vectors; allocator sentinels; exact synthetic lease retirement.
@@ -424,7 +424,7 @@ version = 1
 "kernel/src/win64_heap.rs" = 18
 "kernel/src/win64_va_slab.rs" = 9 # Per-CPU lock-free Win64 slab allocator on 2 MiB OwnedMapping huge pages.
 "kernel/src/win64_audio.rs" = 5 # Win64 WASAPI COM vtables and winmm waveOut bridge over audio_session.
-"kernel/src/win64_runtime.rs" = 222 # M0+M1+M2+M3+M4 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, Vulkan instance/surface/swapchain lifecycle, NT timer/delay, and Win32 ABI thunks.
+"kernel/src/win64_runtime.rs" = 223 # M0+M1+M2+M3+M4 Win64 PE32+ runtime, SMP threads, NTSYNC, file I/O, Vulkan instance/surface/swapchain lifecycle, NT timer/delay, and Win32 ABI thunks.
 
 "kernel/src/hda_device.rs" = 6 # ADR0141: independently reviewed native boundary.
 
@@ -540,7 +540,7 @@ version = 1
 "arch/x86_64/package_energy.rs" = 2
 "arch/x86_64/tco.rs" = 12
 "kernel/src/boot_console.rs" = 2
-"kernel/src/desktop_window.rs" = 15 # ADR0141: independently reviewed native boundary.
+"kernel/src/desktop_window.rs" = 17 # ADR0141, two scalar WSI timeline exports (no pointer access).
 "kernel/src/intel/intel_application.rs" = 38
 "kernel/src/intel/intel_memory.rs" = 34
 "kernel/src/intel/intel_owner.rs" = 123

@@ -301,30 +301,20 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_WaitForPresentKHR(VkDevice device, VkSwapchai
                target_receipt = s->present_ids[i].receipt;
             }
          }
-         if (!target_receipt) {
-            /* Evicted older presentId: already retired if last_receipt advanced past it. */
-            already_done = true;
-         }
       }
-      if (!already_done && !unknown_future && target_receipt) {
-         VkResult polled = s->consumer.poll(s->consumer.context, target_receipt);
-         if (polled == VK_SUCCESS) {
-            if (presentId > s->completed_present_id) s->completed_present_id = presentId;
-            already_done = true;
-         } else if (polled < 0) {
-            mtx_unlock(&s->mutex);
-            return polled;
-         }
+      if (!already_done && !unknown_future && !target_receipt) {
+         mtx_unlock(&s->mutex);
+         return VK_ERROR_OUT_OF_DATE_KHR;
       }
       mtx_unlock(&s->mutex);
       if (already_done) return VK_SUCCESS;
-      if (!timeout) return VK_TIMEOUT;
-      uint64_t now = monotonic_ns();
-      if (now >= deadline) return VK_TIMEOUT;
       if (unknown_future) return VK_TIMEOUT;
-      if (!s->consumer.wait_retired) return VK_ERROR_FEATURE_NOT_PRESENT;
-      uint64_t remaining = deadline - now;
-      VkResult waited = s->consumer.wait_retired(s->consumer.context, target_receipt, remaining);
+      if (!s->consumer.wait_presented) return VK_ERROR_FEATURE_NOT_PRESENT;
+      uint64_t now = monotonic_ns();
+      uint64_t remaining = now < deadline ? deadline - now : 0;
+      if (s->consumer.serialize_present_wait) mtx_lock(&s->mutex);
+      VkResult waited = s->consumer.wait_presented(s->consumer.context, target_receipt, remaining);
+      if (s->consumer.serialize_present_wait) mtx_unlock(&s->mutex);
       if (waited == VK_SUCCESS) {
          mtx_lock(&s->mutex);
          if (presentId > s->completed_present_id) s->completed_present_id = presentId;

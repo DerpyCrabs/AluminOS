@@ -3,10 +3,116 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 macro_rules! win64_fn {
     ($($vis:vis fn $name:ident ($($arg:ident : $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
-        $($vis extern "win64" fn $name ($($arg : $ty),*) $(-> $ret)? $body)*
+        $($vis extern "win64" fn $name ($($arg : $ty),*) $(-> $ret)? {
+            #[cfg(target_os = "none")]
+            let _host_scope = $crate::arch::win64::HostScope::enter();
+            $body
+        })*
     };
 }
 pub(crate) use win64_fn;
+
+// A nested ABI call made by the host is already at CPL0. Only an
+// outer Win64 call must restore CPL1 before returning to the PE caller.
+#[cfg(target_os = "none")]
+pub(crate) struct HostScope(bool);
+
+#[cfg(target_os = "none")]
+impl HostScope {
+    #[inline(always)]
+    pub(crate) fn enter() -> Self {
+        let entered: u64;
+        // SAFETY: this direct call in immutable kernel text names the only
+        // admitted entry stub. It preserves all registers other than RAX.
+        unsafe { core::arch::asm!("call aluminos_win64_enter", lateout("rax") entered) };
+        Self(entered != 0)
+    }
+}
+
+#[cfg(target_os = "none")]
+impl Drop for HostScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with enter on this thread's ordinary ABI stack.
+            unsafe { core::arch::asm!("call aluminos_win64_leave") };
+        }
+    }
+}
+
+#[cfg(all(target_os = "none", not(test)))]
+core::arch::global_asm!(r#"
+.text
+// CPL1 has supervisor mappings, but IOPL=0. This is a calling convention
+// for trusted flat-space programs, not a memory isolation boundary.
+.global aluminos_win64_leave
+aluminos_win64_leave:
+    push rax
+    mov rax,rsp
+    push {guest_ss}
+    push rax
+    pushfq
+    and qword ptr [rsp],-12289
+    push {guest_cs}
+    lea rax,[rip+.Lpe_resume]
+    push rax
+    iretq
+.Lpe_resume:
+    pop rax
+    ret
+
+.global aluminos_win64_enter
+aluminos_win64_enter:
+    xor eax,eax
+    mov ax,cs
+    and eax,3
+    jz .Lhost_resume
+    int 31
+.Lhost_resume:
+    ret
+
+// Accept only the entry instruction above and a direct CALL to it from
+// host text. Never use a guest-supplied PC as a kernel continuation.
+// No Rust calls, blocking or preemption on the per-CPU RSP0 stack.
+.global aluminos_win64_gate
+aluminos_win64_gate:
+    push rdx
+    cmp qword ptr [rsp+16],{guest_cs}
+    jne .Lbad_entry
+    lea rax,[rip+.Lhost_resume]
+    cmp [rsp+8],rax
+    jne .Lbad_entry
+    mov rax,[rsp+32]
+    mov rax,[rax]
+    lea rdx,[rip+__text_start+5]
+    cmp rax,rdx
+    jb .Lbad_entry
+    lea rdx,[rip+__text_end]
+    cmp rax,rdx
+    jae .Lbad_entry
+    cmp byte ptr [rax-5],0xe8
+    jne .Lbad_entry
+    movsxd rdx,dword ptr [rax-4]
+    add rax,rdx
+    lea rdx,[rip+aluminos_win64_enter]
+    cmp rax,rdx
+    jne .Lbad_entry
+    mov eax,{kernel_data}
+    mov ds,ax
+    mov es,ax
+    mov [rsp+40],rax
+    mov ax,cs
+    mov [rsp+16],rax
+    mov eax,1
+    pop rdx
+    iretq
+.Lbad_entry:
+    pop rdx
+    push 0
+    push 13
+    jmp aluminos_x86_exception_common
+"#, guest_ss = const super::faults::WIN64_SS, guest_cs = const super::faults::WIN64_CS,
+    kernel_data = const super::faults::DATA);
 
 macro_rules! win64_fn_ty {
     (($($ty:ty),* $(,)?) -> $ret:ty) => {
@@ -25,6 +131,7 @@ pub(crate) static ALUMINOS_SMP_CPUS_START: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ALUMINOS_SMP_CPUS_END: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
+#[derive(Default)]
 pub struct Win64TrapFrame {
     pub rax: u64,
     pub rbx: u64,
@@ -50,6 +157,54 @@ pub struct Win64TrapFrame {
     pub fault_addr: u64,
     pub teb_va: u64,
 }
+impl Win64TrapFrame {
+    pub fn instruction_exception(&self) -> Option<(u32, u64)> {
+        match self.error_code {
+            0x7fff_0003 => Some((0x8000_0003, self.rip.saturating_sub(1))), // INT3
+            0x7fff_0006 => Some((0xc000_001d, self.rip)), // invalid opcode
+            0x7fff_000d => Some((0xc000_0005, self.rip)), // general protection fault
+            0x7fff_0029 => Some((0xc000_0409, self.rip.saturating_sub(2))), // INT 29h
+            _ => None,
+        }
+    }
+
+    pub fn redirect_to_exit(&mut self, stack: Option<(u64, u64)>, code: u32, exit: u64) {
+        if let Some((start, end)) = stack {
+            let safe_low = start.saturating_add(64 * 1024);
+            let safe_high = end.saturating_sub(4096);
+            if self.rsp < safe_low || self.rsp > safe_high {
+                self.rsp = safe_high;
+            }
+        }
+        self.rsp = (self.rsp & !0xf).wrapping_sub(8);
+        self.rcx = u64::from(code);
+        self.rip = exit;
+    }
+}
+
+#[test]
+fn software_traps_report_instruction_not_return_pc() {
+    let mut frame = Win64TrapFrame { rip: 0x1000, ..Default::default() };
+    assert_eq!(frame.instruction_exception(), None);
+    frame.error_code = 0x7fff_0003;
+    assert_eq!(frame.instruction_exception(), Some((0x8000_0003, 0xfff)));
+    frame.error_code = 0x7fff_0006;
+    assert_eq!(frame.instruction_exception(), Some((0xc000_001d, 0x1000)));
+    frame.error_code = 0x7fff_000d;
+    assert_eq!(frame.instruction_exception(), Some((0xc000_0005, 0x1000)));
+    frame.error_code = 0x7fff_0029;
+    assert_eq!(frame.instruction_exception(), Some((0xc000_0409, 0xffe)));
+}
+
+#[test]
+fn fault_exit_uses_win64_entry_alignment_and_recovers_exhausted_stack() {
+    for (sp, expected) in [(0x100008, 0x1feff8), (0x160010, 0x160008)] {
+        let mut frame = Win64TrapFrame { rsp: sp, ..Default::default() };
+        frame.redirect_to_exit(Some((0x100000, 0x200000)), 0xc0000409, 0x4000);
+        assert_eq!((frame.rip, frame.rcx, frame.rsp), (0x4000, 0xc0000409, expected));
+    }
+}
+
 pub fn install_pf_handler(handler: extern "C" fn(&mut Win64TrapFrame) -> u64) {
     ALUMINOS_WIN64_PF_HANDLER.store(handler as usize, Ordering::Release);
 }
@@ -186,9 +341,21 @@ aluminos_win64_invoke:
     mov rdx,r14
     mov r8,r15
     mov r9,rbp
-    sub rsp,32
+    // 32 bytes of Win64 home space, one stack argument and alignment.
+    // SysV argument 7 is at entry RSP+8, above six saves and 24 local bytes.
+    sub rsp,48
+    mov rax,[rsp+128]
+    mov [rsp+32],rax
+    .if {privileged}
+    call aluminos_win64_leave
+    .endif
     call r13
-    add rsp,32
+    .if {privileged}
+    push rax
+    call aluminos_win64_enter
+    pop rax
+    .endif
+    add rsp,48
     mov rbx,rax
     jmp .Lbridge_return
 .global aluminos_win64_exit
@@ -220,7 +387,7 @@ aluminos_win64_exit:
     pop rbp
     pop rbx
     ret
-"#, privileged = const (!cfg!(test)) as u8
+"#, privileged = const cfg!(all(target_os = "none", not(test))) as u8
 );
 unsafe extern "C" {
     fn aluminos_win64_invoke(
@@ -230,6 +397,7 @@ unsafe extern "C" {
         arg2: u64,
         arg3: u64,
         teb_va: u64,
+        arg4: u64,
     ) -> u64;
     fn aluminos_win64_exit(code: u32) -> !;
 }
@@ -279,15 +447,9 @@ pub fn processor_feature_present(feature: u32) -> bool {
 /// # Safety
 /// Enter with kernel GS, a valid Win64 target and an exclusive initialized TEB.
 /// The target must preserve the bridge slot at offset 0x38.
-pub unsafe fn call_win64_entry(
-    entry: u64,
-    arg0: u64,
-    arg1: u64,
-    arg2: u64,
-    arg3: u64,
-    teb_va: u64,
-) -> u64 {
-    unsafe { aluminos_win64_invoke(entry, arg0, arg1, arg2, arg3, teb_va) }
+pub unsafe fn call_win64_entry(entry: u64, args: [u64; 5], teb_va: u64) -> u64 {
+    let [a,b,c,d,e] = args;
+    unsafe { aluminos_win64_invoke(entry, a, b, c, d, teb_va, e) }
 }
 
 /// # Safety
@@ -300,7 +462,7 @@ pub unsafe fn call_win64_callback(
     arg3: u64,
     teb_va: u64,
 ) -> u64 {
-    unsafe { call_win64_entry(func, arg0, arg1, arg2, arg3, teb_va) }
+    unsafe { call_win64_entry(func, [arg0, arg1, arg2, arg3, 0], teb_va) }
 }
 
 /// # Safety
@@ -313,7 +475,7 @@ pub unsafe fn call_win64_with_exit(
     arg3: u64,
     teb_va: u64,
 ) -> u32 {
-    unsafe { call_win64_entry(entry, arg0, arg1, arg2, arg3, teb_va) as u32 }
+    unsafe { call_win64_entry(entry, [arg0, arg1, arg2, arg3, 0], teb_va) as u32 }
 }
 
 /// # Safety
@@ -370,7 +532,15 @@ aluminos_x86_win64_pf_entry:
     push rcx
     push rbx
     push rax
-    mov r14,cr2
+    // A CPL change clears SS and may have invalidated DS and ES. Restore
+    // the kernel selectors before the mapping owner verifies this CPU.
+    test byte ptr [rsp+136],3
+    jz 8f
+    mov eax,{kernel_data}
+    mov ds,ax
+    mov es,ax
+    mov ss,ax
+8:  mov r14,cr2
     call aluminos_win64_read_teb
     test rax,rax
     jz .Lpf_declined
@@ -480,7 +650,25 @@ aluminos_x86_win64_pf_entry:
 .Lpf_or_db_fatal:
     cmp qword ptr [rsp], 0x7fff0001
     je .Ldb_fatal
-    jmp aluminos_x86_pf_fatal
+    cmp qword ptr [rsp], 0x7fff0003
+    je .Lbp_fatal
+    cmp qword ptr [rsp], 0x7fff0006
+    je .Lud_fatal
+    cmp qword ptr [rsp], 0x7fff000d
+    je .Lgp_fatal
+    cmp qword ptr [rsp], 0x7fff0029
+    jne aluminos_x86_pf_fatal
+    add rsp,8
+    jmp aluminos_x86_fastfail_fatal
+.Lgp_fatal:
+    mov qword ptr [rsp], 0
+    jmp aluminos_x86_gp_fatal
+.Lbp_fatal:
+    add rsp,8
+    jmp aluminos_x86_bp_fatal
+.Lud_fatal:
+    add rsp,8
+    jmp aluminos_x86_ud_fatal
 .Ldb_fatal:
     add rsp,8
     jmp aluminos_x86_db_fatal
@@ -488,7 +676,7 @@ aluminos_x86_win64_pf_entry:
 .balign 4
 .Lpf_mxcsr:
     .long 0x1f80
-"#, size = const core::mem::size_of::<Win64TrapFrame>());
+"#, kernel_data = const super::faults::DATA, size = const core::mem::size_of::<Win64TrapFrame>());
 
 #[test]
 fn trap_frame_matches_page_fault_stack() {
@@ -505,8 +693,8 @@ fn bridge_returns_or_exits_from_nested_callback() {
     if core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0 {
         return;
     }
-    extern "win64" fn sum(a: u64, b: u64, c: u64, d: u64) -> u64 {
-        a + 10 * b + 100 * c + 1000 * d
+    extern "win64" fn sum(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+        a + 10 * b + 100 * c + 1000 * d + 10000 * e
     }
     extern "win64" fn exit(code: u64, _: u64, _: u64, _: u64) -> u64 {
         unsafe { exit_win64_thread(code as u32) }
@@ -529,11 +717,11 @@ fn bridge_returns_or_exits_from_nested_callback() {
     let base = teb.as_mut_ptr() as u64;
     let original = current_teb_raw();
     let restore = RestoreGs(original);
-    let sum = unsafe { call_win64_entry(sum as *const () as u64, 1, 2, 3, 4, base) };
+    let sum = unsafe { call_win64_entry(sum as *const () as u64, [1, 2, 3, 4, 5], base) };
     let code = unsafe { call_win64_with_exit(nested as *const () as u64, base, 0, 0, 0, base) };
     assert_eq!(current_teb_raw(), 0);
     drop(restore);
-    assert_eq!(sum, 4321);
+    assert_eq!(sum, 54321);
     assert_eq!(code, 37);
     assert_eq!(teb[7], 0);
     assert_eq!(ALUMINOS_WIN64_GS_ACTIVE.load(Ordering::Acquire), 0);
@@ -645,6 +833,9 @@ core::arch::global_asm!(r#"
 .text
 .global aluminos_win64_abort_stub
 aluminos_win64_abort_stub:
+    .if {kernel}
+    call aluminos_win64_enter
+    .endif
     mov rdi,[rsp]
     mov rsi,rsp
     jmp aluminos_win64_abort_handler
@@ -660,6 +851,9 @@ aluminos_sysv_stubs:
 .endr
 
 aluminos_win64_to_sysv_common:
+    .if {kernel}
+    call aluminos_win64_enter
+    .endif
     push rbx
     push rbp
     push rdi
@@ -735,6 +929,9 @@ aluminos_win64_to_sysv_common:
     pop rdi
     pop rbp
     pop rbx
+    .if {kernel}
+    call aluminos_win64_leave
+    .endif
     ret
 "#, slots = const SYSV_THUNK_SLOTS, targets = sym THUNK_TARGETS, counts = sym THUNK_COUNTS,
     generation = sym RESET_GENERATION, kernel = const cfg!(all(target_os = "none", not(test))) as u8);
@@ -804,7 +1001,10 @@ aluminos_win64_restore_context:
     test dword ptr [rdi+68],0x200
     jz 2f
     sti
-2:  mov rax,[rdi+120]
+2:  .if {kernel}
+    call aluminos_win64_leave
+    .endif
+    mov rax,[rdi+120]
     mov rdi,[rdi+176]
     ret
 
@@ -838,6 +1038,9 @@ aluminos_win64_raise_exception_trampoline:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         movups [rsp+416+16*\n],xmm\n
     .endr
+    .if {kernel}
+    call aluminos_win64_enter
+    .endif
     mov rax,[rip+{raise_handler}]
     test rax,rax
     jz .Lseh_trampoline_ret
@@ -886,6 +1089,9 @@ aluminos_win64_rtl_unwind_ex_trampoline:
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         movups [rsp+416+16*\n],xmm\n
     .endr
+    .if {kernel}
+    call aluminos_win64_enter
+    .endif
     mov rax,[rip+{unwind_handler}]
     test rax,rax
     jz .Lseh_trampoline_ret
@@ -910,6 +1116,9 @@ aluminos_win64_rtl_unwind_ex_trampoline:
         movups xmm\n,[rsp+416+16*\n]
     .endr
     add rsp,1240
+    .if {kernel}
+    call aluminos_win64_leave
+    .endif
     ret
 
 .global aluminos_win64_call_seh_handler
@@ -918,7 +1127,15 @@ aluminos_win64_call_seh_handler:
     mov r9,r8
     mov r8,rcx
     mov rcx,rsi
+    .if {kernel}
+    call aluminos_win64_leave
+    .endif
     call rdi
+    .if {kernel}
+    push rax
+    call aluminos_win64_enter
+    pop rax
+    .endif
     add rsp,40
     ret
 
@@ -926,10 +1143,19 @@ aluminos_win64_call_seh_handler:
 aluminos_win64_call_consolidate:
     sub rsp,40
     mov rcx,rsi
+    .if {kernel}
+    call aluminos_win64_leave
+    .endif
     call rdi
+    .if {kernel}
+    push rax
+    call aluminos_win64_enter
+    pop rax
+    .endif
     add rsp,40
     ret
-"#, raise_handler = sym SEH_RAISE_HANDLER, unwind_handler = sym SEH_UNWIND_HANDLER);
+"#, kernel = const cfg!(all(target_os = "none", not(test))) as u8,
+    raise_handler = sym SEH_RAISE_HANDLER, unwind_handler = sym SEH_UNWIND_HANDLER);
 
 #[cfg(test)]
 core::arch::global_asm!(r#"

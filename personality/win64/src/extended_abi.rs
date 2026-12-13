@@ -37,6 +37,8 @@ pub fn canonical_system_dll(dll: &str) -> &str {
         ("api-ms-win-downlevel-normaliz-", "normaliz"),
         ("api-ms-win-rtcore-ntuser-", "user32"),
         ("ext-ms-win-ntuser-", "user32"),
+        ("api-ms-win-power-base-", "powrprof"),
+        ("api-ms-win-power-setting-", "powrprof"),
         ("api-ms-win-shcore-", "shcore"),
         ("api-ms-win-crt-", "ucrtbase"),
     ] {
@@ -118,6 +120,7 @@ pub fn is_cp2077_builtin_dll(dll: &str) -> bool {
         "opengl32",
         "usp10",
         "msdmo",
+        "wevtapi",
     ]
     .iter()
     .any(|candidate| stem.eq_ignore_ascii_case(candidate))
@@ -314,6 +317,7 @@ exports! {
         SetThreadpoolTimer,
         SetThreadpoolWait,
         SetWaitableTimer,
+        CancelWaitableTimer,
         SubmitThreadpoolWork,
         SwitchToFiber,
         SystemTimeToTzSpecificLocalTime,
@@ -433,6 +437,7 @@ exports! {
         CreateTimerQueueTimer,
         EnterSynchronizationBarrier,
         RtlAddFunctionTable,
+        RtlDeleteFunctionTable,
         GetSystemTimeAdjustment,
         GetThreadLocale,
         IsDBCSLeadByteEx,
@@ -453,6 +458,7 @@ exports! {
         GetDateFormatA,
         GetFileAttributesExA,
         GetNamedPipeServerProcessId,
+        GetNamedPipeClientProcessId,
         GetProcessHandleCount,
         GetProcessHeaps,
         GetProcessIdOfThread,
@@ -476,6 +482,7 @@ exports! {
         K32GetProcessImageFileNameW,
         K32QueryWorkingSet,
         OpenSemaphoreA,
+        OpenSemaphoreW,
         PathCchCanonicalize,
         PowerClearRequest,
         PowerCreateRequest,
@@ -543,6 +550,10 @@ exports! {
     "user32" => [
         EnumDisplayDevicesA,
         GetProcessWindowStation,
+        CreateWindowStationW,
+        CloseWindowStation,
+        SetProcessWindowStation,
+        CreateDesktopW,
         GetTopWindow,
         GetUserObjectInformationW,
         GetWindow,
@@ -554,6 +565,10 @@ exports! {
         WaitForInputIdle,
         BeginPaint,
         CallWindowProcW,
+        CallWindowProcA,
+        CharNextW,
+        CharUpperW,
+        CharUpperBuffW,
         CharLowerBuffW,
         CloseClipboard,
         CopyRect,
@@ -585,6 +600,7 @@ exports! {
         UnregisterDeviceNotification,
         ValidateRect,
         GetThreadDpiAwarenessContext,
+        GetWindowDpiAwarenessContext,
         AreDpiAwarenessContextsEqual,
         IsValidDpiAwarenessContext,
         GetAwarenessFromDpiAwarenessContext,
@@ -641,6 +657,10 @@ exports! {
         GetMessageTime,
         GetOpenClipboardWindow,
         GetPointerFrameTouchInfo,
+        GetPointerDevice,
+        GetPointerDeviceRects,
+        GetPointerDevices,
+        GetPointerPenInfo,
         GetPointerType,
         GetPropW,
         GetQueueStatus,
@@ -680,6 +700,7 @@ exports! {
         PtInRect,
         RedrawWindow,
         RegisterPowerSettingNotification,
+        RegisterPointerDeviceNotifications,
         RegisterTouchWindow,
         RegisterWindowMessageW,
         RemovePropW,
@@ -796,6 +817,15 @@ exports! {
         CreateFontIndirectW,
         CreateICW,
         CreateRectRgn,
+        CreateRectRgnIndirect,
+        PtInRegion,
+        RectInRegion,
+        EqualRgn,
+        ExcludeClipRect,
+        SetDCPenColor,
+        CreateFontIndirectA,
+        GdiAlphaBlend,
+        GdiTransparentBlt,
         EndDoc,
         EndPage,
         EndPath,
@@ -913,11 +943,13 @@ exports! {
     ],
     "shlwapi" => [
         AssocQueryStringW,
-        IsOS,
+        IsOS = 437,
         PathAppendW,
         PathCombineW,
         PathFileExistsW,
         PathFindFileNameW,
+        PathFindExtensionW,
+        PathRemoveExtensionW,
         PathIsNetworkPathW,
         PathMatchSpecW,
         PathRemoveFileSpecW,
@@ -1000,6 +1032,8 @@ exports! {
         BuildTrusteeWithSidW,
         ConvertSidToStringSidA,
         ConvertSidToStringSidW,
+        ConvertStringSidToSidA,
+        ConvertStringSidToSidW,
         CopySid,
         CreatePrivateObjectSecurityEx,
         CreateWellKnownSid,
@@ -1051,6 +1085,7 @@ exports! {
         CoCreateInstance,
         CoGetApartmentType,
         CoGetCallerTID,
+        CoGetMalloc,
         CoGetInterfaceAndReleaseStream,
         CoIncrementMTAUsage,
         CoInitializeEx,
@@ -1079,6 +1114,8 @@ exports! {
         ReleaseStgMedium,
         RevokeDragDrop,
         RoActivateInstance,
+        RoInitialize,
+        RoUninitialize,
         RoGetActivationFactory,
         RoGetAgileReference,
         StgCreateStorageEx,
@@ -1250,14 +1287,30 @@ exports! {
     ],
     "oleaut32" => [
         SysAllocString = 2,
+        SysAllocStringLen = 4,
         SysFreeString = 6,
         SysStringLen = 7,
         VariantInit = 8,
         VariantClear = 9,
         VariantCopy = 10,
         VariantChangeType = 12,
+        SafeArrayDestroy = 16,
+        SafeArrayGetDim = 17,
+        SafeArrayGetUBound = 19,
+        SafeArrayGetLBound = 20,
+        SafeArrayAccessData = 23,
+        SafeArrayUnaccessData = 24,
+        SafeArrayPutElement = 26,
+        SafeArrayGetVartype = 77,
         SysStringByteLen = 149,
         SysAllocStringByteLen = 150,
+        LoadTypeLib = 161,
+        LoadRegTypeLib = 162,
+        VariantTimeToSystemTime = 185,
+        VarUI4FromStr = 277,
+        VarBstrCat = 313,
+        VarBstrCmp = 314,
+        SafeArrayCreateVector = 411,
     ],
     "bcrypt" => [
         BCryptCloseAlgorithmProvider,
@@ -1557,6 +1610,7 @@ exports! {
         CredUIPromptForWindowsCredentialsW,
     ],
     "winspool" => [
+        GetDefaultPrinterW = 203,
         ClosePrinter,
         DeviceCapabilitiesW,
         DocumentPropertiesW,
@@ -1819,4 +1873,44 @@ mod tests {
         assert_eq!(ExtendedWin32Api::lookup("dnsapi.dll", "DnsQuery_A"), Some(ExtendedWin32Api::DnsQuery_A));
         assert_eq!(ExtendedWin32Api::lookup("winspool.drv", "OpenPrinterW"), Some(ExtendedWin32Api::OpenPrinterW));
     }
+}
+
+#[test]
+fn kernel32_pipe_endpoints_and_unwind_imports() {
+    use ExtendedWin32Api::*;
+    for (name, api) in [
+        ("GetNamedPipeClientProcessId", GetNamedPipeClientProcessId),
+        ("GetNamedPipeServerProcessId", GetNamedPipeServerProcessId),
+        ("RtlDeleteFunctionTable", RtlDeleteFunctionTable),
+    ] {
+        assert_eq!(ExtendedWin32Api::lookup("KERNEL32.dll", name), Some(api));
+    }
+}
+
+#[test]
+fn automation_ordinals_match_named_exports_and_remain_library_scoped() {
+    for (dll, ordinal, name) in [
+        ("oleaut32.dll", 4, "SysAllocStringLen"),
+        ("oleaut32.dll", 313, "VarBstrCat"),
+        ("OLEAUT32.DLL", 162, "LoadRegTypeLib"),
+        ("oleaut32.dll", 411, "SafeArrayCreateVector"),
+        ("winspool.drv", 203, "GetDefaultPrinterW"),
+        ("shlwapi.dll", 437, "IsOS"),
+    ] {
+        let api = ExtendedWin32Api::lookup(dll, name).unwrap();
+        assert_eq!(ExtendedWin32Api::lookup_ordinal(dll, ordinal), Some(api));
+        assert_ne!(ExtendedWin32Api::lookup_ordinal("ws2_32.dll", ordinal), Some(api));
+    }
+}
+
+#[test]
+fn pointer_device_subscription_is_a_user32_export() {
+    for name in ["GetPointerDevice", "GetPointerDevices", "GetPointerPenInfo", "GetPointerDeviceRects"] {
+        assert!(ExtendedWin32Api::lookup("user32.dll", name).is_some());
+        assert_eq!(ExtendedWin32Api::lookup("gdi32.dll", name), None);
+    }
+    let name = "RegisterPointerDeviceNotifications";
+    assert_eq!(ExtendedWin32Api::lookup("USER32.dll", name),
+               Some(ExtendedWin32Api::RegisterPointerDeviceNotifications));
+    assert_eq!(ExtendedWin32Api::lookup("gdi32.dll", name), None);
 }

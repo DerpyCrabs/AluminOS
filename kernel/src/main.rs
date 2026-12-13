@@ -127,6 +127,18 @@ mod smp_foreign;
 mod smp_network_probe;
 mod native_http;
 mod remote_control;
+macro_rules! native_address {
+    ($dll:expr, $name:expr, $($($lib:literal)|+ => { $($pattern:pat => $addr:expr,)* },)*) => {{
+        let stem = $dll;
+        $(if $(stem.eq_ignore_ascii_case($lib))||+ {
+            return match $name {
+                $($pattern => Some($addr as *const () as u64),)*
+                _ => None,
+            };
+        })*
+        None
+    }};
+}
 mod win64_crt;
 mod win64_heap;
 mod file_cache;
@@ -139,8 +151,12 @@ mod win64_extended;
 mod win64_crypto;
 mod win64_locale_ansi;
 mod win64_sync_once;
+mod win64_overlapped;
 mod win64_sysinfo_fs;
 mod win64_sysapi;
+mod win64_security;
+mod win64_jobs;
+mod win64_isolated;
 mod win64_winhttp;
 mod win64_audio;
 mod win64_registry;
@@ -1053,11 +1069,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     gpu
                 };
                 let gpu=if let Some(mut intel)=namespace.intel.take() {
-                    let (mode,scanout)=if let Some(hdmi)=intel_application::discover_display(&intel) {
-                        let scanout=intel_application::GraphicsOwner::start_outputs(&mut intel,&hdmi,true);
-                        ((hdmi.0,hdmi.1),scanout)
-                    } else {
-                        let (dp,scanout)=intel.start_primary_dp().unwrap_or_else(||{
+                    let (mode,scanout)=intel_application::GraphicsOwner::start_outputs(&mut intel,true)
+                        .unwrap_or_else(||{
                             application_runtime::log_line(format_args!("AluminOS: Intel primary DisplayPort startup failed"));
                             if let (Some(peer),Some(radio))=(proof.journal_peer,namespace.wifi.as_mut()) {
                                 if matches!(wifi_network::early_journal(host,radio,peer,proof.journal_key.as_ref()),Ok(true)) {
@@ -1066,8 +1079,6 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                             }
                             application_runtime::fatal("Intel display startup failed")
                         });
-                        ((dp.mode,dp.timings),scanout)
-                    };
                     Some(browser_gpu::Device::Intel(alloc::boxed::Box::new(intel),frames,mode,scanout))
                 } else {
                     namespace.nvidia_display.take().map(|gpu|browser_gpu::Device::Nvidia(nvidia_device(alloc::boxed::Box::new(gpu))))

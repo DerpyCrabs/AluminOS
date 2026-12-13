@@ -1,7 +1,7 @@
 //! One authenticated diagnostics connection on the runtime network owner.
 use alloc::{format, vec, vec::Vec};
 use aluminos_network::{Connection, Network, Received, State};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 use crate::system_power::{reboot_requested, reset_machine};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -32,11 +32,19 @@ struct Config {
 static CONFIG: spin::Once<Config> = spin::Once::new();
 static LAUNCH: crate::local_lock::LocalLock<Option<(u8,Vec<u8>)>> = crate::local_lock::LocalLock::new(None);
 
+// Only the foreground owner may wake or join application threads. A
+// delayed stop must never act on the next launch.
+static STOP_PID: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) fn has_pending_launch() -> bool {
-    LAUNCH.with(|slot| slot.is_some())
+    STOP_PID.load(Ordering::Acquire) != 0 || LAUNCH.with(|slot| slot.is_some())
 }
 
 pub(crate) fn dispatch_launch() {
+    let stop = STOP_PID.swap(0, Ordering::AcqRel);
+    if stop != 0 && stop == crate::win64_multiprocess::primary_pid() {
+        crate::win64_runtime::request_shutdown();
+    }
     let Some((app,arguments)) = LAUNCH.with(Option::take) else {return;};
     let accepted = match app {
         1 => {
@@ -54,6 +62,12 @@ pub(crate) fn dispatch_launch() {
         _ => return,
     };
     crate::application_runtime::record(format_args!("remote launch app=Some({app}) accepted={accepted}"));
+}
+
+static KEYPRESS: crate::local_lock::LocalLock<Option<[u8; 2]>> = crate::local_lock::LocalLock::new(None);
+
+pub(crate) fn take_keypress() -> Option<[u8; 2]> {
+    KEYPRESS.with(Option::take)
 }
 
 static POINTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -88,7 +102,7 @@ pub(crate) struct Session {
     deadline: u64,
     command: Option<u8>,
     pending_snapshot: Option<Vec<u8>>,
-    pending_screenshot: bool,
+    pending_screenshot: Option<u8>,
 }
 struct ControlServer {
     config: &'static Config,
@@ -206,7 +220,7 @@ impl aluminos_network::RuntimeService for ControlServer {
                 Ok(State::Connecting) => return true,
                 Ok(State::Connected) => self.active.push((id, Session {
                     config: self.config, challenge: None, request: Vec::new(),
-                    output: Vec::new(), sent: 0, deadline: now.saturating_add(5000), command: None, pending_snapshot: None, pending_screenshot: false,
+                    output: Vec::new(), sent: 0, deadline: now.saturating_add(5000), command: None, pending_snapshot: None, pending_screenshot: None,
                 })),
                 _ => { let _ = net.release(id); }
             }
@@ -261,10 +275,10 @@ impl Session {
         if self.pending_snapshot.is_some() {
             return self.send_snapshot();
         }
-        if self.pending_screenshot {
+        if let Some(op) = self.pending_screenshot {
             if let Some(bytes) = crate::browser_gpu::take_screenshot() {
-                self.pending_screenshot = false;
-                return self.respond(24, &bytes);
+                self.pending_screenshot = None;
+                return self.respond(op, &bytes);
             }
             return Some(());
         }
@@ -283,7 +297,7 @@ impl Session {
         }
         if self.request.len() + bytes.len() > 4+4096+32 { return None; }
         self.request.extend(bytes);
-        let body = match *self.request.first()? { 14 => 6, 5 | 12 | 22 => 25, 11 => 17, 9 | 23 => 2, 10 => {
+        let body = match *self.request.first()? { 14 => 6, 25 => 3, 27 => 9, 5 | 12 | 22 => 25, 11 => 17, 9 | 23 => 2, 10 => {
             if self.request.len()<4 {return Some(());}
             let size=u16::from_be_bytes([self.request[2],self.request[3]]) as usize;
             if size>4096 {return None;}
@@ -302,6 +316,7 @@ impl Session {
                 let (foreground, dispatch_ms) = crate::application_runtime::foreground_status(now);
                 let mut status=format!("network-owner=running monotonic_ms={now} ipv4={:?} foreground={foreground} dispatch_ms={dispatch_ms}\n",
                     net.ipv4_configuration().map(|c| c.address));
+                if net.control_only() { status.push_str("network-mode=control-only\n"); }
                 {
                     use core::fmt::Write;
                     writeln!(status,"foreground-task={}",crate::browser_guest::FOREGROUND_TASK.state()).ok();
@@ -467,10 +482,13 @@ impl Session {
                     b"invalid\n".to_vec()
                 }
             }
-            24 => {
-                crate::browser_gpu::request_screenshot();
+            24 | 27 => {
+                let region = (cmd == 27).then(|| core::array::from_fn(|i| {
+                    u16::from_be_bytes([self.request[1 + i * 2], self.request[2 + i * 2]])
+                }));
+                crate::browser_gpu::request_screenshot(region);
                 crate::browser_guest::wake_foreground();
-                self.pending_screenshot = true;
+                self.pending_screenshot = Some(cmd);
                 self.deadline = now.saturating_add(10_000);
                 return Some(());
             }
@@ -507,6 +525,34 @@ impl Session {
                 let mut response = vec![u8::from(renewed)];
                 response.extend_from_slice(&self.config.boot_id);
                 response
+            }
+            28 => {
+                if net.restrict_to_control(id).is_ok() { b"control-only\n".to_vec() }
+                else { b"unavailable\n".to_vec() }
+            }
+            26 => {
+                let (running, workers) = crate::win64_runtime::status_summary();
+                let pid = crate::win64_multiprocess::primary_pid();
+                if (running || workers != 0) && pid != 0 {
+                    STOP_PID.store(pid, Ordering::Release);
+                    crate::browser_guest::wake_foreground();
+                    b"requested\n".to_vec()
+                } else {
+                    b"idle\n".to_vec()
+                }
+            }
+            25 => {
+                let (modifiers, key) = (self.request[1], self.request[2]);
+                if modifiers > 15 || !matches!(key, 4..=56 | 58..=69 | 73..=82) { return None; }
+                let queued = KEYPRESS.with(|slot| {
+                    if slot.is_some() { return false; }
+                    *slot = Some([modifiers, key]);
+                    true
+                });
+                if queued {
+                    crate::browser_guest::wake_foreground();
+                    b"queued\n".to_vec()
+                } else { b"busy\n".to_vec() }
             }
             14 => {
                 let action=self.request[5];

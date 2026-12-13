@@ -2449,28 +2449,7 @@ pub(crate) fn reset_process_state() {
 
 /// Convenience symbol lookup for `winmm.dll` `waveOut*` exports.
 pub(crate) fn resolve_audio_symbol(dll: &str, name: &str) -> Option<u64> {
-    let base = dll.strip_suffix(".dll").or_else(|| dll.strip_suffix(".DLL")).unwrap_or(dll);
-    if !base.eq_ignore_ascii_case("winmm") {
-        return None;
-    }
-    let ptr: *const () = match name {
-        "waveOutGetNumDevs" => waveOutGetNumDevs as *const (),
-        "waveOutGetDevCapsW" => waveOutGetDevCapsW as *const (),
-        "waveOutGetDevCapsA" => waveOutGetDevCapsA as *const (),
-        "waveOutOpen" => waveOutOpen as *const (),
-        "waveOutPrepareHeader" => waveOutPrepareHeader as *const (),
-        "waveOutUnprepareHeader" => waveOutUnprepareHeader as *const (),
-        "waveOutWrite" => waveOutWrite as *const (),
-        "waveOutReset" => waveOutReset as *const (),
-        "waveOutClose" => waveOutClose as *const (),
-        "waveOutPause" => waveOutPause as *const (),
-        "waveOutRestart" => waveOutRestart as *const (),
-        "waveOutGetPosition" => waveOutGetPosition as *const (),
-        "waveOutGetVolume" => waveOutGetVolume as *const (),
-        "waveOutSetVolume" => waveOutSetVolume as *const (),
-        _ => return None,
-    };
-    Some(ptr as u64)
+    aluminos_win64::win64_audio_exports!(native_address, aluminos_win64::extended_abi::canonical_system_dll(dll), name)
 }
 
 #[allow(dead_code)]

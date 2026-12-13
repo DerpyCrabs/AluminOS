@@ -1818,31 +1818,5 @@ fn msvcrt_c_specific_handler(_rec: u64, _frame: u64, _ctx: u64, _disp: u64) -> u
 static MSVCRT_MB_CUR_MAX: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(1);
 
 fn resolve_msvcrt_compat_symbol(name: &str) -> Option<u64> {
-    Some(match name {
-        "__C_specific_handler" => msvcrt_c_specific_handler as *const () as u64,
-        "___lc_codepage_func" => msvcrt_lc_codepage_func as *const () as u64,
-        "__dllonexit" => msvcrt_dllonexit as *const () as u64,
-        "__iob_func" => msvcrt_iob_func as *const () as u64,
-        "__mb_cur_max" => (&MSVCRT_MB_CUR_MAX as *const core::sync::atomic::AtomicI32) as u64,
-        "_amsg_exit" => msvcrt_amsg_exit as *const () as u64,
-        "_getcwd" => msvcrt_getcwd as *const () as u64,
-        "_onexit" => msvcrt_onexit as *const () as u64,
-        "_putenv" | "putenv" => msvcrt_putenv as *const () as u64,
-        "_setjmp" => crt_setjmp as *const () as u64,
-        "_stricmp" => msvcrt_stricmp as *const () as u64,
-        "_ultoa" => msvcrt_ultoa as *const () as u64,
-        "_unlock" | "_lock" => crt_noop_1 as *const () as u64,
-        "_vsnwprintf" => msvcrt_vsnwprintf as *const () as u64,
-        "bsearch" => msvcrt_bsearch as *const () as u64,
-        "exit" => crt_exit as *const () as u64,
-        "feof" => msvcrt_feof as *const () as u64,
-        "fprintf" => msvcrt_fprintf as *const () as u64,
-        "fwprintf" => msvcrt_fwprintf as *const () as u64,
-        "printf" => msvcrt_printf as *const () as u64,
-        "signal" => msvcrt_signal as *const () as u64,
-        "strcspn" => msvcrt_strcspn as *const () as u64,
-        "vfprintf" => msvcrt_vfprintf as *const () as u64,
-        "wcschr" => msvcrt_wcschr as *const () as u64,
-        _ => return None,
-    })
+    aluminos_win64::win64_crt_exports!(native_address, "ucrtbase", name)
 }

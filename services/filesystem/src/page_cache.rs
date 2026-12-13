@@ -95,6 +95,7 @@ impl Default for Policy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WritebackPlan {
     pub key: InodeKey,
+    pub ext4_gen: Option<u32>,
     pub pre_truncate: Option<u64>,
     pub runs: Vec<(u64, FolioBytes)>,
     pub final_size: Option<u64>,
@@ -397,6 +398,9 @@ struct InodeEntry {
     clean_bytes: usize,
     dirty_extents: BTreeMap<u64, DirtyBuf>,
     in_flight_extents: BTreeMap<u64, FolioBytes>,
+    in_flight_truncate: Option<u64>,
+    writeback_invalidated: bool,
+    retry_required: bool,
     dirty_bytes: usize,
     logical_size: Option<u64>,
     pending_truncate: Option<u64>,
@@ -411,6 +415,14 @@ struct InodeEntry {
     open_handles: core::sync::atomic::AtomicU32,
     errseq: u32,
     last_error: Option<Error>,
+}
+
+/// One decision made under the same shard lock as plan extraction.
+pub enum Drain {
+    Clean,
+    Orphan,
+    Wait,
+    Flush(WritebackPlan),
 }
 
 impl InodeEntry {
@@ -447,6 +459,12 @@ impl InodeEntry {
     fn clear_dirty(&mut self) -> usize {
         let removed = self.dirty_bytes;
         self.dirty_extents.clear();
+        // Outstanding plans own their buffers. Readers of a recycled inode
+        // must never see the previous generation's in-flight overlay.
+        self.in_flight_extents.clear();
+        self.in_flight_truncate = None;
+        self.writeback_invalidated = self.writeback_in_flight;
+        self.retry_required = false;
         self.dirty_bytes = 0;
         self.pending_truncate = None;
         self.first_dirty_ns = None;
@@ -711,7 +729,7 @@ impl InodeEntry {
     }
 
     /// Trim dirty extents beyond `new_size` and invalidate clean cache without
-    /// setting `pending_truncate` (caller immediately executes disk truncate).
+    /// setting `pending_truncate` (the disk truncate has committed).
     fn trim_dirty_tail(&mut self, new_size: u64) -> (isize, isize) {
         self.generation = self.generation.wrapping_add(1);
         let prev_dirty = self.dirty_bytes;
@@ -736,6 +754,7 @@ impl InodeEntry {
         }
         self.pending_truncate = None;
         if self.dirty_extents.is_empty() {
+            self.retry_required = false;
             self.first_dirty_ns = None;
             self.logical_size = None;
         } else {
@@ -908,6 +927,30 @@ impl InodeEntry {
         }
     }
 
+    // A partial transaction can have committed a prefix. Replay at the same
+    // offsets, never as append, and only fill holes left by newer writes.
+    fn restore_failed(&mut self, runs: BTreeMap<u64, FolioBytes>, truncate: Option<u64>) {
+        for (start, bytes) in runs {
+            let end = (start + bytes.len() as u64).min(self.pending_truncate.unwrap_or(u64::MAX));
+            let mut cursor = start;
+            while cursor < end {
+                if let Some((&off, newer)) = self.dirty_extents.range(..=cursor).next_back() {
+                    let through = off + newer.len() as u64;
+                    if through > cursor { cursor = through; continue; }
+                }
+                let stop = self.dirty_extents.range(cursor..end).next().map_or(end, |(&off, _)| off);
+                let data = &bytes.as_slice()[(cursor - start) as usize..(stop - start) as usize];
+                self.dirty_extents.insert(cursor, DirtyBuf::Heap(data.to_vec()));
+                self.dirty_bytes += data.len();
+                cursor = stop;
+            }
+        }
+        if let Some(size) = truncate {
+            self.pending_truncate = Some(self.pending_truncate.map_or(size, |next| next.min(size)));
+        }
+        self.retry_required = self.is_dirty();
+    }
+
     fn take_writeback_plan(&mut self, key: InodeKey, max_bytes: usize) -> Option<(WritebackPlan, usize)> {
         if self.writeback_in_flight || self.unlinked || !self.is_dirty() {
             return None;
@@ -915,6 +958,8 @@ impl InodeEntry {
         self.writeback_in_flight = true;
         self.in_flight_extents.clear();
         let pre_truncate = self.pending_truncate.take();
+        self.in_flight_truncate = pre_truncate;
+        self.writeback_invalidated = false;
         let mut runs: Vec<(u64, FolioBytes)> = Vec::new();
         let mut taken_bytes = 0usize;
         let cap = max_bytes.max(4096);
@@ -997,6 +1042,7 @@ impl InodeEntry {
         Some((
             WritebackPlan {
                 key,
+                ext4_gen: self.ext4_gen,
                 pre_truncate,
                 runs,
                 final_size,
@@ -1021,6 +1067,7 @@ pub struct InodeStatOverlay {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WritebackFinishOutcome {
     pub was_in_flight: bool,
+    pub restored_bytes: usize,
     pub clean_delta: isize,
     pub committed_size: Option<u64>,
     pub generation: u64,
@@ -1314,6 +1361,8 @@ impl FileCacheShard {
         let mut clean_removed = 0usize;
         if let Some(new_gen) = ext4_gen {
             if e.ext4_gen.is_some_and(|old| old != new_gen) {
+                e.errseq = 0;
+                e.last_error = None;
                 e.generation = e.generation.wrapping_add(1);
                 dirty_removed = e.clear_dirty();
                 clean_removed = e.clear_clean();
@@ -1934,6 +1983,10 @@ impl FileCacheShard {
     /// filesystem generation so delayed unlinks for a prior occupant are ignored.
     pub fn discard_for_new_inode(&mut self, key: InodeKey, ext4_gen: u32) -> (isize, isize) {
         let e = self.entries.entry(key).or_default();
+        // Another opener can already have staged writes after publication.
+        if e.ext4_gen == Some(ext4_gen) { return (0, 0); }
+        e.errseq = 0;
+        e.last_error = None;
         e.generation = e.generation.wrapping_add(1);
         let dirty_removed = e.clear_dirty();
         let clean_removed = e.clear_clean();
@@ -1956,6 +2009,16 @@ impl FileCacheShard {
             }
         }
         -(removed as isize)
+    }
+
+    pub fn drain_step(&mut self, key: InodeKey, max_bytes: usize) -> Drain {
+        let Some(e) = self.entries.get_mut(&key) else { return Drain::Clean };
+        if e.writeback_in_flight { return Drain::Wait; }
+        if e.unlinked { return Drain::Orphan; }
+        match e.take_writeback_plan(key, max_bytes) {
+            Some((plan, _)) => Drain::Flush(plan),
+            None => Drain::Clean,
+        }
     }
 
     pub fn take_writeback_plan(&mut self, key: InodeKey, max_bytes: usize) -> Option<(WritebackPlan, usize)> {
@@ -1991,6 +2054,7 @@ impl FileCacheShard {
                     && mount.is_none_or(|m| k.mount == m)
                     && !e.writeback_in_flight
                     && !e.unlinked
+                    && !e.retry_required
                     && e.is_dirty()
                     && (force_all
                         || bg_active
@@ -2022,14 +2086,26 @@ impl FileCacheShard {
         };
         let was_in_flight = e.writeback_in_flight;
         e.writeback_in_flight = false;
-        let in_flight = core::mem::take(&mut e.in_flight_extents);
+        let mut in_flight = core::mem::take(&mut e.in_flight_extents);
+        let truncate = e.in_flight_truncate.take();
+        let before = e.dirty_bytes;
         let mut clean_delta: isize = 0;
         let mut committed_size: Option<u64> = None;
 
-        if let Err(err) = result {
+        if !was_in_flight || e.writeback_invalidated {
+            // A late completion belongs to a discarded generation.
+        } else if let Err(err) = result {
             e.errseq = e.errseq.wrapping_add(1);
             e.last_error = Some(err);
-        } else if !e.unlinked && !e.is_dirty() {
+            e.restore_failed(core::mem::take(&mut in_flight), truncate);
+        } else if e.unlinked {
+            // The background open can race unlink and report NotFound.
+            // Retain the overlay for still-live descriptors in either case.
+            e.restore_failed(core::mem::take(&mut in_flight), truncate);
+        } else {
+            e.retry_required = false;
+        }
+        if was_in_flight && !e.writeback_invalidated && result.is_ok() && !e.unlinked && !e.is_dirty() {
             committed_size = e.logical_size;
             if allow_promote {
                 for (off, fb) in in_flight {
@@ -2064,6 +2140,7 @@ impl FileCacheShard {
                 e.logical_size = None;
             }
         }
+        let restored_bytes = e.dirty_bytes.saturating_sub(before);
         let generation = if e.is_empty() {
             self.entries.remove(&key);
             0
@@ -2073,6 +2150,7 @@ impl FileCacheShard {
         };
         WritebackFinishOutcome {
             was_in_flight,
+            restored_bytes,
             clean_delta,
             committed_size,
             generation,
@@ -2092,11 +2170,16 @@ impl FileCacheShard {
         }
     }
 
+    pub fn has_failed_writeback(&self, mount: u64) -> bool {
+        self.entries.iter().any(|(key, e)| key.mount == mount && !e.unlinked && e.retry_required)
+    }
+
     pub fn has_expired_or_dirty(&self, now_ns: u64, expire_ns: u64, any_dirty: bool) -> bool {
         self.entries.iter().any(|(k, e)| {
             !is_virtual_inode(k.inode)
                 && !e.writeback_in_flight
                 && !e.unlinked
+                && !e.retry_required
                 && e.is_dirty()
                 && (any_dirty
                     || e.first_dirty_ns
@@ -2343,7 +2426,8 @@ impl FileCache {
     }
 
     pub fn finish_writeback(&mut self, key: InodeKey, result: Result<(), Error>) {
-        self.shards[key.shard_index()].finish_writeback(key, result);
+        let outcome = self.shards[key.shard_index()].finish_writeback_and_promote(key, result, false);
+        self.dirty_bytes += outcome.restored_bytes;
     }
 
     pub fn errseq_snapshot(&self, key: InodeKey) -> u32 {
@@ -2494,6 +2578,76 @@ mod tests {
         assert!(r.hit && &out == b"temp-data");
         cache.on_close(orphan);
         assert_eq!(cache.dirty_bytes(), 0);
+    }
+
+    #[test]
+    fn drain_preserves_an_open_orphan_and_waits_only_for_a_real_writer() {
+        let mut shard = FileCacheShard::new();
+        let key = InodeKey::new(1, 42);
+        assert!(matches!(shard.drain_step(key, 4096), Drain::Clean));
+        shard.on_open_with_gen(key, Some(12));
+        shard.on_open_with_gen(key, Some(12));
+        shard.stage_write(key, 0, b"before", Some(0), 1);
+        assert!(matches!(shard.drain_step(key, 4096), Drain::Flush(_)));
+        shard.mark_unlinked_if_gen(key, 12);
+        assert!(matches!(shard.drain_step(key, 4096), Drain::Wait));
+        shard.finish_writeback(key, Ok(()));
+        shard.stage_write(key, 6, b"after", Some(0), 2);
+        for _ in 0..2 { assert!(matches!(shard.drain_step(key, 4096), Drain::Orphan)); }
+        let mut data = [0; 11];
+        shard.overlay_dirty(key, 0, &mut data);
+        assert_eq!(&data, b"beforeafter");
+        assert_eq!(shard.on_close(key), (0, 0));
+        shard.truncate(key, 3, 3);
+        assert_eq!(shard.on_close_with_reap(key), (-3, 0, true));
+        assert!(matches!(shard.drain_step(key, 4096), Drain::Clean));
+    }
+
+    #[test]
+    fn failed_plan_is_retryable_without_overwriting_newer_bytes_or_spinning() {
+        for error in [Error::Io, Error::NoSpace] {
+            let key = InodeKey::new(1, 44);
+            let mut cache = FileCache::new(test_policy());
+            cache.stage_write(key, 0, b"abcdefg", Some(0), 1);
+            let _old = cache.take_inode_plan(key).unwrap();
+            cache.stage_write(key, 2, b"XY", Some(0), 2);
+            cache.finish_writeback(key, Err(error));
+            assert_eq!(cache.dirty_bytes(), 7);
+            assert!(cache.take_next_writeback_plan(u64::MAX, true).is_none());
+            let retry = cache.take_inode_plan(key).unwrap();
+            let mut data = [0; 7];
+            for (off, bytes) in retry.runs {
+                data[off as usize..off as usize + bytes.len()].copy_from_slice(bytes.as_slice());
+            }
+            assert_eq!(&data, b"abXYefg");
+            cache.finish_writeback(key, Ok(()));
+            assert_eq!(cache.check_errseq(key, 0), Some((1, error)));
+            assert_eq!(cache.dirty_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_writeback_respects_generation_change_and_truncation() {
+        let key = InodeKey::new(1, 45);
+        let mut shard = FileCacheShard::new();
+        shard.discard_for_new_inode(key, 1);
+        shard.stage_write(key, 0, b"abcdefg", Some(0), 1);
+        let _old = shard.take_writeback_plan(key, 4096).unwrap();
+        shard.truncate(key, 2, 2);
+        shard.finish_writeback(key, Err(Error::NoSpace));
+        let (retry, _) = shard.take_writeback_plan(key, 4096).unwrap();
+        assert_eq!(retry.pre_truncate, Some(2));
+        assert_eq!(retry.taken_bytes, 2);
+        shard.discard_for_new_inode(key, 2);
+        let mut data = [0; 7];
+        shard.overlay_dirty(key, 0, &mut data);
+        assert_eq!(data, [0; 7]);
+        shard.stage_write(key, 0, b"new", Some(0), 3);
+        assert_eq!(shard.discard_for_new_inode(key, 2), (0, 0));
+        shard.finish_writeback(key, Err(Error::Io));
+        assert_eq!(shard.errseq_snapshot(key), 0);
+        let (new, _) = shard.take_writeback_plan(key, 4096).unwrap();
+        assert_eq!(new.runs[0].1.as_slice(), b"new");
     }
 
     #[test]

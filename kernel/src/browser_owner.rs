@@ -67,7 +67,6 @@ pub struct BrowserOwner {
     compositor_wait:spin::Once<ExecutorWake>,
     foreground_wake:core::sync::atomic::AtomicBool,
     last_occluded_gpu_pump:AtomicU64,
-    last_browser_input_ns:AtomicU64,
 }
 struct NativeSeat {
     devices: alloc::vec::Vec<crate::input_device::NativeInput>,
@@ -166,6 +165,9 @@ impl BrowserOwner {
         };
         let gpu=inputs.gpu.take().map(|d|core::cell::UnsafeCell::new(crate::browser_gpu::Backend::new(d,host)));
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
+        if gpu.is_none() {
+            crate::desktop_window::install_software(aluminos_desktop::shell::active_output(&state.desktop));
+        }
         let result = Self {
             host,
             frames,
@@ -191,7 +193,6 @@ impl BrowserOwner {
             compositor_wait:spin::Once::new(),
             foreground_wake:core::sync::atomic::AtomicBool::new(false),
             last_occluded_gpu_pump:AtomicU64::new(0),
-            last_browser_input_ns:AtomicU64::new(0),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
             inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,editor_snapshot:None}),
         };
@@ -405,28 +406,73 @@ impl BrowserOwner {
     pub(crate) fn import_window_image(&self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32>{
         self.with_gpu(|gpu|unsafe{gpu.import_window_image(image)})
     }
-    #[inline]
-    fn is_win64_bg_idle(&self, now: u64) -> bool {
-        crate::win64_runtime::is_running()
-            && !crate::desktop_window::scanout_exclusive()
-            && now.saturating_sub(self.last_browser_input_ns.load(Ordering::Relaxed))
-                >= 2_000_000_000
+    fn idle_deadline(&self, last_active: u64) -> Option<u64> {
+        let (all_irq, input_ready, has_pending_input) = {
+            let _mask = self.irq_mask();
+            let mut input = self.inputs.lock();
+            let pending = !input.pending.is_empty();
+            let mut ready = input.leds != input.routing.lock_leds();
+            for device in &mut input.devices {
+                ready |= device.prepare_wait(true).unwrap_or_else(|_| self.die());
+            }
+            (
+                !input.devices.is_empty() && input.devices.iter().all(|device| device.irq().is_some()),
+                ready,
+                pending,
+            )
+        };
+        if input_ready {
+            return None;
+        }
+        // Under exclusive fullscreen scanout, use a low-frequency 250 ms safety
+        // deadline (well above C10's 3 ms residency threshold) so CPU 0 stays in
+        // deep C10 while IPC/release/input/Resume can never suffer a lost wakeup.
+        let now = self.host.now_ns();
+        let deadline = if crate::desktop_window::scanout_exclusive()
+            && all_irq
+            && !has_pending_input
+            && !crate::desktop_window::has_pending_updates()
+        {
+            Some(compositor_deadline::next_with_poll(now, 0, 250_000_000).unwrap_or_else(|| self.die()))
+        } else {
+            let visible = self.state(|s| s.has_visible_gpu_view());
+            let gpu_active = self.gpu.is_some()
+                && self.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
+
+            let quiescent = last_active == 0 || now.saturating_sub(last_active) >= 2_000_000_000;
+            use compositor_deadline::{Activity, Profile};
+            let activity = if has_pending_input || gpu_active || crate::browser_gpu::screenshot_pending()
+                || crate::desktop_window::has_pending_updates() {
+                Activity::Busy
+            } else if all_irq || (quiescent && {
+                let _mask = self.irq_mask();
+                self.inputs.lock().devices.is_empty()
+            }) {
+                Activity::Idle
+            } else if quiescent {
+                Activity::PollInput
+            } else {
+                Activity::Busy
+            };
+            let profile = match crate::system_power::power_profile() {
+                crate::system_power::PROFILE_PERFORMANCE => Profile::Performance,
+                crate::system_power::PROFILE_POWER_SAVER => Profile::PowerSaver,
+                _ => Profile::Balanced,
+            };
+            let poll_ns = compositor_deadline::poll_interval(activity, profile);
+            let renderer_deadline = if visible {
+                self.compositor_deadline.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            Some(compositor_deadline::next_with_poll(now, renderer_deadline, poll_ns).unwrap_or_else(|| self.die()))
+        };
+        deadline
     }
+
     fn poll_input(&self)->bool {
         self.assert_state_context();
         let mut gpu_progress=false;
-        {
-            let request=self.refresh_request.swap(0,Ordering::AcqRel);
-            if request!=0 {
-                let index=(request>>32) as usize;
-                let rate=request as u32;
-                if self.with_gpu(|gpu|gpu.select_refresh(index,rate)).is_ok() {
-                    self.output_timing[index].1.store(u64::from(rate),Ordering::Release);
-                    self.state(|s|s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision"));
-                }
-                gpu_progress=true;
-            }
-        }
         {gpu_progress|=crate::desktop_window::tick(self);}
         if self.gpu.is_some() && let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-retirement failed error={error}"));self.die()
@@ -439,6 +485,24 @@ impl BrowserOwner {
                 else {crate::browser_guest::native_failure(format_args!("gpu-output-composition output={index} stamp={stamp} upload-bytes={uploaded} textures={textures} draws={draws} cpu-compose=0"));}
             }
         }
+        // Retire any prior flip first. A busy output retains its request and
+        // cannot be overwritten by a second caller while the mode is changing.
+        let request = self.refresh_request.load(Ordering::Acquire);
+        if request != 0 {
+            let index = (request >> 32) as usize;
+            let rate = request as u32;
+            let result = self.with_gpu(|gpu| gpu.select_refresh(index, rate));
+            if result != Ok(false) {
+                if let Err(error) = result {
+                    crate::browser_guest::native_failure(format_args!("refresh failed output={index} rate={rate} error={error}"));
+                } else {
+                    self.output_timing[index].1.store(u64::from(rate), Ordering::Release);
+                }
+                self.refresh_request.store(0, Ordering::Release);
+                self.state(|s| s.shell_revision = s.shell_revision.checked_add(1).expect("shell revision"));
+                gpu_progress = true;
+            }
+        }
         // Admit page work after retiring the previous composition and before
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
@@ -447,28 +511,11 @@ impl BrowserOwner {
         // native cadence while idle WebContent packs automatically onto LP-E.
         if self.gpu.is_some() {
             let now = self.host.now_ns();
-            let win64_bg_idle = self.is_win64_bg_idle(now);
             let should_pump = crate::browser_guest::shutdown_requested()
-                || (!crate::desktop_window::scanout_exclusive()
-                    && !win64_bg_idle
-                    && self.state(|s| s.has_visible_gpu_view()))
-                || {
-                    let last = self.last_occluded_gpu_pump.load(Ordering::Relaxed);
-                    let interval = if win64_bg_idle {
-                        5_000_000_000
-                    } else if crate::desktop_window::scanout_exclusive() {
-                        500_000_000
-                    } else {
-                        2_000_000_000
-                    };
-                    if now.saturating_sub(last) >= interval {
-                        self.last_occluded_gpu_pump.store(now, Ordering::Relaxed);
-                        true
-                    } else {
-                        false
-                    }
-                };
+                || self.state(|s| s.has_visible_gpu_view())
+                || now.saturating_sub(self.last_occluded_gpu_pump.load(Ordering::Relaxed)) >= 250_000_000;
             if should_pump {
+                self.last_occluded_gpu_pump.store(now, Ordering::Relaxed);
                 unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;}
                 gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};
             }
@@ -481,6 +528,9 @@ impl BrowserOwner {
         }
         let progressed;
         let ready=self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die()));
+        if ready && self.gpu.is_none() && crate::browser_gpu::screenshot_pending() {
+            self.state(|s| s.capture_software_output());
+        }
         let mut frames=if ready {let _mask=self.irq_mask();self.shell_frames.lock().take_ready()} else {Vec::new()};
         let schedule = {
             let _mask=self.irq_mask();
@@ -505,6 +555,16 @@ impl BrowserOwner {
                     batches.device_boundary();
                     device.poll(256,&mut batches).unwrap_or_else(|_|self.die());
                 }
+                if let Some([modifiers, key]) = crate::remote_control::take_keypress() {
+                    // A single request releases the key before releasing its modifiers,
+                    // even if the remote connection disappears.
+                    batches.device_boundary();
+                    let mut keyboard = aluminos_usb::hid::Keyboard::default();
+                    for report in [[modifiers, 0, key, 0, 0, 0, 0, 0], [modifiers, 0, 0, 0, 0, 0, 0, 0]] {
+                        keyboard.report(&report, &mut batches).unwrap_or_else(|_| self.die());
+                    }
+                    keyboard.disconnect(&mut batches);
+                }
                 if let Some((x,y,action))=crate::remote_control::take_pointer() {
                     use aluminos_input::{Axis,Button,Event};
                     batches.0.push(alloc::vec![Event::Absolute{axis:Axis::X,position:x},Event::Absolute{axis:Axis::Y,position:y}]);
@@ -514,7 +574,6 @@ impl BrowserOwner {
                 }
                 if !batches.0.is_empty() {
                     let now = self.host.now_ns();
-                    self.last_browser_input_ns.store(now, Ordering::Relaxed);
                     crate::browser_smp::homes().boost_foreground(900, now.saturating_add(100_000_000));
                 }
                 crate::desktop_window::route_input(&mut batches.0);
@@ -712,10 +771,20 @@ impl BrowserOwner {
     }
     pub(crate) fn active_input_view(&self)->Option<u64> {
         let (surface,target)={let _mask=self.irq_mask();let inputs=self.inputs.lock();(inputs.routing.active_surface(),inputs.routing.active_view())};
-        if let Some(view)=surface {return self.state(|s|s.accepts_view(view).then_some(view));}
-        self.state(|s|match target {
-            None=>Some(1),Some(None)=>s.shell_view,
-            Some(Some(window))=>s.window_registry.live().find(|(_,_,w,_,closing)|*w==window && !closing).map(|(_,view,_,_,_)|view.0),
+        // A native client has a shell registry ID for its frame, but no
+        // browser editor. Only actual frontend views own preedit snapshots.
+        self.state(|s| {
+            let view = match (surface, target) {
+                (Some(view), _) => view,
+                (None, None) => 1,
+                (None, Some(None)) => s.shell_view?,
+                (None, Some(Some(window))) => s.window_registry.live()
+                    .find(|(_, _, w, _, closing)| *w == window && !closing)?.1.0,
+            };
+            if s.window_for_view(view).is_some_and(|w| s.sdl_windows.native_id(w).is_some()) {
+                return None;
+            }
+            (surface.is_none() || s.accepts_view(view)).then_some(view)
         })
     }
     pub fn refresh_input_overlay(&self) {
@@ -771,6 +840,7 @@ impl BrowserOwner {
     pub(crate) fn request_refresh(&self,index:usize,rate:u32)->bool {
         self.assert_owner();
         if !self.refresh_choices(index).contains(&rate) {return false;}
+        if self.refresh_request.load(Ordering::Acquire) != 0 {return false;}
         if self.output_timing[index].1.load(Ordering::Acquire)==u64::from(rate) {return true;}
         let request=((index as u64)<<32)|u64::from(rate);
         if self.refresh_request.compare_exchange(0,request,Ordering::AcqRel,Ordering::Acquire).is_err() {return false;}
@@ -927,6 +997,7 @@ unsafe impl NativeServices for BrowserOwner {
         self.host.now_ns()
     }
     fn poll(&self) {
+        crate::desktop_window::sync_clipboard(self);
         self.finish_usb_consumer(false);
         if crate::browser_diagnostics::BrowserProfile::owner_probe() { crate::browser_http_probe::progress(0); }
         let started=self.host.now_ns();
@@ -1365,74 +1436,12 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     if owner.poll_input() {
         LAST_COMPOSITOR_ACTIVITY_NS.store(owner.host.now_ns(), Ordering::Relaxed);
     } else {
-        let (all_irq, input_ready, has_pending_input) = {
-            let _mask = owner.irq_mask();
-            let mut input = owner.inputs.lock();
-            let pending = !input.pending.is_empty();
-            let mut ready = input.leds != input.routing.lock_leds();
-            for device in &mut input.devices {
-                ready |= device.prepare_wait(true).unwrap_or_else(|_| owner.die());
-            }
-            (
-                !input.devices.is_empty() && input.devices.iter().all(|device| device.irq().is_some()),
-                ready,
-                pending,
-            )
-        };
-        if input_ready {
+        let Some(deadline) = owner.idle_deadline(LAST_COMPOSITOR_ACTIVITY_NS.load(Ordering::Relaxed)) else {
             LAST_COMPOSITOR_ACTIVITY_NS.store(owner.host.now_ns(), Ordering::Relaxed);
             return 1;
-        }
-        // Under exclusive fullscreen scanout, use a low-frequency 250 ms safety
-        // deadline (well above C10's 3 ms residency threshold) so CPU 0 stays in
-        // deep C10 while IPC/release/input/Resume can never suffer a lost wakeup.
-        let now = owner.host.now_ns();
-        let deadline = if crate::desktop_window::scanout_exclusive()
-            && all_irq
-            && !has_pending_input
-            && !crate::desktop_window::has_pending_updates()
-        {
-            Some(compositor_deadline::next_with_poll(now, 0, 250_000_000).unwrap_or_else(|| owner.die()))
-        } else {
-            let win64_bg_idle = owner.is_win64_bg_idle(now);
-            let visible = owner.state(|s| s.has_visible_gpu_view()) && !win64_bg_idle;
-            let gpu_active = owner.gpu.is_some()
-                && owner.with_gpu(|gpu| Ok::<_, i32>(gpu.is_active())).unwrap_or(false);
-            let last_active = LAST_COMPOSITOR_ACTIVITY_NS.load(Ordering::Relaxed);
-            let quiescent = last_active == 0 || now.saturating_sub(last_active) >= 2_000_000_000;
-            let input_idle = !has_pending_input
-                && !gpu_active
-                && !crate::browser_gpu::screenshot_pending()
-                && !crate::desktop_window::has_pending_updates()
-                && (all_irq || {
-                    let _mask = owner.irq_mask();
-                    owner.inputs.lock().devices.is_empty()
-                });
-            let profile = crate::system_power::power_profile();
-            let poll_ns = if win64_bg_idle && !has_pending_input && !gpu_active && !crate::desktop_window::has_pending_updates() {
-                250_000_000
-            } else if !visible || (input_idle && (all_irq || quiescent)) {
-                if profile == crate::system_power::PROFILE_PERFORMANCE { 50_000_000 } else { 100_000_000 }
-            } else if quiescent && !has_pending_input && !gpu_active && !crate::desktop_window::has_pending_updates() {
-                // Polled input (PS/2 / I2C-HID) backs off when untouched for >= 2s
-                // and snaps immediately back to 4 ms on the first event.
-                match profile {
-                    crate::system_power::PROFILE_POWER_SAVER => 64_000_000,
-                    crate::system_power::PROFILE_PERFORMANCE => 16_000_000,
-                    _ => 32_000_000,
-                }
-            } else {
-                4_000_000
-            };
-            let renderer_deadline = if visible {
-                owner.compositor_deadline.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            Some(compositor_deadline::next_with_poll(now, renderer_deadline, poll_ns).unwrap_or_else(|| owner.die()))
         };
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
-            .wait(&owner.compositor_epoch,observed,deadline).unwrap_or_else(|_|owner.die());
+            .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
     }
     // Nonzero means this tick already handled progress or idle waiting; the
     // existing native ABI must not add a second userspace sleep afterwards.

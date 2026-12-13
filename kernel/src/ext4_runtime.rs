@@ -341,9 +341,19 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     let mut short=[0;2];if directory.readlink("jump",&mut short).map_err(|_|"native short readlink")?!=2||&short!=b"mo"{return Err("native readlink truncation")}
     let stat=file.metadata().map_err(|_|"native created stat")?;if stat.object!=u64::from(inode)||stat.links!=2{return Err("native hardlink identity")}
     directory.remove("moved",false,now).map_err(|_|"native moved unlink")?;
+    file.write(WritePosition::At(0),b"retained",now).map_err(|_|"native dirty before unlink")?;
     directory.remove("alias",false,now).map_err(|_|"native alias unlink")?;
     let mut bytes=[0;8];if file.read_at(0,&mut bytes).map_err(|_|"native orphan read")?!=8||&bytes!=b"retained"||file.metadata().map_err(|_|"native orphan stat")?.links!=0{return Err("native retained inode")}
-    file.sync(false).map_err(|_|"native orphan sync")?;drop(file);
+    file.sync(true).map_err(|_|"native orphan fdatasync")?;
+    file.write(WritePosition::At(0),b"orphaned",now).map_err(|_|"native dirty after unlink")?;
+    file.sync(false).map_err(|_|"native orphan sync")?;
+    if file.read_at(0,&mut bytes).map_err(|_|"native orphan reread")? != 8 || &bytes != b"orphaned" { return Err("native orphan lost writes"); }
+    file.truncate(4, now).map_err(|_|"native orphan truncate")?;
+    file.sync(false).map_err(|_|"native truncated orphan sync")?;
+    if file.read_at(0,&mut bytes).map_err(|_|"native truncated orphan read")? != 4 || &bytes[..4] != b"orph" {
+        return Err("native truncated orphan prefix");
+    }
+    drop(file);
     directory.remove("jump",false,now).map_err(|_|"native symlink unlink")?;
     drop(work);
     // Close the now-unlinked file and empty child directory before rmdir.

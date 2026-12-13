@@ -10,7 +10,7 @@
 #define VK_TIMEOUT 2
 typedef int VkResult;
 struct event_ops {uint64_t (*snapshot)(void *);void (*wait)(void *,uint64_t,uint64_t);};
-struct presenter {void *scene;uint64_t submitted,completed;unsigned output;bool flip_pending,failed;struct {void *owner;const struct event_ops *ops;} event;};
+struct presenter {void *scene;uint64_t submitted,completed,presented;unsigned output;bool flip_pending,failed;struct {void *owner;const struct event_ops *ops;} event;};
 static uint64_t now,epoch;
 static unsigned mode,waits,render_polls,flip_polls,races;
 static bool rendered,flipped;
@@ -42,6 +42,12 @@ static VkResult aluminos_nvk_scene_retire(void *scene){(void)scene;return mode==
 int main(void)
 {
  const struct event_ops ops={snapshot,wait_event};
+ struct presenter retained={.scene=&mode,.submitted=1,.flip_pending=true,.event={NULL,&ops}};
+ rendered=true;
+ assert(wait_presented(&retained,1,0)==VK_NOT_READY);
+ assert(wait_retired(&retained,1,0)==VK_SUCCESS);
+ flipped=true;
+ assert(wait_presented(&retained,1,0)==VK_SUCCESS);
  for(mode=0;mode<4;mode++) {
   now=1;epoch=waits=render_polls=flip_polls=races=0;rendered=flipped=false;
   struct presenter p={.flip_pending=true,.event={NULL,&ops}};

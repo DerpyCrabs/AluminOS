@@ -100,6 +100,88 @@ PE/DLL binaries directly into the shared address space:
   including Cyberpunk 2077, Geekbench 7.1.0, ripgrep, SQLite, PostgreSQL 17.4
   and Firefox.
 
+Ordinary Win64 processes share the system address space. On x86-64, trusted
+PE code runs at CPL1 with IOPL 0 so arithmetic sequences using POPFQ cannot
+disable preemption. The ABI bridge enters CPL0 without switching CR3. These
+levels still share supervisor pages and provide no memory isolation.
+
+A restricted primary
+token requires the x86 VMX/EPT path. The loader reserves a range in the same
+virtual address allocator and admits only private PE images, private stacks,
+TLS and supported host calls. Missing gates, handle inheritance and unsupported
+processor features fail admission. The Win32 access checks alone provide no
+memory isolation in the shared address space.
+
+#### Auditing Win64 imports
+
+`cargo win64-audit` compares ordinary and delay imports of x64 PE files with
+the same export tables the loader uses. Pass a file or a directory tree.
+Optionally add the Win32 projection from Microsoft's
+[windows-rs](https://github.com/microsoft/windows-rs) and one or more
+`--log` inputs from guest tracing.
+
+```sh
+mkdir -p target
+cargo +nightly-2026-10-26 win64-audit \
+  --sdk ~/.cargo/registry/src/*/windows-sys-0.61.2/src/Windows/Win32 \
+  --log path/to/serial.log path/to/application >target/win64-audit.json
+```
+
+`registered` means the loader found an entry point. Check its behavior
+separately. `fixed` identifies explicit constant responses, `unavailable`
+identifies unsupported services and `missing` means no known provider.
+`pe-candidate` identifies an export in the scanned files without testing DLL
+search order. `sdk_modules` groups bindings by namespace. Check `skipped`,
+dynamic lookup misses, `observed_fixed_calls` and per-symbol `observed_errors`
+before prioritizing implementations. A trace only covers the paths exercised.
+
+A `driver` binding depends on the active graphics provider. A software display
+returns `DXGI_ERROR_UNSUPPORTED` for factory and device creation. The
+`isolated_gate` field indicates whether a restricted child can call a particular
+import. One supported import does not establish that the whole image can run.
+
+#### Interactive VM verification
+
+Build once with `scripts/remote.sh build --machine thinkpad`. For an offline
+desktop with temporary disk changes and the physical Intel GPU, use
+
+```sh
+ALUMINOS_VM_INTERACTIVE=offline ALUMINOS_VM_MEMORY_MIB=24576 \
+  scripts/remote.sh run --machine thinkpad --gpu intel --case browser \
+  --journal-peer 127.0.0.1:48163 --timeout 180
+```
+
+Intel passthrough stops the Linux display manager for the session. Close or
+save host applications first. The runner restores the driver and verifies
+Vulkan readback afterwards. Use `--gpu virtio` to leave the host display
+alone. Offline mode restricts the network to the forwarded control port,
+checks the filesystem after shutdown and discards the transaction from the
+publication path. Mode `1` uses normal networking and publishes successful runs.
+
+Run the following on the runner from its build directory, with `run` set to
+the printed invocation directory. Intel runs require root access to the private
+directory. The key is removed at shutdown. Use an installed PE test binary.
+
+```sh
+vmctl() {
+  python3 -B scripts/remote_control.py --key "$run/esp/journal-key" 127.0.0.1:48163 "$@"
+}
+vmctl trace-waits
+vmctl launch win64 -- /native/win64/gdi_input.exe
+vmctl status
+vmctl screenshot --out "$run/desktop.png"
+```
+
+Click the orange area, verify the green frame and send `vmctl keypress --chord tab`.
+Check for `WIN64 gdi_input PASS` and zero workers. Use `vmctl stop-win64` to
+stop a running application and `vmctl reboot` to finish the VM validation.
+Check the runner report for shutdown, root verification and GPU retirement.
+
+If guest control stops responding, run `touch "$run/request-backtrace"` on
+the host with more than 15 seconds left in the VM session. The runner briefly
+pauses the guest for a local GDB snapshot of all virtual CPUs, detaches and
+writes `cpu-stacks-*.txt` in the same directory. This requires GDB on the runner.
+
 ## Verification & runners
 
 Builds, executable host tests, VM runs and bare-metal Mind trials run through

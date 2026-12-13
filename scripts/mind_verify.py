@@ -307,7 +307,13 @@ def main(argv=None):
         report["boot_seconds"] = round(time.monotonic() - started, 2)
         report["status"] = status.decode(errors="replace").strip()
         deadline = time.monotonic() + options.boot_timeout
-        _, initial, _ = guest.journal(0, deadline)
+        first, initial, fatal = guest.journal(0, deadline)
+        report["boot_id"] = guest.boot.hex()
+        if fatal:
+            raise RuntimeError("guest terminal fault during boot: " + fatal)
+        report["journal_start"] = first
+        if options.save_log:
+            Path(options.save_log).write_bytes(b"")
         snapshot = guest.query("log", deadline)
         report["markers"] = list(dict.fromkeys(line for line in (initial + b"\n" + snapshot).decode(
             errors="replace").splitlines() if any(m in line for m in ("engine_revision", "engine=", "ganesh-vulkan", "cpu-compose"))))
@@ -328,9 +334,12 @@ def main(argv=None):
                     break
             finally:
                 row["seconds"] = round(time.monotonic() - started, 2)
+                if options.save_log:
+                    with Path(options.save_log).open("ab") as stream:
+                        row["log_offset"] = stream.tell()
+                        row["log_bytes"] = len(observed)
+                        stream.write(observed)
                 if observed:
-                    if options.save_log:
-                        Path(options.save_log).write_bytes(bytes(observed))
                     lines = observed.decode(errors="replace").splitlines()
                     noisy = ("video-memory ns=", "gpu-composition stamp=", "gpu-painting backend=", "Intel render sequence=", "owned-mapping")
                     interesting = [l for l in lines if not any(n in l for n in noisy)]
@@ -344,8 +353,13 @@ def main(argv=None):
             final_st = guest.query("status", time.monotonic() + 5).decode(errors="replace").strip()
             report["final_status"] = final_st
             print(f"Final status:\n{final_st}", file=sys.stderr)
-        except ERRORS:
-            pass
+            if not final_st:
+                raise RuntimeError("empty status")
+            _, _, fatal = guest.journal(TAIL, time.monotonic() + 5)
+            if fatal:
+                raise RuntimeError("guest terminal fault: " + fatal)
+        except ERRORS as error:
+            report["errors"].append(f"Final verification: {error}")
     if attempted_boot and options.reboot_linux:
         try:
             linux_checks(guest, options, report)

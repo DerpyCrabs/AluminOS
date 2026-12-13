@@ -359,3 +359,106 @@ fn cxx_eh_handler_data_v2_epilog_and_establisher_frame() {
     assert_eq!(step2.establisher_frame, 0x7000);
     assert_eq!((c2.rbx, c2.rip, c2.rsp), (0x7020, 0x7028, 0x7030));
 }
+
+#[test]
+fn diagnostic_walk_reads_leaf_then_pdata_and_stops_at_stack_boundary() {
+    let mut image = [0; 512];
+    l(&mut image, 32, 0x100);
+    l(&mut image, 36, 0x120);
+    l(&mut image, 40, 64);
+    put(&mut image, 64, &[1, 4, 1, 0, 4, 0x32, 0, 0]); // UWOP_ALLOC_SMALL, 32 bytes
+    let mut ctx = Win64Context::init();
+    ctx.rip = BASE + 0x80;
+    ctx.rsp = 0x8000;
+    let read = |addr| match addr {
+        0x8000 => Some(BASE + 0x118),
+        0x8028 => Some(BASE + 0x90),
+        _ => None,
+    };
+    walk_frame(&image, BASE, 32, 12, &mut ctx, &read).unwrap();
+    assert_eq!((ctx.rip, ctx.rsp), (BASE + 0x118, 0x8008));
+    walk_frame(&image, BASE, 32, 12, &mut ctx, &read).unwrap();
+    assert_eq!((ctx.rip, ctx.rsp), (BASE + 0x90, 0x8030));
+    assert!(walk_frame(&image, BASE, 32, 12, &mut ctx, &read).is_none());
+    assert!(walk_frame(&image, BASE, 510, 12, &mut ctx, &read).is_none());
+}
+
+#[test]
+fn file_imports_distinguish_delayed_thunks_and_reject_invalid_rvas() {
+    let mut bytes = fixture();
+    l(&mut bytes, 152 + 112 + 13 * 8, 0x6100);
+    l(&mut bytes, 152 + 116 + 13 * 8, 64);
+    for (offset, value) in [(0, 1), (4, 0x6080), (12, 0x6180), (16, 0x6040)] {
+        l(&mut bytes, 0xf00 + offset, value);
+    }
+    let pe = PeImage::parse(&bytes).unwrap();
+    let normal = pe.file_imports(false).unwrap();
+    let delay = pe.file_imports(true).unwrap();
+    assert_eq!(delay.len(), 1);
+    assert_eq!(delay[0].dll, "KERNEL32.dll");
+    assert_eq!(delay[0].symbols, normal[0].symbols);
+    assert_eq!(delay[0].symbols[1], ImportSymbol::Ordinal(12));
+    assert_eq!(delay[0].first_thunk, 0x6180);
+    l(&mut bytes, 0xf10, 0x61fc);
+    assert_eq!(PeImage::parse(&bytes).unwrap().file_imports(true).unwrap_err(), PeError::Bounds);
+    l(&mut bytes, 0xf00, 0);
+    assert_eq!(PeImage::parse(&bytes).unwrap().file_imports(true).unwrap_err(), PeError::Unsupported);
+}
+
+#[test]
+fn isolated_loader_resolves_cycles_ordinals_and_forwarders_before_entry() {
+    use aluminos_win64::isolated::{Gates, Images};
+    let bytes = fixture();
+    let mut exe = PeImage::parse(&bytes).unwrap();
+    exe.imports_dlls = vec!["a.dll".into()];
+    assert_eq!(exe.tls_storage(), Ok(12));
+    let mut a = PeImage::parse(&bytes).unwrap();
+    a.is_dll = true;
+    a.imports_dlls = vec!["B.dll".into()];
+    let mut b = PeImage::parse(&bytes).unwrap();
+    b.is_dll = true;
+    b.imports_dlls = vec!["A.dll".into()];
+    b.exports.as_mut().unwrap().entries[0].target = ExportTarget::Forwarder("a.#5".into());
+    let mut gates = Gates::new(BASE + 0x30000);
+    {
+        let images = Images::new(&exe, [("a.dll", &a), ("b.dll", &b)].into_iter()).unwrap();
+        assert_eq!(images.initialization_order(), [2, 1, 0]);
+        assert_eq!(images.tls_bytes, 48);
+        assert_eq!(images.files[1].tls, 16);
+        let direct = images.resolve(BASE, &mut gates, "a.dll", ImportSymbol::Ordinal(5), 0);
+        assert_eq!(direct, Some(BASE + 0x11000));
+        assert_eq!(
+            images.resolve(BASE, &mut gates, "B.DLL", ImportSymbol::Name("Example"), 0),
+            direct
+        );
+    }
+    a.exports.as_mut().unwrap().entries[0].target = ExportTarget::Forwarder("b.Example".into());
+    let images = Images::new(&exe, [("a.dll", &a), ("b.dll", &b)].into_iter()).unwrap();
+    assert_eq!(images.resolve(BASE, &mut gates, "a.dll", ImportSymbol::Ordinal(5), 0), None);
+    let mut truncated = fixture();
+    q(&mut truncated, 0x1008, BASE);
+    assert_eq!(PeImage::parse(&truncated).unwrap().tls_storage(), Err(PeError::Invalid));
+}
+
+#[test]
+fn resource_lookup_checks_each_directory_and_the_leaf_section() {
+    let mut b = fixture();
+    l(&mut b, 152 + 112 + 16, 0x3100);
+    l(&mut b, 152 + 116 + 16, 88);
+    for (offset, id, next) in [(0, 16, 0x80000018), (24, 1, 0x80000030), (48, 1033, 72)] {
+        let at = 0x900 + offset;
+        w(&mut b, at + 14, 1);
+        l(&mut b, at + 16, id);
+        l(&mut b, at + 20, next);
+    }
+    l(&mut b, 0x948, 0x3180);
+    l(&mut b, 0x94c, 4);
+    put(&mut b, 0x980, b"data");
+    let pe = PeImage::parse(&b).unwrap();
+    assert_eq!(pe.resource(16, 1), Some(&b"data"[..]));
+    assert_eq!(pe.resource(16, 2), None);
+    l(&mut b, 0x94c, 129);
+    assert_eq!(PeImage::parse(&b).unwrap().resource(16, 1), None);
+    l(&mut b, 0x914, 0x8000ffff);
+    assert_eq!(PeImage::parse(&b).unwrap().resource(16, 1), None);
+}

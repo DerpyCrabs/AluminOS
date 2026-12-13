@@ -4,7 +4,7 @@ import unittest
 import tempfile
 import json
 from unittest.mock import Mock,patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'xtask'))
+sys.path.append(str(Path(__file__).resolve().parents[2]/'xtask'))
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts'))
 import browser_profile
 from browser_profile import shutdown_events,validate_shutdown,verify_pixels

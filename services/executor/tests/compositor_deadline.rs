@@ -21,3 +21,14 @@ fn overdue_timers_do_not_sleep_and_clock_overflow_is_rejected() {
     assert_eq!(deadline::next(500, 500), Some(500));
     assert_eq!(deadline::next(u64::MAX, 0), None);
 }
+
+#[test]
+fn idle_visible_animation_keeps_its_timer_even_with_slow_device_polling() {
+    use deadline::{Activity::*, Profile::*, poll_interval};
+    let poll = poll_interval(Idle, Balanced);
+    assert_eq!(poll, 100_000_000);
+    assert_eq!(deadline::next_with_poll(10, 8_000_010, poll), Some(8_000_010));
+    assert_eq!(poll_interval(Busy, PowerSaver), 4_000_000);
+    assert_eq!(poll_interval(PollInput, Performance), 16_000_000);
+    assert_eq!(poll_interval(PollInput, PowerSaver), 64_000_000);
+}

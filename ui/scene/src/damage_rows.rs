@@ -166,7 +166,27 @@ impl DamageRegion {
                     rects[count] = rect;
                     *len = (count + 1) as u8;
                 } else {
-                    *self = Self::Full;
+                    // Keep the fixed-size representation. Merge whichever pair
+                    // (including the incoming rect) adds the fewest clean pixels.
+                    let area = |r: DamageRect| u64::from(r.width) * u64::from(r.height);
+                    let mut best = (u64::MAX, 0, count, rect);
+                    for i in 0..count {
+                        for j in i + 1..=count {
+                            let a = rects[i];
+                            let b = rects.get(j).copied().unwrap_or(rect);
+                            let x = a.x.min(b.x);
+                            let y = a.y.min(b.y);
+                            let union = DamageRect::new(x, y, a.right().max(b.right()) - x,
+                                a.bottom().max(b.bottom()) - y);
+                            let overlap = u64::from(a.right().min(b.right()).saturating_sub(a.x.max(b.x)))
+                                * u64::from(a.bottom().min(b.bottom()).saturating_sub(a.y.max(b.y)));
+                            let cost = area(union).saturating_sub(area(a)).saturating_sub(area(b) - overlap);
+                            if cost < best.0 { best = (cost, i, j, union); }
+                        }
+                    }
+                    let (_, i, j, merged) = best;
+                    rects[i] = merged;
+                    if j < count { rects[j] = rect; }
                 }
             }
         }
@@ -437,4 +457,22 @@ fn damage_region_disjoint_rects_decomposes_overlapping_rects_without_overlap() {
         }
     }
     assert_eq!(area, 17_500);
+}
+
+#[test]
+fn sparse_slot_overflow_keeps_all_pixels_and_bounds_overdraw() {
+    let mut slot = DamageRegion::Clean;
+    let mut changes = alloc::vec![];
+    for (row, n) in [(0, 9), (1, 8)] {
+        let mut frame = DamageRegion::Clean;
+        for i in 0..n {
+            let r = DamageRect::new(32 * i, 32 * row, 16, 16);
+            frame.include_rect(r);
+            changes.push(r);
+        }
+        slot.include(frame);
+    }
+    let repair = slot.disjoint_rects(3840, 2160);
+    assert_eq!(repair.iter().map(|r| r.width * r.height).sum::<u32>(), 18 * 256);
+    for changed in changes { assert!(repair.iter().any(|r| r.contains(changed))); }
 }

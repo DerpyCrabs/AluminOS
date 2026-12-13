@@ -2741,6 +2741,32 @@ fn directory_pages_are_bounded_and_cursors_follow_descriptor_and_mutation_lifeti
     }
 }
 #[test]
+fn directory_unsupported_layout_releases_foreground_and_preserves_handles() {
+    use aluminos_ext4::{ReadSession, SessionEvent};
+    let (disk, state) = setup();
+    let disk = clean_disk(disk);
+    let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session = session.into_writable().ok().unwrap();
+    patch_named_inode(&state, "/", 2, |raw| raw[33] |= 0x10); // EXT4_INDEX_FL
+    // Inode opens, unlike path walks, can encounter an indexed directory
+    // for the first time at enumeration.
+    session.open_inode(2).unwrap();
+    let SessionEvent::Opened(root, _) = session_event(&mut session) else { panic!("root") };
+    session.read_directory(root, None).unwrap();
+    loop {
+        match session.poll() {
+            Ok(None) => continue,
+            Err(Error::Unsupported) => break,
+            _ => panic!("unexpected listing result"),
+        }
+    }
+    session.metadata(file).unwrap();
+    session.close(root).unwrap();
+    session.close(file).unwrap();
+    assert!(session.release().is_ok());
+}
+
+#[test]
 fn directory_io_failure_never_publishes_entries_or_returns_clean_owner(){
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
@@ -2870,7 +2896,10 @@ fn owner_uncertain_write_failure_poisoning_drains_every_accepted_request_once(){
         let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
         if flush{state.borrow_mut().fail_flush=true}else{state.borrow_mut().fail_write=true}
         let first=owner.submit(Request::Write{file,offset:Some(0),bytes:b"bad".to_vec(),seconds:123456789,nanos:0}).ok().unwrap();let second=owner.submit(Request::Read{file,offset:0,length:3}).ok().unwrap();
-        let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==2{break}}assert_eq!(completed,2);let (id,result)=owner.take().unwrap();assert_eq!(id,first);assert!(matches!(result,Err(Error::Io(_))));let (id,result)=owner.take().unwrap();assert_eq!(id,second);assert!(matches!(result,Err(Error::State)));assert!(owner.take().is_none());assert_eq!(owner.reserved_payload(),0);assert!(owner.failed());assert!(matches!(owner.submit(Request::Close(file)),Err((Error::State,_))));assert!(owner.into_session().is_err());
+        let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==2{break}}assert_eq!(completed,2);let (id,result)=owner.take().unwrap();assert_eq!(id,first);assert!(matches!(result,Err(Error::Io(_))));let (id,result)=owner.take().unwrap();assert_eq!(id,second);assert!(matches!(result,Err(Error::State)));assert!(owner.take().is_none());assert_eq!(owner.reserved_payload(),0);assert!(owner.failed());
+        // The rejected second request must not overwrite the original I/O error.
+        assert!(matches!(owner.failure(), Some((_, Error::Io(_)))));
+        assert!(matches!(owner.submit(Request::Close(file)),Err((Error::State,_))));assert!(owner.into_session().is_err());
     }
 }
 #[test]

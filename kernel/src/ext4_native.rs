@@ -11,7 +11,7 @@ pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Perm
         Ok(Timestamp { seconds: value.seconds, nanos: value.nanoseconds })
     };
     Ok(Metadata { object: u64::from(source.inode), storage, kind, length: source.size, links: u64::from(source.links), permissions,
-        stored: Some(StoredMetadata { owner: source.uid, group: source.gid, mode: source.mode & 0o7777, allocated_sectors: source.sectors }),
+        stored: Some(StoredMetadata { created: source.created.map(time).transpose()?, owner: source.uid, group: source.gid, mode: source.mode & 0o7777, allocated_sectors: source.sectors }),
         accessed: time(source.accessed)?, modified: time(source.modified)?, changed: time(source.changed)? })
 }
 
@@ -543,33 +543,6 @@ impl<'c,'h> Mount<'c,'h>{
             }
         }
         let parent_inode = parent_meta.map(|m| m.inode);
-        let target = if !directory && crate::file_cache::has_any_pending() {
-            let cached = if let Some(pino) = parent_inode {
-                let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-                crate::vfs_cache::resolve_path_metadata(
-                    mount_id, pino, name, false, false, self.uid, self.gid,
-                )
-            } else {
-                crate::vfs_cache::ResolveOutcome::Miss
-            };
-            match cached {
-                crate::vfs_cache::ResolveOutcome::Hit(hit) => {
-                    Some(crate::vfs_cache::from_cached_metadata(hit.meta))
-                }
-                _ => self
-                    .channel
-                    .path_metadata_checked(
-                        self.thread,
-                        None,
-                        path,
-                        false,
-                        aluminos_ext4::OpenAccess { requested: 0, ..access },
-                    )
-                    .ok(),
-            }
-        } else {
-            None
-        };
         let prep = parent_inode.map(|pino| {
             let _mask = crate::ext4_channel::Mask::new(self.channel.host());
             crate::vfs_cache::on_remove_prepare(mount_id, pino, name.as_bytes())
@@ -578,14 +551,6 @@ impl<'c,'h> Mount<'c,'h>{
             .remove_path_checked(self.thread, prefix, name, directory, seconds, nanos, access)
             .map_err(|e| error(e))?;
         let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-        if let Some(stat) = target {
-            if stat.mode & 0xf000 == 0x8000 && stat.links <= 1 {
-                crate::file_cache::mark_unlinked_if_gen(
-                    crate::file_cache::InodeKey::new(mount_id, stat.inode),
-                    stat.generation,
-                );
-            }
-        }
         if let (Some(pino), Some(prep)) = (parent_inode, prep) {
             if directory {
                 crate::vfs_cache::bump_dir_tree_epoch();
@@ -613,20 +578,12 @@ impl<'c,'h> Mount<'c,'h>{
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(|e| error(e))?;
         let parent_inode = parent.opened_metadata().inode;
         let mount_id = self.channel.mount_id();
-        let target=if !directory&&crate::file_cache::has_any_pending(){
-            parent.relative_metadata_checked(name,false,aluminos_ext4::OpenAccess{requested:0,..access}).ok()
-        }else{None};
         let prep = {
             let _mask = crate::ext4_channel::Mask::new(self.channel.host());
             crate::vfs_cache::on_remove_prepare(mount_id, parent_inode, name.as_bytes())
         };
         let removed_ino = parent.remove_checked(name,directory,seconds,nanos,access).map_err(|e| error(e))?;
         let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-        if let Some(stat)=target {
-            if stat.mode&0xf000==0x8000&&stat.links<=1 {
-                crate::file_cache::mark_unlinked_if_gen(crate::file_cache::InodeKey::new(mount_id,stat.inode), stat.generation);
-            }
-        }
         if directory {
             crate::vfs_cache::bump_dir_tree_epoch();
         }
@@ -680,12 +637,6 @@ impl<'c,'h> Mount<'c,'h>{
         };
         let inodes = rename_res.map_err(|e| error(e))?;
         let _mask = crate::ext4_channel::Mask::new(self.channel.host());
-        if let Some(victim)=victim_stat {
-            let same=src_stat.is_some_and(|s|s.inode==victim.inode);
-            if !same&&victim.mode&0xf000==0x8000&&victim.links<=1 {
-                crate::file_cache::mark_unlinked_if_gen(crate::file_cache::InodeKey::new(mount_id,victim.inode), victim.generation);
-            }
-        }
         let pure_regular = src_stat.is_some_and(|s| (s.mode & 0xf000) == 0x8000)
             && victim_stat.is_none_or(|v| (v.mode & 0xf000) == 0x8000);
         crate::vfs_cache::on_rename_commit_inodes(
@@ -2105,6 +2056,12 @@ impl SeqFolioWindow {
     }
 }
 
+enum DrainResult {
+    NeedsBarrier,
+    Durable,
+    Orphan,
+}
+
 /// Native file capability. The mount authority supplies effective grants after
 /// checking traversal and access; adopting a channel file does not grant rights.
 /// The inner owner retains the bounded, non-waiting deferred-close protocol.
@@ -2293,21 +2250,23 @@ impl<'c, 'h> File<'c, 'h> {
         }
         Ok(file)
     }
-    fn lock_identity(&self)->native::Result<aluminos_filesystem::locks::File>{
-        if self.kind!=FileKind::Regular{return Err(Error::Unsupported)}
-        let ino = self.live_inode();
-        let ino = if crate::file_cache::is_virtual_inode(ino) {
+    pub fn prepare_lock(&self) -> native::Result<()> {
+        if self.kind != FileKind::Regular { return Err(Error::Unsupported); }
+        if crate::file_cache::is_virtual_inode(self.live_inode()) {
             match self.inner.materialize_if_virtual() {
-                Ok(real_ino) => {
-                    self.inode.set(real_ino);
-                    real_ino
-                }
-                Err(aluminos_ext4::Error::NotFound) => ino,
+                Ok(real) => self.inode.set(real),
+                // An unlinked virtual inode keeps its identity until last close.
+                Err(aluminos_ext4::Error::NotFound) => (),
                 Err(e) => return Err(error(e)),
             }
-        } else {
-            ino
-        };
+        }
+        Ok(())
+    }
+    fn lock_identity(&self)->native::Result<aluminos_filesystem::locks::File>{
+        if self.kind!=FileKind::Regular{return Err(Error::Unsupported)}
+        // Also called from close/dup2 under the descriptor lock. Never issue
+        // an RPC here, including when a different file has outstanding locks.
+        let ino = self.live_inode();
         // Channel identity already selects the volume. Logical st_dev labels
         // must not split locks if two components assign different labels.
         Ok(aluminos_filesystem::locks::File{storage:0,object:u64::from(ino)})
@@ -2351,7 +2310,7 @@ impl<'c, 'h> File<'c, 'h> {
         {
             let _mask = crate::ext4_channel::Mask::new(inner.host());
             let new_inode = inner.opened_metadata().inode;
-            crate::file_cache::discard(crate::file_cache::InodeKey::new(inner.mount_id(), new_inode));
+            crate::file_cache::discard_for_new_inode(crate::file_cache::InodeKey::new(inner.mount_id(), new_inode), inner.opened_metadata().generation);
             crate::vfs_cache::on_create(self.mount_id, self.live_inode(), name.as_bytes(), Some(new_inode));
         }
         Self::adopt(inner,self.storage,access,permissions)
@@ -2361,7 +2320,8 @@ impl<'c, 'h> File<'c, 'h> {
         self.directory_authority(true)?;
         let inode = self.inner.create(name,options).map_err(|e| error(e))?;
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-        crate::file_cache::discard(crate::file_cache::InodeKey::new(self.mount_id, inode));
+        // A bare create holds no file lease. The number can be recycled
+        // before this reply arrives. Only a pinned open can adopt its generation.
         crate::vfs_cache::on_create(self.mount_id, self.live_inode(), name.as_bytes(), Some(inode));
         Ok(inode)
     }
@@ -2378,20 +2338,12 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn remove(&self, name: &str, directory: bool, now: Timestamp) -> native::Result<()> {
         self.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
         let self_ino = self.live_inode();
-        let target=if !directory&&crate::file_cache::has_any_pending(){
-            self.inner.relative_metadata(name,false).ok()
-        }else{None};
         let prep = {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
             crate::vfs_cache::on_remove_prepare(self.mount_id, self_ino, name.as_bytes())
         };
         let removed_ino = self.inner.remove(name,directory,seconds,nanos).map_err(|e| error(e))?;
         let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-        if let Some(stat)=target {
-            if stat.mode&0xf000==0x8000&&stat.links<=1 {
-                crate::file_cache::mark_unlinked(crate::file_cache::InodeKey::new(self.mount_id,stat.inode));
-            }
-        }
         if directory {
             crate::vfs_cache::bump_dir_tree_epoch();
         }
@@ -3115,14 +3067,26 @@ impl<'c, 'h> File<'c, 'h> {
         Ok(final_len)
     }
 
-    fn wait_for_writeback(&self) {
+    // A disconnected open inode keeps its dirty overlay until the last close.
+    // It cannot be reopened by the background writer and has no path to persist.
+    fn drain_writeback(&self) -> native::Result<DrainResult> {
+        use crate::file_cache::Drain;
         let key = self.cache_key();
-        while {
-            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-            crate::file_cache::is_writeback_in_flight(key)
-        } {
-            self.inner.notify_owner();
-            self.inner.thread().yield_now();
+        let mut durable = false;
+        loop {
+            let step = {
+                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+                crate::file_cache::drain_step(key)
+            };
+            match step {
+                Drain::Wait => {
+                    self.inner.wait_writeback(key);
+                    if !self.inner.is_admitted_and_open() { return Err(Error::Io); }
+                }
+                Drain::Flush(plan) => durable |= self.flush_plan(plan)?,
+                Drain::Clean => return Ok(if durable { DrainResult::Durable } else { DrainResult::NeedsBarrier }),
+                Drain::Orphan => return Ok(DrainResult::Orphan),
+            }
         }
     }
 
@@ -3230,6 +3194,13 @@ impl<'c, 'h> File<'c, 'h> {
         {
             let _mask = crate::ext4_channel::Mask::new(self.inner.host());
             crate::file_cache::finish_writeback_and_recycle(key, res, plan.runs);
+        }
+        self.inner.writeback_done();
+        if res.is_err() {
+            let _mask = crate::ext4_channel::Mask::new(self.inner.host());
+            if let Some((seq, _)) = crate::file_cache::check_errseq(key, self.errseq_seen.get()) {
+                self.errseq_seen.set(seq);
+            }
         }
         res.map(|()| committed_durable).map_err(|e| match e {
             aluminos_filesystem::Error::NoSpace => Error::NoSpace,
@@ -3357,61 +3328,26 @@ impl<'c, 'h> File<'c, 'h> {
         if !self.access.writable() { return Err(Error::Denied) }
         if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
         if size > MAX_EXT4_FILE_SIZE || now.seconds as u64 > 0x7fffffff { return Err(Error::Unsupported) }
-        self.known_size
-            .store(size, core::sync::atomic::Ordering::Relaxed);
         if self.kind == FileKind::Regular {
             let key = self.cache_key();
             if crate::file_cache::is_virtual_inode(key.inode) {
                 let now_ns = self.inner.host().now_ns();
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                 crate::file_cache::truncate(key, size, now_ns);
-                return Ok(());
-            }
-            // W4: serialize against in-flight writeback and never invert write+truncate order.
-            self.wait_for_writeback();
-            let unlinked = {
-                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                crate::file_cache::is_unlinked(key)
-            };
-            if unlinked {
-                let now_ns = self.inner.host().now_ns();
-                {
-                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                    crate::file_cache::truncate(key, size, now_ns);
-                }
-                return self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(|e| error(e));
-            }
-            {
+            } else {
+                self.drain_writeback()?;
+                self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)?;
+                // Preserve both the live prefix and any concurrent unlink. Disk
+                // already reflects the truncate, so do not enqueue it again.
                 let _mask = crate::ext4_channel::Mask::new(self.inner.host());
                 crate::file_cache::trim_dirty_tail(key, size);
-            }
-            loop {
-                self.wait_for_writeback();
-                let plan = {
-                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                    crate::file_cache::take_inode_plan(key)
-                };
-                if let Some(plan) = plan {
-                    let _ = self.flush_plan(plan)?;
-                    continue;
-                }
-                let still_pending = {
-                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                    crate::file_cache::is_writeback_in_flight(key) || crate::file_cache::is_dirty(key)
-                };
-                if !still_pending {
-                    break;
-                }
-            }
-            self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(|e| error(e))?;
-            {
-                let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                crate::file_cache::discard(key);
                 crate::vfs_cache::invalidate_inode(self.mount_id, self.live_inode());
             }
-            return Ok(());
+        } else {
+            self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)?;
         }
-        self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(|e| error(e))
+        self.known_size.store(size, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
     pub fn sync(&self, data_only: bool) -> native::Result<()> {
         if crate::file_cache::is_virtual_inode(self.live_inode()) {
@@ -3428,34 +3364,11 @@ impl<'c, 'h> File<'c, 'h> {
         }
         if self.kind == FileKind::Regular {
             let key = self.cache_key();
-            // W2(a)/(b): Drain ALL dirty and in-flight background writeback for
-            // this inode before issuing the final durability barrier. Re-check
-            // `wait_for_writeback` inside the loop so background writeback
-            // starting between passes can never make `take_inode_plan` exit early.
-            let mut flushed_durable = false;
-            loop {
-                self.wait_for_writeback();
-                let plan = {
-                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                    crate::file_cache::take_inode_plan(key)
-                };
-                if let Some(plan) = plan {
-                    flushed_durable |= self.flush_plan(plan)?;
-                    continue;
-                }
-                let still_pending = {
-                    let _mask = crate::ext4_channel::Mask::new(self.inner.host());
-                    crate::file_cache::is_writeback_in_flight(key) || crate::file_cache::is_dirty(key)
-                };
-                if !still_pending {
-                    break;
-                }
-            }
             // W2(c): Explicit device sync barrier when no `write_batch`
             // transaction durably committed on this `sync()` call. When
             // `write_batch` ran, it already executed a durable `FLUSH + FUA`
             // commit covering all file data, metadata, and prior `pending_tx`.
-            if !flushed_durable {
+            if matches!(self.drain_writeback()?, DrainResult::NeedsBarrier) {
                 self.inner.sync(data_only).map_err(|e| error(e))?;
             }
             // W5: Report any earlier asynchronous writeback error once per handle.

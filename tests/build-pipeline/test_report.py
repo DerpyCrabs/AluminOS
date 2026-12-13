@@ -26,6 +26,34 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(result['invocations'][0]['source_changes_since_previous_matching_command'],
                              {'added':['add'], 'removed':['remove'], 'changed':['edit']})
 
+    def test_vfio_summary_is_not_an_extra_failed_guest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)/'run.vfio'
+            invocation = evidence/'logs/run-1-2'
+            for cycle in ('cycle-1', 'cycle-2'):
+                (invocation/cycle).mkdir(parents=True)
+                (invocation/cycle/'outcome.json').write_text('{"success": true}')
+            (invocation/'outcome.json').write_text('{"passed": true, "cycles": 2}')
+            run, = report.summarize(evidence, 'mind', '/remote', 0)['invocations']
+            self.assertTrue(run['aggregate_outcome']['passed'])
+            self.assertEqual(len(run['guests']), 2)
+            self.assertTrue(all(g['verification_complete'] for g in run['guests']))
+
+    def test_flat_vm_with_missing_failed_and_successful_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory)/'run.flat'
+            vm = evidence/'logs/run-1-2'
+            vm.mkdir(parents=True)
+            (vm/'qmp.jsonl').write_text('')
+            for success in (None, False, True):
+                if success is not None:
+                    (vm/'outcome.json').write_text(json.dumps(dict(success=success)))
+                report.summarize(evidence, 'mind', '/remote', 0)
+                data = json.loads((evidence/'summary.json').read_text())
+                guest, = data['invocations'][0]['guests']
+                self.assertEqual(guest['remote_directory'], '/remote/target/xtask/logs/run-1-2')
+                self.assertEqual(guest['verification_complete'], success is True)
+
     def test_late_validator_failure_overrides_intermediate_guest_pass(self):
         with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory)/'run.owned'

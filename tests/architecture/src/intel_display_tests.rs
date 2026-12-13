@@ -1038,6 +1038,17 @@ fn type_c_aux_uses_firmware_routing_and_preserves_reply_length() {
     bus.writes.clear();
     connection.arm_surface_scaled(&mut bus,&plan,0x7000000,tile,scaled_pitch,scaled_surface,true,&aluminos_scene::DamageRegion::Full).unwrap();
     assert_eq!(bus.writes, [(0x7119c, 0x7000000)]);
+    // A standalone game has no desktop buffer to restore. Retire its plane
+    // before unmapping the image, then reuse the link for a new swapchain.
+    connection.retire_plane(&mut bus).unwrap();
+    let timestamp=bus.regs[&0x71048];
+    bus.regs.insert(0x44070,timestamp);
+    assert_eq!(bus.regs[&0x71180], 0);
+    assert_eq!(bus.regs[&0x7119c], 0);
+    assert_eq!(bus.regs[&0x68980], 0);
+    assert_eq!(connection.pipe(), Some(timing::Pipe::B));
+    connection.arm_surface_scaled(&mut bus,&plan,0x7000000,tile,scaled_pitch,scaled_surface,true,&aluminos_scene::DamageRegion::Full).unwrap();
+    assert_ne!(bus.regs[&0x68980], 0);
     // Returning to native desktop scanout detaches Pipe B Scaler 1 and restores native plane geometry.
     connection.present_linear(&mut bus,&plan,0x2000000).unwrap();
     assert_eq!(bus.regs[&0x68980], 0);

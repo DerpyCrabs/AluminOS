@@ -138,6 +138,8 @@ int main(void)
  assert(display_current==1);
  assert(a.poll(a.context,r1)==VK_NOT_READY);
  assert(a.wait_retired(a.context,r1,0)==VK_NOT_READY);
+ assert(a.wait_presented(a.context,r1,0)==VK_SUCCESS);
+ assert(a.poll(a.context,r1)==VK_NOT_READY);
  gpu_ready=false;
  assert(a.submit(a.context,q,images[1],&r2)==VK_SUCCESS&&r2==2);
  assert(a.poll(a.context,r1)==VK_NOT_READY&&display_current==1);

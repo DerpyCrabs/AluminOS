@@ -187,8 +187,7 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
                 }).expect("desktop scene");
                 if let Some(scene)=scene {
                     let full = [aluminos_scene::DamageRect::new(0, 0, width, height)];
-                    let status=renderer.render(&scene,0,reference.bytes().len(),&full);
-                    if status!=0 {
+                    if let Err(status) = renderer.render(&scene,0,reference.bytes().len(),&full) {
                         crate::application_runtime::output(alloc::format!("AluminOS: Intel desktop owner error={:?}\n",provider.error.as_ref()).as_bytes());
                         check(status,"desktop-draw");
                     }
@@ -323,14 +322,19 @@ pub(crate) struct GraphicsOwner {
 }
 
 impl GraphicsOwner {
-    pub fn start_outputs(gpu: &mut Retained, display: &DisplayMode, secondary: bool) -> crate::intel_memory::BrowserScanout {
-        let (_,mode,pll)=display;
-        let scanout=gpu.take_display().expect("Intel display").start_browser(*mode,pll);
-        if secondary {
-            gpu.discover_type_c();
-            gpu.start_secondary_link();
+    pub(crate) fn start_outputs(gpu: &mut Retained, secondary: bool)
+        -> Option<(DesktopMode, crate::intel_memory::BrowserScanout)> {
+        if let Some((timing, mode, pll)) = discover_display(gpu) {
+            let scanout = gpu.take_display()?.start_browser(mode, &pll);
+            if secondary {
+                gpu.discover_type_c();
+                gpu.start_secondary_link();
+            }
+            Some(((timing, mode), scanout))
+        } else {
+            let (dp, scanout) = gpu.start_primary_dp()?;
+            Some(((dp.mode, dp.timings), scanout))
         }
-        scanout
     }
 
     pub fn new(mut gpu:Box<Retained>,frames:&'static crate::frame_owner::Frames,worker_access:bool)
@@ -399,6 +403,8 @@ impl GraphicsOwner {
     }
 }
 
+use crate::browser_gpu::output_poll::{PendingFlip, PollDelay};
+
 pub(crate) struct BrowserRenderer {
     graphics:GraphicsOwner,
     session:*mut c_void,
@@ -410,9 +416,8 @@ pub(crate) struct BrowserRenderer {
     pub extent:(u32,u32),
     next_slot:Vec<usize>,
     dirty_regions:Vec<aluminos_scene::DamageRegion>,
-    pending_flip:Vec<Option<(crate::intel_display_timing::Pipe,u32,u64)>>,
+    pending_flip:Vec<Option<PendingFlip<crate::intel_display_timing::Pipe>>>,
     next_crc_poll:u64,
-    pub stamp:u64,
 }
 
 static CRC_REQUEST:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
@@ -477,7 +482,7 @@ impl BrowserRenderer {
         let direct = scanout.display.lock().supports_direct_tile4().then(|| core::ptr::from_ref(&*scanout) as usize);
         crate::desktop_window::install(direct,graphics.desktop.as_ref().unwrap().application,graphics.snapshot,frames,timing);
         Self{graphics,session,outputs,scene:unsafe {crate::intel_scene::Renderer::new(session,slot_count as usize/2)},
-            scanout,output_pitch,output_bytes,extent:(timing.width,timing.height),next_slot:alloc::vec![0;slot_count as usize/2],dirty_regions:alloc::vec![aluminos_scene::DamageRegion::Full;slot_count as usize],pending_flip:alloc::vec![None;slot_count as usize/2],next_crc_poll:0,stamp:0}
+            scanout,output_pitch,output_bytes,extent:(timing.width,timing.height),next_slot:alloc::vec![0;slot_count as usize/2],dirty_regions:alloc::vec![aluminos_scene::DamageRegion::Full;slot_count as usize],pending_flip:alloc::vec![None;slot_count as usize/2],next_crc_poll:0}
     }
 
     pub unsafe fn skia_context(&self,out:*mut c_void)->Result<(),i32> {
@@ -490,7 +495,7 @@ impl BrowserRenderer {
         unsafe extern "C"{fn aluminos_anv_session_restore_queue(session:*mut c_void)->i32;}
         match unsafe{aluminos_anv_session_restore_queue(self.session)}{0=>Ok(()),error=>Err(error)}
     }
-    pub fn present(&mut self,index:usize,scene:&aluminos_scene::composition::Composition,frame_damage:aluminos_scene::DamageRegion)->Result<(),i32> {
+    pub fn present(&mut self,index:usize,scene:&aluminos_scene::composition::Composition,frame_damage:aluminos_scene::DamageRegion)->Result<crate::mesa_gpu::Presented,i32> {
         if self.pending_flip.get(index).ok_or(-13)?.is_some() {return Err(-4);}
         let slot=2*index + *self.next_slot.get(index).ok_or(-13)?;
         let bytes=if index==0 {self.output_bytes} else {self.graphics.gpu.dp_sinks.iter().filter(|s|s.active()).nth(index-1).ok_or(-13)?.selected_mode().bytes};
@@ -498,8 +503,7 @@ impl BrowserRenderer {
         let (width, height) = scene.extent();
         let copy_rects = self.dirty_regions[slot].disjoint_rects(width, height);
         if copy_rects.is_empty() { return Err(-13); }
-        let status=self.scene.render(scene,slot as u32,bytes,&copy_rects);
-        if status!=0 {return Err(status);}
+        let stats = self.scene.render(scene,slot as u32,bytes,&copy_rects)?;
         // Plane programming and PPGTT changes use windows of the same PCI
         // BAR. Both must finish on the serialized device home before another
         // client can borrow an overlapping window.
@@ -513,7 +517,7 @@ impl BrowserRenderer {
                 primary=scanout.display.lock();
                 if primary.dp.is_none() {
                     if primary.primary_linear_step(base,self.output_pitch,true,&frame_damage).is_err(){return 4;}
-                    self.pending_flip[index]=Some((crate::intel_display_timing::Pipe::A,base,gpu.host.now_ns().saturating_add(75_000_000)));
+                    self.pending_flip[index]=Some(PendingFlip::new(crate::intel_display_timing::Pipe::A, base, gpu.host.now_ns(), 75_000_000));
                     return 0;
                 }
                 primary.dp.as_mut()
@@ -523,23 +527,23 @@ impl BrowserRenderer {
             let Some(sink)=sink else{return 4;};
             let Some(pipe)=sink.pipe() else{return 4;};
             if sink.arm(gpu.device,gpu.host,base,&frame_damage).is_err(){return 4;}
-            self.pending_flip[index]=Some((pipe,base,gpu.host.now_ns().saturating_add(200_000_000)));
+            self.pending_flip[index]=Some(PendingFlip::new(pipe, base, gpu.host.now_ns(), 200_000_000));
             0
         })};
         if status!=0{return Err(-4);}
         crate::browser_idle::page_flip();
         self.dirty_regions[slot]=aluminos_scene::DamageRegion::Clean;
         self.next_slot[index] ^= 1;
-        Ok(())
+        Ok(stats)
     }
 
-    pub fn poll_output(&mut self,index:usize,submitted:u64)->Result<Option<u64>,i32> {
+    pub fn poll_output(&mut self,index:usize)->Result<Option<u64>,i32> {
         let pending=self.pending_flip.get_mut(index).ok_or(-13)?;
-        let Some((pipe,address,deadline))=*pending else{return Ok(Some(submitted));};
+        let flip = pending.as_mut().ok_or(-13)?;
+        let (pipe, address) = (flip.pipe, flip.address);
         let gpu=&self.graphics.gpu;
         let mut stamp=None;
         let display30 = crate::intel_gpu::is_panther_lake(gpu.memory.pci_id);
-        let timed_out = gpu.host.now_ns() >= deadline;
         let status=unsafe {crate::intel_memory::owner::on_home(self.graphics.dispatch(),|_| {
             let result=if index==0 && self.scanout.display.lock().dp.is_none() {
                 self.scanout.display.lock().primary_linear_step(address,self.output_pitch,false,&aluminos_scene::DamageRegion::Clean)
@@ -549,9 +553,6 @@ impl BrowserRenderer {
             match result {
                 Ok(result)=>{
                     stamp=result;
-                    if result.is_none() && timed_out {
-                        crate::intel_memory::DisplayPortSink::release_wakelock(gpu.device,gpu.host,display30);
-                    }
                     0
                 }
                 Err(_)=>{
@@ -560,19 +561,33 @@ impl BrowserRenderer {
                 }
             }
         })};
-        if status!=0 || (stamp.is_none() && timed_out) {
-            crate::browser_guest::native_failure(format_args!("intel-poll-output-timeout index={index} status={status} address={address:#x}"));
+        if status != 0 {
+            crate::browser_guest::native_failure(format_args!("intel-poll-output-failed index={index} status={status} address={address:#x}"));
             return Err(-4);
         }
-        if let Some(latched)=stamp {
-            if index==0 { self.stamp=latched; self.scanout.display.lock().desktop_presented(address,self.output_pitch); }
+        if stamp.is_none() {
+            match flip.delay(gpu.host.now_ns()) {
+                PollDelay::Waiting => {}
+                PollDelay::Late => crate::application_runtime::record(format_args!(
+                    "intel-poll-output-late index={index} address={address:#x}")),
+                PollDelay::Stalled => {
+                    // There is no safe plane reset here. Keep the pending slot
+                    // and display power ownership intact on device failure.
+                    crate::browser_guest::native_failure(format_args!(
+                        "intel-poll-output-stalled index={index} address={address:#x}"));
+                    return Err(-4);
+                }
+            }
+        }
+        if stamp.is_some() {
+            if index==0 { self.scanout.display.lock().desktop_presented(address,self.output_pitch); }
             *pending=None;
         }
         Ok(stamp)
     }
-    pub fn select_refresh(&mut self, output:usize, rate:u32)->Result<(),i32> {
+    pub fn select_refresh(&mut self, output:usize, rate:u32)->Result<bool,i32> {
         let next=*self.next_slot.get(output).ok_or(-13)?;
-        if self.pending_flip[output].is_some() {return Err(-4);}
+        if self.pending_flip[output].is_some() {return Ok(false);}
         let address=self.outputs[2*output+(next^1)].1;
         let home=self.graphics.dispatch();
         let gpu=&mut self.graphics.gpu;
@@ -590,7 +605,7 @@ impl BrowserRenderer {
                 Ok(())=>0, Err(error)=>{crate::application_runtime::record(format_args!("Intel DP mode failed {error:?}"));4}
             }
         })};
-        if status==0 {Ok(())} else {Err(-4)}
+        if status==0 {Ok(true)} else {Err(-4)}
     }
 
     pub fn allocated_bytes(&self)->u64 {self.graphics.desktop.as_ref().unwrap().clients[0].allocated_bytes()}

@@ -198,6 +198,51 @@ pub struct VmxGuestRegs {
     pub launched: u8,
 }
 
+#[repr(align(16))]
+struct Fx([u8; 512]);
+impl Fx {
+    fn initial() -> Self {
+        let mut state = Self([0; 512]);
+        state.0[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        state.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        state
+    }
+}
+
+pub struct UserCpu {
+    pub rip: u64,
+    pub rsp: u64,
+    pub gs: u64,
+    pub regs: VmxGuestRegs,
+    flags: u64,
+    fx: Fx,
+}
+
+#[derive(Debug)]
+pub enum UserExit {
+    Slice,
+    InvalidOpcode,
+    Fault {
+        reason: u64,
+        vector: u64,
+        qualification: u64,
+    },
+}
+
+impl UserCpu {
+    pub fn new(rip: u64, rsp: u64, gs: u64) -> Self {
+        Self {
+            rip,
+            rsp,
+            gs,
+            regs: VmxGuestRegs::default(),
+            flags: 0x202,
+            fx: Fx::initial(),
+        }
+    }
+
+}
+
 #[cfg(target_arch = "x86_64")]
 pub use hardware::*;
 #[cfg(target_arch = "x86_64")]
@@ -321,7 +366,7 @@ mod hardware {
         base: u64,
         eptp: u64,
     ) -> Result<(u64, u64), VmxRunFailure> {
-        with_vmcs(caps, base, eptp, false, |enter, _interrupt| {
+        with_vmcs(caps, base, eptp, None, |enter, _interrupt| {
             let mut regs = VmxGuestRegs::default();
             enter(&mut regs, &mut [0; 4])?;
             Ok((vmread(VmxVmcsField::EXIT_REASON)?, regs.rax))
@@ -332,7 +377,7 @@ mod hardware {
         caps: &VmxCapabilities,
         base: u64,
         eptp: u64,
-        linux: bool,
+        mut guest_fx: Option<&mut Fx>,
         operation: impl FnOnce(
             &mut dyn FnMut(&mut VmxGuestRegs, &mut [u64; 4]) -> Result<(), VmxError>,
             &mut dyn FnMut(bool),
@@ -340,7 +385,7 @@ mod hardware {
     ) -> Result<T, VmxRunFailure> {
         #[cfg(test)]
         {
-            let _ = (caps, base, eptp, linux, operation);
+            let _ = (caps, base, eptp, guest_fx, operation);
             return Err((VmxError::Unsupported, None));
         }
         #[cfg(not(test))]
@@ -372,7 +417,7 @@ mod hardware {
             let saved_flags: u64;
             unsafe {
                 asm!("pushfq","pop {}",out(reg) saved_flags);
-                if linux {
+                if guest_fx.is_some() {
                     if saved_flags & 512 == 0 {
                         return Err((VmxError::Unsupported, None));
                     }
@@ -389,21 +434,16 @@ mod hardware {
                     .and_then(|_| vmptrld(vmcs))
                     .map_err(|e| (e, None))
                     .and_then(|_| {
-                        #[repr(align(16))]
-                        struct Fx([u8; 512]);
                         let mut host_fx = Fx([0; 512]);
-                        let mut guest_fx = Fx([0; 512]);
-                        guest_fx.0[..2].copy_from_slice(&0x037fu16.to_le_bytes());
-                        guest_fx.0[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
                         let mut guest_cr2 = 0u64;
                         configure_v0_vmcs(caps, vmx_cr0, cr3, enabled, eptp)
                             .and_then(|_| unsafe {
                                 use super::super::interrupt::{read_msr, write_msr};
                                 let mut enter =
                                     |regs: &mut VmxGuestRegs, syscall: &mut [u64; 4]| {
-                                        if !linux {
+                                        let Some(guest_fx) = guest_fx.as_deref_mut() else {
                                             return vmx_run(regs);
-                                        }
+                                        };
                                         let saved = SYSCALL_MSRS.map(|id| read_msr(id));
                                         for (id, value) in
                                             SYSCALL_MSRS.into_iter().zip(syscall.iter())
@@ -462,7 +502,7 @@ mod hardware {
                 if vmx_cr0 != cr0 {
                     asm!("mov cr0, {}", in(reg) cr0, options(nostack));
                 }
-                if linux {
+                if guest_fx.is_some() {
                     asm!("sti", options(nostack));
                 }
             }
@@ -851,6 +891,99 @@ mod hardware {
         regs.rdx = r.edx.into();
     }
 
+    impl UserCpu {
+        // Each slice ends VMX operation on its entry CPU before the caller
+        // handles an API request, waits, or becomes eligible for migration.
+        #[cfg(not(test))]
+        pub fn run(
+            &mut self,
+            caps: &VmxCapabilities,
+            base: u64,
+            eptp: u64,
+            cr3: u64,
+        ) -> Result<UserExit, VmxRunFailure> {
+            use VmxVmcsField as F;
+            let hz = super::super::smp::counter_frequency()
+                .filter(|&hz| hz > 0)
+                .ok_or((VmxError::Unsupported, None))?;
+            self.regs.launched = 0;
+            with_vmcs(caps, base, eptp, Some(&mut self.fx), |enter, interrupt| {
+                for (field, desired, cap) in [
+                    (F::PIN_CONTROLS, 1 | 1 << 3 | 1 << 6, caps.pin_controls),
+                    (
+                        F::PROC_CONTROLS,
+                        1 << 31 | 1 << 24 | 1 << 23 | 1 << 11 | 1 << 7,
+                        caps.proc_controls,
+                    ),
+                ] {
+                    let value = apply_vmx_control_mask(desired, cap);
+                    if value & desired != desired
+                        || field == F::PROC_CONTROLS && value & (1 << 28 | 1 << 25) != 0
+                    {
+                        return Err(VmxError::Unsupported);
+                    }
+                    vmwrite(field, value.into())?;
+                }
+                if vmread(F::EXIT_CONTROLS)? & (1 << 15) != 0 {
+                    return Err(VmxError::Unsupported);
+                }
+                // CPL 3, 64-bit addressing, SSE, NX, no guest system-call
+                // entry point. All exceptions exit to the owning worker.
+                for (field, value) in [
+                    (F::GUEST_RIP, self.rip),
+                    (F::GUEST_RSP, self.rsp),
+                    (F::GUEST_RFLAGS, self.flags),
+                    (F::GUEST_CR3, cr3),
+                    (
+                        F::GUEST_CR4,
+                        adjust_cr4_for_vmx(0x620, caps.cr4_fixed0, caps.cr4_fixed1),
+                    ),
+                    (0x2806, 0xd00),
+                    (F::GUEST_GS_BASE, self.gs),
+                ] {
+                    vmwrite(field, value)?;
+                }
+                for i in 0..6 {
+                    let code = i == 1;
+                    vmwrite(F::GUEST_ES_SELECTOR + 2 * i, if code { 0x1b } else { 0x23 })?;
+                    vmwrite(
+                        F::GUEST_ES_ACCESS_RIGHTS + 2 * i,
+                        if code { 0xa0fb } else { 0xc0f3 },
+                    )?;
+                    vmwrite(F::GUEST_ES_LIMIT + 2 * i, u32::MAX.into())?;
+                }
+                vmwrite(
+                    0x482e,
+                    ((hz / 1000) >> caps.timer_shift).clamp(1, u32::MAX.into()),
+                )?;
+                enter(&mut self.regs, &mut [0; 4])?;
+                let reason = vmread(F::EXIT_REASON)?;
+                self.rip = vmread(F::GUEST_RIP)?;
+                self.rsp = vmread(F::GUEST_RSP)?;
+                self.flags = vmread(F::GUEST_RFLAGS)?;
+                let vector = vmread(0x4404)? & 0x7ff;
+                match reason {
+                    1 | 52 => Ok(UserExit::Slice),
+                    0 if vector == 0x202 => {
+                        interrupt(true);
+                        Ok(UserExit::Slice)
+                    }
+                    0 if vector == 0x306 => Ok(UserExit::InvalidOpcode),
+                    10 => {
+                        guest_cpuid(&mut self.regs);
+                        self.rip = self.rip.wrapping_add(vmread(F::EXIT_INSTRUCTION_LENGTH)?);
+                        Ok(UserExit::Slice)
+                    }
+                    _ => Ok(UserExit::Fault {
+                        reason,
+                        vector,
+                        qualification: vmread(F::EXIT_QUALIFICATION)?,
+                    }),
+                }
+            })
+        }
+    }
+
     #[cfg(not(test))]
     pub fn run_linux_guest(
         caps: &VmxCapabilities,
@@ -877,7 +1010,7 @@ mod hardware {
             line: [0; 256],
             used: 0,
         }));
-        let result = with_vmcs(caps, base, eptp, true, |enter, interrupt| {
+        let result = with_vmcs(caps, base, eptp, Some(&mut Fx::initial()), |enter, interrupt| {
             for (field, desired, cap) in [
                 (F::PIN_CONTROLS, 1 | 1 << 3 | 1 << 6, caps.pin_controls),
                 (

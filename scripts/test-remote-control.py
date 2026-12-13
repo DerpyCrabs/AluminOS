@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from remote_control import BootArchive, MonitorPeers, decode_journal
+from remote_control import BootArchive, MonitorPeers, decode_journal, journal_idle_delay
 
 
 CLIENT = Path(__file__).with_name("remote_control.py")
@@ -31,9 +31,38 @@ class ControlTests(unittest.TestCase):
             connection.sendall(reply + tag)
             self.assertEqual(stream.read(1), b"!")
 
+    def test_screenshot_region(self):
+        import struct
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            key = bytes(range(32))
+            keyfile = Path(tmp) / "key"
+            keyfile.write_bytes(key)
+            image = Path(tmp) / "sample.png"
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            payload = struct.pack(">4s4I", b"AS56", 1, 1, 2880, 1800) + bytes.fromhex("0000f8")
+            with ThreadPoolExecutor(1) as pool:
+                server = pool.submit(self.serve, listener, struct.pack(">B4H", 27, 1050, 680, 1, 1), key, payload)
+                cli = [sys.executable, "-B", CLIENT, f"127.0.0.1:{listener.getsockname()[1]}",
+                       "screenshot", "--key", keyfile, "--out", image, "--region"]
+                result = subprocess.run([*cli, "1050", "680", "1", "1"], capture_output=True, timeout=4)
+                server.result()
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(image.read_bytes()[16:24], struct.pack(">2I", 1, 1))
+            for bad in [("-1", "0", "1", "1"), ("0", "0", "0", "8"), ("0", "0", "3000", "3000")]:
+                self.assertEqual(subprocess.run([*cli, *bad], capture_output=True, timeout=4).returncode, 2)
+
+    def test_journal_burst_returns_to_idle_rate(self):
+        self.assertEqual([journal_idle_delay(n) for n in (0, 1, 4, 5, 5000)],
+                         [.01, .02, .16, .2, .2])
+
     def test_cli_fails_over_to_authenticated_alternate(self):
         cases = [
-            (["status"], [], b"\x01", b"ready\n"),
+            (["keypress", "--chord", "shift+tab"], [], bytes.fromhex("19022b"), b"queued\n"),
+            (["keypress", "--chord", "ctrl+a"], [], bytes.fromhex("190104"), b"queued\n"),
+            (["control-only"], [], b"\x1c", b"control-only\n"),
+            (["stop-win64"], [], b"\x1a", b"requested\n"),
+            (["status"], [], b"\x01", b"win64-wait=busy\n" * 2048),
             (["reboot"], [], b"\x03", b"rebooting\n"),
             (["pointer", "--position", "4660", "43981", "--button", "release"], [],
              bytes.fromhex("0e1234abcd02"), b"queued\n"),
@@ -67,6 +96,20 @@ class ControlTests(unittest.TestCase):
             with self.assertRaises(EOFError):
                 paths.query("reboot")
             send.assert_called_once()
+
+    def test_keypress_is_atomic_and_not_retried(self):
+        paths = MonitorPeers([("primary", 1), ("alternate", 2)], bytes(32))
+        with patch("remote_control.query_peer", side_effect=EOFError()) as send:
+            with self.assertRaises(EOFError):
+                paths.query("keypress", keypress=bytes([0, 4]))
+            send.assert_called_once()
+
+    def test_invalid_keypress(self):
+        for chord in ("", "ctrl+", "ctrl+ctrl+a", "alt+unknown", "a+b"):
+            result = subprocess.run([sys.executable, "-B", CLIENT, "localhost:1", "keypress",
+                                     "--key", "/dev/null", "--chord", chord], capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"expected a US key", result.stderr)
 
     def test_cli_rejects_nonpositive_timeout(self):
         for timeout in ("0", "-1"):

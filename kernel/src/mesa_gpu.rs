@@ -371,7 +371,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
 mod scene;
 
 pub(crate) use scene::qualify as qualify_desktop;
-pub(crate) use scene::{OwnedRenderer,Presented};
+pub(crate) use scene::{CopyStats,OwnedRenderer,Presented};
 
 pub(crate) use scene::PublishedGpuImage;
 

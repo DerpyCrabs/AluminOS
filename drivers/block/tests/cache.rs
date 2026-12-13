@@ -83,6 +83,19 @@ fn adjacent_cached_extents_assemble_only_the_requested_bytes(){
     assert_eq!(c.stats().cache_adopted_bytes,1024);
 }
 #[test]
+fn write_allocation_hits_the_cache_without_counting_a_device_read() {
+    let (mut c, _) = setup();
+    write(&mut c, 1, 1, 7);
+    c.try_flush().unwrap();
+    assert_eq!(complete(&mut c), Ok(Completion::Flush));
+    assert_eq!(read(&mut c, 1, 1), vec![7; 512]);
+    assert_eq!(c.stats().device_read_bytes, 0);
+    assert_eq!(c.stats().cache_adopted_bytes, 0);
+    read(&mut c, 3, 1);
+    assert_eq!(c.stats().device_read_bytes, 512);
+    assert_eq!(c.stats().cache_adopted_bytes, 512);
+}
+#[test]
 fn volatile_completion_coalesces_but_only_flush_proves_durability(){
     let (mut c,s)=setup();write(&mut c,1,1,1);write(&mut c,1,1,2);
     assert_eq!(c.dirty_bytes(),512);assert_eq!(c.stats().coalesced,1);assert_eq!(s.borrow().writes,0);

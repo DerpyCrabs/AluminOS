@@ -786,6 +786,8 @@ def fault_records(image):
 class SystemVolume:
     """One deployment root, with uncommitted state retained in invocation evidence."""
     def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False,usb_root=False,deployment=None):
+        from system_vm import staged_identity
+        self.image_identity = staged_identity(esp, json.loads(((deployment or esp.parent)/'build.json').read_text()))
         self.desktop_media_origin=None
         self.workload=None
         self.usb_root=usb_root
@@ -847,10 +849,11 @@ class SystemVolume:
         self.store.publish(self.path,self.files,self.digest,secrets.token_hex(16))
 
     def _identity(self):
-        import stat
-        info = self.path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != 134217728:
-            raise RuntimeError('invalid owned browser root volume')
+        from system_root_store import root_image_stat
+        try:
+            info = root_image_stat(self.path)
+        except ValueError as exc:
+            raise RuntimeError('invalid owned browser root volume') from exc
         return info.st_dev, info.st_ino, info.st_size, info.st_uid, info.st_gid, info.st_mode
 
     def prepare_boot(self,esp,directory,boot_arch="BOOTX64.EFI"):
@@ -959,7 +962,7 @@ class SystemVolume:
         retire_command(extracted)
         verify(extracted,self.files)
         # The extracted, independently verified transaction is already ours.
-        # Adopt it instead of copying 128 MiB back over the original candidate;
+        # Adopt it instead of copying it back over the original candidate;
         # the original remains useful pre-run evidence.
         self.check_identity()
         with extracted.open('r+b') as source:
@@ -1582,7 +1585,7 @@ def native_guest_failure(serial):
     for line in serial.splitlines():
         if re.match(r'^\S*/skia/src/[^:]+:\d+: fatal error: ', line):
             return line
-        if line.startswith(('panicked at ', 'VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: kernel panic at ', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
+        if line.startswith(('native-smp error=', 'AluminOS: native-smp error=', 'panicked at ', 'VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: kernel panic at ', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
 
@@ -2360,14 +2363,13 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         except RuntimeError: pass
                         else:
                             if browser_animation:
-                                from browser_animation import navigate, pulses
+                                from browser_animation import focused_page, navigate, pulses
                                 if not animation_navigated:
                                     navigate(qmp,trace.collect);animation_navigated=True
                                     continue
-                                if not pulses(trace.events):
+                                marks = pulses(trace.events)
+                                if not marks or not focused_page(trace.layouts.current, serial, marks[-1]['view']):
                                     time.sleep(.01)
-                                    continue
-                                if trace.layouts.current['focused'] != pulses(trace.events)[-1]['view']:
                                     continue
                                 if not animation_placed:
                                     from browser_animation import place_on_output
@@ -2613,7 +2615,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             failure[command] = {'error': str(error)}
                     capture_failure_stacks(qmp, failure)
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
-                    raise RuntimeError('Native guest stopped: '+terminal_failure if terminal_failure else 'Native A2000 probe timed out')
+                    raise RuntimeError('Native guest stopped: '+terminal_failure if terminal_failure else 'Native GPU probe timed out')
                 (directory/'vm-exit.json').write_text(json.dumps({'returncode':proc.returncode}))
                 chronology.mark('qemu-exited')
                 serial = chronology.read()
@@ -2737,6 +2739,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
     diagnostic = diagnostic_request() if native_probe == 'browser' else None
     outcome = {'success': False, 'kind': diagnostic if diagnostic in TERMINAL_DIAGNOSTICS else native_probe_kind(native_probe)}
     try:
+        if root_volume is not None:
+            outcome['image_identity'] = root_volume.image_identity
         terminal = vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume, usb_ethernet, journal_peer)
         if diagnostic in TERMINAL_DIAGNOSTICS:
             if not isinstance(terminal,dict) or terminal.get('diagnostic') != diagnostic:

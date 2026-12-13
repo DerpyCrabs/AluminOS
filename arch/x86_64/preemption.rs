@@ -159,7 +159,18 @@ aluminos_preempt_redirect_x86:
     mov rcx,[rdx+32]
     mov [rax+32],rcx
     mov [rdx+24],rax
-    lea rcx,[rip+aluminos_preempt_tail_x86]
+    // The full interrupted frame above keeps the original privilege
+    // level. The scheduler tail itself always runs on kernel selectors.
+    test byte ptr [rdx+8],3
+    jz 10f
+    xor ecx,ecx
+    mov cx,cs
+    mov [rdx+8],rcx
+    mov ecx,{kernel_data}
+    mov ds,cx
+    mov es,cx
+    mov [rdx+32],rcx
+10: lea rcx,[rip+aluminos_preempt_tail_x86]
     mov [rdx],rcx
     and qword ptr [rdx+16],-513
 9:  ret
@@ -358,6 +369,7 @@ aluminos_preempt_tail_x86:
 aluminos_preempt_mxcsr:
     .long 0x1f80
 "#,
+    kernel_data = const super::super::faults::DATA,
     xsave_size = sym XSAVE_SIZE,
     xsave_lo = sym XSAVE_MASK_LO,
     xsave_hi = sym XSAVE_MASK_HI,

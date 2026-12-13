@@ -33,11 +33,14 @@ pub struct WinMsg {
 }
 const _: () = assert!(size_of::<WinMsg>() == 48);
 
+pub const DESKTOP_WINDOW: u64 = 0x7fff_0000_0001;
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
+pub use crate::gdi::WM_PAINT;
+pub const WM_SHOWWINDOW: u32 = 0x0018;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_ACTIVATEAPP: u32 = 0x001C;
@@ -267,6 +270,7 @@ pub fn vk_to_unicode_char(vk: u8, shift: bool, caps: bool) -> Option<u16> {
 }
 
 pub struct WindowClass {
+    pub pid: u32,
     pub atom: u16,
     pub name: String,
     pub wnd_proc: u64,
@@ -274,6 +278,10 @@ pub struct WindowClass {
     pub style: u32,
 }
 pub struct WindowState {
+    pub owner_pid: u32,
+    pub class_atom: u16,
+    pub parent: u64,
+    pub has_menu: bool,
     pub hwnd: u64,
     pub native_id: u64,
     pub class_name: String,
@@ -283,11 +291,11 @@ pub struct WindowState {
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub visible: bool,
     pub style: u32,
     pub ex_style: u32,
     pub user_data: u64,
     pub owner_tid: u64,
+    pub dpi_context: i32,
 }
 pub enum ClassId<'a> {
     Name(&'a str),
@@ -304,8 +312,54 @@ impl From<u16> for ClassId<'_> {
     }
 }
 
+// Damage belongs to the window queue, even before a window has a backing DC.
+#[derive(Default)]
+struct UpdateRegion {
+    pieces: Vec<WinRect>,
+    erase: bool,
+    seen: bool,
+}
+
+impl WinRect {
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let r = Self {
+            left: self.left.max(other.left), top: self.top.max(other.top),
+            right: self.right.min(other.right), bottom: self.bottom.min(other.bottom),
+        };
+        (r.left < r.right && r.top < r.bottom).then_some(r)
+    }
+}
+
+impl UpdateRegion {
+    fn bounds(&self) -> Option<WinRect> {
+        self.pieces.iter().copied().reduce(|a, b| WinRect {
+            left: a.left.min(b.left), top: a.top.min(b.top),
+            right: a.right.max(b.right), bottom: a.bottom.max(b.bottom),
+        })
+    }
+
+    fn subtract(&mut self, area: WinRect) {
+        for i in (0..self.pieces.len()).rev() {
+            let r = self.pieces[i];
+            let Some(cut) = r.intersect(area) else { continue };
+            self.pieces.swap_remove(i);
+            let band = WinRect { top: cut.top, bottom: cut.bottom, ..r };
+            for piece in [
+                WinRect { bottom: cut.top, ..r }, WinRect { top: cut.bottom, ..r },
+                WinRect { right: cut.left, ..band }, WinRect { left: cut.right, ..band },
+            ] {
+                if piece.left < piece.right && piece.top < piece.bottom {
+                    self.pieces.push(piece);
+                }
+            }
+        }
+    }
+}
+
 pub struct WindowManager {
+    updates: BTreeMap<u64, UpdateRegion>,
     classes: Vec<WindowClass>,
+    queues: alloc::collections::BTreeSet<u64>,
     windows: BTreeMap<u64, WindowState>,
     next_hwnd: u64,
     messages: VecDeque<(u64, WinMsg)>,
@@ -317,6 +371,7 @@ pub struct WindowManager {
     pub raw_keyboard_enabled: bool,
     pub foreground_hwnd: u64,
     pub focus_hwnd: u64,
+    pub capture_hwnd: u64,
     pub cursor_pos: WinPoint,
     pub relative_mouse: bool,
     pub key_states: [u8; 256],
@@ -329,7 +384,9 @@ impl Default for WindowManager {
 impl WindowManager {
     pub fn new() -> Self {
         Self {
+            updates: BTreeMap::new(),
             classes: Vec::new(),
+            queues: alloc::collections::BTreeSet::new(),
             windows: BTreeMap::new(),
             next_hwnd: 0x0001_0000,
             messages: VecDeque::new(),
@@ -341,19 +398,21 @@ impl WindowManager {
             raw_keyboard_enabled: false,
             foreground_hwnd: 0,
             focus_hwnd: 0,
+            capture_hwnd: 0,
             cursor_pos: WinPoint::default(),
             relative_mouse: false,
             key_states: [0; 256],
         }
     }
-    pub fn register_class(&mut self, name: &str, wnd_proc: u64, instance: u64, style: u32) -> u16 {
-        if name.is_empty() || self.class_by_name(name).is_some() {
+    pub fn register_class(&mut self, pid: u32, name: &str, wnd_proc: u64, instance: u64, style: u32) -> u16 {
+        if name.is_empty() || self.class_by_name(pid, name).is_some() {
             return 0;
         }
         let Ok(atom) = u16::try_from(self.classes.len() + 1) else {
             return 0;
         };
         self.classes.push(WindowClass {
+            pid,
             atom,
             name: name.into(),
             wnd_proc,
@@ -362,17 +421,18 @@ impl WindowManager {
         });
         atom
     }
-    pub fn class_by_name(&self, name: &str) -> Option<&WindowClass> {
+    pub fn class_by_name(&self, pid: u32, name: &str) -> Option<&WindowClass> {
         self.classes
             .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .find(|c| c.pid == pid && c.name.eq_ignore_ascii_case(name))
     }
-    pub fn class_by_atom(&self, atom: u16) -> Option<&WindowClass> {
-        self.classes.get(usize::from(atom.checked_sub(1)?))
+    pub fn class_by_atom(&self, pid: u32, atom: u16) -> Option<&WindowClass> {
+        self.classes.get(usize::from(atom.checked_sub(1)?)).filter(|c| c.pid == pid)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn create_window<'a>(
         &mut self,
+        pid: u32,
         class: impl Into<ClassId<'a>>,
         title: &str,
         x: i32,
@@ -388,7 +448,7 @@ impl WindowManager {
         }
         let class_info: Option<(String, u64)> = match class.into() {
             ClassId::Name(n) => self
-                .class_by_name(n)
+                .class_by_name(pid, n)
                 .map(|c| (c.name.clone(), c.wnd_proc))
                 .or_else(|| {
                     const BUILTIN_CLASSES: &[&str] = &[
@@ -427,7 +487,7 @@ impl WindowManager {
                         .map(|_| (String::from(n), 0))
                 }),
             ClassId::Atom(a) => self
-                .class_by_atom(a)
+                .class_by_atom(pid, a)
                 .map(|c| (c.name.clone(), c.wnd_proc))
                 .or_else(|| {
                     match a {
@@ -442,7 +502,12 @@ impl WindowManager {
         };
         let (class_name, wnd_proc) = class_info?;
         let hwnd = self.next_hwnd;
+        let class_atom = self.class_by_name(pid, &class_name).map_or(0, |c| c.atom);
         let window = WindowState {
+            owner_pid: pid,
+            class_atom,
+            parent: 0,
+            has_menu: false,
             hwnd,
             native_id,
             class_name,
@@ -452,11 +517,11 @@ impl WindowManager {
             y,
             width,
             height,
-            visible: style & 0x1000_0000 != 0,
             style,
             ex_style,
             user_data: 0,
             owner_tid: 0,
+            dpi_context: -1,
         };
         self.next_hwnd = hwnd.checked_add(16)?;
         self.windows.insert(hwnd, window);
@@ -471,6 +536,103 @@ impl WindowManager {
     pub fn native_id(&self, hwnd: u64) -> Option<u64> {
         Some(self.get(hwnd)?.native_id)
     }
+    /// Mouse capture belongs to the window, independently of keyboard focus.
+    pub fn set_capture(&mut self, hwnd: u64) -> u64 {
+        if hwnd != 0 && self.get(hwnd).is_none() {
+            return 0;
+        }
+        core::mem::replace(&mut self.capture_hwnd, hwnd)
+    }
+
+    pub fn is_child(&self, parent: u64, mut hwnd: u64) -> bool {
+        if parent == 0 || parent == hwnd || self.get(parent).is_none() {
+            return false;
+        }
+        for _ in 0..self.windows.len() {
+            let Some(w) = self.get(hwnd) else { break };
+            if w.style & 0x4000_0000 == 0 { break; }
+            if w.parent == parent { return true; }
+            hwnd = w.parent;
+        }
+        false
+    }
+
+    pub fn ancestor(&self, mut hwnd: u64, flags: u32) -> Option<u64> {
+        if !matches!(flags, 1..=3) { return None; }
+        for _ in 0..self.windows.len() {
+            let w = self.get(hwnd)?;
+            let parent = if flags == 3 { w.parent } else { w.search_parent() };
+            if flags == 1 { return Some(if parent == 0 { DESKTOP_WINDOW } else { parent }); }
+            if parent == 0 || parent == DESKTOP_WINDOW { return Some(hwnd); }
+            hwnd = parent;
+        }
+        None
+    }
+
+    /// The native presenter targets a whole client. Only coextensive child
+    /// windows may share it. A smaller child needs a separate composition layer.
+    pub fn presentation_id(&self, mut hwnd: u64) -> Option<u64> {
+        for _ in 0..self.windows.len() {
+            let w = self.get(hwnd)?;
+            if w.native_id != 0 { return Some(w.native_id); }
+            if w.style & 0x4000_0000 == 0 || w.x != 0 || w.y != 0 { return None; }
+            let parent = self.get(w.parent)?;
+            let client = parent.client_rect();
+            let size = (w.width, w.height);
+            if size != (parent.width, parent.height)
+                && size != (client.right as u32, client.bottom as u32)
+            {
+                return None;
+            }
+            hwnd = w.parent;
+        }
+        None
+    }
+
+    pub fn keyboard_target(&self, root: u64) -> u64 {
+        let focused = self.focus_hwnd;
+        if self.is_child(root, focused) && self.is_visible(focused) { focused } else { root }
+    }
+
+    pub fn pointer_target(&self, root: u64, pt: WinPoint) -> (u64, WinPoint) {
+        let capture = self.capture_hwnd;
+        let target = if capture == root || self.is_child(root, capture) {
+            capture
+        } else {
+            self.hit_child(root, pt)
+        };
+        let origin = self.translation(target, 0).unwrap_or_default();
+        (target, WinPoint { x: pt.x.saturating_sub(origin.x), y: pt.y.saturating_sub(origin.y) })
+    }
+
+    fn hit_child(&self, mut target: u64, pt: WinPoint) -> u64 {
+        for _ in 0..self.windows.len() {
+            let Some(child) = self.windows.values().rev().find(|w| {
+                w.parent == target && w.style & 0x4000_0000 != 0 && self.hit(w, pt)
+            }) else { break };
+            target = child.hwnd;
+        }
+        target
+    }
+
+    fn hit(&self, w: &WindowState, pt: WinPoint) -> bool {
+        w.visible() && w.style & 0x0800_0000 == 0 && w.ex_style & 0x20 == 0
+            && self.screen_rect(w.hwnd).is_some_and(|r| {
+                pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+            })
+    }
+
+    pub fn window_from_point(&self, pt: WinPoint) -> Option<u64> {
+        let accepts = |w: &&WindowState| w.native_id != 0 && self.hit(w, pt);
+        let root = self.get(self.foreground_hwnd).filter(accepts)
+            .or_else(|| self.windows.values().rev().find(accepts))?;
+        Some(self.hit_child(root.hwnd, pt))
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &WindowState> {
+        self.windows.values()
+    }
+
     pub fn hwnd_for_native(&self, native_id: u64) -> Option<u64> {
         self.windows
             .values()
@@ -479,9 +641,11 @@ impl WindowManager {
     }
     pub fn destroy_window(&mut self, hwnd: u64) -> Option<u64> {
         let window = self.windows.remove(&hwnd)?;
+        self.updates.remove(&hwnd);
         if self.foreground_hwnd == hwnd {
             self.foreground_hwnd = 0;
         }
+        if self.capture_hwnd == hwnd { self.capture_hwnd = 0; }
         if self.focus_hwnd == hwnd {
             self.focus_hwnd = 0;
         }
@@ -491,8 +655,27 @@ impl WindowManager {
     pub fn set_owner_tid(&mut self, hwnd: u64, tid: u64) {
         if let Some(w) = self.windows.get_mut(&hwnd) {
             w.owner_tid = tid;
+            self.queues.insert(tid);
         }
     }
+    pub fn ensure_queue(&mut self, tid: u64) {
+        self.queues.insert(tid);
+    }
+
+    pub fn retire_queue(&mut self, tid: u64) {
+        self.queues.remove(&tid);
+        self.updates.retain(|h, _| self.windows[h].owner_tid != tid);
+        self.messages.retain(|(target, _)| *target != tid);
+    }
+
+    pub fn post_thread(&mut self, tid: u64, message: u32, wparam: u64, lparam: u64) -> Result<(), u32> {
+        if tid == 0 || !self.queues.contains(&tid) {
+            return Err(1444); // ERROR_INVALID_THREAD_ID
+        }
+        self.post_message_for_thread(tid, WinMsg { message, wparam, lparam, ..WinMsg::default() });
+        Ok(())
+    }
+
     pub fn post_message(&mut self, msg: WinMsg) {
         let target_tid = if msg.hwnd != 0 {
             self.windows.get(&msg.hwnd).map_or(0, |w| w.owner_tid)
@@ -517,8 +700,65 @@ impl WindowManager {
             },
         ));
     }
+    pub fn invalidate_rect(&mut self, hwnd: u64, rect: Option<WinRect>, erase: bool) -> bool {
+        let Some(window) = self.get(hwnd) else { return false };
+        let full = window.client_rect();
+        let Some(area) = rect.unwrap_or(full).intersect(full) else { return true };
+        let update = self.updates.entry(hwnd).or_default();
+        if area == full {
+            update.pieces.clear();
+        } else {
+            update.subtract(area);
+        }
+        update.pieces.push(area);
+        update.erase |= erase;
+        update.seen = false;
+        true
+    }
+
+    pub fn validate_rect(&mut self, hwnd: u64, rect: Option<WinRect>) -> bool {
+        if let Some(area) = rect && let Some(update) = self.updates.get_mut(&hwnd) {
+            update.subtract(area);
+            if !update.pieces.is_empty() { return true; }
+        }
+        self.updates.remove(&hwnd);
+        self.windows.contains_key(&hwnd)
+    }
+
+    pub fn update_rect(&self, hwnd: u64) -> Option<(WinRect, bool)> {
+        let update = self.updates.get(&hwnd)?;
+        Some((update.bounds()?, update.erase))
+    }
+
+    pub fn take_update(&mut self, hwnd: u64) -> Option<(WinRect, bool)> {
+        let update = self.updates.remove(&hwnd)?;
+        Some((update.bounds()?, update.erase))
+    }
+
+    fn paintable(&self, hwnd: u64, tid: u64) -> bool {
+        let w = &self.windows[&hwnd];
+        w.wnd_proc != 0 && (tid == 0 || w.owner_tid == tid) && self.is_visible(hwnd)
+    }
+
+    pub fn paint_status(&mut self, tid: u64) -> (bool, bool) {
+        let mut pending = false;
+        let mut fresh = false;
+        for (&hwnd, update) in &self.updates {
+            if self.paintable(hwnd, tid) {
+                pending = true;
+                fresh |= !update.seen;
+            }
+        }
+        if fresh {
+            for (&hwnd, update) in &mut self.updates {
+                if self.windows[&hwnd].owner_tid == tid { update.seen = true; }
+            }
+        }
+        (pending, fresh)
+    }
+
     pub fn is_message_queue_empty(&self) -> bool {
-        self.messages.is_empty()
+        self.messages.is_empty() && !self.updates.keys().any(|&h| self.paintable(h, 0))
     }
     pub fn has_messages_for_thread(&self, caller_tid: u64) -> bool {
         self.messages
@@ -549,7 +789,15 @@ impl WindowManager {
                         || hwnd_filter == m.hwnd
                         || (hwnd_filter == u64::MAX && m.hwnd == 0))
                         && ((min == 0 && max == 0) || (min..=max).contains(&m.message))))
-        })?;
+        });
+        let Some(at) = at else {
+            if (min != 0 || max != 0) && !(min..=max).contains(&WM_PAINT) { return None; }
+            // Removing a synthetic WM_PAINT does not validate the region.
+            let hwnd = self.updates.keys().copied().find(|&h|
+                (hwnd_filter == 0 || hwnd_filter == h) && self.paintable(h, caller_tid))?;
+            self.updates.get_mut(&hwnd)?.seen = true;
+            return Some(WinMsg { hwnd, message: WM_PAINT, pt: self.cursor_pos, ..WinMsg::default() });
+        };
         if remove & PM_REMOVE != 0 {
             self.messages.remove(at).map(|(_, m)| m)
         } else {
@@ -672,8 +920,8 @@ mod thread_queue_tests {
     #[test]
     fn per_thread_message_queue_isolates_window_owners() {
         let mut wm = WindowManager::new();
-        assert_ne!(wm.register_class("MsgWnd", 0x1000, 0, 0), 0);
-        let hwnd1 = wm.create_window("MsgWnd", "", 0, 0, 10, 10, 0, 0, 0).unwrap();
+        assert_ne!(wm.register_class(1, "MsgWnd", 0x1000, 0, 0), 0);
+        let hwnd1 = wm.create_window(1, "MsgWnd", "", 0, 0, 10, 10, 0, 0, 0).unwrap();
         wm.set_owner_tid(hwnd1, 101);
         wm.post_message(WinMsg { hwnd: hwnd1, message: 0xC001, ..WinMsg::default() });
         // Worker thread 202 must not steal thread 101's window message.
@@ -686,4 +934,353 @@ mod thread_queue_tests {
         assert_eq!(m.message, 0xC001);
         assert!(wm.is_message_queue_empty());
     }
+}
+
+/// Two user objects exposed by the interactive desktop. The session has
+/// one local identity, also returned by GetTokenInformation(TokenUser).
+pub const WINDOW_STATION: u64 = 0x10;
+pub const INPUT_DESKTOP: u64 = 0x5100_0001;
+pub const SESSION_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 0xe9, 3, 0, 0];
+
+/// Self-relative SECURITY_DESCRIPTOR with an owner-only access list.
+/// Only owner, primary group and DACL queries are supported. No auditing
+/// privileges or additional desktops are exposed by this session.
+pub fn user_object_descriptor(handle: u64, fields: u32) -> Result<Vec<u8>, u32> {
+    let rights: u32 = match handle {
+        WINDOW_STATION => crate::user_objects::SESSION_STATION_ACCESS,
+        INPUT_DESKTOP => 0x0002_00c3, // READ_CONTROL, enumerate, read/write, create window
+        _ => return Err(6),
+    };
+    object_descriptor(&owner_acl(rights), fields)
+}
+
+pub fn owner_acl(rights: u32) -> Vec<u8> {
+    let mut acl = alloc::vec![2, 0, 28, 0, 1, 0, 0, 0, 0, 0, 20, 0];
+    acl.extend_from_slice(&rights.to_le_bytes());
+    acl.extend_from_slice(&SESSION_SID);
+    acl
+}
+
+pub(crate) fn object_descriptor(acl: &[u8], fields: u32) -> Result<Vec<u8>, u32> {
+    if fields == 0 { return Err(87); }
+    // Private objects without an explicit mandatory label have no SACL.
+    if fields & !0x17 != 0 { return Err(50); }
+    let mut sd = alloc::vec![0u8; 44];
+    sd[0] = 1;
+    sd[3] = 0x80; // SE_SELF_RELATIVE
+    for (field, index, offset) in [(1, 4, 20), (2, 8, 32)] {
+        if fields & field != 0 {
+            sd[index] = offset as u8;
+            sd[offset..offset+12].copy_from_slice(&SESSION_SID);
+        }
+    }
+    if fields & 4 != 0 {
+        sd[2] = 4;
+        sd[16] = 44;
+        sd.extend_from_slice(acl);
+    }
+    Ok(sd)
+}
+
+#[test]
+fn desktop_descriptor_returns_only_requested_fields_and_an_explicit_principal() {
+    for h in [WINDOW_STATION, INPUT_DESKTOP] {
+        let sd = user_object_descriptor(h, 7).unwrap();
+        assert_eq!(&sd[..4], &[1, 0, 4, 128]);
+        assert_eq!(&sd[20..32], &SESSION_SID);
+        assert_eq!(&sd[32..44], &SESSION_SID);
+        assert_eq!(sd[16], 44);
+        assert_eq!(sd[48], 1);
+        assert_eq!(&sd[60..], &SESSION_SID);
+        let owner = user_object_descriptor(h, 1).unwrap();
+        assert_eq!((owner[2], owner[8], owner[16]), (0, 0, 0));
+        assert_eq!(user_object_descriptor(h, 0x17), Ok(sd));
+        assert_eq!(user_object_descriptor(h, 8), Err(50));
+    }
+    assert_eq!(user_object_descriptor(0, 4), Err(6));
+}
+
+/// One set of non-client metrics for rect adjustment, coordinate conversion
+/// and GetSystemMetrics[ForDpi]. Screen dimensions are already in pixels.
+pub fn metric(index: i32, dpi: u32, screen: (u32, u32)) -> i32 {
+    let logical = match index {
+        0 | 16 | 78 => return screen.0 as i32,
+        1 | 17 | 79 => return screen.1 as i32,
+        80 => return 1,
+        2 | 3 | 9 | 10 | 20 | 21 => 17,
+        4 => 23,
+        5 | 6 => 1,
+        7 | 8 => 3,
+        11..=14 => 32,
+        15 => 20,
+        32 | 33 => 4,
+        45 | 46 => 2,
+        49 | 50 => 16,
+        51 => 19,
+        _ => return 0,
+    };
+    ((logical * u64::from(dpi) + 48) / 96) as i32
+}
+
+pub fn adjust_rect(mut r: WinRect, style: u32, menu: bool, ex: u32, dpi: u32) -> Option<WinRect> {
+    if dpi == 0 { return None; }
+    let metric = |n| metric(n, dpi, (0, 0));
+    let frame = if style & 0x40000 != 0 { metric(32) }
+        else if style & 0x400000 != 0 || ex & 1 != 0 { metric(7) }
+        else if style & 0x800000 != 0 || ex & 0x20000 != 0 { metric(5) }
+        else { 0 };
+    let edge = frame + if ex & 0x200 != 0 { metric(45) } else { 0 };
+    let caption = if style & 0xc00000 != 0xc00000 { 0 }
+        else if ex & 0x80 != 0 { metric(51) } else { metric(4) };
+    r.left = r.left.checked_sub(edge)?;
+    r.right = r.right.checked_add(edge)?;
+    r.top = r.top.checked_sub(edge + caption + if menu { metric(15) } else { 0 })?;
+    r.bottom = r.bottom.checked_add(edge)?;
+    Some(r)
+}
+
+impl WindowManager {
+    pub fn top_level(&self) -> impl Iterator<Item=u64> + '_ {
+        self.windows.values().filter(|w| w.search_parent() == 0).map(|w| w.hwnd)
+    }
+
+    pub fn find(&self, parent:u64, after:u64, atom:Option<u16>, class:Option<&str>, title:Option<&str>) -> Option<u64> {
+        if after != 0 && self.get(after)?.search_parent() != parent { return None; }
+        self.windows.values().find(|w|w.search_parent() == parent && w.hwnd > after
+            && atom.is_none_or(|a| a == w.class_atom)
+            && class.is_none_or(|c| c.eq_ignore_ascii_case(&w.class_name))
+            && title.is_none_or(|t| t.eq_ignore_ascii_case(&w.title))).map(|w|w.hwnd)
+    }
+
+    pub fn is_visible(&self, mut hwnd: u64) -> bool {
+        // The parent of a WS_CHILD controls visibility. A popup's owner
+        // does not form a parent chain. Bound traversal for malformed trees.
+        for _ in 0..self.windows.len() {
+            let Some(w) = self.get(hwnd) else { return false };
+            if !w.visible() || w.parent == (-3i64) as u64 { return false; }
+            if w.style & 0x4000_0000 == 0 || w.parent == 0 { return true; }
+            hwnd = w.parent;
+        }
+        false
+    }
+
+    pub fn screen_rect(&self, hwnd: u64) -> Option<WinRect> {
+        let w = self.get(hwnd)?;
+        let (mut x, mut y) = (w.x, w.y);
+        let mut current = w;
+        let mut depth = 0;
+        while current.style & 0x4000_0000 != 0 && current.parent != 0 {
+            depth += 1;
+            if depth > self.windows.len() { return None; }
+            current = self.get(current.parent)?;
+            let inset = current.frame();
+            x = x.checked_add(current.x)?.checked_sub(inset.left)?;
+            y = y.checked_add(current.y)?.checked_sub(inset.top)?;
+        }
+        Some(WinRect { left: x, top: y, right: x.checked_add(w.width.try_into().ok()?)?,
+            bottom: y.checked_add(w.height.try_into().ok()?)? })
+    }
+
+    pub fn pointer_position(&self, hwnd: u64, x: i32, y: i32) -> WinPoint {
+        let origin = self.translation(hwnd, 0).unwrap_or_default();
+        WinPoint { x: origin.x.saturating_add(x), y: origin.y.saturating_add(y) }
+    }
+
+    pub fn translation(&self, from: u64, to: u64) -> Option<WinPoint> {
+        let origin = |hwnd| {
+            if hwnd == 0 || hwnd == DESKTOP_WINDOW { return Some(WinPoint::default()); }
+            let r = self.screen_rect(hwnd)?;
+            let frame = self.get(hwnd)?.frame();
+            Some(WinPoint { x: r.left.checked_sub(frame.left)?, y: r.top.checked_sub(frame.top)? })
+        };
+        let (src, dst) = (origin(from)?, origin(to)?);
+        Some(WinPoint { x: src.x.checked_sub(dst.x)?, y: src.y.checked_sub(dst.y)? })
+    }
+}
+
+impl WindowState {
+    pub fn visible(&self) -> bool {
+        self.style & 0x1000_0000 != 0
+    }
+
+    pub fn set_visible(&mut self, visible: bool) -> bool {
+        let old = self.visible();
+        if visible { self.style |= 0x1000_0000 } else { self.style &= !0x1000_0000 }
+        old
+    }
+
+    pub fn borderless_fullscreen(&self, output: (u32, u32)) -> bool {
+        self.visible() && self.style & 0xc000_0000 == 0x8000_0000
+            && self.style & 0x00c0_0000 != 0x00c0_0000
+            && (self.x, self.y) == (0, 0)
+            && (self.width, self.height) == output
+    }
+
+    fn search_parent(&self) -> u64 {
+        // The owner of a popup is not its parent for FindWindowEx/EnumWindows.
+        if self.style & 0x4000_0000 != 0 || self.parent == (-3i64) as u64 { self.parent } else { 0 }
+    }
+
+    fn frame(&self) -> WinRect {
+        adjust_rect(WinRect::default(), self.style, self.has_menu, self.ex_style, 96).unwrap()
+    }
+    pub fn client_rect(&self) -> WinRect {
+        let frame = self.frame();
+        WinRect {
+            left: 0, top: 0,
+            right: (self.width as i32).saturating_sub(frame.right - frame.left).max(0),
+            bottom: (self.height as i32).saturating_sub(frame.bottom - frame.top).max(0),
+        }
+    }
+}
+
+#[test]
+fn nested_window_coordinates_agree_with_dpi_and_nonclient_insets() {
+    let mut wm = WindowManager::new();
+    let client = WinRect { left: 0, top: 0, right: 200, bottom: 120 };
+    let style = 0xc40000;
+    let r = adjust_rect(client, style, true, 0, 96).unwrap();
+    let parent = wm.create_window(1, "#32770", "dialog", -20, 45, (r.right-r.left) as u32,
+        (r.bottom-r.top) as u32, style, 0, 0).unwrap();
+    wm.get_mut(parent).unwrap().has_menu = true;
+    assert_eq!(wm.get(parent).unwrap().client_rect(), client);
+    let child = wm.create_window(1, "EDIT", "", 4, 5, 80, 14, 0x40000000, 0, 0).unwrap();
+    wm.get_mut(child).unwrap().parent = parent;
+    assert_eq!(wm.find(0,0,Some(1234),None,None),None);
+    assert_eq!(wm.find(0,0,None,Some("#32770"),Some("DIALOG")),Some(parent));
+    assert_eq!(wm.find(parent,0,None,Some("Edit"),None),Some(child));
+    assert_eq!(wm.find(parent,child,None,None,None),None);
+    assert_eq!(wm.top_level().collect::<Vec<_>>(),[parent]);
+    assert_eq!(wm.translation(child, parent), Some(WinPoint{x:4, y:5}));
+    let screen = wm.screen_rect(child).unwrap();
+    assert_eq!(screen.left, -20 - r.left + 4);
+    assert_eq!(screen.top, 45 - r.top + 5);
+    assert_eq!(wm.pointer_position(child, 5, 6), WinPoint{x:screen.left+5,y:screen.top+6});
+    assert_eq!(wm.translation(0, child), Some(WinPoint{x:-screen.left, y:-screen.top}));
+    assert_eq!(adjust_rect(client, style, true, 0, 192).unwrap().top, r.top * 2);
+    assert_eq!(adjust_rect(client, 0x80000000, false, 0, 144), Some(client));
+    wm.get_mut(child).unwrap().parent = child;
+    assert!(wm.screen_rect(child).is_none());
+}
+
+#[test]
+fn visibility_tracks_style_parentage_and_fullscreen_bounds() {
+    let mut m = WindowManager::new();
+    let popup = m.create_window(1, "#32770", "popup", 0, 0, 800, 600, 0x8000_0000, 0, 1).unwrap();
+    let child = m.create_window(1, "#32770", "child", 0, 0, 20, 20, 0x5000_0000, 0, 0).unwrap();
+    m.get_mut(child).unwrap().parent = popup;
+    assert!(!m.is_visible(child));
+    let w = m.get_mut(popup).unwrap();
+    assert!(!w.borderless_fullscreen((800, 600)));
+    assert!(!w.set_visible(true));
+    assert!(w.borderless_fullscreen((800, 600)));
+    assert!(!w.borderless_fullscreen((1920, 1080)));
+    w.x = 1;
+    assert!(!w.borderless_fullscreen((800, 600)));
+    assert!(m.is_visible(child));
+    assert!(m.get_mut(popup).unwrap().set_visible(false));
+    assert!(!m.is_visible(child));
+    m.get_mut(child).unwrap().parent = child;
+    assert!(!m.is_visible(child));
+}
+
+#[test]
+fn same_class_name_resolves_to_each_process_callback() {
+    let mut m = WindowManager::new();
+    let atom = m.register_class(4, "Pump", 110, 0, 0);
+    assert_ne!(atom, 0);
+    assert_ne!(m.register_class(7, "Pump", 220, 0, 0), 0);
+    assert!(m.class_by_atom(7, atom).is_none());
+    let hwnd = m.create_window(7, "pump", "", 0, 0, 1, 1, 0, 0, 0).unwrap();
+    let w = m.get(hwnd).unwrap();
+    assert_eq!((w.owner_pid, w.wnd_proc), (7, 220));
+}
+
+#[test]
+fn thread_posts_require_a_live_queue_and_never_reach_a_peer() {
+    let mut m = WindowManager::new();
+    assert_eq!(m.post_thread(7, 0x8050, 3, 5), Err(1444));
+    m.ensure_queue(7);
+    m.post_thread(7, 0x8050, 3, 5).unwrap();
+    assert!(!m.has_messages_for_thread(9));
+    let msg = m.peek_message_for_thread(7, u64::MAX, 0, 0, 0).unwrap();
+    assert_eq!((msg.hwnd, msg.message, msg.wparam, msg.lparam), (0, 0x8050, 3, 5));
+    m.retire_queue(7);
+    assert!(m.is_message_queue_empty());
+    assert_eq!(m.post_thread(7, 0x8050, 0, 0), Err(1444));
+}
+
+
+#[test]
+fn owned_popup_paint_survives_peek_until_validation() {
+    let mut wm = WindowManager::new();
+    let owner = wm.create_window(1, "EDIT", "", 0, 0, 80, 40, 0, 0, 0).unwrap();
+    let h = wm.create_window(1, "EDIT", "", 0, 0, 80, 40, 0x80000000, 0, 0).unwrap();
+    wm.set_owner_tid(h, 7);
+    let w = wm.get_mut(h).unwrap();
+    w.parent = owner;
+    w.wnd_proc = 123;
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [owner, h]);
+    assert_eq!(wm.find(0, owner, None, None, None), Some(h));
+    assert_eq!(wm.find(owner, 0, None, None, None), None);
+    let area = WinRect { left: -5, top: 3, right: 90, bottom: 17 };
+    assert!(wm.invalidate_rect(h, Some(area), true));
+    assert!(wm.is_message_queue_empty());
+    wm.get_mut(h).unwrap().set_visible(true);
+    assert_eq!(wm.paint_status(7), (true, true));
+    assert_eq!(wm.paint_status(7), (true, false));
+    assert_eq!(wm.paint_status(8), (false, false));
+    assert!(!wm.is_message_queue_empty());
+    assert!(wm.peek_message_for_thread(8, 0, 0, 0, PM_REMOVE).is_none());
+    assert!(wm.peek_message_for_thread(7, u64::MAX, 0, 0, PM_REMOVE).is_none());
+    assert!(wm.peek_message_for_thread(7, 0, 20, 40, PM_REMOVE).is_none());
+    wm.post_thread(7, 55, 0, 0).unwrap();
+    assert_eq!(wm.peek_message(0, 0, 0, PM_REMOVE).unwrap().message, 55);
+    for _ in 0..2 {
+        assert_eq!(wm.peek_message(h, WM_PAINT, WM_PAINT, PM_REMOVE).unwrap().message, WM_PAINT);
+    }
+    wm.validate_rect(h, Some(WinRect { left: 10, right: 60, ..area }));
+    wm.validate_rect(h, Some(WinRect { right: 20, ..area }));
+    assert_eq!(wm.take_update(h), Some((WinRect { left: 60, right: 80, ..area }, true)));
+    assert!(wm.is_message_queue_empty());
+    wm.invalidate_rect(h, None, false);
+    wm.destroy_window(h);
+    assert!(wm.is_message_queue_empty());
+}
+
+#[test]
+fn nested_input_and_presentation_share_only_the_matching_client() {
+    let mut wm = WindowManager::new();
+    let root = wm.create_window(1, "#32770", "", 20, 40, 320, 200, 0x90000000, 0, 7).unwrap();
+    let child = wm.create_window(1, "EDIT", "", 0, 0, 320, 200, 0x50000000, 0, 0).unwrap();
+    let nested = wm.create_window(1, "EDIT", "", 0, 0, 320, 200, 0x50000000, 0, 0).unwrap();
+    let popup = wm.create_window(1, "EDIT", "", 0, 0, 320, 200, 0x80000000, 0, 8).unwrap();
+    wm.get_mut(child).unwrap().parent = root;
+    wm.get_mut(nested).unwrap().parent = child;
+    wm.get_mut(popup).unwrap().parent = root;
+    assert_eq!(wm.presentation_id(nested), Some(7));
+    assert_eq!(wm.presentation_id(popup), Some(8));
+    assert_eq!(wm.ancestor(popup, 2), Some(popup));
+    assert_eq!(wm.ancestor(popup, 3), Some(root));
+    assert!(!wm.is_child(root, popup));
+    assert!(wm.is_child(root, nested));
+    wm.get_mut(nested).unwrap().x = 16;
+    assert_eq!(wm.presentation_id(nested), None);
+    let point = WinPoint { x: 65, y: 80 };
+    assert_eq!(wm.window_from_point(point), Some(nested));
+    assert_eq!(wm.pointer_target(root, point), (nested, WinPoint { x: 29, y: 40 }));
+    wm.focus_hwnd = nested;
+    wm.set_capture(child);
+    assert_eq!(wm.keyboard_target(root), nested);
+    assert_eq!(wm.pointer_target(root, point).0, child);
+    wm.set_capture(0);
+    wm.get_mut(nested).unwrap().set_visible(false);
+    assert_eq!(wm.keyboard_target(root), root);
+    assert_eq!(wm.pointer_target(root, point).0, child);
+    wm.get_mut(child).unwrap().parent = nested;
+    assert_eq!(wm.ancestor(child, 2), None);
+    assert_eq!(wm.presentation_id(child), None);
+    wm.set_capture(child);
+    wm.destroy_window(child);
+    assert_eq!(wm.capture_hwnd, 0);
 }

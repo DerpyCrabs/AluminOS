@@ -180,7 +180,7 @@ class BrowserCycles(unittest.TestCase):
                 (directory/'gpu-startup-scanout.json').write_text('{}')
                 for name in ('usb-hotplug','usb-typing','usb-leds'):
                     (directory/(name+'.json')).write_text('{"verified":true}')
-                volume=Mock(read_diagnostic=False,profile=False)
+                volume=Mock(read_diagnostic=False,profile=False,image_identity={'source_digest':'current'})
                 with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'),patch.object(v,'validate_browser_gpu_stop',return_value=True),patch.object(usb_input,'enabled',return_value=True),patch.object(usb_input,'verify_storage',return_value=None),patch.object(usb_input,'pointer_model',return_value='usb-mouse'):
                     if serial==good:v.run_cycle(directory,90,native_probe='browser',root_volume=volume)
                     else:
@@ -452,6 +452,9 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(v.native_guest_failure('boot\n'+fatal+'\r\n'),fatal)
         panic='AluminOS: kernel panic at kernel.rs:42: rejected device access'
         self.assertEqual(v.native_guest_failure(panic+'\n'),panic)
+        for prefix in ('', 'AluminOS: '):
+            smp = prefix + 'native-smp error="idle dispatcher admission"'
+            self.assertEqual(v.native_guest_failure('boot\n'+smp+'\r\n'), smp)
         early = 'panicked at kernel/src/example.rs:12:3:'
         self.assertEqual(v.native_guest_failure(early+'\nAluminOS: TEST PASS\n'),early)
         self.assertEqual(v.native_guest_failure('AluminOS: TEST FAIL\n'), 'AluminOS: TEST FAIL')
@@ -508,7 +511,7 @@ class AssignmentTests(unittest.TestCase):
     def test_damaged_root_volume_fails_cycle_outcome(self):
         with tempfile.TemporaryDirectory() as temporary:
             out=Path(temporary)
-            volume=Mock(profile=False)
+            volume=Mock(profile=False,image_identity={'source_digest':'current'})
             volume.verify.side_effect=RuntimeError('damaged volume')
             with patch.object(v,'vm',return_value=None),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
                 with self.assertRaisesRegex(RuntimeError,'damaged volume'):
@@ -875,11 +878,16 @@ class AssignmentTests(unittest.TestCase):
             with tarfile.open(esp/'browser-resources.tar','w') as archive:
                 item=tarfile.TarInfo('res/a');item.size=1
                 archive.addfile(item,io.BytesIO(b'x'))
+            import hashlib
+            digest = hashlib.sha256((esp/'browser-resources.tar').read_bytes()).hexdigest()
+            (root/'build.json').write_text(json.dumps(dict(source_digest='current',
+                files={'browser-resources.tar': digest})))
             def create(*args):
                 with Path(args[-1]).open('xb') as file:file.truncate(134217728)
             with patch.object(v,'run',side_effect=create) as launch:
                 volume=v.SystemVolume(Path(v.__file__).resolve().parents[1],esp,root)
             self.assertEqual(launch.call_count,0)
+            self.assertEqual(volume.image_identity['source_digest'], 'current')
             with self.assertRaises(RuntimeError):volume.arguments()
             def prepare(*args,**kwargs):
                 image=Path(args[args.index('--output')+1]);image.write_bytes(b'GPT image')

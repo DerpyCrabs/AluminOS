@@ -144,6 +144,8 @@ enum State {
 pub struct ReplyMeta {
     pub traversed_symlink: bool,
     pub inodes: [u32; 2],
+    /// Regular file which lost its last link in this committed transaction.
+    pub last_unlinked: Option<(u32, u32)>,
 }
 pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),BatchMetadata(Vec<crate::Metadata>),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},WrittenBatch{bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {
@@ -692,6 +694,39 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn is_idle(&self)->bool{self.idle()}
     pub fn has_uncheckpointed_journal(&self)->bool{self.journal.is_some()}
     pub(crate) fn idle(&self)->bool{matches!(self.state,State::Idle)&&self.mux.lanes_empty()}
+    pub(crate) fn foreground_phase(&self) -> &'static str {
+        match &self.state {
+            State::Sync(..) => "Sync",
+            State::Reclaiming(..) => "Reclaiming",
+            State::DirtyFinishing(..) => "DirtyFinishing",
+            State::FlushingPending(..) => "FlushingPending",
+            State::AsyncFlushHome(..) => "AsyncFlushHome",
+            State::Idle => "Idle",
+            State::Opening(..) => "Opening",
+            State::BatchStat(..) => "BatchStat",
+            State::Creating(..) => "Creating",
+            State::LinkLookup(..) => "LinkLookup",
+            State::LinkRead(..) => "LinkRead",
+            State::Truncating(..) => "Truncating",
+            State::ChangingMode(..) => "ChangingMode",
+            State::Appending(..) => "Appending",
+            State::WritingBatch(..) => "WritingBatch",
+            State::Renaming(..) => "Renaming",
+            State::Linking(..) => "Linking",
+            State::Unlinking(..) => "Unlinking",
+            State::Checkpoint(..) => "Checkpoint",
+            State::AsyncCheckpoint(..) => "AsyncCheckpoint",
+            State::FlushRing(..) => "FlushRing",
+            State::Finishing(..) => "Finishing",
+            State::Refresh(..) => "Refresh",
+            State::DirectoryReady(..) => "DirectoryReady",
+            State::DirectoryRead(..) => "DirectoryRead",
+            State::Stat(..) => "Stat",
+            State::Reading(..) => "Reading",
+            State::Resolving(..) => "Resolving",
+            State::Failed => "Failed",
+        }
+    }
     pub(crate) fn fg_idle(&self)->bool{matches!(self.state,State::Idle)}
     pub(crate) fn active_conflict(&self)->ActiveConflict{self.active_conflict}
     pub(crate) fn file_inode(&self,id:FileId)->Option<u32>{
@@ -1527,6 +1562,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
+                    self.last_meta.last_unlinked = op.last_unlinked();
                     if let Some((orphan_ino,seconds,ns))=op.orphan_reclaim_pending() {
                         self.lookup_cache.invalidate_inode(orphan_ino);
                         self.last_meta.inodes=[orphan_ino,0];
@@ -1563,6 +1599,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     }else{self.state=State::Renaming(op,parent,directory);Ok(None)}
                 },
                 Ok(Some(done))=>{
+                    self.last_meta.last_unlinked = op.last_unlinked();
                     if let Some((orphan_ino,seconds,ns))=op.orphan_reclaim_pending() {
                         let moved=op.target()?;
                         self.lookup_cache.invalidate_inode(orphan_ino);
@@ -1733,12 +1770,20 @@ impl<D:BlockDevice> ReadSession<D> {
             State::DirectoryRead(mut handle,id,offset)=>match handle.poll_read()?{
                 None=>{self.state=State::DirectoryRead(handle,id,offset);Ok(None)},
                 Some(bytes)=>{
-                    let (entries,next)=crate::listing::page(&bytes,&handle.reader.inode,handle.reader.ranges.inodes,(offset%4096) as u32)?;
-                    let next=offset/4096*4096+u64::from(next);let size=handle.len();
-                    self.directory_cache=Some((handle.reader.inode.number,offset/4096,bytes));
+                    // The device read completed. Return its handle and foreground
+                    // lane before propagating a directory format error, just as
+                    // for a cached page. A failed poll_read above remains fatal.
                     let (port,_,file)=park(handle)?;
-                    let index=self.index(id)?;let dir_version=self.files[index].dir_version;self.files[index].file=Some(file);
-                    drop(port);self.return_idle();
+                    let index=self.index(id)?;
+                    let dir_version=self.files[index].dir_version;
+                    self.files[index].file=Some(file);
+                    drop(port);
+                    self.return_idle();
+                    let inode=&self.files[index].file.as_ref().ok_or(Error::State)?.inode;
+                    let (entries,next)=crate::listing::page(&bytes,inode,self.mux.ranges.inodes,(offset%4096) as u32)?;
+                    let next=offset/4096*4096+u64::from(next);
+                    let size=inode.size;
+                    self.directory_cache=Some((inode.number,offset/4096,bytes));
                     for entry in &entries {
                         if entry.name.as_slice()!=b"."&&entry.name.as_slice()!=b".." {
                             self.prefetch_inode_chunk(entry.inode);

@@ -35,7 +35,7 @@ pub(crate) fn restore_snapshot(bytes: &[u8]) -> Result<(), DeserializeError> {
     Ok(())
 }
 
-fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+pub(super) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut guard = REGISTRY.lock();
     let reg = guard.get_or_insert_with(Registry::with_default_windows10);
     f(reg)

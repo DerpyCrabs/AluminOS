@@ -867,24 +867,25 @@ void synchronize_displays()
             Vector<Gfx::IntRect> rectangles;
             for (auto const& output : outputs) rectangles.append({output.x, output.y, static_cast<int>(output.width), static_cast<int>(output.height)});
             for (auto const& window : changed) {
-                auto* view = views.find(window.view);
-                if (!view || !view->displayed()) continue;
-                Gfx::IntRect bounds { window.x, window.y, static_cast<int>(window.width), static_cast<int>(window.height) };
-                Optional<size_t> current;
-                for (size_t i = 0; i < outputs.size(); ++i) if (view->display_id() == outputs[i].id) current = i;
-                auto selected = display_for_window(rectangles.span(), bounds, current);
-                auto const& output = outputs[selected];
-                view->set_window_position(bounds.location());
-                view->set_window_size(bounds.size());
-                // Unknown firmware rates retain the engine's scheduling policy;
-                // never label a guessed rate as a measured display mode.
-                double rate = output.refresh_millihz ? output.refresh_millihz / 1000.0 : view->maximum_frames_per_second();
-                if (topology_changed || view->display_id() != output.id || view->maximum_frames_per_second() != rate) {
-                    screens.main_screen_index = selected;
-                    MUST(view->configure_display(screens, output.id, rate));
-                    AluminOS::native_diagnostic( "AluminOS: current-browser display view=%llu output=%llu refresh-millihz=%u\n",
-                        static_cast<unsigned long long>(window.view), static_cast<unsigned long long>(output.id), output.refresh_millihz);
-                }
+                views.for_each_display_view(window.view, [&](u64 id, auto& view) {
+                    if (!view.displayed()) return;
+                    Gfx::IntRect bounds { window.x, window.y, static_cast<int>(window.width), static_cast<int>(window.height) };
+                    Optional<size_t> current;
+                    for (size_t i = 0; i < outputs.size(); ++i) if (view.display_id() == outputs[i].id) current = i;
+                    auto selected = display_for_window(rectangles.span(), bounds, current);
+                    auto const& output = outputs[selected];
+                    view.set_window_position(bounds.location());
+                    view.set_window_size(bounds.size());
+                    // Unknown firmware rates retain the engine's scheduling policy;
+                    // never label a guessed rate as a measured display mode.
+                    double rate = output.refresh_millihz ? output.refresh_millihz / 1000.0 : view.maximum_frames_per_second();
+                    if (topology_changed || view.display_id() != output.id || view.maximum_frames_per_second() != rate) {
+                        screens.main_screen_index = selected;
+                        MUST(view.configure_display(screens, output.id, rate));
+                        AluminOS::native_diagnostic( "AluminOS: current-browser display view=%llu output=%llu refresh-millihz=%u\n",
+                            static_cast<unsigned long long>(id), static_cast<unsigned long long>(output.id), output.refresh_millihz);
+                    }
+                });
             }
         });
         if (status) return; // Retry the latest snapshot after queue backpressure.
@@ -1041,6 +1042,9 @@ extern "C" uint32_t aluminos_primary_browser_v1_open(uint8_t const* bytes, size_
     auto size = root->sizes.get(id);
     if (!size.has_value()) return ALUMINOS_BROWSER_ENTRY_STATE;
     auto capture = capture_frame(id, size->width().value(), size->height().value());
+    // The shell can publish the primary bounds before the UI view exists.
+    root->display_windows.remove(id);
+    root->display_revision.clear();
     return post_views([shared = root->shared, id, size = *size, url = url.release_value(), capture = move(capture)](auto& views) mutable {
         auto created = views.create(id, size);
         if (created.is_error()) {
@@ -1684,6 +1688,8 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
             };
             view->add_navigation_listener(move(picker_navigation));
             view->browser_window_id = parent;
+            AluminOS::native_diagnostic("AluminOS: current-browser display-child view=%llu parent=%llu\n",
+                static_cast<unsigned long long>(id), static_cast<unsigned long long>(parent));
             view->browser_tab_id = tab;
             if (auto* chrome = views.find(parent); chrome && chrome->bind_tab_dialogs) chrome->bind_tab_dialogs(*view);
             view->browser_tab_profile = storage ? storage : views.browser_profile();
@@ -1742,6 +1748,12 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     if (!displayed) root->hidden_views.set(id);
     root->last_view = id;
     root->sizes.set(id,{width,height});
+    // Creation is queued ahead of the next display update. Opening a new
+    // tab need not change shell geometry or its revision.
+    if (displayed) {
+        root->display_windows.remove(content_tab ? parent : id);
+        root->display_revision.clear();
+    }
     return {0,1};
 }
 static ErrorOr<URL::URL> parse_tab_url(u8 const* bytes,size_t length)

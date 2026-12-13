@@ -182,7 +182,7 @@ pub unsafe extern "C-unwind" fn _Unwind_RaiseException(
                     }
                 }
 
-                ctx = try1!(frame.unwind(&ctx));
+                ctx = try1!(frame.unwind::<false>(&ctx));
                 signal = frame.is_signal_trampoline();
             } else {
                 return UnwindReasonCode::END_OF_STACK;
@@ -243,7 +243,7 @@ fn raise_exception_phase2(
                 }
             }
 
-            *ctx = try2!(frame.unwind(ctx));
+            *ctx = try2!(frame.unwind::<false>(ctx));
             signal = frame.is_signal_trampoline();
         } else {
             return UnwindReasonCode::FATAL_PHASE2_ERROR;
@@ -333,7 +333,7 @@ fn force_unwind_phase2(
                 }
             }
 
-            *ctx = try2!(frame.unwind(ctx));
+            *ctx = try2!(frame.unwind::<false>(ctx));
             signal = frame.is_signal_trampoline();
         } else {
             return UnwindReasonCode::END_OF_STACK;
@@ -420,7 +420,7 @@ pub extern "C-unwind" fn _Unwind_Backtrace(
                         skipping = false;
                     }
                 }
-                ctx = try1!(frame.unwind(&ctx));
+                ctx = try1!(frame.unwind::<true>(&ctx));
                 signal = frame.is_signal_trampoline();
             } else {
                 return UnwindReasonCode::END_OF_STACK;

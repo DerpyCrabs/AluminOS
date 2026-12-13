@@ -188,11 +188,13 @@ fn observed_fault_requires_real_scalar_identity_sticky_rejection_and_retained_fr
     for kind in ["short-used", "bad-used-id", "timeout"] {
         let serial = fault_serial(kind);
         block::classify_fault(&serial, kind).unwrap();
+        let limit = if kind == "timeout" { 4_000_000 } else { 100_000 };
+        block::classify_fault(&serial.replace("count=1", &format!("count={limit}")), kind).unwrap();
         for wrong in [
             serial.replace("initial-status=0", "initial-status=1"),
             serial.replace("readonly=true", "readonly=false"),
             serial.replace("count=1", "count=0"),
-            serial.replace("count=1", "count=100001"),
+            serial.replace("count=1", &format!("count={}", limit + 1)),
             serial
                 .replace("actual=513", "actual=512")
                 .replace("actual=0", "actual=1")
@@ -322,7 +324,7 @@ fn namespace_oracle_accepts_linux_result_and_rejects_wrong_payload(){
 fn namespace_profile_requires_all_native_operations(){
     let case=ImageCase::Ext4Namespace;assert!(case.is_block()&&!case.block_read_only());
     for arch in [Arch::Aarch64,Arch::X86_64]{let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);launch::validate_base_for_case(arch,case,&args).unwrap();}
-    let good="AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2\nAluminOS: EXT4 parallel reads=4 payloads=verified close-barrier=verified\nAluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP CPU id=1 online=true timer=true sgi=true\nAluminOS: SMP CPU id=2 online=true timer=true sgi=true\nAluminOS: SMP CPU id=3 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=4\nAluminOS: TEST PASS\n";
+    let good="AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2\nAluminOS: EXT4 parallel reads=4 payloads=verified close-barrier=verified\nAluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=barriers mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP CPU id=1 online=true timer=true sgi=true\nAluminOS: SMP CPU id=2 online=true timer=true sgi=true\nAluminOS: SMP CPU id=3 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=4\nAluminOS: TEST PASS\n";
     block::classify_ext4_namespace(good).unwrap();
     let original=good.lines().find(|line|line.starts_with("AluminOS: EXT4 namespace ")).unwrap();
     let reboot=good.replace(original,"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified");

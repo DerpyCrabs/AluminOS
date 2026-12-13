@@ -89,6 +89,11 @@ fn occluded_window_and_shell_behind_fullscreen_emit_zero_damage() {
         "shell behind opaque fullscreen window must not emit damage"
     );
 
+    use aluminos_scene::composition::Source;
+    let latest = solid_image(120, 64, [0, 0, 255, 255]);
+    desktop.set_configured_content(back, latest.clone(), 4).unwrap();
+    assert!(!desktop.has_damage());
+
     // Fullscreen opaque GpuImage must collapse to a single draw and enable direct scanout.
     desktop.invalidate_all();
     let comp = desktop
@@ -96,6 +101,12 @@ fn occluded_window_and_shell_behind_fullscreen_emit_zero_damage() {
         .unwrap();
     assert_eq!(comp.draws().len(), 1);
     assert!(comp.direct_scanout_image().is_some());
+
+    desktop.remove_window(front).unwrap();
+    assert!(desktop.has_damage());
+    let (revealed, _) = desktop.capture_composition().unwrap();
+    assert!(revealed.draws().any(|draw| matches!(draw.source,
+        Source::Image { image, .. } if image.same_publication(&latest))));
 }
 
 #[test]

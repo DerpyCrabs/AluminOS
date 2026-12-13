@@ -958,9 +958,14 @@ impl Desktop {
         let previous=match &node.content {Content::Image(old)=>Some(old),_=>None};
         // Replaced geometry can expose old body pixels outside the new image.
         let same_extent=previous.is_some_and(|old|old.width()==image.width() && old.height()==image.height());
-        let damage = if !same_extent {
-            self.prepare_window_damage(index, core::iter::once(bounds)
-                .map(|r|Rect{y:r.y+inset as i32,height:r.height-inset,..r}))?
+        // Hidden windows still adopt the latest immutable publication. Exposure
+        // invalidates the uncovered area, so comparing hidden pixels is wasted.
+        let body = Rect { y: bounds.y + inset as i32, height: bounds.height - inset, ..bounds };
+        let damage = if !self.window_visible(window) || (same_extent && self.has_occluders_above(index)
+            && self.visible_damage_for_window(index, core::iter::once(body))?.is_empty()) {
+            None
+        } else if !same_extent {
+            self.prepare_window_damage(index, core::iter::once(body))?
         } else {
             let tiles=aluminos_scene::try_image_damage(previous,&image)?;
             self.prepare_window_damage(index, tiles.iter().filter_map(|r| {
@@ -974,6 +979,7 @@ impl Desktop {
         node.content = Content::Image(image);
         self.scene.update(window.content, node)?;
         self.windows[index].configure=configure;
+        self.windows[index].gpu_publication = 0;
         if let Some(damage)=damage {self.damage=damage;}
         self.present_group_if_ready(id)
     }

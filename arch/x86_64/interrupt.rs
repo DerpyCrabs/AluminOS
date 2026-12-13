@@ -24,8 +24,26 @@ pub(crate) fn bootstrap_destination(raw:u32,x2:bool)->Result<u8,Error>{
     let id=u8::try_from(id).map_err(|_|Error::Unsupported)?;
     if id==255{Err(Error::Unsupported)}else{Ok(id)}
 }
+/// INT 29h is a synchronous Win64 fail-fast trap on every admitted CPU.
+/// It must never be acknowledged or masked as a physical IRQ.
+pub(crate) const FAST_FAIL_VECTOR: u32 = 0x29;
+const IOAPIC_BASE: u32 = 32;
+const MAX_PINS: u32 = 120;
+
+fn ioapic_vector(pin: u32) -> u32 {
+    let v = IOAPIC_BASE + pin;
+    v + u32::from(v >= FAST_FAIL_VECTOR)
+}
+
+fn ioapic_pin(vector: u32, pins: u32) -> Option<u32> {
+    if vector == FAST_FAIL_VECTOR { return None; }
+    let offset = vector.checked_sub(IOAPIC_BASE)?;
+    let pin = offset - u32::from(vector > FAST_FAIL_VECTOR);
+    (pin < pins).then_some(pin)
+}
+
 pub fn msi_message(destination: u8, vector: u8) -> Result<MsiMessage, Error> {
-    if !(32..=254).contains(&vector) {
+    if !(32..=254).contains(&vector) || u32::from(vector) == FAST_FAIL_VECTOR {
         return Err(Error::InvalidInterrupt);
     }
     Ok(MsiMessage {
@@ -166,7 +184,11 @@ aluminos_irq_common:
     je 2f
     lea rcx,[rip+IRQ_COUNTS]
     lock inc qword ptr [rcx+rax*8]
-    sub eax,32
+    // Inverse of ioapic_vector. The reserved gate never enters this stub.
+    cmp eax,{fast_fail}
+    jb 9f
+    dec eax
+9:  sub eax,{ioapic_base}
     cmp rax,qword ptr [rip+IRQ_IOAPIC_PINS]
     jae 3f
     shl eax,1
@@ -216,7 +238,9 @@ aluminos_irq_stubs:
     .set n,n+1
 .endr
 .noaltmacro
-"#
+"#,
+        fast_fail = const FAST_FAIL_VECTOR,
+        ioapic_base = const IOAPIC_BASE,
     );
 
     pub struct Controller<L, I> {
@@ -283,7 +307,7 @@ aluminos_irq_stubs:
                 }
                 let io_version = s.io_read(1);
                 s.pins = ((io_version >> 16) & 255) + 1;
-                if s.pins > 120 || gsi_base.checked_add(s.pins).is_none() {
+                if s.pins > MAX_PINS || gsi_base.checked_add(s.pins).is_none() {
                     return Err(Error::Unsupported);
                 }
                 for pin in 0..s.pins {
@@ -304,6 +328,7 @@ aluminos_irq_stubs:
                 let dst = core::ptr::addr_of_mut!(IRQ_IDT.0).cast::<Gate>();
                 core::ptr::copy_nonoverlapping(old.base as *const Gate, dst, 256);
                 for v in 32..256 {
+                    if v == FAST_FAIL_VECTOR as usize { continue; }
                     dst.add(v).write(Gate::new(
                         (core::ptr::addr_of!(aluminos_irq_stubs) as u64)
                             .wrapping_add_signed(aluminos_irq_stubs[v - 32] as i64),
@@ -405,7 +430,7 @@ aluminos_irq_stubs:
                 .checked_sub(self.base)
                 .filter(|&p| p < self.pins)
                 .ok_or(Error::InvalidInterrupt)?;
-            let v = p + 32;
+            let v = ioapic_vector(p);
             if self.bound[v as usize] {
                 return Err(Error::Busy);
             }
@@ -424,8 +449,8 @@ aluminos_irq_stubs:
             unsafe {
                 if v == TIMER {
                     self.lapic_write(0x320, self.lapic_read(0x320) | (1 << 16));
-                } else if v >= 32 && v < 32 + self.pins {
-                    let r = 0x10 + (v - 32) * 2;
+                } else if let Some(pin) = ioapic_pin(v, self.pins) {
+                    let r = 0x10 + pin * 2;
                     self.io_write(r, self.io_read(r) | (1 << 16));
                 } else {
                     return Err(Error::Unsupported);
@@ -439,8 +464,8 @@ aluminos_irq_stubs:
             unsafe {
                 if v == TIMER {
                     self.lapic_write(0x320, self.lapic_read(0x320) & !(1 << 16));
-                } else if v >= 32 && v < 32 + self.pins {
-                    let r = 0x10 + (v - 32) * 2;
+                } else if let Some(pin) = ioapic_pin(v, self.pins) {
+                    let r = 0x10 + pin * 2;
                     self.io_write(r, self.io_read(r) & !(1 << 16));
                 } else {
                     return Err(Error::Unsupported);
@@ -528,6 +553,20 @@ pub(crate) use hardware::{read_msr, write_msr, has_rdtscp, fast_cpu_identity};
 #[cfg(test)]
 mod lapic_mode_tests{
     use super::*;
+    #[test]
+    fn all_wired_pins_roundtrip_without_overwriting_faults_or_msi() {
+        for pin in 0..MAX_PINS {
+            let vector = ioapic_vector(pin);
+            assert!((32..160).contains(&vector));
+            assert_ne!(vector, FAST_FAIL_VECTOR);
+            assert_eq!(ioapic_pin(vector, MAX_PINS), Some(pin));
+            assert_eq!(ioapic_pin(vector, pin), None);
+        }
+        assert_eq!(ioapic_pin(FAST_FAIL_VECTOR, MAX_PINS), None);
+        assert!(msi_message(0, FAST_FAIL_VECTOR as u8).is_err());
+        assert_eq!(ioapic_pin(160, MAX_PINS), None);
+        assert_eq!(ioapic_vector(9), 42);
+    }
     #[test]
     fn cpuid_mode_and_base_agree_before_register_access(){
         let physical=0xfee00000;

@@ -1,4 +1,5 @@
 [alias]
+win64-audit = "run --quiet --package win64-audit --"
 xtask = "run --package xtask --"
 
 [target.x86_64-unknown-none]

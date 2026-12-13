@@ -84,7 +84,10 @@ impl<T> HandleTable<T> {
         Some(&mut self.objects[id].as_mut()?.value)
     }
     pub fn duplicate(&mut self, handle: u64) -> Option<u64> {
-        let id = self.id(handle)?;
+        self.duplicate_object(self.id(handle)?)
+    }
+    pub(crate) fn duplicate_object(&mut self, id: usize) -> Option<u64> {
+        self.objects.get(id)?.as_ref()?.references.checked_add(1)?;
         let duplicate = self.bind(id)?;
         self.objects[id].as_mut()?.references += 1;
         Some(duplicate)
@@ -117,4 +120,85 @@ impl<T> HandleTable<T> {
             Some((handle, &slot.value))
         })
     }
+}
+
+/// A handle's grant is distinct from the section's creation protection.
+/// FILE_MAP_COPY and SECTION_QUERY share a bit but occur in different APIs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MappingGrant {
+    maximum: u32,
+    granted: u32,
+    pub inherit: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SectionView { Read, Copy, Write }
+
+impl MappingGrant {
+    pub fn access(self) -> u32 {
+        self.granted
+    }
+
+    const QUERY: u32 = 1;
+    const WRITE: u32 = 2;
+    const READ: u32 = 4;
+    const ALL: u32 = 0xf001f;
+
+    pub fn create(protection: u32, inherit: bool) -> Self {
+        let maximum = if matches!(protection & 0xff, 0x04 | 0x40) {
+            Self::ALL
+        } else {
+            Self::ALL & !Self::WRITE
+        };
+        Self { maximum, granted: maximum, inherit }
+    }
+
+    pub fn open(self, requested: u32, inherit: bool) -> Option<Self> {
+        let granted = if requested == 1 { Self::READ } else { requested };
+        (granted & !self.maximum == 0).then_some(Self { granted, inherit, ..self })
+    }
+
+    pub fn duplicate(self, requested: u32, same: bool, inherit: bool) -> Option<Self> {
+        let granted = if same { self.granted } else { requested };
+        (granted & !self.granted == 0).then_some(Self { granted, inherit, ..self })
+    }
+
+    pub fn inherited(self, handle: u64, list: Option<&[u64]>) -> bool {
+        self.inherit && list.is_none_or(|handles| handles.contains(&handle))
+    }
+
+    pub fn can_query(self) -> bool { self.granted & Self::QUERY != 0 }
+
+    pub fn view(self, access: u32) -> Option<SectionView> {
+        let readable = self.granted & (Self::READ | Self::WRITE) != 0;
+        match access {
+            1 if readable => Some(SectionView::Copy),
+            4 if readable => Some(SectionView::Read),
+            2 | 6 | Self::ALL if self.granted & Self::WRITE != 0 => Some(SectionView::Write),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn section_handle_grants_survive_inheritance_and_cannot_be_amplified() {
+    use SectionView::*;
+    let created = MappingGrant::create(4, false);
+    let writes = created.duplicate(7, false, false).unwrap();
+    let reads = writes.duplicate(5, false, true).unwrap();
+    assert!(reads.inherited(10, Some(&[8, 10])));
+    assert!(!reads.inherited(10, Some(&[8])));
+    assert!(!writes.inherited(10, None));
+    assert!(reads.can_query());
+    assert_eq!(reads.view(4), Some(Read));
+    assert_eq!(reads.view(1), Some(Copy));
+    assert_eq!(reads.view(2), None);
+    assert_eq!(reads.duplicate(2, false, false), None);
+    assert_eq!(reads.duplicate(0, true, true), Some(reads));
+    assert_eq!(writes.view(0xf001f), Some(Write));
+    assert_eq!(writes.duplicate(2, false, false).unwrap().view(6), Some(Write));
+    assert!(!reads.open(1, false).unwrap().can_query());
+    assert_eq!(reads.open(2, false).unwrap().view(2), Some(Write));
+    assert_eq!(MappingGrant::create(2, false).open(2, false), None);
+    assert_eq!(MappingGrant::create(8, false).view(2), None);
 }

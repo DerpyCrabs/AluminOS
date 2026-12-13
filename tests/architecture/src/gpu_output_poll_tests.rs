@@ -23,3 +23,14 @@ fn device_error_is_not_mistaken_for_pending() {
     let mut cursor=0;
     assert_eq!(outputs::ready::<(),_>(2,&mut cursor,|i| if i==0 {Err(7)}else{panic!("must propagate error")}),Err(7));
 }
+
+#[test]
+fn late_flip_keeps_its_slot_and_warns_once_before_device_failure() {
+    use outputs::{PendingFlip, PollDelay::*};
+    let mut flip = PendingFlip::new(1, 0x4000, 100, 75);
+    assert_eq!(flip.delay(174), Waiting);
+    assert_eq!(flip.delay(175), Late);
+    assert_eq!(flip.delay(176), Waiting);
+    assert_eq!((flip.pipe, flip.address), (1, 0x4000));
+    assert_eq!(flip.delay(1_000_000_175), Stalled);
+}

@@ -13,6 +13,7 @@ struct vk_device_dispatch_table {
    PFN_vkCreateFence CreateFence;
    PFN_vkDestroyFence DestroyFence;
    PFN_vkGetFenceStatus GetFenceStatus;
+   PFN_vkWaitForFences WaitForFences;
    PFN_vkResetFences ResetFences;
 };
 struct nvkmd_dev {unsigned unused;};

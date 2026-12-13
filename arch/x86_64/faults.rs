@@ -83,8 +83,16 @@ pub(crate) fn describe_terminal_frame(output: &mut impl core::fmt::Write) {
     }
 }
 
-const GDT_ENTRIES: usize = 64;
-const DATA: u16 = 61 * 8;
+// The flat Win64 personality is trusted supervisor code. CPL1 prevents
+// POPF from modifying IF while retaining the same CR3 and supervisor pages.
+const GDT_ENTRIES: usize = 66;
+const GDT_LIMIT: u16 = (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16;
+const WIN64_CODE: usize = 64;
+const WIN64_DATA: usize = 65;
+pub(super) const WIN64_CS: u16 = (WIN64_CODE * 8 + 1) as u16;
+pub(super) const WIN64_SS: u16 = (WIN64_DATA * 8 + 1) as u16;
+const WIN64_GATE: usize = 31;
+pub(super) const DATA: u16 = 61 * 8;
 const TSS_SELECTOR: u16 = 62 * 8;
 const CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
 const DATA_DESCRIPTOR: u64 = 0x00cf_9300_0000_ffff;
@@ -144,13 +152,15 @@ fn gdt(cs: u16, tss: u64) -> Result<[u64; GDT_ENTRIES], Error> {
         result[(cs / 8 + 1) as usize] = DATA_DESCRIPTOR;
     }
     result[(DATA / 8) as usize] = DATA_DESCRIPTOR;
+    result[WIN64_CODE] = CODE_DESCRIPTOR | (1 << 45);
+    result[WIN64_DATA] = DATA_DESCRIPTOR | (1 << 45);
     result[(TSS_SELECTOR / 8) as usize] =
         103 | ((tss & 0xffffff) << 16) | (0x89 << 40) | (((tss >> 24) & 255) << 56);
     result[(TSS_SELECTOR / 8 + 1) as usize] = tss >> 32;
     Ok(result)
 }
 fn final_gate(entry: u64, cs: u16, vector: usize) -> Gate {
-    Gate::new(
+    let mut gate = Gate::new(
         entry,
         cs,
         match vector {
@@ -160,7 +170,13 @@ fn final_gate(entry: u64, cs: u16, vector: usize) -> Gate {
             14 => 5,
             _ => 0,
         },
-    )
+    );
+    // Software invocations from Win64 are limited to INT3, fast-fail and
+    // the ABI transition. Hardware exceptions do not consult the gate DPL.
+    if matches!(vector, 3 | 0x29 | WIN64_GATE) {
+        gate.access |= 1 << 5;
+    }
+    gate
 }
 fn valid_boot_code(descriptor: u64) -> bool {
     let required = (1 << 47) | (1 << 44) | (1 << 43) | (1 << 53);
@@ -210,6 +226,7 @@ struct Resources {
     double_fault: Stack,
     irq: Stack,
     pf: PfStack,
+    entry: PfStack,
 }
 
 #[cfg(not(test))]
@@ -247,6 +264,7 @@ mod hardware {
             double_fault: Stack([0; STACK_BYTES]),
             irq: Stack([0; STACK_BYTES]),
             pf: PfStack([0; PF_STACK_BYTES]),
+            entry: PfStack([0; PF_STACK_BYTES]),
         }),
     } }; FAULT_CPUS];
     global_asm!(
@@ -271,22 +289,42 @@ mod hardware {
         push 0
         push 1
         jmp aluminos_x86_exception_common
-        exception aluminos_x86_bp, 3, 0
+        // Win64 software traps share the page-fault frame. The synthetic
+        // error word identifies vectors that have no architectural error code.
+        .macro win64_trap name, fatal, vector
+        .global \name
+        \name:
+        cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
+        je \fatal
+        push (0x7fff0000 + \vector)
+        jmp aluminos_x86_win64_pf_entry
+        exception \fatal, \vector, 0
+        .endm
+        win64_trap aluminos_x86_bp, aluminos_x86_bp_fatal, 3
+        win64_trap aluminos_x86_fastfail, aluminos_x86_fastfail_fatal, 41
         exception aluminos_x86_of, 4, 0
         exception aluminos_x86_br, 5, 0
-        exception aluminos_x86_ud, 6, 0
+        win64_trap aluminos_x86_ud, aluminos_x86_ud_fatal, 6
         exception aluminos_x86_nm, 7, 0
         exception aluminos_x86_df, 8, 1
         exception aluminos_x86_ts, 10, 1
         exception aluminos_x86_np, 11, 1
         exception aluminos_x86_ss, 12, 1
-        exception aluminos_x86_gp, 13, 1
+        .global aluminos_x86_gp
+    aluminos_x86_gp:
+        // Only a zero selector error is eligible for a guest access violation.
+        cmp qword ptr [rsp], 0
+        jne aluminos_x86_gp_fatal
+        cmp qword ptr [rip + ALUMINOS_WIN64_PF_HANDLER],0
+        je aluminos_x86_gp_fatal
+        mov qword ptr [rsp], 0x7fff000d
+        jmp aluminos_x86_win64_pf_entry
+        exception aluminos_x86_gp_fatal, 13, 1
         exception aluminos_x86_mf, 16, 0
         exception aluminos_x86_ac, 17, 1
         exception aluminos_x86_mc, 18, 0
         exception aluminos_x86_xm, 19, 0
         exception aluminos_x86_cp, 21, 1
-        exception aluminos_x86_fastfail, 41, 0
         exception aluminos_x86_unknown, 255, 0
         .global aluminos_x86_pf
     aluminos_x86_pf:
@@ -387,6 +425,7 @@ mod hardware {
     );
     unsafe extern "C" {
         fn aluminos_x86_fatal();
+        fn aluminos_win64_gate();
         fn aluminos_x86_de();
         fn aluminos_x86_db();
         fn aluminos_x86_bp();
@@ -544,7 +583,7 @@ mod hardware {
         let code=owned.code.load(Ordering::Acquire);
         if code==0 {return Err(Error::BootstrapState);}
         let token=Installed {apic:core::arch::x86_64::__cpuid(1).ebx>>24,
-            gdtr:Descriptor{base:storage+core::mem::offset_of!(Resources,gdt)as u64,limit:511},
+            gdtr:Descriptor{base:storage+core::mem::offset_of!(Resources,gdt)as u64,limit:GDT_LIMIT},
             idtr:Descriptor{base:mapping_vectors(cpu)?.0,limit:4095},cs:code as u16,_cpu:PhantomData,
             probe_used:crate::memory_probe::ProbeSet::new()};
         token.verify_current()
@@ -638,6 +677,9 @@ mod hardware {
                 gdt(before.cs, tss_address)?,
             );
             let mut tss = Tss::ZERO;
+            // RSP0 is separate from the page-fault IST and IRQ stack. A
+            // Win64 INT3 or #UD may dispatch the full exception machinery.
+            tss.rsp[0] = ptr::addr_of!((*storage).entry) as u64 + PF_STACK_BYTES as u64;
             tss.ist[0] = ptr::addr_of!((*storage).nmi) as u64 + STACK_BYTES as u64;
             tss.ist[1] = ptr::addr_of!((*storage).machine_check) as u64 + STACK_BYTES as u64;
             tss.ist[2] = ptr::addr_of!((*storage).double_fault) as u64 + STACK_BYTES as u64;
@@ -674,13 +716,14 @@ mod hardware {
                         18 => aluminos_x86_mc as *const () as u64,
                         19 => aluminos_x86_xm as *const () as u64,
                         21 => aluminos_x86_cp as *const () as u64,
+                        WIN64_GATE => aluminos_win64_gate as *const () as u64,
                         0x29 => aluminos_x86_fastfail as *const () as u64,
                         _ => aluminos_x86_unknown as *const () as u64,
                     }, before.cs, vector),
                 );
             }
             gdtr = Descriptor {
-                limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
+                limit: GDT_LIMIT,
                 base: ptr::addr_of!((*storage).gdt) as u64,
             };
             bootstrap = Descriptor {
@@ -772,6 +815,9 @@ mod tests {
         assert_eq!(table[62], 0x8100_8923_4000_0067);
         assert_eq!(table[63], 0x0000_0000_ffff_ffff);
         assert_eq!(table[0], 0);
+        assert_eq!(GDT_LIMIT as usize + 1, size_of_val(&table));
+        assert_eq!(table[64], 0x00af_bb00_0000_ffff);
+        assert_eq!(table[65], 0x00cf_b300_0000_ffff);
         for cs in [0, 3, 4, 8 | 3, 61 * 8, 62 * 8, 63 * 8, 64 * 8] {
             assert_eq!(gdt(cs, 0), Err(Error::BootstrapState));
         }
@@ -802,6 +848,7 @@ mod tests {
             offset_of!(Resources, double_fault),
             offset_of!(Resources, irq),
             offset_of!(Resources, pf),
+            offset_of!(Resources, entry),
         ] {
             assert_eq!(offset % 4096, 0);
         }
@@ -813,7 +860,7 @@ mod tests {
         let mut counts = [0usize; 6];
         for vector in 0..256 {
             let gate = final_gate(0xffff_ffff_8123_4567, 0x28, vector);
-            assert_eq!(gate.access, 0x8e);
+            assert_eq!(gate.access, if matches!(vector, 3 | 31 | 41) { 0xae } else { 0x8e });
             let reserved = gate.reserved;
             assert_eq!(reserved, 0);
             counts[gate.ist as usize] += 1;

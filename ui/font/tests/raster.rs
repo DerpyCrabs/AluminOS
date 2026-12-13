@@ -4,6 +4,9 @@ use aluminos_scene::Color;
 #[test]
 fn real_unicode_coverage_freezes_and_geometry_uses_utf8_boundaries() {
     let font = Font::embedded().unwrap();
+    assert_ne!(font.glyph_index('Ж'), 0);
+    assert_ne!(font.glyph_index('Ж'), font.glyph_index('A'));
+    assert_eq!(font.glyph_index(char::MAX), 0);
     let line = font
         .draw_line("Aé g", 20, Color::rgba(80, 160, 240, 128), 180)
         .unwrap();
@@ -197,4 +200,37 @@ fn fallback_scaling_clipping_and_primary_font_selection() {
             .iter()
             .any(|b| *b != 0)
     );
+}
+
+
+#[test]
+fn glyph_spacing_matches_single_character_raster_advance() {
+    let font = Font::embedded().unwrap();
+    for ch in ['A', ' ', 'é', 'Я', '中'] {
+        let abc = font.spacing(ch, 17).unwrap();
+        let text = ch.to_string();
+        let line = font.draw_line(&text, 17, Color::rgba(255,255,255,255), 40).unwrap();
+        let advance = line.metrics.caret_x(text.len()).unwrap() - line.metrics.caret_x(0).unwrap();
+        assert_eq!(abc.into_iter().sum::<i32>(), advance);
+    }
+    assert_eq!(font.spacing('A', 0), Err(Error::InvalidSize));
+}
+
+#[test]
+fn indexed_glyphs_use_baseline_coordinates_and_bounded_coverage() {
+    let font = Font::embedded().unwrap();
+    let glyph = font.glyph_index('g');
+    let m = font.glyph_metrics(glyph, 24.0).unwrap();
+    assert!(m.top < 0 && m.top + m.height as i32 > 0);
+    for lcd in [false, true] {
+        let pixels = font.glyph_coverage(glyph, 24.0, lcd).unwrap();
+        assert_eq!(pixels.len(), m.width * m.height * if lcd { 3 } else { 1 });
+        assert!(pixels.iter().any(|&v| v > 0 && v < 255));
+    }
+    let space = font.glyph_index(' ');
+    assert!(font.glyph_metrics(space, 18.0).unwrap().advance > 0.0);
+    assert!(font.glyph_coverage(space, 18.0, false).unwrap().is_empty());
+    assert_eq!(font.glyph_metrics(u16::MAX, 18.0), Err(Error::MissingGlyph));
+    assert_eq!(font.glyph_metrics(glyph, f32::NAN), Err(Error::InvalidSize));
+    assert_eq!(font.glyph_coverage(glyph, 8000.0, true), Err(Error::LimitExceeded));
 }

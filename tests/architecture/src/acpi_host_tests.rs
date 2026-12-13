@@ -7,6 +7,7 @@ fn remote_shared_reads_survive_cpu0_transactions_until_poison() {
     let admission = HostAdmission::new();
     let owner = admission.enter().unwrap();
     assert!(admission.enter().is_none());
+    assert!(admission.independent_clock_allowed());
     assert!(!admission.counter_read_allowed());
     assert!(!admission.shared_read_allowed(0));
     assert!(admission.shared_mapping_allowed(1));
@@ -18,7 +19,9 @@ fn remote_shared_reads_survive_cpu0_transactions_until_poison() {
     let owner = admission.enter().unwrap();
     owner.publish_foreground(true);
     owner.poison();
+    assert!(!admission.independent_clock_allowed());
     drop(owner);
+    assert!(!admission.independent_clock_allowed());
     assert!(!admission.foreground_available());
     assert!(!admission.shared_read_allowed(1));
 }

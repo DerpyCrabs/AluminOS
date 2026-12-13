@@ -378,7 +378,7 @@ fn persisted_stat_reports_sparse_allocation_and_real_ownership() {
         read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
     let time=Timestamp{seconds:1,nanos:0};
     let mut m=Metadata{object:18,storage:2,kind:FileKind::Regular,length:1024*1024*1024,links:1,
-        stored:Some(StoredMetadata{owner:1001,group:1002,mode:0o6750,allocated_sectors:8}),
+        stored:Some(StoredMetadata{created:None,owner:1001,group:1002,mode:0o6750,allocated_sectors:8}),
         permissions:Permissions{read:false,write:false,execute:false},accessed:time,modified:time,changed:time};
     let stat=policy.convert(m).unwrap();
     assert_eq!((stat.uid,stat.gid,stat.mode,stat.blocks,stat.size),(1001,1002,0o106750,8,1024*1024*1024));
@@ -421,7 +421,7 @@ fn stat_distinguishes_admitted_volumes_with_equal_inode_numbers(){
     let time=Timestamp{seconds:1,nanos:0};
     let image=Metadata{object:18,storage:0,kind:FileKind::Regular,length:1,links:1,stored:None,
         permissions:Permissions{read:true,write:false,execute:false},accessed:time,modified:time,changed:time};
-    let disk=Metadata{storage:7,stored:Some(StoredMetadata{owner:17,group:23,mode:0o640,allocated_sectors:8}),..image};
+    let disk=Metadata{storage:7,stored:Some(StoredMetadata{created:None,owner:17,group:23,mode:0o640,allocated_sectors:8}),..image};
     let a=policy.convert(image).unwrap();let b=policy.convert(disk).unwrap();
     assert_eq!((a.device,a.inode,a.mode,a.uid),(11,18,0o100444,1000));
     assert_eq!((b.device,b.inode,b.mode,b.uid,b.gid,b.blocks),(29,18,0o100640,17,23,8));

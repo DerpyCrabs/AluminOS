@@ -108,9 +108,11 @@ fn complete_once(once: u64, flags: u32, context: u64) -> Result<(), u32> {
 }
 
 struct Port {
+    consumer: u32,
+    delivered: u64,
     wake: u64,
-    queue: VecDeque<(u32, u64, u64)>,
-    keys: BTreeMap<u64, u64>,
+    queue: VecDeque<(u32, u64, u64, u32)>,
+    keys: BTreeMap<(u32,u64), u64>,
 }
 
 static NEXT_PORT: AtomicU64 = AtomicU64::new(0x4100_0000);
@@ -159,6 +161,33 @@ mod port_events {
     pub(super) fn close(wake: u64) {
         rt::close_sync_handle(wake);
     }
+}
+
+pub(crate) fn describe_ports(out: &mut impl core::fmt::Write) {
+    let Some(ports) = PORTS.try_lock() else { return };
+    for (id, port) in ports.iter().rev().filter(|(_, port)| !port.keys.is_empty()).take(32) {
+        let _ = write!(out, "win64-port h={id:#x} wake={:#x} delivered={} queued={} consumer={} files=",
+            port.wake, port.delivered, port.queue.len(), port.consumer);
+        for (pid, handle) in port.keys.keys().take(12) {
+            let _ = write!(out, "{pid}/{handle:#x},");
+        }
+        let _ = writeln!(out);
+    }
+}
+
+pub(crate) fn association(pid:u32,handle: u64) -> Option<(u64,u64)> {
+    PORTS.lock().iter().find_map(|(&id,port)|port.keys.get(&(pid,handle)).map(|&key|(id,key)))
+}
+
+pub(crate) fn forget_association(pid:u32,handle: u64) {
+    for port in PORTS.lock().values_mut() {port.keys.remove(&(pid,handle));}
+}
+
+pub(crate) fn enqueue(port: u64, bytes: u32, key: u64, over: u64, error: u32) -> Option<u64> {
+    let mut ports = PORTS.lock();
+    let port = ports.get_mut(&port)?;
+    port.queue.push_back((bytes,key,over,error));
+    Some(port.wake)
 }
 
 pub(crate) fn is_iocp_handle(handle: u64) -> bool {
@@ -543,29 +572,20 @@ win64_fn! {
     }
 
     pub(crate) fn CreateSemaphoreExW(sec: u64, initial: i32, max: i32, name: u64, _flags: u32, _access: u32) -> u64 {
-        rt::semaphore(sec, initial, max, name)
+        rt::semaphore_w(sec, initial, max, name)
     }
 
     pub(crate) fn OpenEventA(_access: u32, _inherit: i32, name: u64) -> u64 {
-        kernel(|_| {
-            let name = ansi(name).filter(|s| !s.is_empty()).ok_or(ERROR_INVALID_PARAMETER)?;
-            NAMED_EVENTS.lock().get(&name).copied().ok_or(2)
-        }).unwrap_or_else(|code| fail(code) as u64)
+        rt::open_sync(name, false, aluminos_win64::sync::SyncKind::Event)
     }
 
     pub(crate) fn OpenEventW(_access: u32, _inherit: i32, name: u64) -> u64 {
-        kernel(|_| {
-            let name = crate::win64_extended::wide(name)
-                .filter(|s| !s.is_empty())
-                .ok_or(ERROR_INVALID_PARAMETER)?;
-            NAMED_EVENTS.lock().get(&name).copied().ok_or(2)
-        })
-        .unwrap_or_else(|code| fail(code) as u64)
+        rt::open_sync(name, true, aluminos_win64::sync::SyncKind::Event)
     }
 
     pub(crate) fn CreateWaitableTimerA(sec: u64, manual_reset: i32, name: u64) -> u64 {
         let is_manual = manual_reset != 0;
-        let handle = rt::event(sec, name, u32::from(is_manual));
+        let handle = rt::event(sec, 0, u32::from(is_manual));
         if handle != 0 {
             kernel(|_| {
                 TIMERS.lock().insert(
@@ -662,7 +682,7 @@ win64_fn! {
             }
             kernel(|_| {
                 let id = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-                PORTS.lock().insert(id, Port { wake, queue: VecDeque::new(), keys: BTreeMap::new() });
+                PORTS.lock().insert(id, Port { consumer: 0, delivered: 0, wake, queue: VecDeque::new(), keys: BTreeMap::new() });
                 id
             })
         } else {
@@ -670,22 +690,23 @@ win64_fn! {
         };
         let found = kernel(|_| {
             let mut ports = PORTS.lock();
+            let pid=rt::pid();
+            if file_handle != u64::MAX && ports.values().any(|port|port.keys.contains_key(&(pid,file_handle))) {
+                return false;
+            }
             let Some(port) = ports.get_mut(&id) else { return false };
             if file_handle != u64::MAX {
-                port.keys.insert(file_handle, completion_key);
+                port.keys.insert((pid,file_handle), completion_key);
             }
             true
         });
-        if found { id } else { fail(ERROR_INVALID_HANDLE) as u64 }
+        if found { return id; }
+        if existing_port == 0 {kernel(|_| close_iocp_handle(id));}
+        fail(ERROR_INVALID_HANDLE) as u64
     }
 
     pub(crate) fn PostQueuedCompletionStatus(port: u64, bytes: u32, key: u64, overlapped: u64) -> u32 {
-        let wake = kernel(|_| {
-            let mut ports = PORTS.lock();
-            let port = ports.get_mut(&port)?;
-            port.queue.push_back((bytes, key, overlapped));
-            Some(port.wake)
-        });
+        let wake = kernel(|_| enqueue(port,bytes,key,overlapped,0));
         let Some(wake) = wake else { return fail(ERROR_INVALID_HANDLE) };
         port_events::signal(wake);
         1
@@ -696,22 +717,25 @@ win64_fn! {
             return fail(ERROR_INVALID_PARAMETER);
         }
         let deadline = rt::clock().saturating_add(u64::from(timeout_ms) * 10_000);
+        let tid = rt::tid();
         loop {
             let _ = poll_due_timers();
             let next = kernel(|_| {
                 let mut ports = PORTS.lock();
                 let port = ports.get_mut(&port)?;
-                Some((port.queue.pop_front(), port.wake))
+                let packet = port.queue.pop_front();
+                if packet.is_some() { port.consumer = tid; port.delivered = port.delivered.wrapping_add(1); }
+                Some((packet, port.wake))
             });
             let Some((item, wake)) = next else {
                 put(overlapped_out, 0u64);
                 return fail(ERROR_INVALID_HANDLE);
             };
-            if let Some((bytes, key, overlapped)) = item {
+            if let Some((bytes, key, overlapped, error)) = item {
                 put(bytes_out, bytes);
                 put(key_out, key);
                 put(overlapped_out, overlapped);
-                return 1;
+                return if error == 0 {1} else {fail(error)};
             }
             let chunk = if timeout_ms == u32::MAX {
                 20
@@ -1101,6 +1125,9 @@ mod tests {
         let port = CreateIoCompletionPort(u64::MAX, 0, 0, 0);
         assert_ne!(port, 0);
         assert_eq!(CreateIoCompletionPort(12, port, 55, 0), port);
+        assert_eq!(association(rt::pid(),12),Some((port,55)));
+        assert_eq!(CreateIoCompletionPort(12, port, 56, 0),0);
+        assert_eq!(association(rt::pid(),12),Some((port,55)));
         let packets = [(12, 55, 80), (9, 22, 16)];
         for (bytes, key, overlapped) in packets {
             assert_eq!(PostQueuedCompletionStatus(port, bytes, key, overlapped), 1);

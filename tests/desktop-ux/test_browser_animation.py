@@ -6,6 +6,16 @@ import tempfile
 import browser_animation as a
 
 class Animation(unittest.TestCase):
+    def test_animation_page_must_belong_to_the_focused_window(self):
+        layout = dict(focused=1, windows={1: (32,72,2816,1792), 2: (0,0,410,300)})
+        serial = 'AluminOS: current-browser display-child view=4 parent=1\r\n'
+        self.assertTrue(a.focused_page(layout, serial, 4))
+        self.assertTrue(a.focused_page(layout, '', 1))
+        self.assertFalse(a.focused_page(layout, '', 4))
+        self.assertFalse(a.focused_page(dict(layout, focused=2), serial, 4))
+        with self.assertRaises(ValueError):
+            a.focused_page(layout, serial + serial.replace('parent=1', 'parent=2'), 4)
+
     def test_navigation_uses_balanced_keys_and_exact_normal_url(self):
         held=set();text='';first=True
         for packet in a.navigation_packets():

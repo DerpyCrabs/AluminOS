@@ -8,7 +8,7 @@ from browser_scroll import run
 from scanout_drag import point_events
 from pathlib import Path
 from browser_scroll import validate,verify_final_pixels,wheel_packets,MARKS,NAMES
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'xtask'))
+sys.path.append(str(Path(__file__).resolve().parents[2]/'xtask'))
 from https_fixture import browser_scroll_page
 
 class ScrollQualification(unittest.TestCase):

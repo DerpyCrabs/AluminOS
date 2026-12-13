@@ -20,6 +20,7 @@ pub struct Stats {
     pub peak_device_reads:usize,
     pub cache_shared_bytes:u64,
     pub cache_assembly_bytes:u64,
+    /// Device read completions retained by the clean cache, excluding write allocation.
     pub cache_adopted_bytes:u64,
     pub device_reads:u64,
     pub device_read_bytes:u64,
@@ -107,11 +108,11 @@ impl CleanEntry {
         lru.insert((used,sector));
     }
 }
-struct Clean { entries:BTreeMap<u64,CleanEntry>, meta_lru:BTreeSet<(u64,u64)>, data_lru:BTreeSet<(u64,u64)>, bytes:usize, meta_bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64, adopted:u64 }
+struct Clean { entries:BTreeMap<u64,CleanEntry>, meta_lru:BTreeSet<(u64,u64)>, data_lru:BTreeSet<(u64,u64)>, bytes:usize, meta_bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64 }
 impl Clean {
     fn new(limit:usize)->Result<Self,Error>{
         let slots=(limit/SECTOR_BYTES).clamp(1,MAX_CLEAN_RANGES);
-        Ok(Self{entries:BTreeMap::new(),meta_lru:BTreeSet::new(),data_lru:BTreeSet::new(),bytes:0,meta_bytes:0,limit,slots,clock:0,shared:0,assembled:0,adopted:0})
+        Ok(Self{entries:BTreeMap::new(),meta_lru:BTreeSet::new(),data_lru:BTreeSet::new(),bytes:0,meta_bytes:0,limit,slots,clock:0,shared:0,assembled:0})
     }
     fn tick(&mut self)->u64 {
         if self.clock==u64::MAX {self.entries.clear();self.meta_lru.clear();self.data_lru.clear();self.bytes=0;self.meta_bytes=0;self.clock=0;}
@@ -199,11 +200,14 @@ impl Clean {
             self.remove_key(k);
         }
     }
-    fn insert(&mut self,sector:u64,data:&mut ReadBuffer) {
-        if data.capacity()>self.limit{return}
+    fn insert(&mut self,sector:u64,data:&mut ReadBuffer) -> u64 {
+        if data.capacity()>self.limit{return 0}
         // Share immutable completed backing; metadata allocation failure keeps
         // the successful transport completion and the existing cache untouched.
-        if let Ok(bytes)=data.share(){self.adopted=self.adopted.saturating_add(bytes.len() as u64);self.insert_range(sector,bytes);}
+        let Ok(bytes) = data.share() else { return 0 };
+        let len = bytes.len() as u64;
+        self.insert_range(sector, bytes);
+        len
     }
     fn insert_range(&mut self,sector:u64,bytes:ReadBuffer){
         let used=self.tick();
@@ -272,7 +276,7 @@ impl<D:BlockDevice> Cache<D> {
         self
     }
 
-    pub fn stats(&self)->Stats{Stats{cache_shared_bytes:self.read.shared,cache_assembly_bytes:self.read.assembled,cache_adopted_bytes:self.read.adopted,..self.stats}}
+    pub fn stats(&self)->Stats{Stats{cache_shared_bytes:self.read.shared,cache_assembly_bytes:self.read.assembled,..self.stats}}
     pub fn dirty_bytes(&self)->usize{self.bytes}
     pub fn clean_bytes(&self)->usize{self.read.bytes}
     pub fn into_inner(self)->Result<D,Self>{
@@ -799,7 +803,8 @@ impl<D:BlockDevice> Cache<D> {
                 let keep_clean = self.reads[index].class == IoClass::Speculative
                     || data.len() <= CLEAN_MAX_STREAM_BYTES;
                 if keep_clean && !self.write_overlap(sector, io_end) {
-                    self.read.insert(sector, &mut data);
+                    let adopted = self.read.insert(sector, &mut data);
+                    self.stats.cache_adopted_bytes = self.stats.cache_adopted_bytes.saturating_add(adopted);
                     self.stats.peak_clean_bytes = self.stats.peak_clean_bytes.max(self.read.bytes);
                 }
                 let mut r = self.reads.remove(index).ok_or(Error::Device)?;
