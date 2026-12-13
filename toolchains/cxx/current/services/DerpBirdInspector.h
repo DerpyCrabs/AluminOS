@@ -2,7 +2,7 @@
 #pragma once
 #include "NativeBrowser.h"
 #include <AK/JsonArray.h>
-#include <AK/CircularQueue.h>
+#include <AK/Vector.h>
 #include <AK/Base64.h>
 #include <LibHTTP/Header.h>
 #include <LibRequests/RequestTimingInfo.h>
@@ -144,7 +144,8 @@ private:
         JsonObject row;
         row.set("level"sv, level);
         row.set("text"sv, move(text));
-        m_messages.enqueue(row);
+        if (m_messages.size() >= 2000) m_messages.remove(0);
+        m_messages.append(row);
         JsonArray delta;
         delta.must_append(move(row));
         JsonObject packet;
@@ -176,8 +177,8 @@ private:
                     if (!text.is_empty()) text.append(' ');
                     text.append(argument.is_string() ? argument.as_string() : argument.serialized());
                 }
-                message(log.level == JS::ConsoleLogLevel::Error ? "error"sv :
-                    log.level == JS::ConsoleLogLevel::Warn ? "warning"sv : "info"sv, MUST(text.to_string()));
+                message(log.level == WebView::ConsoleLogLevel::Error ? "error"sv :
+                    log.level == WebView::ConsoleLogLevel::Warn ? "warning"sv : "info"sv, MUST(text.to_string()));
             }, [this](WebView::ConsoleError const& error) {
                 message("error"sv, MUST(String::formatted("{}: {}", error.name, error.message)));
             }, [this](WebView::ConsoleTrace const& trace) {
@@ -537,7 +538,7 @@ private:
     NonnullRefPtr<Core::Timer> m_evaluation_timeout;
     Completion m_evaluation;
     bool m_evaluating { false };
-    CircularQueue<JsonObject, 2000> m_messages;
+    Vector<JsonObject> m_messages;
     MonotonicTime m_started { MonotonicTime::now() };
     HashMap<u64, JsonObject> m_requests;
     HashMap<u64, ByteBuffer> m_bodies;

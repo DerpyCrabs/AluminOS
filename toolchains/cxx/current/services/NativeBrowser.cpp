@@ -267,7 +267,7 @@ ErrorOr<void> NativeBrowserView::configure_display(ScreenRects screens, Optional
     }
     m_screens = move(screens);
     update_screen_rects();
-    set_display_metadata(display, frames_per_second, false);
+    set_display_metadata(display, frames_per_second, Optional<float> {});
     return {};
 }
 }

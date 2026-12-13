@@ -25,6 +25,8 @@ pub use libwebview_rust as webview;
 #[cfg(feature = "web")]
 pub use libdns_rust as dns;
 #[cfg(feature = "web")]
+pub use libhttp_rust as http;
+#[cfg(feature = "web")]
 pub use libxml_rust as xml;
 #[cfg(feature = "web")]
 mod wasm_probe;

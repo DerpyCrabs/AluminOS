@@ -15,8 +15,11 @@
 
 namespace Compositor {
 sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const& surface,
-    Media::CodingIndependentCodePoints cicp, Gfx::SkiaBackendContext& backend)
+    Media::CodingIndependentCodePoints cicp, Gfx::SkiaBackendContext& backend,
+    Media::VideoSurface const* attached_alpha_surface)
 {
+    if (attached_alpha_surface)
+        return nullptr;
     auto const& lease = surface.native_surface();
     auto const* native = lease.vulkan_image();
     if (!native || !native->device || native->device != backend.native_video_device()
@@ -67,5 +70,10 @@ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const& surface,
     return SkImages::BorrowTextureFrom(backend.sk_context(), texture, kTopLeft_GrSurfaceOrigin,
         kRGB_888x_SkColorType, kOpaque_SkAlphaType, Gfx::to_skia_color_space(color_space),
         [](void* owner) { delete static_cast<NonnullRefPtr<AluminOS::NativeVideoSurface const>*>(owner); }, retained);
+}
+
+sk_sp<SkImage> sk_image_of_video_surface_luma(Media::VideoSurface const&, Gfx::SkiaBackendContext&)
+{
+    return nullptr;
 }
 }

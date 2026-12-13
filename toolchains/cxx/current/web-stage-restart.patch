@@ -1,6 +1,28 @@
+diff --git a/Libraries/LibWeb/Rust/src/paint_stage.rs b/Libraries/LibWeb/Rust/src/paint_stage.rs
+index ebe7612af80..4480368ce58 100644
+--- a/Libraries/LibWeb/Rust/src/paint_stage.rs
++++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
+@@ -261,6 +261,15 @@ fn the_paint_thread() -> &'static PaintThread {
+     })
+ }
+ 
++#[cfg(target_os = "aluminos")]
++pub(crate) fn native_release_frame_sink() {
++    if let Some(thread) = PAINT_THREAD.get() {
++        if thread.thread.native_is_running() {
++            thread.thread.run(|| Presenting::lend(|presenting| *presenting.stage = PaintStage::default()));
++        }
++    }
++}
++
+ /// The Paint thread, for jobs that present nothing.
+ pub(crate) fn paint_thread() -> &'static StageThread {
+     &the_paint_thread().thread
+diff --git a/Libraries/LibWeb/Rust/src/stage_thread.rs b/Libraries/LibWeb/Rust/src/stage_thread.rs
+index 8f15f14379f..115a67f8c8a 100644
 --- a/Libraries/LibWeb/Rust/src/stage_thread.rs
 +++ b/Libraries/LibWeb/Rust/src/stage_thread.rs
-@@ -59,17 +59,86 @@
+@@ -59,17 +59,86 @@ pub(crate) mod tsan {
  /// A thread that runs the jobs other threads hand it, one at a time: each while the thread that handed it waits, or
  /// beside the thread that submitted it.
  pub(crate) struct StageThread {
@@ -87,7 +109,7 @@
  }
  
  impl Shared {
-@@ -132,67 +201,110 @@
+@@ -132,67 +201,110 @@ pub(crate) const STAGE_THREAD_STACK_SIZE: usize = 64 * 1024 * 1024;
  /// How long a stage thread waits for a job before it gives back the memory it freed.
  const IDLE_MEMORY_RELEASE_DELAY: Duration = Duration::from_secs(1);
  
@@ -159,32 +181,7 @@
          }));
 -        let spawned = std::thread::Builder::new()
 -            .name(name.into())
-+        #[cfg(target_os = "aluminos")]
-+        { Self { shared } }
-+        #[cfg(not(target_os = "aluminos"))]
-+        {
-+            let spawned = std::thread::Builder::new().name(name.into())
-+                .stack_size(STAGE_THREAD_STACK_SIZE)
-+                .spawn(move || run_stage(shared))
-+                .expect("a stage thread could not be started");
-+            Self { thread: spawned.thread().clone(), shared }
-+        }
-+    }
-+
-+    #[cfg(target_os = "aluminos")]
-+    pub(crate) fn native_is_running(&self) -> bool {
-+        self.shared.native_thread.lock().unwrap().is_some()
-+    }
-+
-+    #[cfg(target_os = "aluminos")]
-+    fn ensure_native_worker(&self) {
-+        if !self.shared.stopping.load(Ordering::Acquire) { return; }
-+        let mut worker = self.shared.native_thread.lock().unwrap();
-+        if worker.is_some() { return; }
-+        let shared = self.shared;
-+        shared.stopping.store(false, Ordering::Release);
-+        let spawned = std::thread::Builder::new().name(shared.name.clone())
-             .stack_size(STAGE_THREAD_STACK_SIZE)
+-            .stack_size(STAGE_THREAD_STACK_SIZE)
 -            .spawn(move || {
 -                run_thread_setup();
 -                let mut release_memory_at = None;
@@ -229,13 +226,38 @@
 -        Self {
 -            thread: spawned.thread().clone(),
 -            shared,
--        }
++        #[cfg(target_os = "aluminos")]
++        { Self { shared } }
++        #[cfg(not(target_os = "aluminos"))]
++        {
++            let spawned = std::thread::Builder::new().name(name.into())
++                .stack_size(STAGE_THREAD_STACK_SIZE)
++                .spawn(move || run_stage(shared))
++                .expect("a stage thread could not be started");
++            Self { thread: spawned.thread().clone(), shared }
+         }
+     }
+ 
++    #[cfg(target_os = "aluminos")]
++    pub(crate) fn native_is_running(&self) -> bool {
++        self.shared.native_thread.lock().unwrap().is_some()
++    }
++
++    #[cfg(target_os = "aluminos")]
++    fn ensure_native_worker(&self) {
++        if !self.shared.stopping.load(Ordering::Acquire) { return; }
++        let mut worker = self.shared.native_thread.lock().unwrap();
++        if worker.is_some() { return; }
++        let shared = self.shared;
++        shared.stopping.store(false, Ordering::Release);
++        let spawned = std::thread::Builder::new().name(shared.name.clone())
++            .stack_size(STAGE_THREAD_STACK_SIZE)
 +            .spawn(move || run_stage(shared))
 +            .expect("a native stage thread could not be started");
 +        *worker = Some(spawned.thread().clone());
 +        NATIVE_HANDLES.lock().unwrap().push((shared, spawned));
-     }
- 
++    }
++
      /// Whether the calling thread is this one.
      pub(crate) fn is_current(&self) -> bool {
 -        std::thread::current().id() == self.thread.id()
@@ -246,7 +268,7 @@
      }
  
      /// Runs `job` on this thread, or right here on this thread itself, and returns what it answers. The calling thread
-@@ -330,6 +442,13 @@
+@@ -330,6 +442,13 @@ impl StageThread {
  
      /// Hands the job `header` heads to this thread, which runs it after the jobs handed to it before.
      fn hand(&self, header: NonNull<JobHeader>) {
@@ -260,7 +282,7 @@
          tsan::release(&self.shared.tsan_key);
          let before = self
              .shared
-@@ -342,7 +461,10 @@
+@@ -342,7 +461,10 @@ impl StageThread {
          // The thread takes every job handed to it at once, so the one that handed the first job it has not taken yet
          // wakes it for all of them.
          if before.is_null() {
@@ -271,21 +293,3 @@
          }
      }
  
---- a/Libraries/LibWeb/Rust/src/paint_stage.rs
-+++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
-@@ -248,6 +248,15 @@
-     })
- }
- 
-+#[cfg(target_os = "aluminos")]
-+pub(crate) fn native_release_frame_sink() {
-+    if let Some(thread) = PAINT_THREAD.get() {
-+        if thread.thread.native_is_running() {
-+            thread.thread.run(|| Presenting::lend(|presenting| *presenting.stage = PaintStage::default()));
-+        }
-+    }
-+}
-+
- /// The Paint thread, for jobs that present nothing.
- pub(crate) fn paint_thread() -> &'static StageThread {
-     &the_paint_thread().thread

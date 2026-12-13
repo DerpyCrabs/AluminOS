@@ -1,6 +1,225 @@
+diff --git a/Libraries/LibIPC/Attachment.cpp b/Libraries/LibIPC/Attachment.cpp
+index 3b3d496b2dd..5e50e25b5a1 100644
+--- a/Libraries/LibIPC/Attachment.cpp
++++ b/Libraries/LibIPC/Attachment.cpp
+@@ -6,6 +6,9 @@
+ 
+ #include <LibCore/System.h>
+ #include <LibIPC/Attachment.h>
++#ifdef AK_OS_ALUMINOS
++#    include <LibIPC/TransportNative.h>
++#endif
+ 
+ namespace IPC {
+ 
+@@ -113,8 +116,16 @@ ErrorOr<Attachment> Attachment::duplicate() const
+ 
+ #else
+ 
++Attachment::Attachment() = default;
++
+ Attachment::Attachment(Attachment&& other)
++#ifdef AK_OS_ALUMINOS
++    : m_native_endpoint(move(other.m_native_endpoint))
++    , m_native_buffer(move(other.m_native_buffer))
++    , m_fd(exchange(other.m_fd, -1))
++#else
+     : m_fd(exchange(other.m_fd, -1))
++#endif
+ {
+ }
+ 
+@@ -124,6 +135,10 @@ Attachment& Attachment::operator=(Attachment&& other)
+         if (m_fd != -1)
+             (void)Core::System::close(m_fd);
+         m_fd = exchange(other.m_fd, -1);
++#ifdef AK_OS_ALUMINOS
++        m_native_endpoint = move(other.m_native_endpoint);
++        m_native_buffer = move(other.m_native_buffer);
++#endif
+     }
+     return *this;
+ }
+@@ -141,6 +156,31 @@ Attachment Attachment::from_fd(int fd)
+     return attachment;
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++Attachment Attachment::from_native_endpoint(NonnullOwnPtr<NativeEndpoint> endpoint)
++{
++    Attachment value;
++    value.m_native_endpoint = move(endpoint);
++    return value;
++}
++ErrorOr<NonnullOwnPtr<NativeEndpoint>> Attachment::take_native_endpoint()
++{
++    if (!m_native_endpoint) return Error::from_errno(EINVAL);
++    return m_native_endpoint.release_nonnull();
++}
++Attachment Attachment::from_native_buffer(Core::AnonymousBuffer buffer)
++{
++    Attachment value;
++    value.m_native_buffer = move(buffer);
++    return value;
++}
++ErrorOr<Core::AnonymousBuffer> Attachment::take_native_buffer()
++{
++    if (!m_native_buffer.is_valid()) return Error::from_errno(EINVAL);
++    return exchange(m_native_buffer, {});
++}
++#endif
++
+ int Attachment::to_fd()
+ {
+     return exchange(m_fd, -1);
+diff --git a/Libraries/LibIPC/Attachment.h b/Libraries/LibIPC/Attachment.h
+index 40cbe538633..555ddc2d237 100644
+--- a/Libraries/LibIPC/Attachment.h
++++ b/Libraries/LibIPC/Attachment.h
+@@ -9,6 +9,10 @@
+ #include <AK/Error.h>
+ #include <AK/Noncopyable.h>
+ #include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AK/OwnPtr.h>
++#    include <LibCore/AnonymousBuffer.h>
++#endif
+ 
+ #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+ #    include <LibCore/MachPort.h>
+@@ -18,12 +22,15 @@
+ #endif
+ 
+ namespace IPC {
++#ifdef AK_OS_ALUMINOS
++class NativeEndpoint;
++#endif
+ 
+ class Attachment {
+     AK_MAKE_NONCOPYABLE(Attachment);
+ 
+ public:
+-    Attachment() = default;
++    Attachment();
+     Attachment(Attachment&&);
+     Attachment& operator=(Attachment&&);
+     ~Attachment();
+@@ -49,6 +56,12 @@ public:
+     Core::SocketHandle release_socket();
+     ErrorOr<Attachment> duplicate() const;
+ #else
++#ifdef AK_OS_ALUMINOS
++    static Attachment from_native_endpoint(NonnullOwnPtr<NativeEndpoint>);
++    ErrorOr<NonnullOwnPtr<NativeEndpoint>> take_native_endpoint();
++    static Attachment from_native_buffer(Core::AnonymousBuffer);
++    ErrorOr<Core::AnonymousBuffer> take_native_buffer();
++#endif
+     static Attachment from_fd(int fd);
+     int to_fd();
+ #endif
+@@ -64,6 +77,10 @@ public:
+ #endif
+ 
+ private:
++#ifdef AK_OS_ALUMINOS
++    OwnPtr<NativeEndpoint> m_native_endpoint;
++    Core::AnonymousBuffer m_native_buffer;
++#endif
+ #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+     Core::MachPort m_port;
+     Core::MachPort::MessageRight m_message_right { Core::MachPort::MessageRight::MoveSend };
+diff --git a/Libraries/LibIPC/AttachmentMachPort.cpp b/Libraries/LibIPC/AttachmentMachPort.cpp
+index 5f0297176bf..83369fcf7cd 100644
+--- a/Libraries/LibIPC/AttachmentMachPort.cpp
++++ b/Libraries/LibIPC/AttachmentMachPort.cpp
+@@ -22,6 +22,8 @@ int fileport_makefd(mach_port_t port);
+ 
+ namespace IPC {
+ 
++Attachment::Attachment() = default;
++
+ Attachment::Attachment(Attachment&& other)
+     : m_port(move(other.m_port))
+     , m_message_right(other.m_message_right)
+diff --git a/Libraries/LibIPC/CMakeLists.txt b/Libraries/LibIPC/CMakeLists.txt
+index 6bfe8848797..a91dd68d7a7 100644
+--- a/Libraries/LibIPC/CMakeLists.txt
++++ b/Libraries/LibIPC/CMakeLists.txt
+@@ -12,11 +12,17 @@ set(SOURCES
+     TransportHandle.cpp
+ )
+ 
++if (CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    list(APPEND SOURCES TransportNative.cpp)
++else()
+ # The transport is the Rust one, which LibIPC's copy of the crate gives C++ an interface to.
+ import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libipc_rust FEATURES allocator cpp_transport FFI_HEADER RustFFI.h)
+ list(APPEND SOURCES Transport.cpp)
++endif()
+ 
+-if (APPLE)
++if (CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    list(APPEND SOURCES Attachment.cpp)
++elseif (APPLE)
+     list(APPEND SOURCES AttachmentMachPort.cpp)
+     if (NOT IOS)
+         list(APPEND SOURCES
+@@ -34,7 +40,10 @@ else()
+ endif()
+ 
+ ladybird_lib(LibIPC ipc)
+-target_link_libraries(LibIPC PRIVATE LibCore LibThreading LibURL libipc_rust)
++target_link_libraries(LibIPC PRIVATE LibCore LibThreading LibURL)
++if (NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    target_link_libraries(LibIPC PRIVATE libipc_rust)
++endif()
+ if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
+     # NB: The crate is an implementation detail of this library, and other libraries carry their own copies of it. Keep
+     #     its symbols, including its copy of the Rust standard library, out of the dynamic symbol table, as ELF symbol
+diff --git a/Libraries/LibIPC/Decoder.cpp b/Libraries/LibIPC/Decoder.cpp
+index 0b71f81244e..e0a7dcd8aab 100644
+--- a/Libraries/LibIPC/Decoder.cpp
++++ b/Libraries/LibIPC/Decoder.cpp
+@@ -202,12 +202,18 @@ ErrorOr<Core::AnonymousBuffer> decode(Decoder& decoder)
+         return Error::from_string_literal("Anonymous buffer size does not fit on this platform");
+ 
+     auto size = static_cast<size_t>(encoded_size);
++#ifdef AK_OS_ALUMINOS
++    if (decoder.attachments().is_empty()) return Error::from_errno(EINVAL);
++    auto buffer = TRY(decoder.attachments().dequeue().take_native_buffer());
++    if (buffer.size() != size) return Error::from_errno(EINVAL);
++#else
+     auto anon_file = TRY(decoder.decode<IPC::File>());
+ 
+     // The size is the sender's claim. Touching a mapping past the end of the file it maps raises SIGBUS, so a sender that
+     // claims more than it sent could crash us whenever we got to that part of the buffer.
+     auto buffer = TRY(Core::AnonymousBuffer::create_from_handle(anon_file.take_handle(), size));
+     TRY(buffer.validate_backing_size());
++#endif
+     return buffer;
+ }
+ 
+diff --git a/Libraries/LibIPC/Encoder.cpp b/Libraries/LibIPC/Encoder.cpp
+index 5a7d869492a..08989193cb9 100644
+--- a/Libraries/LibIPC/Encoder.cpp
++++ b/Libraries/LibIPC/Encoder.cpp
+@@ -222,7 +222,11 @@ ErrorOr<void> encode(Encoder& encoder, Core::AnonymousBuffer const& buffer)
+ 
+     if (buffer.is_valid()) {
+         TRY(encoder.encode(static_cast<u64>(buffer.size())));
++#ifdef AK_OS_ALUMINOS
++        TRY(encoder.append_attachment(Attachment::from_native_buffer(buffer)));
++#else
+         TRY(encoder.encode(IPC::File::adopt_handle(TRY(buffer.handle().duplicate()))));
++#endif
+     }
+ 
+     return {};
+diff --git a/Libraries/LibIPC/Forward.h b/Libraries/LibIPC/Forward.h
+index c547ff63533..4b1133ed4b7 100644
 --- a/Libraries/LibIPC/Forward.h
 +++ b/Libraries/LibIPC/Forward.h
-@@ -27,7 +27,10 @@
+@@ -27,11 +27,16 @@ class Stub;
  class SyncRequestCanceller;
  class TransportHandle;
  
@@ -11,79 +230,72 @@
 +#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
  class MachBootstrapListener;
  #endif
-
+ 
++#ifndef AK_OS_ALUMINOS
+ class Transport;
++#endif
+ 
+ template<typename T>
+ ErrorOr<void> encode(Encoder&, T const&);
+diff --git a/Libraries/LibIPC/Rust/src/lib.rs b/Libraries/LibIPC/Rust/src/lib.rs
+index 669982e9541..9637823ef2d 100644
+--- a/Libraries/LibIPC/Rust/src/lib.rs
++++ b/Libraries/LibIPC/Rust/src/lib.rs
+@@ -35,11 +35,13 @@ pub mod cpp_transport;
+ mod handle_broker;
+ #[cfg(all(unix, not(target_vendor = "apple")))]
+ mod poller;
++#[cfg(not(target_os = "aluminos"))]
+ mod receive_queue;
+ #[cfg(unix)]
+ mod shared_memory;
+ #[cfg(all(unix, not(target_vendor = "apple")))]
+ mod socket;
++#[cfg(not(target_os = "aluminos"))]
+ pub mod transport;
+ #[cfg(target_vendor = "apple")]
+ mod transport_mach_port;
+diff --git a/Libraries/LibIPC/StartupTransport.cpp b/Libraries/LibIPC/StartupTransport.cpp
+index bb27b2a4c16..ff89a56604c 100644
+--- a/Libraries/LibIPC/StartupTransport.cpp
++++ b/Libraries/LibIPC/StartupTransport.cpp
+@@ -61,7 +61,9 @@ ErrorOr<Core::Handle> take_over_startup_descriptor()
+ 
+ ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
+ {
+-#    if defined(AK_OS_WINDOWS)
++#    if defined(AK_OS_ALUMINOS)
++    return Error::from_errno(ENOTSUP);
++#    elif defined(AK_OS_WINDOWS)
+     return Transport::adopt_pipe(TRY(take_over_startup_descriptor()));
+ #    else
+     auto socket = TRY(Core::LocalSocket::adopt(TRY(Core::take_inherited_socket("ipc"sv))));
+diff --git a/Libraries/LibIPC/Transport.h b/Libraries/LibIPC/Transport.h
+index 1bd692b6eee..f2539f053f6 100644
 --- a/Libraries/LibIPC/Transport.h
 +++ b/Libraries/LibIPC/Transport.h
-@@ -6,6 +6,11 @@
-  */
+@@ -7,6 +7,11 @@
  
  #pragma once
-+
+ 
 +#include <AK/Platform.h>
 +#ifdef AK_OS_ALUMINOS
 +#    include <LibIPC/TransportNative.h>
 +#else
-
++
  #include <AK/ByteBuffer.h>
  #include <AK/Function.h>
-@@ -121,3 +126,4 @@
+ #include <AK/NonnullOwnPtr.h>
+@@ -129,3 +134,4 @@ private:
  };
-
+ 
  }
 +#endif
---- a/Libraries/LibIPC/TransportHandle.h
-+++ b/Libraries/LibIPC/TransportHandle.h
-@@ -10,6 +10,7 @@
- #include <AK/Error.h>
- #include <AK/Noncopyable.h>
- #include <AK/NonnullOwnPtr.h>
-+#include <AK/OwnPtr.h>
- #include <AK/Platform.h>
- #include <AK/Vector.h>
- #include <LibIPC/Attachment.h>
-@@ -23,6 +24,9 @@
- namespace IPC {
- 
- struct TransportHandlePair;
-+#ifdef AK_OS_ALUMINOS
-+class NativeEndpoint;
-+#endif
- 
- class TransportHandle {
-     AK_MAKE_NONCOPYABLE(TransportHandle);
-@@ -30,11 +34,14 @@
- public:
-     AK_ALLOC_WITH_KMALLOC;
- 
--    TransportHandle() = default;
--    TransportHandle(TransportHandle&&) = default;
--    TransportHandle& operator=(TransportHandle&&) = default;
-+    TransportHandle();
-+    ~TransportHandle();
-+    TransportHandle(TransportHandle&&);
-+    TransportHandle& operator=(TransportHandle&&);
- 
--#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
-+#if defined(AK_OS_ALUMINOS)
-+    explicit TransportHandle(NonnullOwnPtr<NativeEndpoint>);
-+#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
-     TransportHandle(Core::MachPort receive_right, Core::MachPort send_right);
- #else
-     explicit TransportHandle(File);
-@@ -50,7 +57,9 @@
-     static ErrorOr<TransportHandlePair> create_pair();
- 
- private:
--#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
-+#if defined(AK_OS_ALUMINOS)
-+    mutable OwnPtr<NativeEndpoint> m_native;
-+#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
-     mutable Core::MachPort m_receive_right;
-     mutable Core::MachPort m_send_right;
- #else
+diff --git a/Libraries/LibIPC/TransportHandle.cpp b/Libraries/LibIPC/TransportHandle.cpp
+index b4674ba3c8d..b208db50da1 100644
 --- a/Libraries/LibIPC/TransportHandle.cpp
 +++ b/Libraries/LibIPC/TransportHandle.cpp
-@@ -17,6 +17,7 @@
+@@ -19,6 +19,7 @@
  
  namespace IPC {
  
@@ -91,7 +303,7 @@
  static ErrorOr<void> encode_unprocessed(Encoder& encoder, ByteBuffer const& bytes, Vector<Attachment>& attachments)
  {
      TRY(encoder.encode(bytes));
-@@ -38,8 +39,32 @@
+@@ -40,8 +41,32 @@ static ErrorOr<void> decode_unprocessed(Decoder& decoder, ByteBuffer& bytes, Vec
          attachments.unchecked_append(decoder.attachments().dequeue());
      return {};
  }
@@ -125,231 +337,55 @@
  
  TransportHandle::TransportHandle(Core::MachPort receive_right, Core::MachPort send_right)
      : m_receive_right(move(receive_right))
---- a/Libraries/LibIPC/StartupTransport.cpp
-+++ b/Libraries/LibIPC/StartupTransport.cpp
-@@ -56,7 +56,9 @@
- 
- ErrorOr<NonnullOwnPtr<Transport>> take_over_startup_transport(StringView)
- {
--#    if defined(AK_OS_WINDOWS)
-+#    if defined(AK_OS_ALUMINOS)
-+    return Error::from_errno(ENOTSUP);
-+#    elif defined(AK_OS_WINDOWS)
-     return Transport::adopt_fd(TRY(take_over_startup_descriptor()));
- #    else
-     auto socket = TRY(Core::take_over_socket_from_system_server("ipc"));
---- a/Libraries/LibIPC/Attachment.h
-+++ b/Libraries/LibIPC/Attachment.h
-@@ -9,22 +9,35 @@
+diff --git a/Libraries/LibIPC/TransportHandle.h b/Libraries/LibIPC/TransportHandle.h
+index 9fda654db02..8349e686dbb 100644
+--- a/Libraries/LibIPC/TransportHandle.h
++++ b/Libraries/LibIPC/TransportHandle.h
+@@ -10,6 +10,7 @@
  #include <AK/Error.h>
  #include <AK/Noncopyable.h>
+ #include <AK/NonnullOwnPtr.h>
++#include <AK/OwnPtr.h>
  #include <AK/Platform.h>
-+#ifdef AK_OS_ALUMINOS
-+#    include <AK/OwnPtr.h>
-+#    include <LibCore/AnonymousBuffer.h>
-+#endif
- 
- #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
- #    include <LibCore/MachPort.h>
- #endif
- 
+ #include <AK/Vector.h>
+ #include <LibIPC/Attachment.h>
+@@ -23,6 +24,9 @@
  namespace IPC {
+ 
+ struct TransportHandlePair;
 +#ifdef AK_OS_ALUMINOS
 +class NativeEndpoint;
 +#endif
  
- class Attachment {
-     AK_MAKE_NONCOPYABLE(Attachment);
- 
+ class TransportHandle {
+     AK_MAKE_NONCOPYABLE(TransportHandle);
+@@ -30,11 +34,14 @@ class TransportHandle {
  public:
--    Attachment() = default;
-+    Attachment();
-     Attachment(Attachment&&);
-     Attachment& operator=(Attachment&&);
-     ~Attachment();
+     AK_ALLOC_WITH_KMALLOC;
  
-+#ifdef AK_OS_ALUMINOS
-+    static Attachment from_native_endpoint(NonnullOwnPtr<NativeEndpoint>);
-+    ErrorOr<NonnullOwnPtr<NativeEndpoint>> take_native_endpoint();
-+    static Attachment from_native_buffer(Core::AnonymousBuffer);
-+    ErrorOr<Core::AnonymousBuffer> take_native_buffer();
-+#endif
-     static Attachment from_fd(int fd);
-     int to_fd();
- #if !defined(AK_OS_MACOS) && !defined(AK_OS_IOS)
-@@ -39,6 +52,10 @@
- #endif
+-    TransportHandle() = default;
+-    TransportHandle(TransportHandle&&) = default;
+-    TransportHandle& operator=(TransportHandle&&) = default;
++    TransportHandle();
++    ~TransportHandle();
++    TransportHandle(TransportHandle&&);
++    TransportHandle& operator=(TransportHandle&&);
+ 
+-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
++#if defined(AK_OS_ALUMINOS)
++    explicit TransportHandle(NonnullOwnPtr<NativeEndpoint>);
++#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+     TransportHandle(Core::MachPort receive_right, Core::MachPort send_right);
+ #else
+     explicit TransportHandle(File);
+@@ -50,7 +57,9 @@ public:
+     static ErrorOr<TransportHandlePair> create_pair();
  
  private:
-+#ifdef AK_OS_ALUMINOS
-+    OwnPtr<NativeEndpoint> m_native_endpoint;
-+    Core::AnonymousBuffer m_native_buffer;
-+#endif
- #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
-     Core::MachPort m_port;
-     Core::MachPort::MessageRight m_message_right { Core::MachPort::MessageRight::MoveSend };
---- a/Libraries/LibIPC/Attachment.cpp
-+++ b/Libraries/LibIPC/Attachment.cpp
-@@ -6,11 +6,22 @@
- 
- #include <LibCore/System.h>
- #include <LibIPC/Attachment.h>
-+#ifdef AK_OS_ALUMINOS
-+#    include <LibIPC/TransportNative.h>
-+#endif
- 
- namespace IPC {
- 
-+Attachment::Attachment() = default;
-+
- Attachment::Attachment(Attachment&& other)
-+#ifdef AK_OS_ALUMINOS
-+    : m_native_endpoint(move(other.m_native_endpoint))
-+    , m_native_buffer(move(other.m_native_buffer))
-+    , m_fd(exchange(other.m_fd, -1))
-+#else
-     : m_fd(exchange(other.m_fd, -1))
-+#endif
- {
- }
- 
-@@ -20,6 +31,10 @@
-         if (m_fd != -1)
-             (void)Core::System::close(m_fd);
-         m_fd = exchange(other.m_fd, -1);
-+#ifdef AK_OS_ALUMINOS
-+        m_native_endpoint = move(other.m_native_endpoint);
-+        m_native_buffer = move(other.m_native_buffer);
-+#endif
-     }
-     return *this;
- }
-@@ -37,6 +52,31 @@
-     return attachment;
- }
- 
-+#ifdef AK_OS_ALUMINOS
-+Attachment Attachment::from_native_endpoint(NonnullOwnPtr<NativeEndpoint> endpoint)
-+{
-+    Attachment value;
-+    value.m_native_endpoint = move(endpoint);
-+    return value;
-+}
-+ErrorOr<NonnullOwnPtr<NativeEndpoint>> Attachment::take_native_endpoint()
-+{
-+    if (!m_native_endpoint) return Error::from_errno(EINVAL);
-+    return m_native_endpoint.release_nonnull();
-+}
-+Attachment Attachment::from_native_buffer(Core::AnonymousBuffer buffer)
-+{
-+    Attachment value;
-+    value.m_native_buffer = move(buffer);
-+    return value;
-+}
-+ErrorOr<Core::AnonymousBuffer> Attachment::take_native_buffer()
-+{
-+    if (!m_native_buffer.is_valid()) return Error::from_errno(EINVAL);
-+    return exchange(m_native_buffer, {});
-+}
-+#endif
-+
- int Attachment::to_fd()
- {
-     return exchange(m_fd, -1);
---- a/Libraries/LibIPC/AttachmentMachPort.cpp
-+++ b/Libraries/LibIPC/AttachmentMachPort.cpp
-@@ -21,6 +21,8 @@
- }
- 
- namespace IPC {
-+
-+Attachment::Attachment() = default;
- 
- Attachment::Attachment(Attachment&& other)
-     : m_port(move(other.m_port))
---- a/Libraries/LibIPC/Encoder.cpp
-+++ b/Libraries/LibIPC/Encoder.cpp
-@@ -206,7 +206,11 @@
- 
-     if (buffer.is_valid()) {
-         TRY(encoder.encode(static_cast<u64>(buffer.size())));
-+#ifdef AK_OS_ALUMINOS
-+        TRY(encoder.append_attachment(Attachment::from_native_buffer(buffer)));
-+#else
-         TRY(encoder.encode(TRY(IPC::File::clone_fd(buffer.fd()))));
-+#endif
-     }
- 
-     return {};
---- a/Libraries/LibIPC/Decoder.cpp
-+++ b/Libraries/LibIPC/Decoder.cpp
-@@ -191,12 +191,18 @@
-         return Error::from_string_literal("Anonymous buffer size does not fit on this platform");
- 
-     auto size = static_cast<size_t>(encoded_size);
-+#ifdef AK_OS_ALUMINOS
-+    if (decoder.attachments().is_empty()) return Error::from_errno(EINVAL);
-+    auto buffer = TRY(decoder.attachments().dequeue().take_native_buffer());
-+    if (buffer.size() != size) return Error::from_errno(EINVAL);
-+#else
-     auto anon_file = TRY(decoder.decode<IPC::File>());
- 
-     // The size is the sender's claim. Touching a mapping past the end of the file it maps raises SIGBUS, so a sender that
-     // claims more than it sent could crash us whenever we got to that part of the buffer.
-     auto buffer = TRY(Core::AnonymousBuffer::create_from_anon_fd(anon_file.take_fd(), size));
-     TRY(buffer.validate_backing_size());
-+#endif
-     return buffer;
- }
- 
---- a/Libraries/LibIPC/CMakeLists.txt
-+++ b/Libraries/LibIPC/CMakeLists.txt
-@@ -12,11 +12,17 @@
-     TransportHandle.cpp
- )
- 
-+if (CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
-+    list(APPEND SOURCES TransportNative.cpp)
-+else()
- # The transport is the Rust one, which LibIPC's copy of the crate gives C++ an interface to.
- import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libipc_rust FEATURES allocator cpp_transport FFI_HEADER RustFFI.h)
- list(APPEND SOURCES Transport.cpp)
-+endif()
-
--if (APPLE)
-+if (CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
-+    list(APPEND SOURCES Attachment.cpp)
-+elseif (APPLE)
-     list(APPEND SOURCES AttachmentMachPort.cpp)
-     if (NOT IOS)
-         list(APPEND SOURCES
-@@ -34,7 +40,10 @@
- endif()
-
- ladybird_lib(LibIPC ipc)
--target_link_libraries(LibIPC PRIVATE LibCore LibThreading LibURL libipc_rust)
-+target_link_libraries(LibIPC PRIVATE LibCore LibThreading LibURL)
-+if (NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
-+    target_link_libraries(LibIPC PRIVATE libipc_rust)
-+endif()
- if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
-     # NB: The crate is an implementation detail of this library, and other libraries carry their own copies of it. Keep
-     #     its symbols, including its copy of the Rust standard library, out of the dynamic symbol table, as ELF symbol
---- a/Libraries/LibIPC/Forward.h
-+++ b/Libraries/LibIPC/Forward.h
-@@ -36,3 +36,5 @@
-
-+#ifndef AK_OS_ALUMINOS
- class Transport;
-+#endif
- 
---- a/Libraries/LibIPC/Rust/src/lib.rs
-+++ b/Libraries/LibIPC/Rust/src/lib.rs
-@@ -37,2 +37,3 @@
- mod poller;
-+#[cfg(not(target_os = "aluminos"))]
- mod receive_queue;
-@@ -42,2 +43,3 @@
- mod socket;
-+#[cfg(not(target_os = "aluminos"))]
- pub mod transport;
+-#if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
++#if defined(AK_OS_ALUMINOS)
++    mutable OwnPtr<NativeEndpoint> m_native;
++#elif defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+     mutable Core::MachPort m_receive_right;
+     mutable Core::MachPort m_send_right;
+ #else

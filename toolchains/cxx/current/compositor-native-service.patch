@@ -1,19 +1,8 @@
---- a/Services/Compositor/ConnectionFromClient.h
-+++ b/Services/Compositor/ConnectionFromClient.h
-@@ -23,6 +23,10 @@
- 
- public:
-     virtual ~ConnectionFromClient() override = default;
-+#ifdef AK_OS_ALUMINOS
-+    Function<void()> on_native_disconnect;
-+    void stop_native_connections();
-+#endif
- 
- private:
-     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);
+diff --git a/Services/Compositor/ConnectionFromClient.cpp b/Services/Compositor/ConnectionFromClient.cpp
+index c45e08a58fa..83fbc62e8c3 100644
 --- a/Services/Compositor/ConnectionFromClient.cpp
 +++ b/Services/Compositor/ConnectionFromClient.cpp
-@@ -28,8 +28,35 @@
+@@ -30,9 +30,36 @@ void ConnectionFromClient::die()
  {
      for (auto& [id, connection] : m_web_content_connections)
          connection->notify_compositor_lost();
@@ -23,7 +12,7 @@
      Core::Process::terminate_immediately(0);
 +#endif
  }
-+
+ 
 +#ifdef AK_OS_ALUMINOS
 +void ConnectionFromClient::stop_native_connections()
 +{
@@ -46,6 +35,22 @@
 +    shutdown();
 +}
 +#endif
- 
++
  void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
  {
+     MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
+diff --git a/Services/Compositor/ConnectionFromClient.h b/Services/Compositor/ConnectionFromClient.h
+index 1a8dcac5bcc..80038762d64 100644
+--- a/Services/Compositor/ConnectionFromClient.h
++++ b/Services/Compositor/ConnectionFromClient.h
+@@ -23,6 +23,10 @@ class ConnectionFromClient final
+ 
+ public:
+     virtual ~ConnectionFromClient() override = default;
++#ifdef AK_OS_ALUMINOS
++    Function<void()> on_native_disconnect;
++    void stop_native_connections();
++#endif
+ 
+ private:
+     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>, bool scrollbars_always_shown);

@@ -173,10 +173,12 @@ ErrorOr<void> TransportNative::post_message(MessageDataType data, Vector<Attachm
     auto count = attachments.size();
     auto* batch = active_batch;
     bool stage = batch && batch->m_channel.ptr() == &channel && batch->m_sender == m_endpoint->side;
-    Vector<u8> bytes;
-    bytes.extend(move(data));
+    auto* owned = new Vector<u8>();
+    owned->extend(move(data));
     auto message = make<Message>();
-    message->bytes = ReceivedMessageBytes::from_vector(move(bytes));
+    message->bytes = ReceivedMessageBytes::adopt_foreign_storage(owned->span(), owned, [](void* ptr) {
+        delete static_cast<Vector<u8>*>(ptr);
+    });
     for (auto& attachment : attachments)
         message->attachments.enqueue(move(attachment));
     attachments.clear();

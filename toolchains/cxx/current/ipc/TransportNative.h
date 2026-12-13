@@ -7,6 +7,7 @@
 #include <AK/Queue.h>
 #include <AK/Time.h>
 #include <AK/RefPtr.h>
+#include <AK/WeakPtr.h>
 #include <LibCore/EventLoop.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/Forward.h>

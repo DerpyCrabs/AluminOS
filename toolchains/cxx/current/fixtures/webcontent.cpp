@@ -32,6 +32,7 @@ public:
         : IPC::ConnectionToServer<CompositorControlClientEndpoint, CompositorControlServerEndpoint>(*this, move(transport)) { }
 private:
     void gpu_device_reported(Optional<Gfx::GpuDeviceIdentity>, Optional<Gfx::DrmRenderNode>) override { }
+    void did_take_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>) override { }
     void die() override { }
 };
 struct FrameProbe final : AK::AtomicRefCounted<FrameProbe> {
@@ -171,7 +172,7 @@ public:
                         m_control->send_sync<C::BindPresentation>(context, m_presentation_id);
                         m_control->async_viewport_size_updated(context, {128, 80}, 1, Compositing::WindowResizingInProgress::No);
                         m_control->async_set_context_visibility(context, Compositing::ContextVisibility::Visible);
-                        m_control->async_set_display_metadata(context, {}, 120);
+                        m_control->async_set_display_metadata(context, {}, 120, {});
                     }
 #endif
                     send(M::AllocateCompositorContextIdResponse(Web::CompositorContextId { request.page_id().value() }));

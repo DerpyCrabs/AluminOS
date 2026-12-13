@@ -235,7 +235,7 @@ def build_chrome(archive, expected, palette):
         lock.write_text(''.join(line for line in lock.read_text().splitlines(True)
                                 if '"@derpdesign/harness":' not in line))
         bun = build_bun()
-        subprocess.run([bun, 'install', '--frozen-lockfile'], cwd=root, check=True, stdout=sys.stderr)
+        subprocess.run([bun, 'install', '--frozen-lockfile', '--ignore-scripts'], cwd=root, check=True, stdout=sys.stderr)
         stylesheet = root/'vendor/ladybird/Base/res/ladybird/ladybird.css'
         stylesheet.parent.mkdir(parents=True)
         stylesheet.write_bytes(palette)

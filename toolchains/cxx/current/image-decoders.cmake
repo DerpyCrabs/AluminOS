@@ -7,12 +7,12 @@ import_rust_crate(CRATE_NAME libimagedecoders_rust FEATURES allocator FFI_HEADER
     FFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Libraries/LibImageDecoders")
 set(image_formats "${LADYBIRD_SOURCE_DIR}/Libraries/LibGfx/ImageFormats")
 add_library(AluminOSCurrentImageDecoders STATIC)
-foreach(unit AVIFLoader BMPLoader ExifReader GIFLoader ICOLoader ImageDecoder JPEGLoader PNGLoader WebPLoader)
+foreach(unit AVIFLoader BMPLoader ExifReader GIFLoader ICOLoader ImageDecoder JPEGGainMap JPEGLoader PNGLoader WebPLoader)
     target_sources(AluminOSCurrentImageDecoders PRIVATE "${image_formats}/${unit}.cpp")
 endforeach()
 target_compile_definitions(AluminOSCurrentImageDecoders PRIVATE ALUMINOS_NO_JPEGXL=1)
 target_include_directories(AluminOSCurrentImageDecoders PRIVATE "${ALUMINOS_CURRENT_DEPS}/wuffs/release/c")
-target_link_libraries(AluminOSCurrentImageDecoders PUBLIC libimagedecoders_rust LibGfx LibIPC LibFileSystem LibCrypto
+target_link_libraries(AluminOSCurrentImageDecoders PUBLIC libimagedecoders_rust LibGfx LibIPC LibFileSystem LibCrypto LibXML
     JPEG::JPEG PNG::PNG PkgConfig::AVIF PkgConfig::WEBP)
 set(tiff_generated "${CMAKE_BINARY_DIR}/Libraries/LibGfx/ImageFormats")
 add_custom_command(OUTPUT "${tiff_generated}/TIFFMetadata.h" "${tiff_generated}/TIFFTagHandler.cpp"

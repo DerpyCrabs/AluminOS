@@ -1,98 +1,54 @@
---- a/Services/Compositor/SkiaBackendContext.h
-+++ b/Services/Compositor/SkiaBackendContext.h
-@@ -71,6 +71,10 @@
-     // texture over an IOSurface aborts the process, rather than failing.
-     bool can_hold_texture_of_size(IntSize) const;
-     virtual GrDirectContext* sk_context() const = 0;
+diff --git a/Libraries/LibMedia/MediaTime.h b/Libraries/LibMedia/MediaTime.h
+index 60688225192..c5587f206b4 100644
+--- a/Libraries/LibMedia/MediaTime.h
++++ b/Libraries/LibMedia/MediaTime.h
+@@ -158,6 +158,11 @@ public:
+     struct TimeState {
+         AK::Duration time;
+         bool is_advancing { false };
 +#ifdef AK_OS_ALUMINOS
-+    // Only the matching native device may sample a decoded image lease.
-+    virtual void const* native_video_device() const { return nullptr; }
++        bool native_audio_driven { false };
++        MediaTimeProgression native_progression { MediaTimeProgression::Stopped };
++        u64 native_epoch { 0 };
 +#endif
- 
-     virtual MetalContext& metal_context() = 0;
-     virtual VulkanContext const& vulkan_context() = 0;
---- a/Services/Compositor/VideoFrameSkia.cpp
-+++ b/Services/Compositor/VideoFrameSkia.cpp
-@@ -31,7 +31,7 @@
- 
- namespace Compositor {
- 
--#if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES)
-+#if !defined(AK_OS_ALUMINOS) && !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES)
- sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const&, Media::CodingIndependentCodePoints, Gfx::SkiaBackendContext&)
- {
-     return nullptr;
-@@ -262,6 +262,12 @@
- 
- static sk_sp<SkImage> image_for_video_surface(Media::VideoFrame const& frame, Media::VideoSurface const& surface, Gfx::SkiaBackendContext& skia_backend_context)
- {
-+#ifdef AK_OS_ALUMINOS
-+    // Native leases keep one decoded frame immutable, not just its allocation.
-+    // A one-second allocation cache would prevent returning those frames to the
-+    // decoder pool. Skia's borrowed texture keeps the lease through GPU use.
-+    return sk_image_from_video_surface(surface, frame.cicp(), skia_backend_context);
-+#else
-     auto sender_id = frame.storage()->sender_id();
-     VideoSurfaceImageKey key { sender_id, surface.id() };
- 
-@@ -295,6 +301,7 @@
-         cached_image->shown_frame_id = frame.id();
-     }
-     return cached_image->image;
-+#endif
- }
- 
- static bool frame_holds_high_dynamic_range(Media::VideoFrame const& frame)
---- a/Services/Compositor/PaintingSurface.h
-+++ b/Services/Compositor/PaintingSurface.h
-@@ -8,6 +8,7 @@
- 
- #include <AK/Function.h>
- #include <AK/Noncopyable.h>
-+#include <AK/Vector.h>
- #include <AK/NonnullOwnPtr.h>
- #include <AK/RefPtr.h>
- #include <AK/kmalloc.h>
-@@ -56,6 +57,17 @@
-         TopLeft,
-         BottomLeft,
      };
-+
-+    struct NativeVideoSample {
-+        u64 id;
-+        i64 timestamp_ns;
-+        i64 duration_ns;
-+        i64 sampled_ns;
-+        i64 clock_ns;
-+        u64 clock_epoch;
-+        u32 clock_flags;
-+    };
-+    Vector<NativeVideoSample>& native_video_samples();
  
-     enum class TextAntialiasing {
-         Grayscale,
---- a/Services/Compositor/PaintingSurface.cpp
-+++ b/Services/Compositor/PaintingSurface.cpp
-@@ -45,7 +45,13 @@
-     RefPtr<Bitmap> bitmap;
-     bool wraps_shared_image { false };
-     Function<void(PaintingSurface&)> on_flush {};
-+    Vector<NativeVideoSample> native_video_samples {};
- };
-+
-+Vector<PaintingSurface::NativeVideoSample>& PaintingSurface::native_video_samples()
-+{
-+    return impl().native_video_samples;
-+}
+     AK::Duration current_time() const { return current_time(MonotonicTime::now()); }
+@@ -215,7 +220,11 @@ public:
+         auto is_advancing = record.progression != MediaTimeProgression::Stopped;
+         if (record.mode == MediaTimeMode::MonotonicDriven)
+             is_advancing = is_advancing && record.playback_rate != 0.0f;
+-        return { time, is_advancing };
++        return { time, is_advancing
++#ifdef AK_OS_ALUMINOS
++            , record.mode == MediaTimeMode::AudioDriven, record.progression, record.epoch
++#endif
++        };
+     }
  
- void PaintingSurface::destroy_impl(void* impl)
- {
+     Core::AnonymousBuffer const& buffer() const { return m_buffer; }
+diff --git a/Libraries/LibMedia/Sinks/DisplayingVideoSink.h b/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
+index 3df79793779..d5ec6c6512e 100644
+--- a/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
++++ b/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
+@@ -65,6 +65,9 @@ public:
+ 
+     DisplayingVideoSinkUpdateResult update(MonotonicTime now);
+     RefPtr<VideoFrame> current_frame() const;
++#ifdef AK_OS_ALUMINOS
++    MediaTimeReader::TimeState native_time_state(MonotonicTime now) const { return m_time_reader.time_state(now); }
++#endif
+     DisplayingVideoSinkFrameCounts take_frame_counts() { return exchange(m_frame_counts, {}); }
+ 
+     void set_on_present_needed(Function<void()> handler) { m_on_present_needed = move(handler); }
+diff --git a/Services/Compositor/CompositorState.cpp b/Services/Compositor/CompositorState.cpp
+index e9ef2b4266c..a770815c1e1 100644
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -1617,7 +1617,28 @@
-             return &surface.release_value().leak_ref();
+@@ -1824,7 +1824,28 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
+ #endif
          },
-         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, receiver, receive); },
+         .live_content = [](void* host, u64 context_id, ReadonlySpan<u64> canvas_ids, ReadonlySpan<u64> video_sink_handles, void* receiver, void (*receive)(void*, RustFFI::FfiLiveContent const*)) { state_of(host).report_live_content(Context { context_id }, canvas_ids, video_sink_handles, receiver, receive); },
 -        .submit_frame = [](void* host, u64, Gfx::PaintingSurface const* surface) { return state_of(host).submit_frame(const_cast<Gfx::PaintingSurface*>(surface)); },
 +        .submit_frame = [](void* host, u64 id, Gfx::PaintingSurface const* surface) {
 +            auto& state = state_of(host);
@@ -119,34 +75,104 @@
          .hand_off_once_gpu_work_is_scheduled = [](void* host, u64 token) { state_of(host).hand_off_once_gpu_work_is_scheduled(token); },
          .window_server_gpu_device = [](void* host, RustFFI::FfiWindowServerGpuDevice* device) { return state_of(host).window_server_gpu_device(*device); },
          .wrap_d3d12_resource_as_surface = [](void* host, void* resource, Gfx::IntSize size) { return state_of(host).wrap_d3d12_resource_as_surface(resource, size); },
---- a/Libraries/LibMedia/MediaTime.h
-+++ b/Libraries/LibMedia/MediaTime.h
-@@ -159,4 +159,9 @@
-         AK::Duration time;
-         bool is_advancing { false };
-+#ifdef AK_OS_ALUMINOS
-+        bool native_audio_driven { false };
-+        MediaTimeProgression native_progression { MediaTimeProgression::Stopped };
-+        u64 native_epoch { 0 };
-+#endif
+diff --git a/Services/Compositor/PaintingSurface.cpp b/Services/Compositor/PaintingSurface.cpp
+index f5ac20f0627..32afeb04fcc 100644
+--- a/Services/Compositor/PaintingSurface.cpp
++++ b/Services/Compositor/PaintingSurface.cpp
+@@ -52,8 +52,14 @@ struct PaintingSurface::Impl {
+     // that it was made from.
+     sk_sp<SkImage> premultiplied_snapshot {};
+     u32 premultiplied_snapshot_source_id { 0 };
++    Vector<NativeVideoSample> native_video_samples {};
+ };
+ 
++Vector<PaintingSurface::NativeVideoSample>& PaintingSurface::native_video_samples()
++{
++    return impl().native_video_samples;
++}
++
+ static sk_sp<SkImage> image_with_colors_multiplied_by_alpha(SkImage& image, SkiaBackendContext* context)
+ {
+     static constexpr auto effect_source = R"(
+diff --git a/Services/Compositor/PaintingSurface.h b/Services/Compositor/PaintingSurface.h
+index 2e26140cbd8..617f08a81b1 100644
+--- a/Services/Compositor/PaintingSurface.h
++++ b/Services/Compositor/PaintingSurface.h
+@@ -8,6 +8,7 @@
+ 
+ #include <AK/Function.h>
+ #include <AK/Noncopyable.h>
++#include <AK/Vector.h>
+ #include <AK/NonnullOwnPtr.h>
+ #include <AK/RefPtr.h>
+ #include <AK/kmalloc.h>
+@@ -58,6 +59,17 @@ public:
+         BottomLeft,
      };
-
-@@ -216,5 +221,9 @@
-         if (record.mode == MediaTimeMode::MonotonicDriven)
-             is_advancing = is_advancing && record.playback_rate != 0.0f;
--        return { time, is_advancing };
-+        return { time, is_advancing
+ 
++    struct NativeVideoSample {
++        u64 id;
++        i64 timestamp_ns;
++        i64 duration_ns;
++        i64 sampled_ns;
++        i64 clock_ns;
++        u64 clock_epoch;
++        u32 clock_flags;
++    };
++    Vector<NativeVideoSample>& native_video_samples();
++
+     enum class TextAntialiasing {
+         Grayscale,
+         LCD,
+diff --git a/Services/Compositor/SkiaBackendContext.h b/Services/Compositor/SkiaBackendContext.h
+index 027ecffa2f2..f645a6a5672 100644
+--- a/Services/Compositor/SkiaBackendContext.h
++++ b/Services/Compositor/SkiaBackendContext.h
+@@ -76,6 +76,10 @@ public:
+     // texture over an IOSurface aborts the process, rather than failing.
+     bool can_hold_texture_of_size(IntSize) const;
+     virtual GrDirectContext* sk_context() const = 0;
 +#ifdef AK_OS_ALUMINOS
-+            , record.mode == MediaTimeMode::AudioDriven, record.progression, record.epoch
++    // Only the matching native device may sample a decoded image lease.
++    virtual void const* native_video_device() const { return nullptr; }
 +#endif
-+        };
+ 
+     virtual MetalContext& metal_context() = 0;
+     virtual VulkanContext const& vulkan_context() = 0;
+diff --git a/Services/Compositor/VideoFrameSkia.cpp b/Services/Compositor/VideoFrameSkia.cpp
+index 5eb0e18eb83..eb55b3bf51d 100644
+--- a/Services/Compositor/VideoFrameSkia.cpp
++++ b/Services/Compositor/VideoFrameSkia.cpp
+@@ -36,7 +36,7 @@
+ 
+ namespace Compositor {
+ 
+-#if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
++#if !defined(AK_OS_ALUMINOS) && !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES) && !defined(USE_DIRECTX)
+ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const&, Media::CodingIndependentCodePoints, Gfx::SkiaBackendContext&, Media::VideoSurface const*)
+ {
+     return nullptr;
+@@ -322,6 +322,15 @@ void allow_video_surface_import()
+ static sk_sp<SkImage> image_for_video_surface(Media::VideoFrame const& frame, Media::VideoFrameStorage const& storage, VideoSurfaceImageContent content, Media::VideoSurface const* attached_alpha_surface, Gfx::SkiaBackendContext& skia_backend_context)
+ {
+     VERIFY(content == VideoSurfaceImageContent::Color || attached_alpha_surface == nullptr);
++#ifdef AK_OS_ALUMINOS
++    // Native leases keep one decoded frame immutable, not just its allocation.
++    // A one-second allocation cache would prevent returning those frames to the
++    // decoder pool. Skia's borrowed texture keeps the lease through GPU use.
++    auto surface = storage.surface().release_nonnull();
++    if (content == VideoSurfaceImageContent::LumaAlone)
++        return sk_image_of_video_surface_luma(*surface, skia_backend_context);
++    return sk_image_from_video_surface(*surface, frame.cicp(), skia_backend_context, attached_alpha_surface);
++#else
+     if (!s_video_surface_import_is_allowed)
+         return nullptr;
+ 
+@@ -363,6 +372,7 @@ static sk_sp<SkImage> image_for_video_surface(Media::VideoFrame const& frame, Me
+         cached_image->shown_frame_id = frame.id();
      }
-
---- a/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
-+++ b/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
-@@ -57,2 +57,5 @@
-     RefPtr<VideoFrame> current_frame() const;
-+#ifdef AK_OS_ALUMINOS
-+    MediaTimeReader::TimeState native_time_state(MonotonicTime now) const { return m_time_reader.time_state(now); }
+     return cached_image->image;
 +#endif
-     DisplayingVideoSinkFrameCounts take_frame_counts() { return exchange(m_frame_counts, {}); }
+ }
+ 
+ static bool frame_holds_high_dynamic_range(Media::VideoFrame const& frame)

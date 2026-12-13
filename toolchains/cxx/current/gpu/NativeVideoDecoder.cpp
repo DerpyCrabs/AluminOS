@@ -170,6 +170,7 @@ public:
             m_pending.clear(); m_timing.flush();
         }));
     }
+    String name() const override { return "AluminOS Vulkan H.264"_string; }
 private:
     DecoderErrorOr<NonnullRefPtr<VideoFrame>> take_on_owner(ColorMetadata const& container)
     {
@@ -202,7 +203,7 @@ private:
         }
         auto storage = m_budget->try_hold(*m_surface, adopt_ref(*new Contents));
         if (!storage) return DecoderError::with_description(DecoderErrorCategory::TryAgain, "Native video output budget is full"sv);
-        auto output = adopt_ref(*new VideoFrame(m_pending->timestamp, m_pending->duration, m_size, 8, Subsampling::yuv420(), move(m_color_metadata), storage.release_nonnull()));
+        auto output = adopt_ref(*new VideoFrame(m_pending->timestamp, m_pending->duration, m_size, 8, Subsampling::yuv420(), move(m_color_metadata), storage.release_nonnull(), Optional<Gfx::AlphaType> {}));
         m_surface = nullptr; m_pending.clear();
         ++m_output_frames;
         return output;
@@ -231,7 +232,7 @@ Optional<DecoderCapabilities> capabilities(ParsedCodec const& codec)
     }
     return DecoderCapabilities { .smooth = false, .power_efficient = true };
 }
-DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create(CodecID codec, ReadonlyBytes initialization, Media::DecoderLatency)
+DecoderErrorOr<NonnullOwnPtr<VideoDecoder>> create(CodecID codec, ReadonlyBytes initialization)
 {
     Optional<Device> device;
     { MutexLocker lock(device_mutex); device = installed_device; }

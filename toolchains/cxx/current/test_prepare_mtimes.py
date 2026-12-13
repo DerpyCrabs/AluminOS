@@ -121,6 +121,24 @@ class PreparedGenerationTimes(unittest.TestCase):
         self.run_prepare()
         self.assertEqual(output.stat().st_mtime_ns, baseline)
 
+    def test_stages_local_engine_archive_without_curl(self):
+        entries = [('patched.cpp', b'original\n', 0o644)]
+        self.generation(entries, 'original', 'staged')
+        digest = (self.recipe / 'source.lock').read_text().split()[0]
+        cached = self.recipe.parents[2] / 'target/engine-sources' / f'{digest}.tar.gz'
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(self.archive.read_bytes())
+        self.archive.unlink()
+        real_run = subprocess.run
+        def reject_curl(command, *args, **kwargs):
+            if command and command[0] == 'curl':
+                raise AssertionError('curl should not run')
+            return real_run(command, *args, **kwargs)
+        with patch.object(prepare.subprocess, 'run', side_effect=reject_curl):
+            self.run_prepare()
+        self.assertTrue(self.archive.is_file())
+        self.assertEqual((self.active / 'patched.cpp').read_bytes(), b'staged\n')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -42,13 +42,13 @@ public:
         Web::HTML::WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(options.expose_experimental);
         Web::Fetch::Fetching::set_http_memory_cache_enabled(options.http_memory_cache);
         Web::Painting::set_paint_viewport_scrollbars(options.paint_scrollbars);
-        JS::set_log_all_js_exceptions(options.log_js_exceptions);
+        Web::Bindings::set_collect_garbage_on_every_allocation_in_new_agents(options.collect_every_allocation);
         Web::Bindings::initialize_agent(Web::HTML::AgentType::SimilarOriginWindow);
+        Web::Bindings::set_log_all_javascript_exceptions(options.log_js_exceptions);
         auto& agent = Web::HTML::surrounding_agent();
         agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
-        Web::Bindings::main_thread_vm().heap().set_should_collect_on_every_allocation(options.collect_every_allocation);
-        m_watchdog = make<NativeScriptWatchdog>(Web::Bindings::main_thread_vm());
-        Web::ResourceLoader::initialize(Web::Bindings::main_thread_vm().heap());
+        m_watchdog = make<NativeScriptWatchdog>(JS::VM::the());
+        Web::ResourceLoader::initialize(GC::Heap::the());
         m_connection = WebContent::ConnectionFromClient::construct(move(transport), options.test_mode);
         m_connection->on_native_disconnect = [this] { m_exit(0); };
         m_connection->on_request_server_connection = [this](auto const& handle, auto client_id, auto const& site) {

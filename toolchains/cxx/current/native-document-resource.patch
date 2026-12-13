@@ -1,6 +1,8 @@
+diff --git a/Libraries/LibWebView/CanonicalNavigable.cpp b/Libraries/LibWebView/CanonicalNavigable.cpp
+index 4883375d0f2..545db6a1784 100644
 --- a/Libraries/LibWebView/CanonicalNavigable.cpp
 +++ b/Libraries/LibWebView/CanonicalNavigable.cpp
-@@ -132,6 +132,17 @@
+@@ -156,6 +156,17 @@ static bool navigation_must_be_a_replace(URL::URL const& url, CanonicalDocument
  // NB: This is a navigation from the browser's UI, whose sourceDocument is null.
  void CanonicalNavigable::navigate(URL::URL url, Web::HTML::DocumentResource document_resource, Web::Bindings::NavigationHistoryBehavior history_handling)
  {
@@ -18,9 +20,11 @@
      begin_navigation(prepare_navigation(move(url), move(document_resource), history_handling));
  }
  
+diff --git a/Libraries/LibWebView/CanonicalNavigation.h b/Libraries/LibWebView/CanonicalNavigation.h
+index 32d1c3a120c..44daa318bc5 100644
 --- a/Libraries/LibWebView/CanonicalNavigation.h
 +++ b/Libraries/LibWebView/CanonicalNavigation.h
-@@ -83,6 +83,9 @@
+@@ -89,6 +89,9 @@ public:
          return adopt_ref(*new CanonicalNavigation(move(start)));
      }
  
@@ -30,21 +34,85 @@
      URL::URL url;
      Utf16String navigation_id;
      // The navigation to make again if the user stops this one and reloads, or a crash cuts it short. Kept from the start
+diff --git a/Libraries/LibWebView/CanonicalSessionHistoryEntry.h b/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
+index d4050d4a69c..8a3ade92323 100644
 --- a/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
 +++ b/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
-@@ -77,6 +77,9 @@
+@@ -6,6 +6,8 @@
  
-     // Whether the UI process populated local file content for this document state.
-     bool held_local_file_content { false };
+ #pragma once
+ 
++#include <AK/Tuple.h>
++
+ #include <AK/HashMap.h>
+ #include <AK/NonnullRefPtr.h>
+ #include <AK/RefCounted.h>
+@@ -74,6 +76,9 @@ public:
+     // back to the entry may load every file of that extension again.
+     // FIXME: Keep this in the session history that is saved and restored, as held_local_file_content is.
+     Optional<String> held_extension_uuid;
 +#ifdef AK_OS_ALUMINOS
 +    Optional<Tuple<URL::URL, Utf16String>> native_document;
 +#endif
  
  private:
      explicit CanonicalDocumentState(Web::HTML::CrossProcessId);
+diff --git a/Libraries/LibWebView/CanonicalTraversable.cpp b/Libraries/LibWebView/CanonicalTraversable.cpp
+index 9b12f299354..809371fbcb9 100644
+--- a/Libraries/LibWebView/CanonicalTraversable.cpp
++++ b/Libraries/LibWebView/CanonicalTraversable.cpp
+@@ -1453,6 +1453,9 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
+         ? MayReadLocalFile::Yes
+         : MayReadLocalFile::No;
+     auto loader = NavigationLoader::create(move(request));
++#ifdef AK_OS_ALUMINOS
++    loader->native_document = changing_navigable->target_entry->document_state->native_document;
++#endif
+     changing_navigable->population = ChangingNavigable::Populating { loader };
+ 
+     // AD-HOC: The redirects reach targetEntry when its document is activated.
+diff --git a/Libraries/LibWebView/NavigationLoader.cpp b/Libraries/LibWebView/NavigationLoader.cpp
+index 3f724d04a08..0679a12876a 100644
+--- a/Libraries/LibWebView/NavigationLoader.cpp
++++ b/Libraries/LibWebView/NavigationLoader.cpp
+@@ -252,10 +252,22 @@ bool NavigationLoader::attempt_to_populate_the_history_entrys_document(Canonical
+     else if (m_request.source_snapshot_params.fetch_client.has_value())
+         m_source_origin = m_request.history_entry.document_state.initiator_origin;
+     m_population_completion_steps = move(completion_steps);
++    bool admitted_inline_document = false;
++#ifdef AK_OS_ALUMINOS
++    if (native_document.has_value()) {
++        auto const& history_entry = m_request.history_entry;
++        auto const* body = history_entry.document_state.resource.get_pointer<Utf16String>();
++        if (!body || history_entry.url != native_document->get<0>() || *body != native_document->get<1>()) {
++            m_population_completion_steps = nullptr;
++            return false;
++        }
++        admitted_inline_document = true;
++    }
++#endif
+     m_navigation_params_creation = population_page.start_creating_navigation_params(navigable, m_request, m_expected_ongoing_navigation, source, allow_POST, may_read_local_file, started_in_browser_ui, entry.document_state->held_extension_uuid, [weak_this = make_weak_ptr()](NavigationPopulationResult result) {
+         if (weak_this)
+             weak_this->did_create_navigation_params(move(result));
+-    });
++    }, admitted_inline_document);
+     if (!m_navigation_params_creation) {
+         m_population_completion_steps = nullptr;
+         return false;
+diff --git a/Libraries/LibWebView/NavigationLoader.h b/Libraries/LibWebView/NavigationLoader.h
+index 94b10bf5226..19fedf58924 100644
 --- a/Libraries/LibWebView/NavigationLoader.h
 +++ b/Libraries/LibWebView/NavigationLoader.h
-@@ -50,6 +50,9 @@
+@@ -6,6 +6,8 @@
+ 
+ #pragma once
+ 
++#include <AK/Tuple.h>
++
+ #include <AK/ByteBuffer.h>
+ #include <AK/Error.h>
+ #include <AK/Function.h>
+@@ -55,6 +57,9 @@ public:
      }
  
      ~NavigationLoader();
@@ -52,125 +120,100 @@
 +    Optional<Tuple<URL::URL, Utf16String>> native_document;
 +#endif
  
-     struct ResponseDocument {
-         // Created for inline content that doesn't have a DOM: the error page for a failed navigation.
---- a/Libraries/LibWebView/WebContentPage.cpp
-+++ b/Libraries/LibWebView/WebContentPage.cpp
-@@ -3489,6 +3489,13 @@
-     population_request.target_snapshot_params.sandboxing_flags |= navigable->snapshot_target_snapshot_params().sandboxing_flags;
-     ongoing_navigation->history_entry = MUST(CanonicalSessionHistoryEntry::create_from_descriptor(Web::HTML::create_session_history_entry_descriptor(population_request.history_entry, 0)));
-     ongoing_navigation->state = CanonicalNavigation::CreatingNavigationParams { NavigationLoader::create(move(population_request)) };
-+#ifdef AK_OS_ALUMINOS
-+    if (ongoing_navigation->native_document.has_value()) {
-+        auto& admitted = ongoing_navigation->history_entry->document_state->native_document;
-+        admitted = Tuple { ongoing_navigation->url, *ongoing_navigation->native_document };
-+        ongoing_navigation->loader()->native_document = admitted;
-+    }
-+#endif
-     auto& creating = ongoing_navigation->state.get<CanonicalNavigation::CreatingNavigationParams>();
-     // NB: Starting the navigation refused a file: URL to a process that may not navigate to local files.
-     creating.creation = start_creating_navigation_params(*navigable, creating.loader->request(), source, AllowPOST::Yes, MayReadLocalFile::Yes,
---- a/Libraries/LibWebView/CanonicalTraversable.cpp
-+++ b/Libraries/LibWebView/CanonicalTraversable.cpp
-@@ -1440,6 +1440,9 @@
-         ? MayReadLocalFile::Yes
-         : MayReadLocalFile::No;
-     auto loader = NavigationLoader::create(move(request));
-+#ifdef AK_OS_ALUMINOS
-+    loader->native_document = changing_navigable->target_entry->document_state->native_document;
-+#endif
-     changing_navigable->population = ChangingNavigable::CreatingNavigationParams { loader };
-
-     auto creation = source_page.start_creating_navigation_params(navigable, loader->request(), source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, [this, operation_id, navigable_id](Web::HTML::NavigationPopulationResult result) {
---- a/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
-+++ b/Libraries/LibWebView/CanonicalSessionHistoryEntry.h
-@@ -5,6 +5,8 @@
-  */
- 
- #pragma once
-+
-+#include <AK/Tuple.h>
- 
- #include <AK/HashMap.h>
- #include <AK/NonnullRefPtr.h>
---- a/Libraries/LibWebView/NavigationLoader.h
-+++ b/Libraries/LibWebView/NavigationLoader.h
-@@ -5,6 +5,8 @@
-  */
- 
- #pragma once
-+
-+#include <AK/Tuple.h>
- 
- #include <AK/ByteBuffer.h>
- #include <AK/Error.h>
---- a/Libraries/LibWebView/NavigationParamsCreation.h
-+++ b/Libraries/LibWebView/NavigationParamsCreation.h
-@@ -63,3 +63,3 @@
-     // if it names one. Returns null for a navigation that fetches whose fetch client has no such record.
--    static RefPtr<NavigationParamsCreation> start(BrowsingSession&, CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST, OtherProcessSteps, NonnullRefPtr<NavigationNetworkLoader>, CompletionSteps);
-+    static RefPtr<NavigationParamsCreation> start(BrowsingSession&, CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST, OtherProcessSteps, NonnullRefPtr<NavigationNetworkLoader>, CompletionSteps, bool admitted_inline_document = false);
-
-@@ -99,2 +99,3 @@
-     CanonicalNavigable& m_navigable;
-+    bool m_admitted_inline_document { false };
-     Web::HTML::NavigationPopulationRequest m_population_request;
+     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
+     // The document the response creates: the params to create it from, and the origins its placement depends on.
+diff --git a/Libraries/LibWebView/NavigationParamsCreation.cpp b/Libraries/LibWebView/NavigationParamsCreation.cpp
+index 37ce545545c..5a5237abb28 100644
 --- a/Libraries/LibWebView/NavigationParamsCreation.cpp
 +++ b/Libraries/LibWebView/NavigationParamsCreation.cpp
-@@ -32,5 +32,6 @@
-
--RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps)
-+RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NavigationNetworkLoader> network_loader, CompletionSteps completion_steps, bool admitted_inline_document)
+@@ -31,9 +31,10 @@
+ 
+ namespace WebView {
+ 
+-RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NetworkLoader> network_loader, CompletionSteps completion_steps)
++RefPtr<NavigationParamsCreation> NavigationParamsCreation::start(BrowsingSession& session, CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST allow_POST, OtherProcessSteps other_process_steps, NonnullRefPtr<NetworkLoader> network_loader, CompletionSteps completion_steps, bool admitted_inline_document)
  {
-     auto creation = adopt_ref(*new NavigationParamsCreation(session, navigable, request, allow_POST, move(other_process_steps), move(network_loader), move(completion_steps)));
+     auto creation = adopt_ref(*new NavigationParamsCreation(session, navigable, request, move(expected_ongoing_navigation), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps)));
 +    creation->m_admitted_inline_document = admitted_inline_document;
      if (creation->create_the_navigation_params(move(source_client_context)).is_error())
-@@ -242,3 +243,3 @@
+         return {};
+ 
+@@ -237,7 +238,7 @@ void NavigationParamsCreation::create_navigation_params_from_a_srcdoc_resource()
+     //    body: the UTF-8 encoding of documentResource, as a body
+     // AD-HOC: Label the body as UTF-8, matching other engines. Otherwise the encoding sniffing algorithm may decode it
      //         with another encoding.
 -    auto response_url = URL::about_srcdoc();
 +    auto response_url = m_admitted_inline_document ? entry.url : URL::about_srcdoc();
      auto document_resource_utf8 = MUST(document_resource.utf16_view().to_utf8());
---- a/Libraries/LibWebView/WebContentPage.h
-+++ b/Libraries/LibWebView/WebContentPage.h
-@@ -126,3 +126,3 @@
-     // fetch client names. Returns null if the request names one and the source is not given.
--    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, Function<void(Web::HTML::NavigationPopulationResult)> completion_steps);
-+    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, NavigationLoader const&, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, Function<void(Web::HTML::NavigationPopulationResult)> completion_steps);
-     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
+     auto response = Web::Fetch::Infrastructure::Response::create();
+     response->set_url_list({ response_url });
+diff --git a/Libraries/LibWebView/NavigationParamsCreation.h b/Libraries/LibWebView/NavigationParamsCreation.h
+index 002f834fc29..2681ae52842 100644
+--- a/Libraries/LibWebView/NavigationParamsCreation.h
++++ b/Libraries/LibWebView/NavigationParamsCreation.h
+@@ -65,7 +65,7 @@ public:
+ 
+     // The source client context is what the UI process recorded of the environment the request's fetch client names,
+     // if it names one. Returns null for a navigation that fetches whose fetch client has no such record.
+-    static RefPtr<NavigationParamsCreation> start(BrowsingSession&, CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST, OtherProcessSteps, NonnullRefPtr<NetworkLoader>, CompletionSteps);
++    static RefPtr<NavigationParamsCreation> start(BrowsingSession&, CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context, AllowPOST, OtherProcessSteps, NonnullRefPtr<NetworkLoader>, CompletionSteps, bool admitted_inline_document = false);
+ 
+     ~NavigationParamsCreation();
+ 
+@@ -106,6 +106,7 @@ private:
+ 
+     NonnullRefPtr<BrowsingSession> m_session;
+     CanonicalNavigable& m_navigable;
++    bool m_admitted_inline_document { false };
+     Web::HTML::NavigationPopulationRequest m_population_request;
+     OngoingNavigation m_expected_ongoing_navigation;
+     NonnullRefPtr<NetworkLoader> m_network_loader;
+diff --git a/Libraries/LibWebView/WebContentPage.cpp b/Libraries/LibWebView/WebContentPage.cpp
+index 99415e4b78e..eeadc88467e 100644
 --- a/Libraries/LibWebView/WebContentPage.cpp
 +++ b/Libraries/LibWebView/WebContentPage.cpp
-@@ -3447,4 +3447,15 @@
-
--RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, NavigationParamsCreation::CompletionSteps completion_steps)
--{
-+RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, NavigationLoader const& loader, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, NavigationParamsCreation::CompletionSteps completion_steps)
-+{
-+    auto const& request = loader.request();
-+    bool admitted_inline_document = false;
+@@ -3911,7 +3911,7 @@ static ExtensionNavigationAccess extension_navigation_access(WebContentClient co
+     return { Scope::WebAccessibleResources, {} };
+ }
+ 
+-RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, StartedInBrowserUI started_in_browser_ui, Optional<String> const& held_extension_uuid, NavigationParamsCreation::CompletionSteps completion_steps)
++RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_params(CanonicalNavigable& navigable, Web::HTML::NavigationPopulationRequest const& request, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& given_source, AllowPOST allow_POST, MayReadLocalFile may_read_local_file, StartedInBrowserUI started_in_browser_ui, Optional<String> const& held_extension_uuid, NavigationParamsCreation::CompletionSteps completion_steps, bool admitted_inline_document)
+ {
+     auto const& fetch_client = request.source_snapshot_params.fetch_client;
+     auto source = fetch_client.has_value() ? given_source : Optional<SourceOfNavigation> {};
+@@ -3947,7 +3947,7 @@ RefPtr<NavigationParamsCreation> WebContentPage::start_creating_navigation_param
+         };
+     }
+     RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context = source.has_value() ? source->client_context.ptr() : nullptr;
+-    return NavigationParamsCreation::start(session, navigable, request, move(expected_ongoing_navigation), move(source_client_context), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps));
++    return NavigationParamsCreation::start(session, navigable, request, move(expected_ongoing_navigation), move(source_client_context), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps), admitted_inline_document);
+ }
+ 
+ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id, bool should_continue)
+@@ -3987,6 +3987,13 @@ void WebContentPage::did_complete_navigation_unload_check(Web::HTML::CrossProces
+         .user_involvement = population_request.user_involvement,
+     };
+     NonnullRefPtr loader = NavigationLoader::create(move(population_request));
 +#ifdef AK_OS_ALUMINOS
-+    if (loader.native_document.has_value()) {
-+        auto const& entry = request.history_entry;
-+        auto const* body = entry.document_state.resource.get_pointer<Utf16String>();
-+        if (!body || entry.url != loader.native_document->get<0>() || *body != loader.native_document->get<1>())
-+            return {};
-+        admitted_inline_document = true;
++    if (ongoing_navigation->native_document.has_value()) {
++        auto& admitted = ongoing_navigation->history_entry->document_state->native_document;
++        admitted = Tuple { ongoing_navigation->url, *ongoing_navigation->native_document };
++        loader->native_document = admitted;
 +    }
 +#endif
-     auto const& fetch_client = request.source_snapshot_params.fetch_client;
-@@ -3505,3 +3516,3 @@
-     RefPtr<Web::Fetch::Infrastructure::ClientContextSnapshot const> source_client_context = source.has_value() ? source->client_context.ptr() : nullptr;
--    return NavigationParamsCreation::start(session, navigable, request, move(source_client_context), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps));
-+    return NavigationParamsCreation::start(session, navigable, request, move(source_client_context), allow_POST, move(other_process_steps), move(network_loader), move(completion_steps), admitted_inline_document);
- }
-@@ -3535,3 +3546,3 @@
+     ongoing_navigation->state = CanonicalNavigation::Populating { loader };
+     auto started_in_browser_ui = ongoing_navigation->started_in_browser_ui;
      // NB: Starting the navigation refused a file: URL to a process that may not navigate to local files.
--    creating.creation = start_creating_navigation_params(*navigable, creating.loader->request(), source, AllowPOST::Yes, MayReadLocalFile::Yes,
-+    creating.creation = start_creating_navigation_params(*navigable, *creating.loader, source, AllowPOST::Yes, MayReadLocalFile::Yes,
-         [page = NonnullRefPtr<WebContentPage>(*this), navigable_id, navigation_id](Web::HTML::NavigationPopulationResult result) {
---- a/Libraries/LibWebView/CanonicalTraversable.cpp
-+++ b/Libraries/LibWebView/CanonicalTraversable.cpp
-@@ -1449,3 +1449,3 @@
-
--    auto creation = source_page.start_creating_navigation_params(navigable, loader->request(), source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, [this, operation_id, navigable_id](Web::HTML::NavigationPopulationResult result) {
-+    auto creation = source_page.start_creating_navigation_params(navigable, *loader, source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, [this, operation_id, navigable_id](Web::HTML::NavigationPopulationResult result) {
-         did_create_history_navigation_params(operation_id, navigable_id, move(result));
+diff --git a/Libraries/LibWebView/WebContentPage.h b/Libraries/LibWebView/WebContentPage.h
+index 86c6dc9dbbc..793472387c1 100644
+--- a/Libraries/LibWebView/WebContentPage.h
++++ b/Libraries/LibWebView/WebContentPage.h
+@@ -131,7 +131,7 @@ public:
+     NonnullRefPtr<NetworkLoader> create_network_loader(MayReadLocalFile);
+     // A traversal to an entry whose document state held a WebExtension's page names the extension, whose files it may
+     // load all of again.
+-    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, StartedInBrowserUI, Optional<String> const& held_extension_uuid, Function<void(NavigationPopulationResult)> completion_steps);
++    RefPtr<NavigationParamsCreation> start_creating_navigation_params(CanonicalNavigable&, Web::HTML::NavigationPopulationRequest const&, OngoingNavigation expected_ongoing_navigation, Optional<SourceOfNavigation> const& source, AllowPOST, MayReadLocalFile, StartedInBrowserUI, Optional<String> const& held_extension_uuid, Function<void(NavigationPopulationResult)> completion_steps, bool admitted_inline_document = false);
+     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
+ 
+     // Whether the document of an environment the page hosts has a cross-site ancestor, or nothing if the page hosts no

@@ -1,6 +1,8 @@
+diff --git a/AK/CMakeLists.txt b/AK/CMakeLists.txt
+index e65ab88812a..0f3d30c4e56 100644
 --- a/AK/CMakeLists.txt
 +++ b/AK/CMakeLists.txt
-@@ -85,7 +85,9 @@
+@@ -83,7 +83,9 @@ set(MIMALLOC_VISIBILITY PRIVATE)
  if (NOT BUILD_SHARED_LIBS)
      set(MIMALLOC_VISIBILITY PUBLIC)
  endif()
@@ -11,9 +13,11 @@
  
  # FIXME: Make this generic for all imported shared library dependencies and apply globally
  if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
+diff --git a/Libraries/LibCore/CMakeLists.txt b/Libraries/LibCore/CMakeLists.txt
+index e23e5a70b83..2053e414686 100644
 --- a/Libraries/LibCore/CMakeLists.txt
 +++ b/Libraries/LibCore/CMakeLists.txt
-@@ -121,7 +121,10 @@
+@@ -126,7 +126,10 @@ if (APPLE)
  endif()
  
  ladybird_lib(LibCore core EXPLICIT_SYMBOL_EXPORT)

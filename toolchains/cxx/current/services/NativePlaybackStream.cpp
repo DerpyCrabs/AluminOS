@@ -118,6 +118,7 @@ public:
         AluminOS::native_diagnostic( "native-audio teardown worker-join done\n");
     }
     Audio::SampleSpecification sample_specification() const override { return { 48000, Audio::ChannelMap::stereo() }; }
+    StringView name() const override { return "AluminOS native audio"sv; }
     NonnullRefPtr<Promise> resume() override { return command(Operation::Resume); }
     NonnullRefPtr<Promise> drain_buffer_and_suspend() override { return command(Operation::Drain); }
     NonnullRefPtr<Promise> discard_buffer_and_suspend() override { return command(Operation::Discard); }

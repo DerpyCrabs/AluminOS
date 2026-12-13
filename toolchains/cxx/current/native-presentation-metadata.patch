@@ -1,16 +1,8 @@
---- a/Services/Compositor/CompositorState.h
-+++ b/Services/Compositor/CompositorState.h
-@@ -139,6 +139,7 @@
-         PresentedContext(ConnectionFromWebContent&, OwnedCanvasSurfaces);
- 
-         ConnectionFromWebContent& web_content_client;
-+        u64 native_capture_generation { 0 };
-         RefPtr<AluminOS::NativeFrameCapture> native_capture;
-         ContextRasterTargets raster_targets;
-     };
+diff --git a/Services/Compositor/CompositorState.cpp b/Services/Compositor/CompositorState.cpp
+index 8bac50090ac..e9ef2b4266c 100644
 --- a/Services/Compositor/CompositorState.cpp
 +++ b/Services/Compositor/CompositorState.cpp
-@@ -945,8 +945,11 @@
+@@ -1081,8 +1081,11 @@ void CompositorState::presented_bitmap_ready_to_paint(Web::CompositorContextId c
  
  void CompositorState::update_native_frame_capture(Web::CompositorContextId id, RefPtr<AluminOS::NativeFrameCapture> capture)
  {
@@ -23,42 +15,34 @@
  }
  
  CompositorState::PresentedContext* CompositorState::presented_context_if_present(Web::CompositorContextId context_id)
-@@ -1646,6 +1649,10 @@
-         .unbind_native_context = [](void* host, u64 id, u64 context) {
+@@ -1787,6 +1790,10 @@ RustFFI::FfiRasterHost CompositorState::raster_host(CompositorState& state)
              if (auto* client = state_of(host).presentation_if_present(PresentationId { id }))
                  client->did_unbind_native_context(Context { context });
-+        },
+         },
 +        .frame_capture_generation = [](void* host, u64 id) -> u64 {
 +            auto* context = state_of(host).presented_context_if_present(Context { id });
 +            return context ? context->native_capture_generation : 0;
-         },
++        },
          .retain_frame_capture = [](void* host, u64 id) -> void* {
              auto* context = state_of(host).presented_context_if_present(Context { id });
---- a/Services/Compositor/Rust/src/raster_host.rs
-+++ b/Services/Compositor/Rust/src/raster_host.rs
-@@ -252,6 +252,7 @@
-     /// Arguments: the context, the kind and size of the store, and where the store is written.
-     pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
-     pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
-+    pub frame_capture_generation: unsafe extern "C" fn(*mut c_void, u64) -> u64,
-     pub retain_frame_capture: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
-     pub release_frame_capture: unsafe extern "C" fn(*mut c_void),
-     pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64, *mut c_void),
-@@ -611,6 +612,11 @@
-     pub fn unbind_native_context(&self, presentation: u64, context: CompositorContextId) {
-         // SAFETY: the host resolves the presentation ID against its live registry.
-         unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
-+    }
-+
-+    pub fn frame_capture_generation(&self, context: CompositorContextId) -> u64 {
-+        // SAFETY: the live host resolves the context and returns its current generation.
-+        unsafe { (self.0.frame_capture_generation)(self.host(), context.0) }
-     }
+             if (!context || !context->native_capture)
+diff --git a/Services/Compositor/CompositorState.h b/Services/Compositor/CompositorState.h
+index 2063a3e06ca..49d969ed3b9 100644
+--- a/Services/Compositor/CompositorState.h
++++ b/Services/Compositor/CompositorState.h
+@@ -150,6 +150,7 @@ private:
+         PresentedContext(ConnectionFromWebContent&, OwnedCanvasSurfaces);
  
-     pub fn retain_frame_capture(&self, context: CompositorContextId) -> Option<FrameCapture> {
+         ConnectionFromWebContent& web_content_client;
++        u64 native_capture_generation { 0 };
+         RefPtr<AluminOS::NativeFrameCapture> native_capture;
+         ContextRasterTargets raster_targets;
+     };
+diff --git a/Services/Compositor/Rust/src/presenting/mod.rs b/Services/Compositor/Rust/src/presenting/mod.rs
+index dfb9d669ede..b89f730fb71 100644
 --- a/Services/Compositor/Rust/src/presenting/mod.rs
 +++ b/Services/Compositor/Rust/src/presenting/mod.rs
-@@ -282,6 +282,7 @@
+@@ -331,6 +331,7 @@ pub struct ContextPresenting {
      /// when the frames are to be shown in another way than the frame presented last was.
      presents_next_frame_in_full: bool,
      presented_frame: Option<IntRect>,
@@ -66,7 +50,7 @@
      frame_generation: u64,
  
      frame_without_store_in_flight: bool,
-@@ -329,6 +330,7 @@
+@@ -389,6 +390,7 @@ impl ContextPresenting {
              pending_present_frame_scheduled: false,
              presents_next_frame_in_full: false,
              presented_frame: None,
@@ -74,8 +58,8 @@
              frame_generation: 0,
              frame_without_store_in_flight: false,
              backing_stores: BackingStores::default(),
-@@ -913,7 +915,10 @@
-         let mut frame_damage = self.frame_damage_for(env, &pending_frame, &frame, &live_content);
+@@ -1264,7 +1266,10 @@ impl ContextPresenting {
+         };
          let frame_was_presented_within_same_viewport_rect = self.presented_frame == Some(pending_frame.viewport_rect);
          // NB: A changed content rect must still reach the client even if the pixels are identical.
 +        let capture_generation = env.raster.frame_capture_generation(env.context_id);
@@ -85,11 +69,35 @@
              frame_damage.layers.window_server_shows_every_layer()
                  || (frame_damage.rect_in_raster_device_pixels.is_empty()
                      && frame_was_presented_within_same_viewport_rect)
-@@ -1012,6 +1017,7 @@
-                 (None, -1, damage_rect)
-             }
-         };
+@@ -1366,6 +1371,7 @@ impl ContextPresenting {
+         if draws_live_stack_while_pending {
+             self.pending_stack.frames_meanwhile += 1;
+         }
 +        self.submitted_capture_generation = capture_generation;
          let sublayers_for_frame = sublayers_for_frame(&sublayers, &live_content);
          self.sublayers_of_latest_frame = sublayers;
          Some(PreparedFrame {
+diff --git a/Services/Compositor/Rust/src/raster_host.rs b/Services/Compositor/Rust/src/raster_host.rs
+index 275adac9a12..d8b400ffc8d 100644
+--- a/Services/Compositor/Rust/src/raster_host.rs
++++ b/Services/Compositor/Rust/src/raster_host.rs
+@@ -271,6 +271,7 @@ pub struct FfiRasterHost {
+     /// Arguments: the context, the kind and size of the store, and where the store is written.
+     pub accepts_native_surfaces: unsafe extern "C" fn(*mut c_void, u64) -> bool,
+     pub unbind_native_context: unsafe extern "C" fn(*mut c_void, u64, u64),
++    pub frame_capture_generation: unsafe extern "C" fn(*mut c_void, u64) -> u64,
+     pub retain_frame_capture: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
+     pub release_frame_capture: unsafe extern "C" fn(*mut c_void),
+     pub present_native_frame: unsafe extern "C" fn(*mut c_void, u64, u64, IntRect, IntRect, i32, f64, *mut c_void),
+@@ -724,6 +725,11 @@ impl RasterHost {
+         unsafe { (self.0.unbind_native_context)(self.host(), presentation, context.0) }
+     }
+ 
++    pub fn frame_capture_generation(&self, context: CompositorContextId) -> u64 {
++        // SAFETY: the live host resolves the context and returns its current generation.
++        unsafe { (self.0.frame_capture_generation)(self.host(), context.0) }
++    }
++
+     pub fn retain_frame_capture(&self, context: CompositorContextId) -> Option<FrameCapture> {
+         // SAFETY: the host resolves this context and retains its live capture.
+         let ptr = unsafe { (self.0.retain_frame_capture)(self.host(), context.0) };

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare the pinned Ladybird source and native-port patches."""
 import argparse
+import gzip
 import hashlib
 import os
 import re
@@ -97,6 +98,38 @@ def prepare(work):
         os.close(fd)
 
 
+def stage_local_engine_archive(recipe, digest, url, archive):
+    repo_root = recipe.parents[2]
+    cached = repo_root / 'target/engine-sources' / f'{digest}.tar.gz'
+    if not cached.is_file():
+        commit = url.rsplit('/', 1)[-1]
+        checkout = repo_root.parent / 'DerpBird/vendor/ladybird'
+        if re.fullmatch(r'[0-9a-f]{40}', commit) and (checkout / '.git').exists():
+            exists = subprocess.run(
+                ['git', '-C', str(checkout), 'cat-file', '-e', f'{commit}^{{commit}}'],
+                capture_output=True)
+            if exists.returncode == 0:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                tar = subprocess.run(
+                    ['git', '-C', str(checkout), 'archive', '--format=tar',
+                     f'--prefix=DerpBird-engine-{commit}/', commit],
+                    check=True, capture_output=True).stdout
+                payload = gzip.compress(tar, compresslevel=6, mtime=0)
+                if hashlib.sha256(payload).hexdigest() == digest:
+                    partial = cached.with_suffix('.partial')
+                    partial.write_bytes(payload)
+                    partial.replace(cached)
+    if not cached.is_file():
+        return False
+    with cached.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+            raise ValueError('Local engine source hash mismatch: ' + str(cached))
+    partial = archive.with_suffix(archive.suffix + '.partial')
+    shutil.copyfile(cached, partial)
+    partial.rename(archive)
+    return True
+
+
 def prepare_sources(work, recipe, staging):
     generations = {}
     for lock in ('source.lock', 'dependencies.lock', 'data.lock'):
@@ -111,10 +144,13 @@ def prepare_sources(work, recipe, staging):
             archive = work / filename
             archive.parent.mkdir(parents=True, exist_ok=True)
             if not archive.exists():
-                partial = archive.with_suffix(archive.suffix + '.partial')
-                subprocess.run(['curl', '-fL', '--retry', '2', '--connect-timeout', '15',
-                                '--max-time', '300', url, '-o', str(partial)], check=True)
-                partial.rename(archive)
+                if filename == 'ladybird.tar.gz' and stage_local_engine_archive(recipe, digest, url, archive):
+                    pass
+                else:
+                    partial = archive.with_suffix(archive.suffix + '.partial')
+                    subprocess.run(['curl', '-fL', '--retry', '2', '--connect-timeout', '15',
+                                    '--max-time', '300', url, '-o', str(partial)], check=True)
+                    partial.rename(archive)
             with archive.open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
                     raise ValueError('Source hash mismatch: ' + filename)

@@ -1,6 +1,28 @@
+diff --git a/Services/Compositor/SkiaBackendContext.cpp b/Services/Compositor/SkiaBackendContext.cpp
+index 88bb59627a5..d62aa86fa8e 100644
+--- a/Services/Compositor/SkiaBackendContext.cpp
++++ b/Services/Compositor/SkiaBackendContext.cpp
+@@ -165,6 +165,7 @@ void SkiaBackendContext::purge_unused_resources_once_idle()
+     if (!sk_context())
+         return;
+ 
++#ifndef AK_OS_ALUMINOS
+     if (!m_idle_cleanup_timer) {
+         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
+             auto& context = *sk_context();
+@@ -179,6 +180,7 @@ void SkiaBackendContext::purge_unused_resources_once_idle()
+     }
+     m_idle_cleanup_timer->restart();
+     m_full_idle_cleanup_timer->restart();
++#endif
+ }
+ 
+ void SkiaBackendContext::perform_post_flush_cleanup()
+diff --git a/Services/Compositor/SkiaBackendContext.h b/Services/Compositor/SkiaBackendContext.h
+index f645a6a5672..eb1aa7db02f 100644
 --- a/Services/Compositor/SkiaBackendContext.h
 +++ b/Services/Compositor/SkiaBackendContext.h
-@@ -76,8 +76,10 @@
+@@ -85,8 +85,10 @@ public:
      virtual VulkanContext const& vulkan_context() = 0;
      virtual Direct3DContext& direct3d_context() { VERIFY_NOT_REACHED(); }
  
@@ -12,21 +34,3 @@
  
      RefPtr<Core::Timer> m_idle_cleanup_timer;
      RefPtr<Core::Timer> m_full_idle_cleanup_timer;
---- a/Services/Compositor/SkiaBackendContext.cpp
-+++ b/Services/Compositor/SkiaBackendContext.cpp
-@@ -168,6 +168,7 @@
-     static thread_local Optional<MonotonicTime> s_last_deferred_cleanup;
-     static thread_local Optional<MonotonicTime> s_last_aggressive_cleanup;
- 
-+#ifndef AK_OS_ALUMINOS
-     // NB: Every flush restarts both idle timers before the throttle below.
-     if (!m_idle_cleanup_timer) {
-         m_idle_cleanup_timer = Core::Timer::create_single_shot(skia_idle_cleanup_delay, [this] {
-@@ -177,6 +178,7 @@
-     }
-     m_idle_cleanup_timer->restart();
-     m_full_idle_cleanup_timer->restart();
-+#endif
- 
-     auto const now = MonotonicTime::now();
-     if (s_last_deferred_cleanup.has_value() && now - *s_last_deferred_cleanup < skia_deferred_cleanup_interval)

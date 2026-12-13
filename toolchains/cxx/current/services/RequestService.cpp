@@ -87,6 +87,16 @@ public:
         publish_headers(id, *request);
         flush(id, *request);
     }
+    void read_prefix(u64 request_id, u64 read_id, u32 byte_count, Function<void(u64, Optional<ByteBuffer>, Optional<Requests::RequestTimingInfo>)> reply)
+    {
+        auto* request = find(request_id);
+        if (!request || !request->lease.has_value()) {
+            reply(read_id, {}, {});
+            return;
+        }
+        request->prefix_reads.append({ read_id, byte_count, move(reply) });
+        satisfy_prefix_reads(*request);
+    }
 private:
     struct Request {
         AK_ALLOC_WITH_KMALLOC;
@@ -119,13 +129,64 @@ private:
         Optional<HTTP::NetworkIsolationKey> isolation_key;
         struct Chunk { Core::AnonymousBuffer buffer; size_t length; };
         Vector<Chunk> replay;
+        struct PrefixRead { u64 id; u32 byte_count; Function<void(u64, Optional<ByteBuffer>, Optional<Requests::RequestTimingInfo>)> reply; };
+        Vector<PrefixRead> prefix_reads;
         Vector<HTTP::Cookie::ParsedCookie> cookies;
         Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts;
     };
+    void cancel_prefix_reads(Request& request)
+    {
+        auto reads = move(request.prefix_reads);
+        for (auto& read : reads) read.reply(read.id, {}, {});
+    }
+    void satisfy_prefix_reads(Request& request)
+    {
+        if (request.prefix_reads.is_empty()) return;
+        size_t available = request.length;
+        for (auto const& chunk : request.replay) available += chunk.length;
+        size_t i = 0;
+        while (i < request.prefix_reads.size()) {
+            auto& read = request.prefix_reads[i];
+            if (request.error.has_value()) {
+                auto done = request.prefix_reads.take(i);
+                done.reply(done.id, {}, {});
+                continue;
+            }
+            if (!request.terminal && available < read.byte_count && !lease_full(request)) {
+                ++i;
+                continue;
+            }
+            auto done = request.prefix_reads.take(i);
+            auto want = min(available, static_cast<size_t>(done.byte_count));
+            auto result = ByteBuffer::create_uninitialized(want);
+            if (result.is_error()) {
+                done.reply(done.id, {}, {});
+                continue;
+            }
+            auto buffer = result.release_value();
+            size_t copied = 0;
+            for (auto const& chunk : request.replay) {
+                if (copied >= want) break;
+                auto take = min(chunk.length, want - copied);
+                memcpy(buffer.data() + copied, chunk.buffer.data<u8>(), take);
+                copied += take;
+            }
+            if (copied < want && request.staging.is_valid() && request.length) {
+                auto take = min(request.length, want - copied);
+                memcpy(buffer.data() + copied, request.staging.data<u8>(), take);
+                copied += take;
+            }
+            Optional<Requests::RequestTimingInfo> timing;
+            if (request.terminal && buffer.is_empty()) timing = request.timing;
+            done.reply(done.id, move(buffer), move(timing));
+        }
+    }
     void cancel_requests()
     {
-        for (auto const& entry : m_requests)
+        for (auto const& entry : m_requests) {
+            cancel_prefix_reads(*entry.value);
             if (entry.value->lease.has_value()) m_server_state->leases.remove(*entry.value->lease);
+        }
         m_requests.clear();
         m_sockets.clear();
     }
@@ -133,6 +194,7 @@ private:
     {
         auto* request = find(id);
         if (!request) return false;
+        cancel_prefix_reads(*request);
         if (request->lease.has_value()) m_server_state->leases.remove(*request->lease);
         return m_requests.remove(id);
     }
@@ -150,8 +212,6 @@ private:
     }
     void disconnected() { if (on_disconnect) on_disconnect(); }
     void die() override { cancel_requests(); disconnected(); }
-    Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override
-    { return { m_backend.supports_protocol(protocol) }; }
     Messages::RequestServer::GetClientIdResponse get_client_id() override { return { m_id }; }
 
     void flush(u64 id, Request& request)
@@ -172,6 +232,7 @@ private:
             request.sent_finish = true;
             async_request_finished(id, request.total, request.timing, request.error);
         }
+        satisfy_prefix_reads(request);
         if (!request.terminal && request.operation)
             request.operation->pause(request.outstanding == window_size || lease_full(request));
         if (request.sent_finish && !request.outstanding && !request.lease.has_value()) erase(id);
@@ -736,24 +797,25 @@ private:
         if (result.is_error()) return { {}, -1 };
         return { move(result.value().handle), result.value().id };
     }
-    Messages::RequestServerControl::ConnectNewClientsResponse connect_new_clients(size_t count, RequestServer::IsPrivate privacy, RequestServer::SiteBinding binding) override
-    {
-        Vector<IPC::TransportHandle> handles;
-        Vector<int> ids;
-        if (count > 64 - m_clients.size()) return { move(handles), move(ids) };
-        for (size_t i = 0; i < count; ++i) {
-            auto result = connect(privacy, binding);
-            if (result.is_error()) {
-                for (auto id : ids) { m_clients.get(id).value()->stop(); m_clients.remove(id); }
-                return { {}, {} };
-            }
-            handles.append(move(result.value().handle));
-            ids.append(result.value().id);
-        }
-        return { move(handles), move(ids) };
-    }
-    void bind_client_to_site(int id, Utf16String top, Optional<Utf16String> frame) override
+    void bind_client_to_site(int id, Utf16String top, Optional<Utf16String> frame, bool, bool) override
     { if (auto client = m_clients.get(id); client.has_value()) client.value()->bind(move(top), move(frame)); }
+    void read_response_body_prefix(u64 read_id, int source_client, u64 source_request, u32 byte_count) override
+    {
+        auto it = m_server_state->leases.find({ source_client, source_request });
+        if (it == m_server_state->leases.end()) {
+            async_response_body_prefix_read(read_id, {}, {});
+            return;
+        }
+        auto connection = it->value.connection.strong_ref();
+        if (!connection) {
+            async_response_body_prefix_read(read_id, {}, {});
+            return;
+        }
+        auto weak = make_weak_ptr<Control>();
+        connection->read_prefix(it->value.request, read_id, byte_count, [weak](u64 id, Optional<ByteBuffer> prefix, Optional<Requests::RequestTimingInfo> timing) {
+            if (auto self = weak.strong_ref()) self->async_response_body_prefix_read(id, move(prefix), move(timing));
+        });
+    }
     void retrieved_http_cookie(int id, u64 request, RequestServer::RequestType type, u64 token, String cookie) override
     {
         if (auto client = m_clients.get(id); client.has_value()) client.value()->retrieved_cookie(request, type, token, move(cookie));

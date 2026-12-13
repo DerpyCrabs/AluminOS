@@ -134,7 +134,7 @@ void check_frontend(Observed& observed)
     mark("unbound rejection");
     fetch("GET", HTTP::Cookie::IncludeCredentials::No);
     wait_for([&] { return finished; }); VERIFY(failed && !headers && observed.starts.load() == 0);
-    (void)control->send_sync<C::BindClientToSite>(id, site, Optional<Utf16String> { site });
+    (void)control->send_sync<C::BindClientToSite>(id, site, Optional<Utf16String> { site }, true, true);
     mark("credentialed fetch");
     phase = 1; fetch("GET", HTTP::Cookie::IncludeCredentials::Yes);
     wait_for([&] { return finished; }); VERIFY(!failed && retrieved == 1 && stored == 1 && observed.cookies.load() == 1);
@@ -145,7 +145,7 @@ void check_frontend(Observed& observed)
     phase = 3; fetch("GET", HTTP::Cookie::IncludeCredentials::Yes);
     wait_for([&] { return cancelled; });
     // Drain the now-late cookie response with a synchronous control round trip.
-    (void)control->send_sync<C::BindClientToSite>(id, site, Optional<Utf16String> { site });
+    (void)control->send_sync<C::BindClientToSite>(id, site, Optional<Utf16String> { site }, true, true);
     VERIFY(!finished && observed.starts.load() == 2);
 
     bool disconnected = false;

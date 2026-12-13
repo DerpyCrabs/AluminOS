@@ -99,7 +99,6 @@ void run(unsigned mode)
         return owner;
     }, 2 * MiB));
     RefPtr<Requests::RequestClient> client = MUST(try_make_ref_counted<Requests::RequestClient>(move(pair.local), 82));
-    if (mode == 0) VERIFY(client->is_supported_protocol("https") && !client->is_supported_protocol("http"));
     auto request = client->start_request(mode == 6 ? "CONNECT" : "GET", URL::Parser::basic_parse("https://example.invalid/stream"sv).value(), HTTP::Cookie::SameSiteContext::same_site(), {}, {},
         mode == 3 ? HTTP::CacheMode::OnlyIfCached : HTTP::CacheMode::NoStore,
         mode == 2 ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No);

@@ -63,6 +63,8 @@ extern "C" u64 aluminos_shell_frame_v1_enter(u64);
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Page/DerpBirdScriptBindings.h>
+#include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -928,7 +930,7 @@ void install_shell_document(JS::Realm& realm, JS::Object& global, u64 view)
     }
     if (root->shared->stopping.load()) return;
     MUST(NativeShellDocuments::current().bind(view,global,installer.value().url));
-    Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+    Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(realm), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
     installer.value().installer(realm,global,view);
 }
 }
@@ -1615,8 +1617,13 @@ extern "C" void aluminos_shell_v1_notify(u64 id)
         }
         auto result = NativeShellDocuments::current().invoke(id, [](u64, JS::VM& vm) -> u32 {
             auto& global = vm.current_realm()->global_object();
-            if (auto* window = Web::HTML::window_from_global_object(global))
-                window->dispatch_event(*Web::DOM::Event::create(global, "aluminos-shell-state"_fly_string));
+            if (global.is_platform_object() && JS::HostObject::is_engine_class_of(global)) {
+                auto wrappable = static_cast<JS::HostObject const&>(global).wrappable();
+                if (wrappable && GC::cell_was_allocated_from(*wrappable, Web::HTML::Window::cell_allocator)) {
+                    auto* window = static_cast<Web::HTML::Window*>(wrappable.ptr());
+                    window->dispatch_event(*Web::DOM::Event::create(window->associated_document().relevant_settings_object(), "aluminos-shell-state"_utf16_fly_string));
+                }
+            }
             return 0;
         });
         if (result.is_error()) VERIFY(result.error().code() == ENOENT);

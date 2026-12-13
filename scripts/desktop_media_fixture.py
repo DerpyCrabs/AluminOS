@@ -10,21 +10,28 @@ import time
 
 def server_build(root):
     lock = root/'toolchains/cxx/current/desktop-sources.lock'
-    revision, name, url = next(line.split() for line in lock.read_text().splitlines()
-                               if 'vendor/derp-media-server ' in line)
-    cache = root/'target/desktop-media-server'/revision
+    entries = {name: (revision, url) for revision, name, url in
+               (line.split() for line in lock.read_text().splitlines() if line.strip())}
+    revision, url = entries['DerpEcosystem/vendor/derp-media-server']
+    ui_revision, ui_url = entries['DerpUI']
+    cache = root/'target/desktop-media-server'/f'{revision}-{ui_revision[:12]}'
     cache.mkdir(parents=True, exist_ok=True)
     source = cache/'source'
+    derp_ui = cache/'derp-ui'
     with (cache/'build.lock').open('a') as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         if not (cache/'ready').exists():
-            subprocess.run(['git', 'init', '-q', source], check=True)
-            local = root.parent/name
-            git = ['git', '-C', source]
-            pinned = root/'target/desktop-sources'/f'{revision}.git'
-            remote = pinned if pinned.is_dir() else local if (local/'.git').exists() else url
-            subprocess.run([*git, 'fetch', '--update-shallow', '--depth=1', remote, revision], check=True)
-            subprocess.run([*git, 'checkout', '--detach', revision], check=True)
+            for dest, rev, name, remote_url in (
+                (source, revision, 'DerpEcosystem/vendor/derp-media-server', url),
+                (derp_ui, ui_revision, 'DerpUI', ui_url),
+            ):
+                subprocess.run(['git', 'init', '-q', dest], check=True)
+                local = root.parent/name
+                git = ['git', '-C', dest]
+                pinned = root/'target/desktop-sources'/f'{rev}.git'
+                remote = pinned if pinned.is_dir() else local if (local/'.git').exists() else remote_url
+                subprocess.run([*git, 'fetch', '--update-shallow', '--depth=1', remote, rev], check=True)
+                subprocess.run([*git, 'checkout', '--detach', rev], check=True)
             for args in (['bun','install','--frozen-lockfile','--ignore-scripts'],
                          ['bun','--bun','run','build:client'], ['cargo','build','--release','--locked','--target-dir',cache/'cargo']):
                 subprocess.run(args, cwd=source, check=True)
@@ -193,7 +200,7 @@ def exercise_launcher(qmp, capture, directory, deadline, progress):
 
     shortcut('meta_l', '1')
     shortcut('meta_l', 'k')
-    wait_text('open', 'files folders or actions', popup=True)
+    wait_text('open', 'apps files or actions', popup=True)
     for letter in 'acceptance':
         key(letter, True)
         key(letter, False)
@@ -547,7 +554,15 @@ def exercise_drag_cancel(qmp, capture, directory, deadline, progress):
         close_mark = len(progress())
         click(bx+bw//2, by+bh//2)
         receipt = re.compile(rf'shell-closed view={placed[1]} proof=1\b')
+        rejected = re.compile(r'SurfacePointer .*kind: 0,.*Rejected\(2\)')
+        attempt_mark = close_mark
         while time.monotonic() < deadline and not receipt.search(progress()[mark:]):
+            # A document title update can briefly advance the header configure
+            # generation between hit-test and pointer-down; retry once it settles.
+            if rejected.search(progress()[attempt_mark:]):
+                time.sleep(.2)
+                attempt_mark = len(progress())
+                click(bx+bw//2, by+bh//2)
             time.sleep(.05)
         if not receipt.search(progress()[mark:]):
             raise TimeoutError(f'{mode} document failed retirement')

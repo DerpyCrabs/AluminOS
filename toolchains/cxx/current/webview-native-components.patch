@@ -1,3 +1,117 @@
+diff --git a/Libraries/LibWebView/BrowserProcess.cpp b/Libraries/LibWebView/BrowserProcess.cpp
+index 12f560ccb96..103a39d5611 100644
+--- a/Libraries/LibWebView/BrowserProcess.cpp
++++ b/Libraries/LibWebView/BrowserProcess.cpp
+@@ -29,7 +29,7 @@
+ 
+ #if defined(AK_OS_WINDOWS)
+ #    include <AK/Windows.h>
+-#else
++#elif !defined(AK_OS_ALUMINOS)
+ #    include <errno.h>
+ #    include <limits.h>
+ #    include <signal.h>
+@@ -45,6 +45,15 @@ static HashMap<int, RefPtr<UIProcessConnectionFromClient>>& connections()
+     return *connections;
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++// The desktop owns the browser and routes new windows to it directly.
++ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const&, NewWindow, Optional<String> const&, StringView, StringView, Optional<pid_t>, Optional<UnixDateTime>)
++{
++    return ProcessDisposition::ContinueMainProcess;
++}
++
++BrowserProcess::~BrowserProcess() = default;
++#else
+ // How long a browser that is already running gets to take what this process was asked to open.
+ static constexpr auto handover_timeout = AK::Duration::from_seconds(5);
+ // How long a browser that the user chose to replace gets to show that it answers again.
+@@ -578,6 +587,8 @@ UIProcessClient::UIProcessClient(NonnullOwnPtr<IPC::Transport> transport)
+ {
+ }
+ 
++#endif
++
+ UIProcessConnectionFromClient::UIProcessConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, int client_id)
+     : IPC::ConnectionFromClient<UIProcessClientEndpoint, UIProcessServerEndpoint>(*this, move(transport), client_id)
+ {
+diff --git a/Libraries/LibWebView/Process.cpp b/Libraries/LibWebView/Process.cpp
+index 1c36e85ffe9..fb34a926213 100644
+--- a/Libraries/LibWebView/Process.cpp
++++ b/Libraries/LibWebView/Process.cpp
+@@ -37,10 +37,18 @@
+ #endif
+ 
+ namespace WebView {
++#ifdef AK_OS_ALUMINOS
++static Process::NativeFactory s_native_factory;
++void Process::set_native_factory(NativeFactory factory) { s_native_factory = move(factory); }
++#endif
+ 
+-Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, Core::Process process)
++Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, OwnedHandle process)
++#ifdef AK_OS_ALUMINOS
++    : m_native(move(process))
++#else
+     : m_pid(process.pid())
+     , m_process(move(process))
++#endif
+     , m_type(type)
+     , m_connection(move(connection))
+ {
+@@ -78,12 +86,20 @@ ErrorOr<void> Process::terminate(Core::Process::TerminationMode mode) const
+ {
++#ifdef AK_OS_ALUMINOS
++    (void)mode;
++    return Error::from_errno(ESRCH);
++#else
+     if (!m_process.has_value())
+         return Error::from_errno(ESRCH);
+     return m_process->terminate(mode);
++#endif
+ }
+ 
+ Process::~Process()
+ {
+     // NB: A helper that never made it into the ProcessManager would run on untracked, so it is ended instead.
++#ifdef AK_OS_ALUMINOS
++    if (m_native) m_native->request_stop();
++#else
+     if (m_process.has_value() && m_child_id == 0) {
+         (void)m_process->terminate(Core::Process::TerminationMode::Forceful);
+ #if defined(AK_OS_MACOS)
+@@ -91,6 +107,7 @@ Process::~Process()
+ #endif
+     }
+ 
++#endif
+     // shutdown() can release the connection's last owner while dispatching die().
+     if (auto connection = m_connection.strong_ref())
+         connection->shutdown();
+@@ -362,6 +374,12 @@ ErrorOr<Core::Process> Process::spawn_without_transport(ProcessType type, Core::
+ 
+ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (!s_native_factory || capture_output) return Error::from_errno(ENOTSUP);
++    auto pair = TRY(IPC::Transport::create_paired());
++    auto component = TRY(s_native_factory(type, options, move(pair.remote_handle)));
++    return ProcessAndIPCTransport { move(component), move(pair.local), {} };
++#else
+     // Set up pipes for stdout/stderr capture if requested
+     ProcessOutputCapture output_capture;
+     Array<Core::Handle, 2> stdout_pipe;
+@@ -458,6 +476,7 @@ ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(P
+ 
+     terminate_process_on_failure.disarm();
+     return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture) };
++#endif
+ }
+ 
+ ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)
+diff --git a/Libraries/LibWebView/Process.h b/Libraries/LibWebView/Process.h
+index 5e57dfba4aa..6c543d2a2a4 100644
 --- a/Libraries/LibWebView/Process.h
 +++ b/Libraries/LibWebView/Process.h
 @@ -12,6 +12,9 @@
@@ -10,7 +124,7 @@
  #include <LibIPC/Connection.h>
  #include <LibIPC/Transport.h>
  #include <LibSandbox/ConnectBroker.h>
-@@ -33,7 +36,16 @@
+@@ -33,7 +36,16 @@ class WEBVIEW_API Process {
      AK_MAKE_DEFAULT_MOVABLE(Process);
  
  public:
@@ -28,7 +142,18 @@
      static Process for_browser();
      ~Process();
  
-@@ -103,7 +115,7 @@
+@@ -88,8 +100,10 @@ public:
+     pid_t pid() const { return m_pid; }
+     Optional<Core::Process const&> core_process() const
+     {
++#ifndef AK_OS_ALUMINOS
+         if (m_process.has_value())
+             return *m_process;
++#endif
+         return {};
+     }
+     ErrorOr<void> terminate(Core::Process::TerminationMode) const;
+@@ -113,7 +127,7 @@ public:
  
  private:
      struct ProcessAndIPCTransport {
@@ -37,7 +162,7 @@
          NonnullOwnPtr<IPC::Transport> transport;
          ProcessOutputCapture output_capture;
      };
-@@ -121,7 +133,11 @@
+@@ -133,7 +147,11 @@ private:
      pid_t m_pid { -1 };
      // NB: The browser's own record has no process of its own to hold. On Windows, holding the process keeps its handle,
      //     and with it its PID, until this record is gone.
@@ -49,68 +174,8 @@
      u64 m_child_id { 0 };
      ProcessType m_type;
      IsPrivate m_is_private { IsPrivate::No };
---- a/Libraries/LibWebView/Process.cpp
-+++ b/Libraries/LibWebView/Process.cpp
-@@ -35,10 +35,18 @@
- #endif
- 
- namespace WebView {
--
--Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, Core::Process process)
-+#ifdef AK_OS_ALUMINOS
-+static Process::NativeFactory s_native_factory;
-+void Process::set_native_factory(NativeFactory factory) { s_native_factory = move(factory); }
-+#endif
-+
-+Process::Process(ProcessType type, RefPtr<IPC::ConnectionBase> connection, OwnedHandle process)
-+#ifdef AK_OS_ALUMINOS
-+    : m_native(move(process))
-+#else
-     : m_pid(process.pid())
-     , m_process(move(process))
-+#endif
-     , m_type(type)
-     , m_connection(move(connection))
- {
-@@ -75,6 +83,9 @@
- Process::~Process()
- {
-     // NB: A helper that never made it into the ProcessManager would run on untracked, so it is ended instead.
-+#ifdef AK_OS_ALUMINOS
-+    if (m_native) m_native->request_stop();
-+#else
-     if (m_process.has_value() && m_child_id == 0) {
-         (void)Core::Process::terminate_process(m_pid, Core::Process::TerminationMode::Forceful);
- #if defined(AK_OS_MACOS)
-@@ -82,6 +93,7 @@
- #endif
-     }
- 
-+#endif
-     // shutdown() can release the connection's last owner while dispatching die().
-     if (auto connection = m_connection.strong_ref())
-         connection->shutdown();
-@@ -242,6 +254,12 @@
- 
- ErrorOr<Process::ProcessAndIPCTransport> Process::spawn_and_connect_to_process(ProcessType type, Core::ProcessSpawnOptions const& options, bool capture_output)
- {
-+#ifdef AK_OS_ALUMINOS
-+    if (!s_native_factory || capture_output) return Error::from_errno(ENOTSUP);
-+    auto pair = TRY(IPC::Transport::create_paired());
-+    auto component = TRY(s_native_factory(type, options, move(pair.remote_handle)));
-+    return ProcessAndIPCTransport { move(component), move(pair.local), {} };
-+#else
-     // Set up pipes for stdout/stderr capture if requested
-     ProcessOutputCapture output_capture;
-     Array<int, 2> stdout_pipe {};
-@@ -352,6 +370,7 @@
- 
-     terminate_process_on_failure.disarm();
-     return ProcessAndIPCTransport { process.release_value(), move(transport), move(output_capture) };
-+#endif
- }
- 
- ErrorOr<Optional<pid_t>> Process::get_process_pid(StringView process_name, StringView pid_path)
+diff --git a/Libraries/LibWebView/ProcessManager.cpp b/Libraries/LibWebView/ProcessManager.cpp
+index e53e3112fa2..f9bee2ec467 100644
 --- a/Libraries/LibWebView/ProcessManager.cpp
 +++ b/Libraries/LibWebView/ProcessManager.cpp
 @@ -12,6 +12,10 @@
@@ -121,10 +186,10 @@
 +#    include <AK/Time.h>
 +#    include <time.h>
 +#endif
-
+ 
  namespace WebView {
-
-@@ -111,6 +115,9 @@
+ 
+@@ -122,6 +126,9 @@ ChildIdentity ProcessManager::add_process(WebView::Process&& process)
  {
      verify_event_loop();
      auto pid = process.pid();
@@ -134,7 +199,7 @@
      u64 child_id = 0;
      if (process.type() != ProcessType::Browser) {
          VERIFY(m_next_child_id < NumericLimits<u64>::max());
-@@ -119,6 +126,15 @@
+@@ -130,6 +137,15 @@ ChildIdentity ProcessManager::add_process(WebView::Process&& process)
      process.did_register({}, child_id);
      on_process_added(process);
      VERIFY(m_processes.set(child_id, move(process)) == AK::HashSetResult::InsertedNewEntry);
@@ -149,11 +214,11 @@
 +#endif
      VERIFY(m_child_ids_by_pid.set(pid, child_id) == AK::HashSetResult::InsertedNewEntry);
      m_statistics.processes.append(make<Core::Platform::ProcessInfo>(pid));
-     m_process_monitor.add_process(pid);
-@@ -134,6 +150,14 @@
+     if (auto core_process = m_processes.get(child_id)->core_process(); core_process.has_value())
+@@ -146,6 +162,14 @@ ErrorOr<void> ProcessManager::terminate_child(u64 child_id, Core::Process::Termi
          return Error::from_errno(ESRCH);
-     // NB: The process is still in the table, so its exit has not been handled yet. On POSIX it has not been reaped,
-     //     and on Windows its Process keeps the handle open, so its PID cannot belong to another process yet.
+     // NB: The process is still in the table, so its exit has not been handled yet. On POSIX it has not been reaped, so
+     //     its PID cannot belong to another process yet. On Windows it is ended through the handle that its record holds.
 +#ifdef AK_OS_ALUMINOS
 +    if (auto* native = process->native_component()) {
 +        if (mode == Core::Process::TerminationMode::Forceful && !native->finished())
@@ -162,13 +227,13 @@
 +        return {};
 +    }
 +#endif
-     return Core::Process::terminate_process(process->pid(), mode);
+     return process->terminate(mode);
  }
-
-@@ -201,6 +225,57 @@
+ 
+@@ -202,6 +226,57 @@ void ProcessManager::remove_all_processes()
  {
      verify_event_loop();
-
+ 
 +#ifdef AK_OS_ALUMINOS
 +    m_forced_exit_timers.clear();
 +    // Native components share one address space and can still have in-flight
@@ -223,18 +288,20 @@
      // NB: Shutting down a connection runs its die() handler, which looks up its process, for example to end a worker
      //     that did not notice the connection closing. Shut the connections down while the table is intact.
      Vector<u64> child_ids;
+diff --git a/Libraries/LibWebView/ProcessMonitor.cpp b/Libraries/LibWebView/ProcessMonitor.cpp
+index 0c61ed68a76..c3a7ce7fbb9 100644
 --- a/Libraries/LibWebView/ProcessMonitor.cpp
 +++ b/Libraries/LibWebView/ProcessMonitor.cpp
-@@ -6,7 +6,7 @@
- 
+@@ -8,7 +8,7 @@
  #include <LibCore/EventLoop.h>
+ #include <LibCore/Process.h>
  #include <LibWebView/ProcessMonitor.h>
 -#if !defined(AK_OS_WINDOWS)
 +#if !defined(AK_OS_WINDOWS) && !defined(AK_OS_ALUMINOS)
  #    include <LibCore/System.h>
  #endif
  
-@@ -15,7 +15,7 @@
+@@ -17,7 +17,7 @@ namespace WebView {
  ProcessMonitor::ProcessMonitor(Function<void(pid_t, Optional<int> exit_status)> exit_handler)
      : m_on_process_exit(move(exit_handler))
  {
@@ -243,7 +310,7 @@
      m_signal_handle = Core::EventLoop::register_signal(SIGCHLD, [this](int) {
          auto result = Core::System::waitpid(-1, WNOHANG);
          while (!result.is_error() && result.value().pid > 0) {
-@@ -38,7 +38,7 @@
+@@ -40,7 +40,7 @@ ProcessMonitor::~ProcessMonitor()
      for (pid_t pid : m_monitored_processes) {
          Core::EventLoop::unregister_process(pid);
      }
@@ -252,45 +319,11 @@
      Core::EventLoop::unregister_signal(m_signal_handle);
  #endif
  }
---- a/Libraries/LibWebView/BrowserProcess.cpp
-+++ b/Libraries/LibWebView/BrowserProcess.cpp
-@@ -29,7 +29,7 @@
- 
- #if defined(AK_OS_WINDOWS)
- #    include <AK/Windows.h>
--#else
-+#elif !defined(AK_OS_ALUMINOS)
- #    include <errno.h>
- #    include <limits.h>
- #    include <signal.h>
-@@ -45,6 +45,15 @@
-     return *connections;
- }
- 
-+#ifdef AK_OS_ALUMINOS
-+// The desktop owns the browser and routes new windows to it directly.
-+ErrorOr<BrowserProcess::ProcessDisposition> BrowserProcess::connect(Vector<ByteString> const&, NewWindow, StringView, StringView, Optional<pid_t>, Optional<UnixDateTime>)
-+{
-+    return ProcessDisposition::ContinueMainProcess;
-+}
-+
-+BrowserProcess::~BrowserProcess() = default;
-+#else
- // How long a browser that is already running gets to take what this process was asked to open.
- static constexpr auto handover_timeout = AK::Duration::from_seconds(5);
- // How long a browser that the user chose to replace gets to show that it answers again.
-@@ -560,6 +569,8 @@
- {
- }
- 
-+#endif
-+
- UIProcessConnectionFromClient::UIProcessConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport, int client_id)
-     : IPC::ConnectionFromClient<UIProcessClientEndpoint, UIProcessServerEndpoint>(*this, move(transport), client_id)
- {
+diff --git a/Libraries/LibWebView/WebDriverBrowserConnection.cpp b/Libraries/LibWebView/WebDriverBrowserConnection.cpp
+index ce76a53cd9c..e559d697113 100644
 --- a/Libraries/LibWebView/WebDriverBrowserConnection.cpp
 +++ b/Libraries/LibWebView/WebDriverBrowserConnection.cpp
-@@ -20,6 +20,9 @@
+@@ -20,6 +20,9 @@ namespace WebView {
  
  ErrorOr<NonnullRefPtr<WebDriverBrowserConnection>> WebDriverBrowserConnection::connect(ByteString const& webdriver_endpoint)
  {
@@ -300,7 +333,7 @@
  #if defined(AK_OS_MACOS)
      auto transport_ports = TRY(IPC::bootstrap_transport_from_mach_server(webdriver_endpoint));
      auto transport = TRY(IPC::Transport::create(move(transport_ports.receive_right), move(transport_ports.send_right)));
-@@ -28,6 +31,7 @@
+@@ -28,6 +31,7 @@ ErrorOr<NonnullRefPtr<WebDriverBrowserConnection>> WebDriverBrowserConnection::c
      auto transport = TRY(IPC::Transport::from_socket(move(socket)));
  #endif
      return adopt_nonnull_ref_or_enomem(new (nothrow) WebDriverBrowserConnection(move(transport)));

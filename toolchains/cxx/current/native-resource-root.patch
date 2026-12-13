@@ -1,6 +1,8 @@
+diff --git a/Libraries/LibWebCommon/WebView/Utilities.cpp b/Libraries/LibWebCommon/WebView/Utilities.cpp
+index bd87a7810f6..ebb9176aaab 100644
 --- a/Libraries/LibWebCommon/WebView/Utilities.cpp
 +++ b/Libraries/LibWebCommon/WebView/Utilities.cpp
-@@ -75,15 +75,22 @@
+@@ -75,15 +75,22 @@ void platform_init(Optional<ByteString> ladybird_binary_path)
      s_ladybird_binary_path = move(ladybird_binary_path);
  
      s_ladybird_resource_root = [] {
@@ -12,8 +14,8 @@
          return LexicalPath(app_dir).parent().append("Resources"sv).string();
  #else
          return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();
- #endif
 +#endif
+ #endif
      }();
  
 +#ifndef AK_OS_ALUMINOS
@@ -23,10 +25,3 @@
  }
  
  void set_helper_process_directory_for_testing(Optional<ByteString> directory)
---- a/Libraries/LibFetch/Loader/LocalResources.cpp
-+++ b/Libraries/LibFetch/Loader/LocalResources.cpp
-@@ -45,3 +45,3 @@
- {
--    auto resource = Core::Resource::load_from_uri(url.serialize());
-+    auto resource = Core::Resource::load_from_uri(url.serialize(URL::ExcludeFragment::Yes));
-     if (resource.is_error())

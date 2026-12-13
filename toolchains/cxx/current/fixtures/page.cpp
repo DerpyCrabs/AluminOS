@@ -5,9 +5,13 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Font/Font.h>
 #include <LibWeb/Platform/FontPlugin.h>
+#include <LibJS/Runtime/Realm.h>
+#include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Page/DerpBirdScriptBindings.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibFetch/Fetch/Fetching/FetchEngine.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
@@ -77,10 +81,7 @@ uint32_t current_page_probe([[maybe_unused]] NativeSkiaBackend* backend)
     auto& agent = Web::HTML::surrounding_agent();
     agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
     ScopeGuard shutdown = [] { fprintf(stderr, "current-page: shutdown VM\n"); Web::Bindings::shutdown_main_thread_vm(); };
-    auto& vm = Web::Bindings::main_thread_vm();
-    GC::Root principal { Web::Bindings::create_a_principal_javascript_realm() };
-    fprintf(stderr, "current-page: principal realm ready\n");
-    ScopeGuard pop = [&] { vm.pop_execution_context(); };
+    auto& vm = JS::VM::the();
     auto client = GC::make_root(vm.heap().allocate<PageClient>());
     auto page = GC::make_root(Web::Page::create(*client));
     client->m_page = page.ptr();
@@ -89,7 +90,8 @@ uint32_t current_page_probe([[maybe_unused]] NativeSkiaBackend* backend)
     page->set_top_level_traversable(*traversable);
     traversable->set_viewport_size({128, 64}, Web::InvalidateDisplayList::PaintCommandsAndHitTestList);
     ScopeGuard close = [&] { traversable->destroy_top_level_traversable(); };
-    GC::Root realm { traversable->active_document()->window()->principal_realm() };
+    GC::Root realm { Web::derpbird_realm_for_window(*traversable->active_document()->window(), nullptr) };
+    Web::HTML::TemporaryExecutionContext context { traversable->active_document()->relevant_settings_object() };
     fprintf(stderr, "current-page: document ready\n");
     Utf16View stages[] = {
         u"globalThis.parser = new DOMParser(); 42"sv,

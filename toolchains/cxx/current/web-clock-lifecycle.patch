@@ -1,31 +1,8 @@
---- a/Libraries/LibWeb/Compositor/RenderClock.h
-+++ b/Libraries/LibWeb/Compositor/RenderClock.h
-@@ -85,6 +85,12 @@
- 
-     // The process's render clock, made the first time it is asked for.
-     static RenderClock& the();
-+#ifdef AK_OS_ALUMINOS
-+    // Stop producers before collecting the Web heap; keep the inert clock alive
-+    // while finalizers forget their contexts, then release its native owner.
-+    static void stop_native_owner();
-+    static void shutdown_native_owner();
-+#endif
- 
-     // Takes up a channel to the Compositor on the clock thread, in place of the previous one and with nothing armed.
-     // Blocks until the channel exists.
-@@ -141,6 +147,9 @@
-     Mutex m_mutex;
-     ConditionVariable m_condition { m_mutex };
-     bool m_started { false };
-+#ifdef AK_OS_ALUMINOS
-+    bool m_native_stopped { false };
-+#endif
-     RefPtr<Core::WeakEventLoopReference> m_event_loop;
- 
-     // Owned by the clock thread.
+diff --git a/Libraries/LibWeb/Compositor/RenderClock.cpp b/Libraries/LibWeb/Compositor/RenderClock.cpp
+index 02c35fcf5c6..eff3f089b3b 100644
 --- a/Libraries/LibWeb/Compositor/RenderClock.cpp
 +++ b/Libraries/LibWeb/Compositor/RenderClock.cpp
-@@ -62,11 +62,38 @@
+@@ -62,11 +62,38 @@ ClockTicksHandle::~ClockTicksHandle()
          Layout::RustFFI::clock_ticks_release(m_ticks);
  }
  
@@ -64,14 +41,41 @@
  }
  
  RenderClock::RenderClock()
+diff --git a/Libraries/LibWeb/Compositor/RenderClock.h b/Libraries/LibWeb/Compositor/RenderClock.h
+index 1a53e783fa9..e7f2735b8c7 100644
+--- a/Libraries/LibWeb/Compositor/RenderClock.h
++++ b/Libraries/LibWeb/Compositor/RenderClock.h
+@@ -71,6 +71,12 @@ public:
+ 
+     // The process's render clock, made the first time it is asked for.
+     static RenderClock& the();
++#ifdef AK_OS_ALUMINOS
++    // Stop producers before collecting the Web heap; keep the inert clock alive
++    // while finalizers forget their contexts, then release its native owner.
++    static void stop_native_owner();
++    static void shutdown_native_owner();
++#endif
+ 
+     // Takes up a channel to the Compositor on the clock thread, in place of the previous one and with nothing armed.
+     // Blocks until the channel exists.
+@@ -118,6 +124,9 @@ private:
+     Mutex m_mutex;
+     ConditionVariable m_condition { m_mutex };
+     bool m_started { false };
++#ifdef AK_OS_ALUMINOS
++    bool m_native_stopped { false };
++#endif
+     RefPtr<Core::WeakEventLoopReference> m_event_loop;
+ 
+     // Owned by the clock thread.
+diff --git a/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs b/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
+index 0236ce390cd..6c1281213be 100644
 --- a/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
 +++ b/Libraries/LibWeb/Rust/src/render_state/clock/render_clock.rs
-@@ -289,6 +289,15 @@
- #[unsafe(no_mangle)]
- pub extern "C" fn render_clock_lanes_create() -> *mut RenderClockLanes {
+@@ -291,6 +291,15 @@ pub extern "C" fn render_clock_lanes_create() -> *mut RenderClockLanes {
      Box::into_raw(Box::default())
-+}
-+
+ }
+ 
 +/// # Safety
 +///
 +/// The clock thread must have joined and the pointer must come from render_clock_lanes_create.
@@ -79,6 +83,8 @@
 +pub unsafe extern "C" fn render_clock_lanes_destroy(lanes: *mut RenderClockLanes) {
 +    // SAFETY: The caller has stopped the clock and transfers its unique allocation.
 +    drop(unsafe { Box::from_raw(lanes) });
- }
- 
++}
++
  /// # Safety
+ ///
+ /// `channel_to_compositor` must hold one reference to a live `IPC::ThreadSafeMessagePoster`, which the caller gives up.

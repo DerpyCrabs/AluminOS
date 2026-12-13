@@ -32,7 +32,6 @@ private:
         }
     }
     void die() override { AluminOS::NativeComponent::request_exit(0); }
-    Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override { return { true }; }
     Messages::RequestServer::GetClientIdResponse get_client_id() override { return { 71 }; }
     void resolve_canonical_url_policy(u64, u64, bool, bool) override { VERIFY_NOT_REACHED(); }
     void resolve_request_header_policy(u64, u64, bool, bool) override { VERIFY_NOT_REACHED(); }

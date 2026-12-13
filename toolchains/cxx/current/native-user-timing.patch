@@ -1,30 +1,34 @@
+diff --git a/Libraries/LibWeb/Bindings/Rust/src/high_resolution_time/performance.rs b/Libraries/LibWeb/Bindings/Rust/src/high_resolution_time/performance.rs
+index b32bb5692ba..c5005601fec 100644
 --- a/Libraries/LibWeb/Bindings/Rust/src/high_resolution_time/performance.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/high_resolution_time/performance.rs
-@@ -31,6 +31,8 @@
+@@ -34,6 +34,8 @@ use crate::user_timing::performance_mark::{
  use crate::user_timing::performance_measure::{DOMStringOrDouble, PerformanceMeasure, PerformanceMeasureOptions};
  
  unsafe extern "C" {
 +    #[cfg(target_os = "aluminos")]
 +    fn web_aluminos_record_mark(page: u64, name: usize);
-     fn web_high_resolution_time_current_high_resolution_time(global_object: *mut c_void) -> f64;
-     fn web_high_resolution_time_get_time_origin_timestamp(global_object: *mut c_void) -> f64;
+     fn web_high_resolution_time_current_high_resolution_time(settings_object: *mut c_void) -> f64;
+     fn web_high_resolution_time_get_time_origin_timestamp(settings_object: *mut c_void) -> f64;
  }
-@@ -166,6 +168,12 @@
- 
+@@ -173,6 +175,12 @@ impl Performance {
          // 3. Add entry to the performance entry buffer.
          timeline.add_performance_entry(vm, &AnyPerformanceEntry::PerformanceMark(entry), false);
-+
+ 
 +        #[cfg(target_os = "aluminos")]
 +        if let Some(window) = self.window() {
 +            let name = AnyPerformanceEntry::PerformanceMark(entry).name();
 +            unsafe { web_aluminos_record_mark(window.page_id(), name.raw_identity()) };
 +        }
- 
++
          // 4. Return entry.
          Ok(entry)
+     }
+diff --git a/Libraries/LibWeb/HighResolutionTime/TimeOrigin.cpp b/Libraries/LibWeb/HighResolutionTime/TimeOrigin.cpp
+index 8cd34fd549c..714fceb730d 100644
 --- a/Libraries/LibWeb/HighResolutionTime/TimeOrigin.cpp
 +++ b/Libraries/LibWeb/HighResolutionTime/TimeOrigin.cpp
-@@ -151,3 +151,21 @@
+@@ -78,3 +78,21 @@ double web_high_resolution_time_coarsen_time(double timestamp)
  }
  
  }

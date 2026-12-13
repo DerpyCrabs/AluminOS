@@ -1,6 +1,8 @@
+diff --git a/Libraries/LibIPC/ThreadSafeMessagePoster.h b/Libraries/LibIPC/ThreadSafeMessagePoster.h
+index d11b40cc6e9..ea29601f706 100644
 --- a/Libraries/LibIPC/ThreadSafeMessagePoster.h
 +++ b/Libraries/LibIPC/ThreadSafeMessagePoster.h
-@@ -31,6 +31,13 @@
+@@ -31,6 +31,13 @@ public:
      static NonnullRefPtr<ThreadSafeMessagePoster> create(Transport& transport) { return adopt_ref(*new ThreadSafeMessagePoster(transport)); }
  
      [[nodiscard]] bool try_post(MessageBuffer&);
@@ -14,9 +16,11 @@
      void detach_from_transport();
  
      FfiThreadSafeMessagePoster to_ffi_with_one_reference();
+diff --git a/Libraries/LibWeb/Compositor/CompositorConnection.cpp b/Libraries/LibWeb/Compositor/CompositorConnection.cpp
+index 5df9c319b2e..07cd73dffc8 100644
 --- a/Libraries/LibWeb/Compositor/CompositorConnection.cpp
 +++ b/Libraries/LibWeb/Compositor/CompositorConnection.cpp
-@@ -901,6 +901,20 @@
+@@ -886,6 +886,20 @@ bool CompositorConnection::can_send_message_to_compositor() const
  
  }
  
@@ -37,9 +41,11 @@
  extern "C" WEB_API bool web_compositor_post_frame_capture(void* poster, u64 context, void* capture);
  extern "C" WEB_API bool web_compositor_post_frame_capture(void* poster, u64 context, void* capture)
  {
+diff --git a/Libraries/LibWeb/Rust/src/paint_stage.rs b/Libraries/LibWeb/Rust/src/paint_stage.rs
+index 840d18b0b63..4b203b4a8e2 100644
 --- a/Libraries/LibWeb/Rust/src/paint_stage.rs
 +++ b/Libraries/LibWeb/Rust/src/paint_stage.rs
-@@ -31,6 +31,8 @@
+@@ -31,6 +31,8 @@ use std::ptr::NonNull;
  use std::sync::OnceLock;
  
  unsafe extern "C" {
@@ -48,7 +54,7 @@
      fn web_compositor_post_frame_capture(poster: *mut c_void, context: u64, capture: *mut c_void) -> bool;
      fn web_compositor_post_fonts_and_image_frames(
          poster: *mut c_void,
-@@ -69,7 +71,30 @@
+@@ -78,7 +80,30 @@ const NO_DESCRIPTOR: RawDescriptor = std::ptr::null_mut();
  /// frames and screenshot targets, which are C++ objects.
  pub(crate) struct CompositorPoster(ThreadSafeMessagePoster);
  
@@ -79,23 +85,25 @@
      /// Takes over the reference `ffi` holds.
      ///
      /// # Safety
-@@ -421,6 +446,10 @@
+@@ -453,6 +478,10 @@ mod ffi_test_stubs {
+     use super::FfiSharedBuffer;
      use std::ffi::c_void;
  
-     #[unsafe(no_mangle)]
++    #[unsafe(no_mangle)]
 +    extern "C" fn web_compositor_begin_frame(_: *mut c_void) -> *mut c_void { std::ptr::dangling_mut() }
 +    #[unsafe(no_mangle)]
 +    extern "C" fn web_compositor_finish_frame(_: *mut c_void, commit: bool) -> bool { commit }
-+    #[unsafe(no_mangle)]
+     #[unsafe(no_mangle)]
      extern "C" fn web_compositor_post_frame_capture(_: *mut c_void, _: u64, _: *mut c_void) -> bool { true }
  
-     #[unsafe(no_mangle)]
+diff --git a/Libraries/LibWeb/Rust/src/painting/presentation.rs b/Libraries/LibWeb/Rust/src/painting/presentation.rs
+index 880fe27b7e6..03a66ef2813 100644
 --- a/Libraries/LibWeb/Rust/src/painting/presentation.rs
 +++ b/Libraries/LibWeb/Rust/src/painting/presentation.rs
-@@ -849,6 +849,15 @@
-         present_viewport_rect.map(|viewport_rect| IntRect::new(0, 0, viewport_rect.width, viewport_rect.height));
-     let viewport_rect_of_layer_plans =
-         viewport_rect_of_frame.filter(|viewport_rect| compositor_takes_plans_within(*viewport_rect));
+@@ -704,6 +704,15 @@ fn post_frame_through(
+         scroll_requests,
+         present_viewport_rect,
+     } = frame;
 +    // Shared resource registrations have connection-wide identities. Publish them before
 +    // the frame, under the resource registry lock, so other producers may refer to them.
 +    for resources in [display_list_update.as_ref().map(|u| &u.resources),
@@ -108,7 +116,7 @@
      let capture = native_capture.as_ref().map_or(std::ptr::null_mut(), |capture| capture.ptr.as_ptr());
      // SAFETY: the sealed frame holds its capture across the call.
      if !unsafe { poster.post_frame_capture(context_id, capture) } {
-@@ -856,9 +865,6 @@
+@@ -711,9 +720,6 @@ fn post_frame_through(
      }
      let sent = sent_display_list_chunks.entry(context_id).or_default();
      if let Some(update) = display_list_update {
@@ -118,17 +126,17 @@
          // The compositor replays chunks with the records of the SVG images they draw in them.
          let vector_images = &update.output.resources.vector_images;
          let chunks_as_sent: Vec<Arc<Chunk>> = update
-@@ -919,9 +925,6 @@
+@@ -752,9 +758,6 @@ fn post_frame_through(
          }
      }
      if let Some(update) = visual_context_tree_update {
 -        if !post_resources_ahead(poster, context_id, &update.resources) {
 -            return false;
 -        }
-         let layer_plan = viewport_rect_of_layer_plans.and_then(|viewport_rect| {
-             sent.layer_plan_of_held_list_under(&update.visual_context_tree, &update.scroll_state, viewport_rect)
-         });
-@@ -973,7 +976,7 @@
+         let message = UpdateVisualContextTree {
+             context_id,
+             visual_context_tree: update.visual_context_tree,
+@@ -792,7 +795,7 @@ fn post_frame_through(
      {
          return false;
      }

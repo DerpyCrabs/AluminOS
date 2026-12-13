@@ -970,34 +970,34 @@ impl State {
         crate::ux_trace::record(ns,18,2,frame,((popups.len() as u64)<<48)|((controls.len() as u64)<<32)|windows.len() as u64);
         crate::ux_trace::record(ns,24,2,(u64::from(extent.0)<<32)|u64::from(extent.1),frame);
         if crate::browser_diagnostics::BrowserProfile::ShellInput.selected() {
-            if windows.is_empty() { crate::browser_guest::native_failure(format_args!("shell-empty frame={frame}")); }
+            if windows.is_empty() { crate::application_runtime::record(format_args!("shell-empty frame={frame}")); }
             for (view, bounds) in &windows {
-                crate::browser_guest::native_failure(format_args!(
+                crate::application_runtime::record(format_args!(
                     "shell-visible frame={frame} view={view} x={} y={} width={} height={}",
                     bounds.x, bounds.y, bounds.width, bounds.height));
             }
             for (view, bounds) in &popups {
-                crate::browser_guest::native_failure(format_args!(
+                crate::application_runtime::record(format_args!(
                     "shell-popup frame={frame} view={view} x={} y={} width={} height={}",
                     bounds.x, bounds.y, bounds.width, bounds.height));
             }
             for (target, bounds) in controls.iter().filter(|(action, _)| matches!(*action, 2 | 3)) {
-                crate::browser_guest::native_failure(format_args!(
+                crate::application_runtime::record(format_args!(
                     "shell-applet frame={frame} target={target} x={} y={} width={} height={}",
                     bounds.x, bounds.y, bounds.width, bounds.height));
             }
             for (_, bounds) in controls.iter().filter(|(action, _)| *action == 103) {
-                crate::browser_guest::native_failure(format_args!(
+                crate::application_runtime::record(format_args!(
                     "shell-close-control frame={frame} view={focused} x={} y={} width={} height={}",
                     bounds.x, bounds.y, bounds.width, bounds.height));
             }
             for (action, bounds) in controls.iter().filter(|(action, _)| (105..0x10000).contains(action)) {
-                crate::browser_guest::native_failure(format_args!(
+                crate::application_runtime::record(format_args!(
                     "shell-tab frame={frame} action={action} x={} y={} width={} height={}",
                     bounds.x, bounds.y, bounds.width, bounds.height));
             }
             if let Some((view, bounds)) = windows.iter().find(|(view, _)| *view == focused) {
-                crate::browser_guest::native_failure(format_args!(
+                crate::application_runtime::record(format_args!(
                     "shell-presented frame={frame} view={view} x={} y={} width={} height={}",
                     bounds.x, bounds.y, bounds.width, bounds.height));
             }

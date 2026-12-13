@@ -1,44 +1,29 @@
---- a/Libraries/LibGfx/Font/SharedFontProvider.h
-+++ b/Libraries/LibGfx/Font/SharedFontProvider.h
-@@ -13,6 +13,7 @@
- #include <AK/Mutex.h>
- #include <AK/OwnPtr.h>
- #include <LibCore/MappedFile.h>
-+#include <LibCore/AnonymousBuffer.h>
- #include <LibGfx/Font/FontCatalog.h>
- #include <LibGfx/Font/FontDatabase.h>
- #include <LibGfx/Font/PathFontProvider.h>
-@@ -51,6 +52,10 @@
-     static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create(NonnullOwnPtr<Core::MappedFile>, u64 generation, SharedFontProviderCallbacks&&);
-     static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create_from_catalog_file_or_empty(IPC::File, u64 size, u64 generation, SharedFontProviderCallbacks&&);
-     static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create_empty(u64 generation, SharedFontProviderCallbacks&&);
+diff --git a/Libraries/LibCore/MappedFile.cpp b/Libraries/LibCore/MappedFile.cpp
+index dd66bb3dd53..c02391d4e73 100644
+--- a/Libraries/LibCore/MappedFile.cpp
++++ b/Libraries/LibCore/MappedFile.cpp
+@@ -78,7 +78,13 @@ ErrorOr<NonnullOwnPtr<MappedFile>> MappedFile::map_from_fd_range_and_close(int f
+     switch (mode) {
+     case Mode::ReadOnly:
+         protection = PROT_READ;
 +#ifdef AK_OS_ALUMINOS
-+    // The native address space shares an owned catalog without a file descriptor.
-+    static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create_from_owned_catalog(Core::AnonymousBuffer, u64 generation, SharedFontProviderCallbacks&&);
++        // Native file views are owned snapshots. A read-only consumer must not
++        // require the source file itself to have been published as immutable.
++        flags = MAP_PRIVATE;
++#else
+         flags = MAP_SHARED;
 +#endif
-     virtual ~SharedFontProvider() override;
- 
-     virtual RefPtr<Gfx::Font> get_font(FlyString const& family, float point_size, unsigned weight, unsigned width, unsigned slope, Optional<FontVariationSettings> const& = {}, Optional<Gfx::ShapeFeatures> const& = {}) override;
-@@ -87,7 +92,11 @@
-     RefPtr<Typeface> load_font_file(u64 face_id, u32 ttc_index, FontFileFormat, IPC::File);
-     RefPtr<Typeface> load_platform_font(u64 face_id, PlatformFontName const&);
- 
--    NonnullOwnPtr<Core::MappedFile> const m_catalog_mapping;
-+#ifdef AK_OS_ALUMINOS
-+    SharedFontProvider(Core::AnonymousBuffer, NonnullOwnPtr<FontCatalog>, SharedFontProviderCallbacks);
-+    Core::AnonymousBuffer const m_native_catalog;
-+#endif
-+    OwnPtr<Core::MappedFile> const m_catalog_mapping;
-     NonnullOwnPtr<FontCatalog> const m_catalog;
-     SharedFontProviderCallbacks const m_callbacks;
- 
+         break;
+     case Mode::ReadWrite:
+         protection = PROT_READ | PROT_WRITE;
+diff --git a/Libraries/LibGfx/Font/SharedFontProvider.cpp b/Libraries/LibGfx/Font/SharedFontProvider.cpp
+index b80dea7d7b1..1d08532fcdb 100644
 --- a/Libraries/LibGfx/Font/SharedFontProvider.cpp
 +++ b/Libraries/LibGfx/Font/SharedFontProvider.cpp
-@@ -70,6 +70,23 @@
- {
+@@ -71,6 +71,23 @@ SharedFontProvider::SharedFontProvider(NonnullOwnPtr<Core::MappedFile> mapping,
      m_resource_fonts.load_all_fonts_from_uri("resource://fonts"sv);
  }
-+
+ 
 +#ifdef AK_OS_ALUMINOS
 +ErrorOr<NonnullOwnPtr<SharedFontProvider>> SharedFontProvider::create_from_owned_catalog(Core::AnonymousBuffer buffer, u64 generation, SharedFontProviderCallbacks&& callbacks)
 +{
@@ -55,38 +40,54 @@
 +    m_resource_fonts.load_all_fonts_from_uri("resource://fonts"sv);
 +}
 +#endif
- 
++
  SharedFontProvider::~SharedFontProvider() = default;
  
---- a/Libraries/LibWebView/FontService.h
-+++ b/Libraries/LibWebView/FontService.h
-@@ -38,6 +38,9 @@
-     ~FontService();
+ static FontVariationSettings default_variations(float point_size, unsigned weight, unsigned width)
+diff --git a/Libraries/LibGfx/Font/SharedFontProvider.h b/Libraries/LibGfx/Font/SharedFontProvider.h
+index 42fa7b98da4..5ced3e0aa31 100644
+--- a/Libraries/LibGfx/Font/SharedFontProvider.h
++++ b/Libraries/LibGfx/Font/SharedFontProvider.h
+@@ -13,6 +13,7 @@
+ #include <AK/Mutex.h>
+ #include <AK/OwnPtr.h>
+ #include <LibCore/MappedFile.h>
++#include <LibCore/AnonymousBuffer.h>
+ #include <LibGfx/Font/FontCatalog.h>
+ #include <LibGfx/Font/FontDatabase.h>
+ #include <LibGfx/Font/PathFontProvider.h>
+@@ -51,6 +52,10 @@ public:
+     static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create(NonnullOwnPtr<Core::MappedFile>, u64 generation, SharedFontProviderCallbacks&&);
+     static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create_from_catalog_file_or_empty(IPC::File, u64 size, u64 generation, SharedFontProviderCallbacks&&);
+     static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create_empty(u64 generation, SharedFontProviderCallbacks&&);
++#ifdef AK_OS_ALUMINOS
++    // The native address space shares an owned catalog without a file descriptor.
++    static ErrorOr<NonnullOwnPtr<SharedFontProvider>> create_from_owned_catalog(Core::AnonymousBuffer, u64 generation, SharedFontProviderCallbacks&&);
++#endif
+     virtual ~SharedFontProvider() override;
  
-     ErrorOr<FontCatalogDescriptor> clone_catalog();
+     virtual RefPtr<Gfx::Font> get_font(Utf16FlyString const& family, float point_size, unsigned weight, unsigned width, unsigned slope, Optional<FontVariationSettings> const& = {}, Optional<Gfx::ShapeFeatures> const& = {}) override;
+@@ -88,7 +93,11 @@ private:
+     RefPtr<Typeface> load_font_file(u64 face_id, u32 ttc_index, FontFileFormat, IPC::File);
+     RefPtr<Typeface> load_platform_font(u64 face_id, PlatformFontName const&);
+ 
+-    NonnullOwnPtr<Core::MappedFile> const m_catalog_mapping;
 +#ifdef AK_OS_ALUMINOS
-+    ErrorOr<NonnullOwnPtr<Gfx::SharedFontProvider>> create_native_provider();
++    SharedFontProvider(Core::AnonymousBuffer, NonnullOwnPtr<FontCatalog>, SharedFontProviderCallbacks);
++    Core::AnonymousBuffer const m_native_catalog;
 +#endif
-     Gfx::BrokeredFont open_font(u64 generation, u64 face_id);
-     Gfx::BrokeredFont match_local_font(String const& name);
-     Gfx::BrokeredFont match_font(String const& family, u16 weight, u16 width, u8 slope);
-@@ -78,6 +81,9 @@
-     NonnullRefPtr<Threading::Thread> m_worker;
-     Optional<String> m_build_error;
-     IPC::File m_catalog_file;
-+#ifdef AK_OS_ALUMINOS
-+    Core::AnonymousBuffer m_native_catalog;
-+#endif
-     u64 m_catalog_size { 0 };
-     u64 m_generation { 1 };
-     u64 m_next_dynamic_face_id { 1ull << 63 };
++    OwnPtr<Core::MappedFile> const m_catalog_mapping;
+     NonnullOwnPtr<FontCatalog> const m_catalog;
+     SharedFontProviderCallbacks const m_callbacks;
+ 
+diff --git a/Libraries/LibWebView/FontService.cpp b/Libraries/LibWebView/FontService.cpp
+index 210163bb853..a204f154c92 100644
 --- a/Libraries/LibWebView/FontService.cpp
 +++ b/Libraries/LibWebView/FontService.cpp
-@@ -65,6 +65,22 @@
-         return Error::from_string_view(m_build_error->bytes_as_string_view());
+@@ -66,6 +66,22 @@ ErrorOr<void> FontService::wait_until_ready()
      return {};
  }
-+
+ 
 +#ifdef AK_OS_ALUMINOS
 +ErrorOr<NonnullOwnPtr<Gfx::SharedFontProvider>> FontService::create_native_provider()
 +{
@@ -97,15 +98,16 @@
 +    callbacks.open_font = [service](u64 generation, u64 face_id) { return service->open_font(generation, face_id); };
 +    callbacks.match_local_font = [service](String const& name) { return service->match_local_font(name); };
 +    callbacks.match_font = [service](String const& family, u16 weight, u16 width, u8 slope) { return service->match_font(family, weight, width, slope); };
-+    callbacks.match_font_for_code_point = [service](u32 cp, u16 weight, u16 width, u8 slope, bool emoji) { return service->match_font_for_code_point(cp, weight, width, slope, emoji); };
-+    callbacks.resolve_generic_family = [service](String const& family, u16 weight, u8 slope) { return service->resolve_generic_family(family, weight, slope); };
++    callbacks.match_font_for_code_point = [service](u32 cp, String const& base_family, u16 weight, u16 width, u8 slope, bool emoji) { return service->match_font_for_code_point(cp, base_family, weight, width, slope, emoji); };
++    callbacks.resolve_family = [service](String const& family, u16 weight, u8 slope) { return service->resolve_family(family, weight, slope); };
 +    return Gfx::SharedFontProvider::create_from_owned_catalog(m_native_catalog, m_generation, move(callbacks));
 +}
 +#endif
- 
++
  ErrorOr<FontCatalogDescriptor> FontService::clone_catalog()
  {
-@@ -138,7 +154,13 @@
+     MutexLocker locker(m_mutex);
+@@ -165,7 +181,13 @@ ErrorOr<void> FontService::build_catalog()
  
      auto serialized = TRY(builder->serialize());
      m_catalog_size = serialized.size();
@@ -119,7 +121,7 @@
      return {};
  }
  
-@@ -147,7 +169,13 @@
+@@ -174,7 +196,13 @@ ErrorOr<void> FontService::build_empty_catalog()
      auto builder = TRY(Gfx::FontCatalogBuilder::create(m_generation));
      auto serialized = TRY(builder->serialize());
      m_catalog_size = serialized.size();
@@ -133,19 +135,27 @@
      return {};
  }
  
---- a/Libraries/LibCore/MappedFile.cpp
-+++ b/Libraries/LibCore/MappedFile.cpp
-@@ -63,7 +63,13 @@
-     switch (mode) {
-     case Mode::ReadOnly:
-         protection = PROT_READ;
+diff --git a/Libraries/LibWebView/FontService.h b/Libraries/LibWebView/FontService.h
+index ade3c713cfc..dc4da6cf965 100644
+--- a/Libraries/LibWebView/FontService.h
++++ b/Libraries/LibWebView/FontService.h
+@@ -38,6 +38,9 @@ public:
+     ~FontService();
+ 
+     ErrorOr<FontCatalogDescriptor> clone_catalog();
 +#ifdef AK_OS_ALUMINOS
-+        // Native file views are owned snapshots. A read-only consumer must not
-+        // require the source file itself to have been published as immutable.
-+        flags = MAP_PRIVATE;
-+#else
-         flags = MAP_SHARED;
++    ErrorOr<NonnullOwnPtr<Gfx::SharedFontProvider>> create_native_provider();
 +#endif
-         break;
-     case Mode::ReadWrite:
-         protection = PROT_READ | PROT_WRITE;
+     Gfx::BrokeredFont open_font(u64 generation, u64 face_id);
+     Gfx::BrokeredFont match_local_font(String const& name);
+     Gfx::BrokeredFont match_font(String const& family, u16 weight, u16 width, u8 slope);
+@@ -78,6 +81,9 @@ private:
+     NonnullRefPtr<Threading::Thread> m_worker;
+     Optional<String> m_build_error;
+     IPC::File m_catalog_file;
++#ifdef AK_OS_ALUMINOS
++    Core::AnonymousBuffer m_native_catalog;
++#endif
+     u64 m_catalog_size { 0 };
+     u64 m_generation { 1 };
+     u64 m_next_dynamic_face_id { 1ull << 63 };

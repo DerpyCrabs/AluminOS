@@ -33,7 +33,7 @@ uint32_t current_loader_probe()
         auto& agent = Web::HTML::surrounding_agent();
         agent.fetch_executor = Web::Fetch::Fetching::create_inline_fetch_executor(agent.network_activity_observers);
         ScopeGuard shutdown = [] { Web::Bindings::shutdown_main_thread_vm(); };
-        auto& heap = Web::Bindings::main_thread_vm().heap();
+        auto& heap = GC::Heap::the();
         Web::ResourceLoader::initialize(heap);
         Web::ResourceLoader::the().set_client({}, client);
         auto headers = HTTP::HeaderList::create();

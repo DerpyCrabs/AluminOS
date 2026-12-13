@@ -905,7 +905,7 @@ pub extern "C" fn aluminos_shell_finish_browser_close_v1(view:u64,proof:u32)->u3
  let Some(changed_focus) = result else { return 0; };
  if let Some(focus) = changed_focus { owner.workspace_focus(focus); }
  owner.composition_changed();
- crate::browser_guest::native_failure(format_args!("shell-closed view={view} proof={proof}"));
+ crate::application_runtime::record(format_args!("shell-closed view={view} proof={proof}"));
  1
 
 }

@@ -221,6 +221,32 @@ run_one() (
                 rsync -a --mkpath "$staging/" "$runner:$pinned/" || { rm -rf "$staging"; return 1; }
             rm -rf "$staging"
         done < "$root/toolchains/cxx/current/desktop-sources.lock"
+        local engine_digest engine_name engine_url engine_commit engine_local engine_remote
+        while read -r engine_digest engine_name engine_url; do
+            [[ "$engine_name" == ladybird.tar.gz ]] || continue
+            engine_commit=${engine_url##*/}
+            engine_local="$root/target/engine-sources/$engine_digest.tar.gz"
+            if [[ ! -f "$engine_local" && -e "$root/../DerpBird/vendor/ladybird/.git" ]]; then
+                python3 -B -c 'import gzip, hashlib, pathlib, subprocess, sys
+checkout, commit, digest, out = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], pathlib.Path(sys.argv[4])
+if subprocess.run(["git", "-C", str(checkout), "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True).returncode != 0:
+    sys.exit(0)
+tar = subprocess.run(["git", "-C", str(checkout), "archive", "--format=tar", f"--prefix=DerpBird-engine-{commit}/", commit], check=True, capture_output=True).stdout
+payload = gzip.compress(tar, compresslevel=6, mtime=0)
+if hashlib.sha256(payload).hexdigest() == digest:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    part = out.with_suffix(".partial")
+    part.write_bytes(payload)
+    part.replace(out)
+' "$root/../DerpBird/vendor/ladybird" "$engine_commit" "$engine_digest" "$engine_local" || return $?
+            fi
+            [[ -f "$engine_local" ]] || continue
+            engine_remote="$remote/target/engine-sources/$engine_digest.tar.gz"
+            if ssh -n "${ssh_options[@]}" "$runner" "printf '%s  %s\n' '$engine_digest' '$engine_remote' | sha256sum -c --status 2>/dev/null || printf '%s  %s\n' '$engine_digest' '$remote/target/ladybird-upgrade/prepared-current/ladybird.tar.gz' | sha256sum -c --status 2>/dev/null"; then
+                continue
+            fi
+            span_run engine_source_rsync rsync -a --mkpath "$engine_local" "$runner:$engine_remote" || return $?
+        done < "$root/toolchains/cxx/current/source.lock"
     fi
     if [[ -n "${ALUMINOS_NETWORK_CODE:-}" ]]; then
         span_run firmware_rsync rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?

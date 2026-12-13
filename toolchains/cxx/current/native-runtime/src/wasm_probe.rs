@@ -9,7 +9,7 @@ pub extern "C" fn aluminos_current_wasm_probe() -> u32 {
     let mut store = Store::new();
     let Ok(instance) = store.instantiate(Arc::new(module), &[]) else { return 31 };
     let Some(ExternValue::Function(add)) = store.instance(instance).export("add") else { return 32 };
-    if store.invoke(add, &[Value::I32(40), Value::I32(2)]) != Ok(vec![Value::I32(42)]) {
+    if store.invoke(add, &[Value::I32(40), Value::I32(2)]).as_deref() != Ok(&[Value::I32(42)][..]) {
         return 33;
     }
     let Some(ExternValue::Function(out_of_bounds)) = store.instance(instance).export("out_of_bounds") else { return 34 };
@@ -17,14 +17,14 @@ pub extern "C" fn aluminos_current_wasm_probe() -> u32 {
         return 35;
     }
     let Some(ExternValue::Function(access)) = store.instance(instance).export("store_and_load") else { return 36 };
-    if store.invoke(access, &[Value::I32(16), Value::I32(0x1234_5678)]) != Ok(vec![Value::I32(0x56)]) {
+    if store.invoke(access, &[Value::I32(16), Value::I32(0x1234_5678)]).as_deref() != Ok(&[Value::I32(0x56)][..]) {
         return 37;
     }
     if store.invoke(access, &[Value::I32(65536), Value::I32(1)]) != Err(Trap::MemoryOutOfBounds) {
         return 38;
     }
     // Trapping must preserve the instance and leave it callable.
-    if store.invoke(add, &[Value::I32(3), Value::I32(4)]) != Ok(vec![Value::I32(7)]) {
+    if store.invoke(add, &[Value::I32(3), Value::I32(4)]).as_deref() != Ok(&[Value::I32(7)][..]) {
         return 39;
     }
     // (module (memory 1) (func (export "load") (param i32) (result i32)
@@ -35,7 +35,7 @@ pub extern "C" fn aluminos_current_wasm_probe() -> u32 {
     let Ok(instance) = store.instantiate(Arc::new(module), &[]) else { return 41 };
     let Some(ExternValue::Function(load)) = store.instance(instance).export("load") else { return 42 };
     for address in [0, 65520] {
-        if store.invoke(load, &[Value::I32(address)]) != Ok(vec![Value::I32(0)]) { return 43; }
+        if store.invoke(load, &[Value::I32(address)]).as_deref() != Ok(&[Value::I32(0)][..]) { return 43; }
     }
     for address in [65521, 65536, -1] {
         if store.invoke(load, &[Value::I32(address)]) != Err(Trap::MemoryOutOfBounds) { return 44; }

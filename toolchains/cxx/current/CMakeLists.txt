@@ -104,7 +104,7 @@ if(ALUMINOS_CURRENT_GRAPHICS)
     pkg_check_modules(LIBSWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
     add_library(harfbuzz ALIAS PkgConfig::HARFBUZZ)
     set(HAS_FONTCONFIG ON)
-    foreach(lib LibCompress LibFileSystem LibRegex LibURL LibIPC LibAudio LibCamera LibMediaCodecs LibGfx)
+    foreach(lib LibFileSystem LibRegex LibURL LibIPC LibAudio LibCamera LibMediaCodecs LibGfx)
         add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
     endforeach()
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/graphics.cpp)
@@ -158,7 +158,7 @@ if(ALUMINOS_CURRENT_SKIA_BUILD)
         FFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Services/Compositor")
     target_link_libraries(AluminOSCurrentCompositor PUBLIC compositor_core)
     foreach(unit ColorSpaceSkia DisplayListPlayerSkia DisplayListRasterCache DrawnResources
-            FontSkia PaintingSurface PresentableSurface SkiaBackendContext SkiaUtils VideoFrameSkia)
+            FontSkia GainMapSkia PaintingSurface PresentableSurface SkiaBackendContext SkiaUtils VideoFrameSkia)
         target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/Compositor/${unit}.cpp")
     endforeach()
     target_include_directories(AluminOSCurrentCompositor SYSTEM PRIVATE
@@ -222,10 +222,11 @@ if(ALUMINOS_CURRENT_BROWSER)
     add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/NativeScriptWatchdog.cpp services/NativeShellDocuments.cpp services/RequestService.cpp
         services/KernelHttpBackend.cpp services/OwnerHttpBackend.cpp services/KernelHttpExports.cpp services/KernelLoopExports.cpp services/KernelCompositorLoop.cpp services/NativeResources.cpp)
     target_include_directories(AluminOSCurrentWebContent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
-    foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
+    foreach(unit ConnectionFromClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection
-            WebContentCompositorHost WebContentConsoleClient WebDriverBiDi WebDriverConnection WebUIConnection
+            WebContentCompositorHost WebDriverBiDi WebDriverConnection WebUIConnection
             Worker/ConnectionFromClient Worker/DedicatedWorkerThreadLink Worker/PageHost
+            Worker/ServiceWorkerFetchConnection Worker/ServiceWorkerResponseBodySource Worker/ServiceWorkerHost
             Worker/WebWorkerCompositorHost Worker/WorkerHost Worker/WorkerThread)
         target_sources(AluminOSCurrentWebContent PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/WebContent/${unit}.cpp")
     endforeach()

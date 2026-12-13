@@ -2,9 +2,13 @@
 #include "NativeShellDocuments.h"
 #include "../runtime/NativeDocumentBindings.h"
 #include <LibGC/Root.h>
+#include <LibJS/Runtime/HostObject.h>
+#include <LibJS/Runtime/Realm.h>
+#include <LibJS/Runtime/VM.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Page/DerpBirdScriptBindings.h>
 
 namespace AluminOS {
 NativeShellDocuments& NativeShellDocuments::current()
@@ -16,7 +20,12 @@ NativeShellDocuments::~NativeShellDocuments() { clear(); }
 ErrorOr<void> NativeShellDocuments::bind(u64 view, JS::Object& global, URL::URL const& authorized_url)
 {
     VERIFY(m_owner.is_current_thread());
-    auto* window = Web::HTML::window_from_global_object(global);
+    Web::HTML::Window* window = nullptr;
+    if (global.is_platform_object() && JS::HostObject::is_engine_class_of(global)) {
+        auto wrappable = static_cast<JS::HostObject const&>(global).wrappable();
+        if (wrappable && GC::cell_was_allocated_from(*wrappable, Web::HTML::Window::cell_allocator))
+            window = static_cast<Web::HTML::Window*>(wrappable.ptr());
+    }
     if (!view || !window) return Error::from_errno(EINVAL);
     auto& document = window->associated_document();
     if (!document.is_fully_active() || document.url() != authorized_url)
@@ -39,10 +48,10 @@ ErrorOr<u32> NativeShellDocuments::invoke(u64 view, Function<u32(u64, JS::VM&)> 
     if (!callback) return Error::from_errno(EINVAL);
     auto retained = GC::make_root(document(view));
     if (!retained) return Error::from_errno(ENOENT);
-    auto& realm = retained->window()->principal_realm();
+    auto& realm = *Web::derpbird_realm_for_window(*retained->window(), nullptr);
     // Keep the document rooted across the callback and upstream microtask
     // checkpoint, even if that callback revokes its own native association.
-    Web::HTML::TemporaryExecutionContext context(realm, Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
+    Web::HTML::TemporaryExecutionContext context(retained->relevant_settings_object(), Web::HTML::TemporaryExecutionContext::CallbacksEnabled::Yes);
     return callback(view, realm.vm());
 }
 bool NativeShellDocuments::is_trusted_shell(Web::DOM::Document const& document) const

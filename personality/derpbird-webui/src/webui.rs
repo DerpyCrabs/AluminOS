@@ -484,7 +484,9 @@ impl Controller {
                     json!({"query":query,"items":items})
                 };
             }
-            kind if kind.starts_with("shell.set-") => self.preferences.apply(kind, data)?,
+            kind if kind.starts_with("shell.set-") || kind == "shell.reset-window-layout" => {
+                self.preferences.apply(kind, data)?
+            }
             "workspace.switch" => {
                 self.window.switch(string(data, "id")?)?;
             }

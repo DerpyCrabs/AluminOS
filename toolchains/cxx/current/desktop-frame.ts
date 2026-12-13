@@ -76,7 +76,7 @@ if (!menu && !params.has("page")) {
 }
 
 function schedule() {
-  if (scheduled || !revision) return;
+  if (scheduled || !revision || menu) return;
   scheduled = true;
   requestAnimationFrame(() => {
     scheduled = false;

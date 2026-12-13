@@ -3,6 +3,7 @@
 #include "NativeShellDocuments.h"
 #include "../runtime/NativeDocumentBindings.h"
 #include <LibCore/EventLoop.h>
+#include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibJS/Runtime/VM.h>
@@ -127,7 +128,13 @@ void NativeScriptWatchdog::leave()
                     if (cell.cell_kind() != GC::CellKind::Object)
                         return false;
                     auto& realm = reinterpret_cast<JS::Object&>(cell).shape().realm();
-                    auto* window = Web::HTML::window_from_global_object(realm.global_object());
+                    auto& global = realm.global_object();
+                    Web::HTML::Window* window = nullptr;
+                    if (global.is_platform_object() && JS::HostObject::is_engine_class_of(global)) {
+                        auto wrappable = static_cast<JS::HostObject const&>(global).wrappable();
+                        if (wrappable && GC::cell_was_allocated_from(*wrappable, Web::HTML::Window::cell_allocator))
+                            window = static_cast<Web::HTML::Window*>(wrappable.ptr());
+                    }
                     return window && &window->associated_document().page() == &document->page();
                 });
                 document->page().native_storage_budget().measured_live_objects(bytes);

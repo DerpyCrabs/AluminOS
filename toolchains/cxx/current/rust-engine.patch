@@ -1,30 +1,25 @@
---- a/Libraries/LibJS/Rust/src/lib.rs
-+++ b/Libraries/LibJS/Rust/src/lib.rs
-@@ -96,7 +96,7 @@
- pub mod console;
- #[cfg(not(test))]
- pub mod console_log_level;
--#[cfg(not(test))]
-+#[cfg(all(not(test), not(target_os = "aluminos")))]
- pub mod contrib;
- #[cfg(not(test))]
- pub mod debugger;
-@@ -165,7 +165,7 @@
- #[cfg(not(test))]
- pub mod unicode;
- pub mod utf16;
--#[cfg(not(test))]
-+#[cfg(all(not(test), not(target_os = "aluminos")))]
- pub mod utilities;
- mod work_zone;
-
-@@ -178,3 +178,6 @@
- mod layout_static_assertions {
-     include!(concat!(env!("OUT_DIR"), "/layout_static_assertions.rs"));
+diff --git a/Libraries/LibJS/Runtime/ArrayBuffer.cpp b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
+index d2f3534ca3e..895208ee0f5 100644
+--- a/Libraries/LibJS/Runtime/ArrayBuffer.cpp
++++ b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
+@@ -349,3 +349,14 @@ ThrowCompletionOr<ArrayBuffer*> clone_array_buffer(VM& vm, ArrayBuffer& source_b
+ }
+ 
  }
 +
-+#[cfg(target_os = "aluminos")]
-+mod aluminos;
++#ifdef AK_OS_ALUMINOS
++#    include <fcntl.h>
++
++extern "C" int aluminos_js_create_lifeline()
++{
++    // Each open creates a distinct file description. The registry retains one
++    // descriptor until every transferable duplicate has been closed.
++    return open("/dev/null", O_RDONLY | O_CLOEXEC);
++}
++#endif
+diff --git a/Libraries/LibJS/Rust/src/aluminos.rs b/Libraries/LibJS/Rust/src/aluminos.rs
+new file mode 100644
+index 00000000000..6004716d238
 --- /dev/null
 +++ b/Libraries/LibJS/Rust/src/aluminos.rs
 @@ -0,0 +1,15 @@
@@ -43,55 +38,80 @@
 +    }
 +    Ok(())
 +}
+diff --git a/Libraries/LibJS/Rust/src/api.rs b/Libraries/LibJS/Rust/src/api.rs
+--- a/Libraries/LibJS/Rust/src/api.rs
++++ b/Libraries/LibJS/Rust/src/api.rs
+@@ -175,5 +175,6 @@ pub use crate::utf16::{
+     Utf16Display, Utf16StringBuilder, Utf16View, to_well_formed, utf16_formatted, utf16_from_wtf8,
+     utf16_string_external_memory_size,
+ };
++#[cfg(all(not(test), not(target_os = "aluminos")))]
+ pub use crate::utilities::js::{error_code_to_string, system_error_string};
+ pub use libgc_api::{Trace, Visitor};
+diff --git a/Libraries/LibJS/Rust/src/gc/shared_memory.rs b/Libraries/LibJS/Rust/src/gc/shared_memory.rs
+index bf2c50e592f..cd0dd66f383 100644
 --- a/Libraries/LibJS/Rust/src/gc/shared_memory.rs
 +++ b/Libraries/LibJS/Rust/src/gc/shared_memory.rs
-@@ -51,6 +51,8 @@
+@@ -25,6 +25,11 @@ pub type RawDescriptor = std::os::windows::io::RawHandle;
+ #[cfg(windows)]
+ pub const NO_DESCRIPTOR: RawDescriptor = core::ptr::null_mut();
+ 
++#[cfg(target_os = "aluminos")]
++pub type RawDescriptor = core::ffi::c_int;
++#[cfg(target_os = "aluminos")]
++pub const NO_DESCRIPTOR: RawDescriptor = -1;
++
+ /// AsFd, or AsHandle on Windows.
+ pub trait AsSharedMemory {
+     fn as_shared_memory(&self) -> BorrowedSharedMemory<'_>;
+@@ -45,6 +50,8 @@ impl<T: std::os::windows::io::AsHandle> AsSharedMemory for T {
  }
-
- pub fn raw_descriptor(shared_memory: BorrowedSharedMemory<'_>) -> c_int {
+ 
+ pub fn raw_descriptor(shared_memory: BorrowedSharedMemory<'_>) -> RawDescriptor {
 +    #[cfg(target_os = "aluminos")]
 +    { shared_memory.0 }
      #[cfg(unix)]
      {
          std::os::fd::AsRawFd::as_raw_fd(&shared_memory)
-@@ -62,6 +64,8 @@
+@@ -56,6 +63,8 @@ pub fn raw_descriptor(shared_memory: BorrowedSharedMemory<'_>) -> RawDescriptor
  }
-
- pub fn into_raw_descriptor(shared_memory: OwnedSharedMemory) -> c_int {
+ 
+ pub fn into_raw_descriptor(shared_memory: OwnedSharedMemory) -> RawDescriptor {
 +    #[cfg(target_os = "aluminos")]
 +    { core::mem::ManuallyDrop::new(shared_memory).0 }
      #[cfg(unix)]
      {
          std::os::fd::IntoRawFd::into_raw_fd(shared_memory)
-@@ -76,6 +80,8 @@
+@@ -70,6 +79,8 @@ pub fn into_raw_descriptor(shared_memory: OwnedSharedMemory) -> RawDescriptor {
  ///
  /// `descriptor` must be open, and owned by nothing else.
- pub unsafe fn owned_from_raw_descriptor(descriptor: c_int) -> OwnedSharedMemory {
+ pub unsafe fn owned_from_raw_descriptor(descriptor: RawDescriptor) -> OwnedSharedMemory {
 +    #[cfg(target_os = "aluminos")]
 +    { OwnedSharedMemory(descriptor) }
      #[cfg(unix)]
      {
          // SAFETY: As the caller guarantees.
-@@ -92,6 +98,8 @@
- ///
- /// `descriptor` must stay open for `'descriptor`.
- pub unsafe fn borrowed_from_raw_descriptor<'descriptor>(descriptor: c_int) -> BorrowedSharedMemory<'descriptor> {
+@@ -88,6 +99,47 @@ pub unsafe fn owned_from_raw_descriptor(descriptor: RawDescriptor) -> OwnedShare
+ pub unsafe fn borrowed_from_raw_descriptor<'descriptor>(
+     descriptor: RawDescriptor,
+ ) -> BorrowedSharedMemory<'descriptor> {
+-    // SAFETY: As the caller guarantees.
+-    unsafe { BorrowedSharedMemory::borrow_raw(descriptor) }
 +    #[cfg(target_os = "aluminos")]
 +    { BorrowedSharedMemory(descriptor, core::marker::PhantomData) }
-     #[cfg(unix)]
-     {
-         // SAFETY: As the caller guarantees.
-@@ -103,3 +111,39 @@
-         unsafe { BorrowedSharedMemory::borrow_raw(handle_from_descriptor(descriptor)) }
-     }
- }
++    #[cfg(not(target_os = "aluminos"))]
++    {
++        // SAFETY: As the caller guarantees.
++        unsafe { BorrowedSharedMemory::borrow_raw(descriptor) }
++    }
++}
 +
 +#[cfg(target_os = "aluminos")]
-+pub struct OwnedSharedMemory(c_int);
++pub struct OwnedSharedMemory(core::ffi::c_int);
 +
 +#[cfg(target_os = "aluminos")]
 +#[derive(Clone, Copy)]
-+pub struct BorrowedSharedMemory<'a>(c_int, core::marker::PhantomData<&'a OwnedSharedMemory>);
++pub struct BorrowedSharedMemory<'a>(core::ffi::c_int, core::marker::PhantomData<&'a OwnedSharedMemory>);
 +
 +#[cfg(target_os = "aluminos")]
 +impl AsSharedMemory for OwnedSharedMemory {
@@ -108,7 +128,7 @@
 +#[cfg(target_os = "aluminos")]
 +impl Drop for OwnedSharedMemory {
 +    fn drop(&mut self) {
-+        unsafe extern "C" { fn close(fd: c_int) -> c_int; }
++        unsafe extern "C" { fn close(fd: core::ffi::c_int) -> core::ffi::c_int; }
 +        unsafe { close(self.0); }
 +    }
 +}
@@ -116,178 +136,25 @@
 +#[cfg(target_os = "aluminos")]
 +impl BorrowedSharedMemory<'_> {
 +    pub fn try_clone_to_owned(self) -> std::io::Result<OwnedSharedMemory> {
-+        unsafe extern "C" { fn dup(fd: c_int) -> c_int; }
++        unsafe extern "C" { fn dup(fd: core::ffi::c_int) -> core::ffi::c_int; }
 +        let fd = unsafe { dup(self.0) };
 +        if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(OwnedSharedMemory(fd)) }
 +    }
-+}
---- a/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
-+++ b/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
-@@ -97,23 +97,12 @@
-     }
  }
-
--/// The read end of the pipe of a message.
--#[cfg(unix)]
--pub type SharedStoreLifeline = std::os::fd::OwnedFd;
--#[cfg(windows)]
--pub type SharedStoreLifeline = std::os::windows::io::OwnedHandle;
--
--/// The lifeline as the descriptor that LibIPC and C++ pass around, which the caller then owns.
-+use crate::gc::shared_memory::{self, AsSharedMemory};
-+
-+pub type SharedStoreLifeline = shared_memory::OwnedSharedMemory;
-+
- pub fn lifeline_into_raw_descriptor(lifeline: SharedStoreLifeline) -> c_int {
--    #[cfg(unix)]
--    {
--        std::os::fd::IntoRawFd::into_raw_fd(lifeline)
--    }
--    #[cfg(windows)]
--    {
--        // AK's to_fd() keeps the low 32 bits, which hold every value a kernel handle can have.
--        std::os::windows::io::IntoRawHandle::into_raw_handle(lifeline) as isize as c_int
--    }
-+    shared_memory::into_raw_descriptor(lifeline)
- }
-
- /// The lifeline behind a descriptor of LibIPC.
-@@ -132,19 +121,7 @@
- ///
- /// `descriptor` must stay open for the call.
- pub unsafe fn duplicate_lifeline_from_raw_descriptor(descriptor: c_int) -> std::io::Result<SharedStoreLifeline> {
--    #[cfg(unix)]
--    {
--        // SAFETY: As the caller guarantees.
--        unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) }.try_clone_to_owned()
--    }
--    #[cfg(windows)]
--    {
--        // SAFETY: As the caller guarantees. AK's to_handle() sign-extends the int.
--        unsafe {
--            std::os::windows::io::BorrowedHandle::borrow_raw(descriptor as isize as std::os::windows::io::RawHandle)
--        }
--        .try_clone_to_owned()
--    }
-+    unsafe { shared_memory::borrowed_from_raw_descriptor(descriptor) }.try_clone_to_owned()
- }
-
- /// Something that a message names, which the agents of the process share: a store, or the shared memory of an embedder.
-@@ -163,7 +140,7 @@
-     pub fn duplicate_lifeline(&self) -> Option<SharedStoreLifeline> {
-         match self {
-             Self::Counted(stores) => pin_stores_for_a_message(stores.clone()).ok(),
--            Self::Lifeline(lifeline) => lifeline.try_clone().ok(),
-+            Self::Lifeline(lifeline) => lifeline.as_shared_memory().try_clone_to_owned().ok(),
-         }
-     }
-
-@@ -188,8 +165,10 @@
- /// Stores that a message keeps alive, until the last duplicate of its lifeline is closed.
- struct PinnedStores {
-     /// The write end of the pipe, which only ever reports that the read end is gone.
--    #[cfg(unix)]
-+    #[cfg(all(unix, not(target_os = "aluminos")))]
-     write_end: std::io::PipeWriter,
-+    #[cfg(target_os = "aluminos")]
-+    write_end: SharedStoreLifeline,
-     /// NB: Only dropped for what it keeps alive.
-     _stores: Vec<SharedByMessage>,
- }
-@@ -199,7 +178,7 @@
-     PINNED_STORES.lock().unwrap_or_else(PoisonError::into_inner)
- }
-
--#[cfg(unix)]
-+#[cfg(all(unix, not(target_os = "aluminos")))]
- fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
-     use std::os::fd::AsRawFd;
-
-@@ -225,6 +204,14 @@
-     .collect()
- }
-
-+#[cfg(target_os = "aluminos")]
-+fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
-+    unsafe extern "C" { fn aluminos_libc_descriptor_is_unique(fd: c_int) -> bool; }
-+    pins.extract_if(.., |pin| unsafe {
-+        aluminos_libc_descriptor_is_unique(shared_memory::raw_descriptor(pin.write_end.as_shared_memory()))
-+    }).collect()
-+}
-+
- // FIXME: Find out on Windows when the last duplicate of a lifeline is closed. Until then, the stores of a message stay
- //        for as long as the process does.
- #[cfg(windows)]
-@@ -241,10 +228,22 @@
- }
-
- /// A new lifeline that keeps `stores` for as long as it, or a duplicate of it, is open anywhere.
--#[cfg(unix)]
-+#[cfg(any(unix, target_os = "aluminos"))]
- fn pin_stores_for_a_message(stores: Vec<SharedByMessage>) -> std::io::Result<SharedStoreLifeline> {
-     release_stores_of_lost_messages();
-+    #[cfg(not(target_os = "aluminos"))]
-     let (read_end, write_end) = std::io::pipe()?;
-+    #[cfg(target_os = "aluminos")]
-+    let (read_end, write_end) = {
-+        unsafe extern "C" { fn aluminos_js_create_lifeline() -> c_int; }
-+        let fd = unsafe { aluminos_js_create_lifeline() };
-+        if fd < 0 {
-+            return Err(std::io::Error::last_os_error());
-+        }
-+        let owner = unsafe { lifeline_from_raw_descriptor(fd) };
-+        let transferable = owner.as_shared_memory().try_clone_to_owned()?;
-+        (transferable, owner)
-+    };
-     pinned_stores().push(PinnedStores {
-         write_end,
-         _stores: stores,
---- a/Libraries/LibJS/Runtime/ArrayBuffer.cpp
-+++ b/Libraries/LibJS/Runtime/ArrayBuffer.cpp
-@@ -354,3 +354,14 @@
- }
-
- }
-+
-+#ifdef AK_OS_ALUMINOS
-+#    include <fcntl.h>
-+
-+extern "C" int aluminos_js_create_lifeline()
-+{
-+    // Each open creates a distinct file description. The registry retains one
-+    // descriptor until every transferable duplicate has been closed.
-+    return open("/dev/null", O_RDONLY | O_CLOEXEC);
-+}
-+#endif
---- a/Libraries/LibJS/Rust/src/standard_output.rs
-+++ b/Libraries/LibJS/Rust/src/standard_output.rs
-@@ -103,6 +103,14 @@
- }
-
- impl Write for UnbufferedWriter {
-+    #[cfg(target_os = "aluminos")]
-+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-+        unsafe extern "C" { fn write(fd:i32, buffer:*const u8, length:usize)->isize; }
-+        let fd=match self.stream { StandardStream::Output=>1, StandardStream::Error=>2 };
-+        let result=unsafe { write(fd,bytes.as_ptr(),bytes.len()) };
-+        usize::try_from(result).map_err(|_| io::Error::last_os_error())
-+    }
-+
-     #[cfg(unix)]
-     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-         let file_descriptor = match self.stream {
+diff --git a/Libraries/LibJS/Rust/src/interpreter/interpreter_stack.rs b/Libraries/LibJS/Rust/src/interpreter/interpreter_stack.rs
+index b4cf4909e05..9e671a2955e 100644
 --- a/Libraries/LibJS/Rust/src/interpreter/interpreter_stack.rs
 +++ b/Libraries/LibJS/Rust/src/interpreter/interpreter_stack.rs
 @@ -4,7 +4,7 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
-
+ 
 -#[cfg(windows)]
 +#[cfg(any(windows, target_os = "aluminos"))]
  use std::alloc::{Layout, alloc, dealloc};
-
+ 
  use core::cell::Cell;
-@@ -29,14 +29,14 @@
+@@ -29,14 +29,14 @@ impl InterpreterStackMemory {
      /// What lies past the limit, for allocate_past_limit(). Once a frame is in here, no script can get a frame until it
      /// is gone. So this holds what the steps of a native function nest to at most.
      const RESERVE_SIZE: usize = 64 * 1024;
@@ -297,14 +164,14 @@
          Ok(layout) => layout,
          Err(_) => panic!("the interpreter stack layout is valid"),
      };
-
+ 
      pub fn allocate() -> Self {
 -        #[cfg(not(windows))]
 +        #[cfg(all(not(windows), not(target_os = "aluminos")))]
          {
              // Map the stack anonymously so unused pages are never committed or backed by heap segments until touched.
              // SAFETY: An anonymous private mapping has no preconditions.
-@@ -55,7 +55,7 @@
+@@ -55,7 +55,7 @@ impl InterpreterStackMemory {
                  memory: NonNull::new(memory.cast()).expect("mapped interpreter stack is non-null"),
              }
          }
@@ -313,8 +180,8 @@
          {
              // SAFETY: The layout has a non-zero size.
              let memory = unsafe { alloc(Self::LAYOUT) };
-@@ -78,12 +78,12 @@
-
+@@ -78,12 +78,12 @@ impl InterpreterStackMemory {
+ 
  impl Drop for InterpreterStackMemory {
      fn drop(&mut self) {
 -        #[cfg(not(windows))]
@@ -328,10 +195,12 @@
          {
              // SAFETY: The memory was allocated with this layout.
              unsafe { dealloc(self.memory.as_ptr(), Self::LAYOUT) };
+diff --git a/Libraries/LibJS/Rust/src/interpreter/vm.rs b/Libraries/LibJS/Rust/src/interpreter/vm.rs
+index e9a83cae03d..054c6f512c4 100644
 --- a/Libraries/LibJS/Rust/src/interpreter/vm.rs
 +++ b/Libraries/LibJS/Rust/src/interpreter/vm.rs
-@@ -120,18 +120,18 @@
-
+@@ -122,18 +122,18 @@ pub enum CompilationType {
+ 
  /// Backing memory for `Vm`'s native function table, mapped anonymously on Unix so unused entries do not fault in pages.
  struct NativeFunctionTableMemory {
 -    #[cfg(not(windows))]
@@ -341,19 +210,19 @@
 +    #[cfg(any(windows, target_os = "aluminos"))]
      entries: Box<[NativeFunctionTableEntry]>,
  }
-
+ 
  impl NativeFunctionTableMemory {
 -    #[cfg(not(windows))]
 +    #[cfg(all(not(windows), not(target_os = "aluminos")))]
      const BYTE_SIZE: usize = NATIVE_FUNCTION_TABLE_CAPACITY * size_of::<NativeFunctionTableEntry>();
-
+ 
      fn allocate() -> Self {
 -        #[cfg(not(windows))]
 +        #[cfg(all(not(windows), not(target_os = "aluminos")))]
          {
              // SAFETY: An anonymous private mapping is zero-initialized by the OS, which is a valid
              // NativeFunctionTableEntry (no function and the first function type).
-@@ -150,7 +150,7 @@
+@@ -152,7 +152,7 @@ impl NativeFunctionTableMemory {
                  entries: NonNull::new(memory.cast()).expect("mapped native function table is non-null"),
              }
          }
@@ -362,9 +231,9 @@
          {
              // SAFETY: An all-zero NativeFunctionTableEntry is valid: no function and the first function type.
              let entries = unsafe {
-@@ -161,42 +161,42 @@
+@@ -163,42 +163,42 @@ impl NativeFunctionTableMemory {
      }
-
+ 
      fn as_ptr(&self) -> *const NativeFunctionTableEntry {
 -        #[cfg(not(windows))]
 +        #[cfg(all(not(windows), not(target_os = "aluminos")))]
@@ -377,7 +246,7 @@
              self.entries.as_ptr()
          }
      }
-
+ 
      fn as_slice(&self) -> &[NativeFunctionTableEntry] {
 -        #[cfg(not(windows))]
 +        #[cfg(all(not(windows), not(target_os = "aluminos")))]
@@ -391,7 +260,7 @@
              &self.entries
          }
      }
-
+ 
      fn as_mut_slice(&mut self) -> &mut [NativeFunctionTableEntry] {
 -        #[cfg(not(windows))]
 +        #[cfg(all(not(windows), not(target_os = "aluminos")))]
@@ -406,15 +275,204 @@
          }
      }
  }
-
+ 
 -#[cfg(not(windows))]
 +#[cfg(all(not(windows), not(target_os = "aluminos")))]
  impl Drop for NativeFunctionTableMemory {
      fn drop(&mut self) {
          // SAFETY: `entries` was mapped with `mmap` of `Self::BYTE_SIZE` bytes in `allocate()`.
+diff --git a/Libraries/LibJS/Rust/src/lib.rs b/Libraries/LibJS/Rust/src/lib.rs
+index e41320440d9..4e4cc66094e 100644
+--- a/Libraries/LibJS/Rust/src/lib.rs
++++ b/Libraries/LibJS/Rust/src/lib.rs
+@@ -96,7 +96,7 @@ pub mod compile;
+ pub mod console;
+ #[cfg(not(test))]
+ pub mod console_log_level;
+-#[cfg(not(test))]
++#[cfg(all(not(test), not(target_os = "aluminos")))]
+ pub mod contrib;
+ #[cfg(not(test))]
+ pub mod debugger;
+@@ -168,7 +168,7 @@ pub mod tokenize;
+ #[cfg(not(test))]
+ pub mod unicode;
+ pub mod utf16;
+-#[cfg(not(test))]
++#[cfg(all(not(test), not(target_os = "aluminos")))]
+ pub mod utilities;
+ mod work_zone;
+ 
+@@ -181,3 +181,6 @@ pub(crate) use libjs_parser::u32_from_usize;
+ mod layout_static_assertions {
+     include!(concat!(env!("OUT_DIR"), "/layout_static_assertions.rs"));
+ }
++
++#[cfg(target_os = "aluminos")]
++mod aluminos;
+diff --git a/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs b/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
+index 98f88b42d7d..a1ee85e568d 100644
+--- a/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
++++ b/Libraries/LibJS/Rust/src/runtime/shared_backing_store.rs
+@@ -97,22 +97,13 @@ impl Drop for SharedBackingStore {
+     }
+ }
+ 
+-/// The read end of the pipe of a message.
+-#[cfg(unix)]
+-pub type SharedStoreLifeline = std::os::fd::OwnedFd;
+-#[cfg(windows)]
+-pub type SharedStoreLifeline = std::os::windows::io::OwnedHandle;
++use crate::gc::shared_memory::{self, AsSharedMemory};
++
++pub type SharedStoreLifeline = shared_memory::OwnedSharedMemory;
+ 
+ /// The lifeline as the descriptor that LibIPC and C++ pass around, which the caller then owns.
+ pub fn lifeline_into_raw_descriptor(lifeline: SharedStoreLifeline) -> RawDescriptor {
+-    #[cfg(unix)]
+-    {
+-        std::os::fd::IntoRawFd::into_raw_fd(lifeline)
+-    }
+-    #[cfg(windows)]
+-    {
+-        std::os::windows::io::IntoRawHandle::into_raw_handle(lifeline)
+-    }
++    shared_memory::into_raw_descriptor(lifeline)
+ }
+ 
+ /// The lifeline behind a descriptor of LibIPC.
+@@ -133,16 +124,8 @@ pub unsafe fn lifeline_from_raw_descriptor(descriptor: RawDescriptor) -> SharedS
+ pub unsafe fn duplicate_lifeline_from_raw_descriptor(
+     descriptor: RawDescriptor,
+ ) -> std::io::Result<SharedStoreLifeline> {
+-    #[cfg(unix)]
+-    {
+-        // SAFETY: As the caller guarantees.
+-        unsafe { std::os::fd::BorrowedFd::borrow_raw(descriptor) }.try_clone_to_owned()
+-    }
+-    #[cfg(windows)]
+-    {
+-        // SAFETY: As the caller guarantees.
+-        unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(descriptor) }.try_clone_to_owned()
+-    }
++    // SAFETY: As the caller guarantees.
++    unsafe { shared_memory::borrowed_from_raw_descriptor(descriptor) }.try_clone_to_owned()
+ }
+ 
+ /// Something that a message names, which the agents of the process share: a store, or the shared memory of an embedder.
+@@ -161,7 +144,7 @@ impl SharedStorePin {
+     pub fn duplicate_lifeline(&self) -> Option<SharedStoreLifeline> {
+         match self {
+             Self::Counted(stores) => pin_stores_for_a_message(stores.clone()).ok(),
+-            Self::Lifeline(lifeline) => lifeline.try_clone().ok(),
++            Self::Lifeline(lifeline) => lifeline.as_shared_memory().try_clone_to_owned().ok(),
+         }
+     }
+ 
+@@ -186,8 +169,10 @@ impl SharedStorePin {
+ /// Stores that a message keeps alive, until the last duplicate of its lifeline is closed.
+ struct PinnedStores {
+     /// The write end of the pipe, which only ever reports that the read end is gone.
+-    #[cfg(unix)]
++    #[cfg(all(unix, not(target_os = "aluminos")))]
+     write_end: std::io::PipeWriter,
++    #[cfg(target_os = "aluminos")]
++    write_end: SharedStoreLifeline,
+     /// NB: Only dropped for what it keeps alive.
+     _stores: Vec<SharedByMessage>,
+ }
+@@ -197,7 +182,7 @@ fn pinned_stores() -> std::sync::MutexGuard<'static, Vec<PinnedStores>> {
+     PINNED_STORES.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+-#[cfg(unix)]
++#[cfg(all(unix, not(target_os = "aluminos")))]
+ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
+     use std::os::fd::AsRawFd;
+ 
+@@ -223,6 +208,14 @@ fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
+     .collect()
+ }
+ 
++#[cfg(target_os = "aluminos")]
++fn take_pins_nothing_holds(pins: &mut Vec<PinnedStores>) -> Vec<PinnedStores> {
++    unsafe extern "C" { fn aluminos_libc_descriptor_is_unique(fd: core::ffi::c_int) -> bool; }
++    pins.extract_if(.., |pin| unsafe {
++        aluminos_libc_descriptor_is_unique(shared_memory::raw_descriptor(pin.write_end.as_shared_memory()))
++    }).collect()
++}
++
+ // FIXME: Find out on Windows when the last duplicate of a lifeline is closed. Until then, the stores of a message stay
+ //        for as long as the process does.
+ #[cfg(windows)]
+@@ -239,10 +232,22 @@ pub fn release_stores_of_lost_messages() {
+ }
+ 
+ /// A new lifeline that keeps `stores` for as long as it, or a duplicate of it, is open anywhere.
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "aluminos"))]
+ fn pin_stores_for_a_message(stores: Vec<SharedByMessage>) -> std::io::Result<SharedStoreLifeline> {
+     release_stores_of_lost_messages();
++    #[cfg(not(target_os = "aluminos"))]
+     let (read_end, write_end) = std::io::pipe()?;
++    #[cfg(target_os = "aluminos")]
++    let (read_end, write_end) = {
++        unsafe extern "C" { fn aluminos_js_create_lifeline() -> core::ffi::c_int; }
++        let fd = unsafe { aluminos_js_create_lifeline() };
++        if fd < 0 {
++            return Err(std::io::Error::last_os_error());
++        }
++        let owner = unsafe { lifeline_from_raw_descriptor(fd) };
++        let transferable = owner.as_shared_memory().try_clone_to_owned()?;
++        (transferable, owner)
++    };
+     pinned_stores().push(PinnedStores {
+         write_end,
+         _stores: stores,
+diff --git a/Libraries/LibJS/Rust/src/standard_output.rs b/Libraries/LibJS/Rust/src/standard_output.rs
+index 1349502dc28..0bc6d74a362 100644
+--- a/Libraries/LibJS/Rust/src/standard_output.rs
++++ b/Libraries/LibJS/Rust/src/standard_output.rs
+@@ -97,6 +97,14 @@ impl UnbufferedWriter {
+ }
+ 
+ impl Write for UnbufferedWriter {
++    #[cfg(target_os = "aluminos")]
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        unsafe extern "C" { fn write(fd:i32, buffer:*const u8, length:usize)->isize; }
++        let fd=match self.stream { StandardStream::Output=>1, StandardStream::Error=>2 };
++        let result=unsafe { write(fd,bytes.as_ptr(),bytes.len()) };
++        usize::try_from(result).map_err(|_| io::Error::last_os_error())
++    }
++
+     #[cfg(unix)]
+     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+         let file_descriptor = match self.stream {
+diff --git a/Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs b/Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs
+index ce710357fe2..57d5984d3d0 100644
 --- a/Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs
 +++ b/Libraries/LibWeb/Bindings/Rust/src/file_system/entry.rs
-@@ -327,6 +327,13 @@
+@@ -162,6 +162,10 @@
+ type RawDescriptor = std::os::windows::io::RawHandle;
+ #[cfg(windows)]
+ const NO_DESCRIPTOR: RawDescriptor = core::ptr::null_mut();
++#[cfg(target_os = "aluminos")]
++type RawDescriptor = core::ffi::c_int;
++#[cfg(target_os = "aluminos")]
++const NO_DESCRIPTOR: RawDescriptor = -1;
+ 
+ /// What the bucket file system of an environment answered, as LibWeb/Bindings/RustBindingsServices.cpp declares it.
+ #[repr(C)]
+@@ -247,6 +251,8 @@
+     #[cfg(windows)]
+     // SAFETY: LibWeb hands the handle over.
+     return Some(unsafe { std::os::windows::io::FromRawHandle::from_raw_handle(raw) });
++    #[cfg(target_os = "aluminos")]
++    return None;
+ }
+ 
+ /// Asks the bucket file system of the environment, on the thread of the environment.
+@@ -336,6 +342,13 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
      return std::os::unix::fs::FileExt::read_at(file, buffer, offset);
      #[cfg(windows)]
      return std::os::windows::fs::FileExt::seek_read(file, buffer, offset);
@@ -426,9 +484,9 @@
 +        return handle.read(buffer);
 +    }
  }
-
+ 
  fn write_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
-@@ -334,6 +341,13 @@
+@@ -343,6 +356,13 @@ fn write_at(file: &File, buffer: &[u8], offset: u64) -> io::Result<usize> {
      return std::os::unix::fs::FileExt::write_at(file, buffer, offset);
      #[cfg(windows)]
      return std::os::windows::fs::FileExt::seek_write(file, buffer, offset);
@@ -440,5 +498,5 @@
 +        return handle.write(buffer);
 +    }
  }
-
+ 
  /// The binary data and the modification timestamp of a file entry at one time.

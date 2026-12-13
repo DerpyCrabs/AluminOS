@@ -10,6 +10,7 @@
 #include <LibJS/Runtime/FunctionObject.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibWeb/Page/DerpBirdScriptBindings.h>
 #include <LibGC/Root.h>
 #include "../services/NativeWebUI.h"
 #include "../services/NativeActions.h"
@@ -362,8 +363,8 @@ uint32_t current_browser_probe()
                 documents.revoke(43);
                 VERIFY(!documents.document(43));
                 VERIFY(native_document_calls == 1);
-                Web::HTML::TemporaryExecutionContext context(*static_cast<JS::FunctionObject&>(*retained_binding.value()).realm());
-                auto result = JS::call(Web::Bindings::main_thread_vm(), JS::Value(&*retained_binding.value()), JS::js_undefined());
+                Web::HTML::TemporaryExecutionContext context(Web::derpbird_settings_for_realm(*static_cast<JS::FunctionObject&>(*retained_binding.value()).realm()));
+                auto result = JS::call(JS::VM::the(), JS::Value(&*retained_binding.value()), JS::js_undefined());
                 VERIFY(result.is_error());
                 retained_binding.clear();
                 return JsonValue(true);

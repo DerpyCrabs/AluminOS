@@ -1,63 +1,58 @@
---- a/Services/WebContent/WebContentClient.ipc
-+++ b/Services/WebContent/WebContentClient.ipc
-@@ -273,7 +273,7 @@
-     did_show_validation_message(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint position, Utf16String message) =|
-     did_request_select_dropdown(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
-     did_finish_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_result) =|
--    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
-+    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, u64 editor_id, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
-     did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|
-     did_change_background_color(Web::PageId page_id, Gfx::Color color) =|
+diff --git a/Libraries/LibWeb/DOM/Document.cpp b/Libraries/LibWeb/DOM/Document.cpp
+index daa7e5db130..597576e31fd 100644
+--- a/Libraries/LibWeb/DOM/Document.cpp
++++ b/Libraries/LibWeb/DOM/Document.cpp
+@@ -4560,6 +4560,7 @@ void Document::set_focused_area(GC::Ptr<Node> node, InvalidateFocusPseudoClasses
+     page().client().derpbird_credential_focus_changed(*this);
+     if (m_active_element == old_active_element)
+         report_accessibility_focus();
++    page().client().page_did_change_input_method_state();
  
---- a/Libraries/LibWebView/WebContentPage.h
-+++ b/Libraries/LibWebView/WebContentPage.h
-@@ -367,7 +367,7 @@
-     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
-     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
-     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
--    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
-+    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, u64 editor_id, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
-     virtual void did_change_theme_color(Gfx::Color color) override;
-     virtual void did_change_background_color(Gfx::Color color) override;
-     virtual void did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item, String, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
---- a/Libraries/LibWebView/WebContentPage.cpp
-+++ b/Libraries/LibWebView/WebContentPage.cpp
-@@ -2290,7 +2290,7 @@
-     }
+     // NB: The spellchecker hears of focus only in a document with a navigable, and the writing suggestion only drops
+     //     what shows or is on its way.
+diff --git a/Libraries/LibWeb/DOM/SelectionchangeEventDispatching.h b/Libraries/LibWeb/DOM/SelectionchangeEventDispatching.h
+index a6d22248561..8ff0790f91d 100644
+--- a/Libraries/LibWeb/DOM/SelectionchangeEventDispatching.h
++++ b/Libraries/LibWeb/DOM/SelectionchangeEventDispatching.h
+@@ -68,6 +68,8 @@ void fire_a_selectionchange_event(T& target, Document& document)
+         event_init,
+         HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
+     target.dispatch_event(event);
++    if (document.is_fully_active())
++        document.page().client().page_did_change_input_method_state();
+ 
+     // AD-HOC: When the selection changes, inform the UI to update the primary pasteboard.
+     if (auto& page = document.page(); page.enable_primary_paste()) {
+diff --git a/Libraries/LibWeb/Page/EventHandler.cpp b/Libraries/LibWeb/Page/EventHandler.cpp
+index aebaf3b39a5..f6fc0789817 100644
+--- a/Libraries/LibWeb/Page/EventHandler.cpp
++++ b/Libraries/LibWeb/Page/EventHandler.cpp
+@@ -2667,7 +2667,7 @@ EventResult EventHandler::perform_paste_action(NonnullRefPtr<HTML::DragDataStore
+     // when the trigger finishes carries the state from before the paste. Notify the client here — where every paste
+     // completes — so it can push fresh state. This also covers a canceled paste event — since the page's paste handler
+     // may itself have edited the document.
+-    document->page().client().page_did_complete_paste_action();
++    document->page().client().page_did_change_input_method_state();
+ 
+     return result;
  }
+diff --git a/Libraries/LibWeb/Page/Page.h b/Libraries/LibWeb/Page/Page.h
+index 92dd881cfe3..57cf90ed931 100644
+--- a/Libraries/LibWeb/Page/Page.h
++++ b/Libraries/LibWeb/Page/Page.h
+@@ -1241,6 +1241,7 @@ public:
+     virtual void page_did_complete_paste_action() { }
+     // The focused area changed, or the focused text control changed in a way that the platform input method must know.
+     virtual void page_did_change_input_method_context() { }
++    virtual void page_did_change_input_method_state() { }
+     virtual void page_did_update_primary_selection(Utf16String const&) { }
  
--void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
-+void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, u64 editor_id, bool is_enabled, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
- {
- 
-     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
-@@ -2300,7 +2300,7 @@
-         return;
-     if (caret_rect.has_value())
-         caret_rect->translate_by(traversable.focused_navigable_host_offset());
--    view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
-+    view().set_input_method_state({}, { is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect, editor_id });
- }
- 
- void WebContentPage::did_change_theme_color(Gfx::Color color)
---- a/Libraries/LibWebView/ViewImplementation.h
-+++ b/Libraries/LibWebView/ViewImplementation.h
-@@ -594,10 +594,11 @@
-         Utf16String text_before_cursor;
-         Utf16String text_after_cursor;
-         Optional<Web::DevicePixelRect> caret_rect;
-+        u64 editor_id { 0 };
-     };
- 
-     void set_marked_text_from_input_method(Utf16String const& text);
--    void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0);
-+    void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0, u64 editor_id = 0);
-     void unmark_text_from_input_method();
-     InputMethodState const& input_method_state() const { return m_input_method_state; }
-     void set_input_method_state(Badge<WebContentPage>, InputMethodState);
+     // Every audio context and media element gets its own, which plays its sound for this page.
+diff --git a/Libraries/LibWebView/ViewImplementation.cpp b/Libraries/LibWebView/ViewImplementation.cpp
+index 0f98a4e9122..3e0ff92cb8a 100644
 --- a/Libraries/LibWebView/ViewImplementation.cpp
 +++ b/Libraries/LibWebView/ViewImplementation.cpp
-@@ -3656,12 +3656,12 @@
+@@ -4023,12 +4023,12 @@ void ViewImplementation::set_marked_text_from_input_method(Utf16String const& te
      host.async_set_marked_text_from_input_method(text);
  }
  
@@ -72,31 +67,63 @@
  }
  
  void ViewImplementation::allow_text_replacement_request_for(u32 typed_code_point)
---- a/Services/WebContent/ConnectionFromClient.h
-+++ b/Services/WebContent/ConnectionFromClient.h
-@@ -365,7 +365,7 @@
-     virtual void paste(Web::PageId page_id, Utf16String text) override;
-     virtual void paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) override;
-     virtual void set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) override;
--    virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
-+    virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length, u64 editor_id, i32 expected_cursor, i32 expected_anchor) override;
-     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
+diff --git a/Libraries/LibWebView/ViewImplementation.h b/Libraries/LibWebView/ViewImplementation.h
+index 8ee959d5ef8..f4a2facae5c 100644
+--- a/Libraries/LibWebView/ViewImplementation.h
++++ b/Libraries/LibWebView/ViewImplementation.h
+@@ -648,10 +648,11 @@ public:
+         Utf16String text_before_cursor;
+         Utf16String text_after_cursor;
+         Optional<Web::DevicePixelRect> caret_rect;
++        u64 editor_id { 0 };
+     };
  
-     virtual void system_time_zone_changed() override;
---- a/Services/WebContent/WebContentServer.ipc
-+++ b/Services/WebContent/WebContentServer.ipc
-@@ -275,7 +275,7 @@
-     paste(Web::PageId page_id, Utf16String text) =|
-     paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
-     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
--    commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
-+    commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length, u64 editor_id, i32 expected_cursor, i32 expected_anchor) =|
-     unmark_text_from_input_method(Web::PageId page_id) =|
+     void set_marked_text_from_input_method(Utf16String const& text);
+-    void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0);
++    void commit_text_from_input_method(Utf16String const& text, i32 replacement_start = 0, i32 replacement_length = 0, u64 editor_id = 0);
+     void unmark_text_from_input_method();
+     InputMethodState const& input_method_state() const { return m_input_method_state; }
+     void set_input_method_state(Badge<WebContentPage>, InputMethodState);
+diff --git a/Libraries/LibWebView/WebContentPage.cpp b/Libraries/LibWebView/WebContentPage.cpp
+index c35c9040ff9..26ef67c7e9a 100644
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -3090,7 +3090,7 @@ void WebContentPage::relay_finished_input_event(WebContentPage const& reporting_
+     }
+ }
  
-     find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
+-void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
++void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, u64 editor_id, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor)
+ {
+ 
+     // The page hosting the tab's focused navigable describes its text input, in the viewport of its local root.
+@@ -3100,7 +3100,7 @@ void WebContentPage::did_update_input_method_state(Optional<Web::DevicePixelRect
+         return;
+     if (caret_rect.has_value())
+         caret_rect->translate_by(traversable.focused_navigable_host_offset());
+-    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect });
++    view().set_input_method_state({}, { is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), caret_rect, editor_id });
+ }
+ 
+ void WebContentPage::did_change_theme_color(Gfx::Color color)
+diff --git a/Libraries/LibWebView/WebContentPage.h b/Libraries/LibWebView/WebContentPage.h
+index 478522d3d51..a6d55ff73f3 100644
+--- a/Libraries/LibWebView/WebContentPage.h
++++ b/Libraries/LibWebView/WebContentPage.h
+@@ -384,7 +384,7 @@ private:
+     virtual void did_focus_web_authentication_field(Web::HTML::CrossProcessId document_id) override;
+     virtual void did_request_file_picker(Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files) override;
+     virtual void did_finish_handling_input_event(u64 event_id, Web::EventResult event_result) override;
+-    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
++    virtual void did_update_input_method_state(Optional<Web::DevicePixelRect> caret_rect, u64 editor_id, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) override;
+     virtual void did_change_theme_color(Gfx::Color color) override;
+     virtual void did_change_background_color(Gfx::Color color) override;
+     virtual void did_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item, String, Optional<Web::HTML::CrossProcessId> writing_document_id) override;
+diff --git a/Services/WebContent/ConnectionFromClient.cpp b/Services/WebContent/ConnectionFromClient.cpp
+index ebb69c78c83..7389176735c 100644
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -3588,46 +3588,27 @@
+@@ -3542,47 +3542,28 @@ void ConnectionFromClient::set_marked_text_from_input_method(Web::PageId page_id
      update_input_method_state(page_id);
  }
  
@@ -133,14 +160,14 @@
      Optional<Web::DevicePixelRect> caret_rect;
 +    u64 editor_id = 0;
      bool is_enabled = false;
+     bool is_sensitive = false;
      i32 cursor_position = 0;
      i32 anchor_position = 0;
      Utf16String text_before_cursor;
      Utf16String text_after_cursor;
--
--    auto navigable = page->page().hosted_focused_navigable();
 +};
-+
+ 
+-    auto navigable = page->page().hosted_focused_navigable();
 +static NativeInputMethodState input_method_state(PageClient& page)
 +{
 +    NativeInputMethodState state;
@@ -153,22 +180,32 @@
 +            state.caret_rect = page.page().enclosing_device_rect(*rect);
  
          if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-             if (text_control->selection_applies()) {
-@@ -3642,19 +3623,19 @@
+             auto const& html_element = text_control->text_control_to_html_element();
+@@ -3590,8 +3571,8 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
+             if (input_element && input_element->type_state() == Web::HTML::HTMLInputElement::TypeAttributeState::Password) {
+                 // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
+                 //     works without surrounding text.
+-                is_enabled = input_element->is_mutable();
+-                is_sensitive = true;
++                state.is_enabled = input_element->is_mutable();
++                state.is_sensitive = true;
+             } else if (text_control->selection_applies()) {
+                 auto value = text_control->relevant_value();
+                 auto selection_start = text_control->selection_start();
+@@ -3603,19 +3584,19 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
+                 auto text_after_length = min(value_length - cursor, maximum_input_method_surrounding_text_length);
  
-                 auto const& html_element = text_control->text_control_to_html_element();
-                 if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element))
+                 if (input_element)
 -                    is_enabled = input_element->is_mutable();
 +                    state.is_enabled = input_element->is_mutable();
                  else if (auto const* text_area_element = as_if<Web::HTML::HTMLTextAreaElement>(html_element))
 -                    is_enabled = text_area_element->is_mutable();
--
++                    state.is_enabled = text_area_element->is_mutable();
+ 
 -                cursor_position = AK::clamp_to<i32>(cursor);
 -                anchor_position = AK::clamp_to<i32>(anchor);
 -                text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, cursor - text_before_start));
 -                text_after_cursor = Utf16String::from_utf16(value.substring_view(cursor, text_after_length));
-+                    state.is_enabled = text_area_element->is_mutable();
-+
 +                state.cursor_position = AK::clamp_to<i32>(cursor);
 +                state.anchor_position = AK::clamp_to<i32>(anchor);
 +                state.text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, cursor - text_before_start));
@@ -182,7 +219,7 @@
  
              // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
              // reports exactly the text a replacement request can reach. With the caret between elements, an empty
-@@ -3670,16 +3651,48 @@
+@@ -3631,16 +3612,48 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
                      auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
                      auto text_after_length = min(data_length - cursor, maximum_input_method_surrounding_text_length);
  
@@ -199,7 +236,7 @@
          }
      }
  
--    async_did_update_input_method_state(page_id, caret_rect, is_enabled, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
+-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor));
 +    return state;
 +}
 +
@@ -232,72 +269,74 @@
 +        return;
 +
 +    auto state = input_method_state(*page);
-+    async_did_update_input_method_state(page_id, state.caret_rect, state.editor_id, state.is_enabled, state.cursor_position, state.anchor_position, move(state.text_before_cursor), move(state.text_after_cursor));
++    async_did_update_input_method_state(page_id, state.caret_rect, state.editor_id, state.is_enabled, state.is_sensitive, state.cursor_position, state.anchor_position, move(state.text_before_cursor), move(state.text_after_cursor));
  }
  
  void ConnectionFromClient::set_derpbird_user_styles(Web::PageId page_id, JsonValue sections)
+diff --git a/Services/WebContent/ConnectionFromClient.h b/Services/WebContent/ConnectionFromClient.h
+index 6e1b5324aec..0dfe204f2fc 100644
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -408,7 +408,7 @@ private:
+     virtual void paste(Web::PageId page_id, Utf16String text) override;
+     virtual void paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) override;
+     virtual void set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) override;
+-    virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) override;
++    virtual void commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length, u64 editor_id, i32 expected_cursor, i32 expected_anchor) override;
+     virtual void unmark_text_from_input_method(Web::PageId page_id) override;
+ 
+     virtual void system_time_zone_changed() override;
+diff --git a/Services/WebContent/PageClient.cpp b/Services/WebContent/PageClient.cpp
+index 3756e58982d..22acd52a2be 100644
 --- a/Services/WebContent/PageClient.cpp
 +++ b/Services/WebContent/PageClient.cpp
-@@ -2386,7 +2386,7 @@
-     client().async_did_request_primary_paste(m_id);
- }
- 
--void PageClient::page_did_complete_paste_action()
-+void PageClient::page_did_change_input_method_state()
+@@ -2628,6 +2628,11 @@ void PageClient::page_did_complete_paste_action()
  {
      client().update_input_method_state(m_id);
  }
++
++void PageClient::page_did_change_input_method_state()
++{
++    client().update_input_method_state(m_id);
++}
+ 
+ void PageClient::page_did_change_input_method_context()
+ {
+diff --git a/Services/WebContent/PageClient.h b/Services/WebContent/PageClient.h
+index d4b711c6b28..5155d14264b 100644
 --- a/Services/WebContent/PageClient.h
 +++ b/Services/WebContent/PageClient.h
-@@ -452,7 +452,7 @@
-     virtual void page_did_request_writing_suggestion(u64 request_id, Utf16String const& text, u32 caret_offset) override;
-     virtual void page_did_request_text_replacement(u64 request_id, Utf16String const& text) override;
+@@ -460,6 +460,7 @@ private:
      virtual void page_did_request_primary_paste() override;
--    virtual void page_did_complete_paste_action() override;
+     virtual void page_did_complete_paste_action() override;
+     virtual void page_did_change_input_method_context() override;
 +    virtual void page_did_change_input_method_state() override;
      virtual void page_did_update_primary_selection(Utf16String const&) override;
      virtual NonnullRefPtr<Media::AudioOutputFactory> create_audio_output_factory() override;
-     virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager() override;
---- a/Libraries/LibWeb/Page/Page.h
-+++ b/Libraries/LibWeb/Page/Page.h
-@@ -1167,7 +1167,7 @@
-     virtual void page_did_request_writing_suggestion([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text, [[maybe_unused]] u32 caret_offset) { }
-     virtual void page_did_request_text_replacement([[maybe_unused]] u64 request_id, [[maybe_unused]] Utf16String const& text) { }
-     virtual void page_did_request_primary_paste() { }
--    virtual void page_did_complete_paste_action() { }
-+    virtual void page_did_change_input_method_state() { }
-     virtual void page_did_update_primary_selection(Utf16String const&) { }
+     virtual NonnullOwnPtr<MediaClient::RemotePlaybackManager> create_media_playback_manager(Media::PlaybackMode) override;
+diff --git a/Services/WebContent/WebContentClient.ipc b/Services/WebContent/WebContentClient.ipc
+index e1cbadcd51d..04e5187aaee 100644
+--- a/Services/WebContent/WebContentClient.ipc
++++ b/Services/WebContent/WebContentClient.ipc
+@@ -312,7 +312,7 @@ endpoint WebContentClient routed by Web::PageId page_id
+     did_close_select_dropdown(Web::PageId page_id) =|
+     did_request_select_dropdown(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId local_root_id, Gfx::IntPoint content_position, i32 minimum_width, Vector<Web::HTML::SelectItem> items) =|
+     did_finish_handling_input_event(Web::PageId page_id, u64 event_id, Web::EventResult event_result) =|
+-    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
++    did_update_input_method_state(Web::PageId page_id, Optional<Web::DevicePixelRect> caret_rect, u64 editor_id, bool is_enabled, bool is_sensitive, i32 cursor_position, i32 anchor_position, Utf16String text_before_cursor, Utf16String text_after_cursor) =|
+     did_change_theme_color(Web::PageId page_id, Gfx::Color color) =|
+     did_change_background_color(Web::PageId page_id, Gfx::Color color) =|
  
-     // Every audio context and media element gets its own, which plays its sound for this page.
---- a/Libraries/LibWeb/Page/EventHandler.cpp
-+++ b/Libraries/LibWeb/Page/EventHandler.cpp
-@@ -3047,7 +3047,7 @@
-     // when the trigger finishes carries the state from before the paste. Notify the client here — where every paste
-     // completes — so it can push fresh state. This also covers a canceled paste event — since the page's paste handler
-     // may itself have edited the document.
--    document->page().client().page_did_complete_paste_action();
-+    document->page().client().page_did_change_input_method_state();
+diff --git a/Services/WebContent/WebContentServer.ipc b/Services/WebContent/WebContentServer.ipc
+index 17dcbfcd0d6..a54376c4473 100644
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -288,7 +288,7 @@ endpoint WebContentServer routed by Web::PageId page_id
+     paste(Web::PageId page_id, Utf16String text) =|
+     paste_from_clipboard(Web::PageId page_id, Vector<Web::Clipboard::SystemClipboardItem> system_clipboard_data) =|
+     set_marked_text_from_input_method(Web::PageId page_id, Utf16String text) =|
+-    commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
++    commit_text_from_input_method(Web::PageId page_id, Utf16String text, i32 replacement_start, i32 replacement_length, u64 editor_id, i32 expected_cursor, i32 expected_anchor) =|
+     unmark_text_from_input_method(Web::PageId page_id) =|
  
-     return result;
- }
---- a/Libraries/LibWeb/DOM/Document.cpp
-+++ b/Libraries/LibWeb/DOM/Document.cpp
-@@ -4405,6 +4405,7 @@
- 
-     update_active_element();
-     page().client().derpbird_credential_focus_changed(*this);
-+    page().client().page_did_change_input_method_state();
- 
-     if (navigable() && page().spell_checking_available())
-         spell_check_controller().did_focus(m_focused_area);
---- a/Libraries/LibWeb/DOM/SelectionchangeEventDispatching.h
-+++ b/Libraries/LibWeb/DOM/SelectionchangeEventDispatching.h
-@@ -68,6 +68,8 @@
-         event_init,
-         HighResolutionTime::current_high_resolution_time(relevant_global_object(document)));
-     target.dispatch_event(event);
-+    if (document.is_fully_active())
-+        document.page().client().page_did_change_input_method_state();
- 
-     // AD-HOC: When the selection changes, inform the UI to update the primary pasteboard.
-     if (auto& page = document.page(); page.enable_primary_paste()) {
+     find_in_page(Web::PageId page_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|

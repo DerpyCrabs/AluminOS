@@ -10,14 +10,14 @@ public:
     FixtureFontProvider() : m_face(MUST(Gfx::Typeface::try_load_from_temporary_memory({page_font_data, sizeof(page_font_data)}))) { }
     // The finite pixel fixtures ship one face. Resolve generic families through
     // this provider even in ordinary (non-layout-test) WebContent mode.
-    Optional<FlyString> resolve_generic_family(StringView, u16, u8) override { return m_face->family(); }
-    RefPtr<Gfx::Font> get_font(FlyString const& family, float size, unsigned, unsigned, unsigned,
+    Optional<Utf16FlyString> resolve_family(StringView, u16, u8) override { return m_face->family(); }
+    RefPtr<Gfx::Font> get_font(Utf16FlyString const& family, float size, unsigned, unsigned, unsigned,
         Optional<Gfx::FontVariationSettings> const& variations, Optional<Gfx::ShapeFeatures> const& features) override
     {
         if (family != m_face->family()) return nullptr;
         return m_face->font(size, variations.value_or({}), features.value_or({}));
     }
-    void for_each_typeface_with_family_name(FlyString const& family, Function<void(Gfx::Typeface const&)> callback) override
+    void for_each_typeface_with_family_name(Utf16FlyString const& family, Function<void(Gfx::Typeface const&)> callback) override
     {
         if (family == m_face->family()) callback(*m_face);
     }

@@ -1,6 +1,8 @@
+diff --git a/Libraries/LibWebView/HelperProcess.cpp b/Libraries/LibWebView/HelperProcess.cpp
+index 6c7e1ded357..05ae827e9b2 100644
 --- a/Libraries/LibWebView/HelperProcess.cpp
 +++ b/Libraries/LibWebView/HelperProcess.cpp
-@@ -210,6 +210,17 @@
+@@ -204,6 +204,17 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
      auto process_type = WebView::process_type_from_name(server_name).value();
      auto const& browser_options = WebView::Application::browser_options();
  
@@ -18,7 +20,7 @@
      // A policy handed to the wrong helper would confine it as the other one.
      VERIFY(server_name == ByteString::formatted("ladybird-{}", sandbox_policy.name));
  
-@@ -339,6 +350,7 @@
+@@ -337,6 +348,7 @@ static ErrorOr<ChildIdentity> launch_helper_process(StringView server_name, Vect
      }
  
      VERIFY_NOT_REACHED();
@@ -26,7 +28,7 @@
  }
  
  template<typename ClientType, typename... ClientArguments>
-@@ -385,8 +397,14 @@
+@@ -383,8 +395,14 @@ static ErrorOr<NonnullRefPtr<ClientType>> launch_server_process_for(u64 owner_ch
  template<typename ClientType>
  static ErrorOr<void> connect_to_font_service(ClientType& client)
  {

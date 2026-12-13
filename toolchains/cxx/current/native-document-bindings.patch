@@ -1,39 +1,17 @@
---- a/Services/WebContent/WebContentServer.ipc
-+++ b/Services/WebContent/WebContentServer.ipc
-@@ -1,3 +1,4 @@
-+#include <AluminOSNativeRuntime/NativeDocumentBindingsIPC.h>
- #include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
- #include <LibCore/SharedVersion.h>
- #include <LibGfx/Color.h>
-@@ -92,6 +93,7 @@
-     run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params) =|
-     set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state) =|
-     connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) =|
-+    install_native_document_bindings(Web::PageId page_id, Web::HTML::CrossProcessId document_id, NonnullRefPtr<AluminOS::NativeDocumentBindings> bindings) =|
-     connect_to_native_web_ui(Web::PageId page_id, Web::HTML::CrossProcessId document_id, IPC::TransportHandle handle) =|
-     connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) =|
-     connect_to_test_endpoint(IPC::TransportHandle handle) =|
---- a/Services/WebContent/ConnectionFromClient.h
-+++ b/Services/WebContent/ConnectionFromClient.h
-@@ -122,6 +122,7 @@
-     virtual void run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id) override;
-     virtual void did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) override;
-     virtual void connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) override;
-+    virtual void install_native_document_bindings(Web::PageId, Web::HTML::CrossProcessId, NonnullRefPtr<AluminOS::NativeDocumentBindings>) override;
-     virtual void connect_to_native_web_ui(Web::PageId, Web::HTML::CrossProcessId, IPC::TransportHandle) override;
-     virtual void connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) override;
-     virtual void connect_to_test_endpoint(IPC::TransportHandle handle) override;
+diff --git a/Services/WebContent/ConnectionFromClient.cpp b/Services/WebContent/ConnectionFromClient.cpp
+index 5d6c215fea8..089c478cfe1 100644
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -9,6 +9,7 @@
+@@ -9,6 +9,8 @@
   * SPDX-License-Identifier: BSD-2-Clause
   */
  
 +#include <LibWeb/DOM/Event.h>
++#include <LibWeb/Page/DerpBirdScriptBindings.h>
  #include <AK/Debug.h>
  #include <AK/JsonArray.h>
  #include <AK/JsonObject.h>
-@@ -223,6 +224,22 @@
+@@ -238,6 +240,22 @@ void ConnectionFromClient::release_memory()
      });
  }
  
@@ -44,9 +22,9 @@
 +        if (!page->page().has_local_traversable()) return;
 +        auto document = page->page().local_traversable()->active_document();
 +        if (!document || document->id() != document_id || !bindings->allows(document->url()) || !document->is_fully_active()) return;
-+        auto& realm = document->window()->principal_realm();
++        auto& realm = *Web::derpbird_realm_for_window(*document->window(), nullptr);
 +        if (bindings->install(realm, realm.global_object()))
-+            document->dispatch_event(Web::DOM::Event::create(realm.global_object(), "aluminos-native-ready"_fly_string));
++            document->dispatch_event(Web::DOM::Event::create(document->relevant_settings_object(), "aluminos-native-ready"_utf16_fly_string));
 +    }
 +#else
 +    did_misbehave("Native document bindings are unavailable");
@@ -56,3 +34,32 @@
  void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
  {
      auto* font_provider = MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
+diff --git a/Services/WebContent/ConnectionFromClient.h b/Services/WebContent/ConnectionFromClient.h
+index b6e21c5d6ee..e47955732d0 100644
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -144,6 +144,7 @@ private:
+     virtual void run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id) override;
+     virtual void did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) override;
+     virtual void connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) override;
++    virtual void install_native_document_bindings(Web::PageId, Web::HTML::CrossProcessId, NonnullRefPtr<AluminOS::NativeDocumentBindings>) override;
+     virtual void connect_to_native_web_ui(Web::PageId, Web::HTML::CrossProcessId, IPC::TransportHandle) override;
+     virtual void connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) override;
+     virtual void media_server_connection_ready(Optional<IPC::TransportHandle> handle) override;
+diff --git a/Services/WebContent/WebContentServer.ipc b/Services/WebContent/WebContentServer.ipc
+index e09a7a691aa..55cd0f35053 100644
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeDocumentBindingsIPC.h>
+ #include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <LibCore/SharedVersion.h>
+ #include <LibCompositing/Types.h>
+@@ -114,6 +115,7 @@ endpoint WebContentServer routed by Web::PageId page_id
+     set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state) =|
+     resolve_webdriver_bidi_network_interception(Web::Fetch::Infrastructure::FetchControllerToken controller, Web::Fetch::Engine::ContinuationId continuation, Web::Fetch::Engine::NetworkDecision decision, Optional<u64> answer_id) =|
+     connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) =|
++    install_native_document_bindings(Web::PageId page_id, Web::HTML::CrossProcessId document_id, NonnullRefPtr<AluminOS::NativeDocumentBindings> bindings) =|
+     connect_to_native_web_ui(Web::PageId page_id, Web::HTML::CrossProcessId document_id, IPC::TransportHandle handle) =|
+     connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) =|
+     media_server_connection_ready(Optional<IPC::TransportHandle> handle) =|

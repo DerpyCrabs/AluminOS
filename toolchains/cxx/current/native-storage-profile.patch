@@ -1,30 +1,60 @@
---- a/Libraries/LibWebView/WebContentPage.h
-+++ b/Libraries/LibWebView/WebContentPage.h
-@@ -6,6 +6,7 @@
+diff --git a/Libraries/LibWebView/Application.cpp b/Libraries/LibWebView/Application.cpp
+index 458103813f0..3a4bf44d4fb 100644
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -4230,7 +4230,7 @@ Vector<HTTP::Cookie::Cookie> Application::cookies(DevTools::TabDescription const
+     if (!view.has_value())
+         return {};
  
- #pragma once
+-    return view->session().cookie_jar->get_all_cookies();
++    return view->page().cookie_jar().get_all_cookies();
+ }
  
-+#include <AluminOSNativeRuntime/NativeStorageProfile.h>
- #include <AK/HashTable.h>
- #include <AK/Noncopyable.h>
- #include <AK/Optional.h>
-@@ -230,10 +231,13 @@
-     void fail_renderer_owned_downloads();
-     bool has_renderer_owned_downloads() const { return !m_renderer_owned_downloads.is_empty(); }
-     void reset_state_for_testing();
-+    ErrorOr<void> set_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile>);
-+    CookieJar& cookie_jar() const;
+ ErrorOr<void> Application::set_cookie(DevTools::TabDescription const& description, Optional<HTTP::Cookie::Cookie> old_cookie, HTTP::Cookie::Cookie cookie) const
+@@ -4247,7 +4247,7 @@ ErrorOr<void> Application::set_cookie(DevTools::TabDescription const& descriptio
+     if (old_cookie.has_value())
+         old_key = CookieStorageKey { old_cookie->name, old_cookie->domain, old_cookie->host_only, old_cookie->path, old_cookie->partition_key };
  
- private:
-     void update_system_sleep_inhibitor();
-
-+    RefPtr<AluminOS::NativeStorageProfile> m_native_storage_profile;
-     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult);
-     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
-     bool holds_container_of(CanonicalNavigable const& child_frame, StringView message_name);
+-    TRY(view->session().cookie_jar->set_cookie_from_devtools(*url, move(old_key), move(cookie)));
++    TRY(view->page().cookie_jar().set_cookie_from_devtools(*url, move(old_key), move(cookie)));
+     return {};
+ }
+ 
+@@ -4258,7 +4258,7 @@ void Application::delete_cookies(DevTools::TabDescription const& description, Ve
+         return;
+ 
+     for (auto const& cookie : cookies)
+-        view->session().cookie_jar->delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
++        view->page().cookie_jar().delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
+ }
+ 
+ void Application::listen_for_host_cookie_changes(DevTools::TabDescription const& description, OnHostCookieChange on_host_cookie_change) const
+diff --git a/Libraries/LibWebView/CookieJar.cpp b/Libraries/LibWebView/CookieJar.cpp
+index f76b756fa90..8a40cc8755e 100644
+--- a/Libraries/LibWebView/CookieJar.cpp
++++ b/Libraries/LibWebView/CookieJar.cpp
+@@ -20,6 +20,7 @@
+ #include <LibURL/Site.h>
+ #include <LibURL/URL.h>
+ #include <LibWebView/CookieJar.h>
++#include <LibWebView/WebContentPage.h>
+ #include <LibWebView/ViewImplementation.h>
+ 
+ namespace WebView {
+@@ -897,7 +898,7 @@ void CookieJar::TransientStorage::send_cookie_changed_notifications(ReadonlySpan
+     }
+ 
+     ViewImplementation::for_each_view([&](ViewImplementation& view) {
+-        if (view.is_private() != m_is_private)
++        if (&view.page().cookie_jar().m_transient_storage != this)
+             return IterationDecision::Continue;
+ 
+         auto retrieval_host_canonical = HTTP::Cookie::canonicalize_domain(view.url());
+diff --git a/Libraries/LibWebView/WebContentPage.cpp b/Libraries/LibWebView/WebContentPage.cpp
+index eeadc88467e..93c42e5c46d 100644
 --- a/Libraries/LibWebView/WebContentPage.cpp
 +++ b/Libraries/LibWebView/WebContentPage.cpp
-@@ -476,10 +476,24 @@
+@@ -533,10 +533,24 @@ Optional<CanonicalNavigable&> WebContentPage::population_worker_navigable(Web::H
      return *navigable;
  }
  
@@ -49,7 +79,7 @@
      return client().session().storage_jar.ptr();
  }
  
-@@ -4193,7 +4207,7 @@
+@@ -4750,7 +4764,7 @@ void WebContentPage::did_request_delete_all_cookies(u64 request_id, URL::URL url
          return;
      }
  
@@ -58,7 +88,7 @@
      async_did_delete_all_cookies(request_id);
  }
  
-@@ -4479,7 +4493,7 @@
+@@ -5020,7 +5034,7 @@ Messages::WebContentClient::DidRequestStorageUsageResponse WebContentPage::did_r
      auto canonical_key = canonical_storage_key(environment_id);
      if (!canonical_key.has_value())
          return 0;
@@ -66,8 +96,8 @@
 +    auto usage = storage_jar(Web::StorageAPI::StorageEndpointType::LocalStorage)->usage(*canonical_key);
      if (auto* store = client().session().file_system_store.ptr())
          usage += store->usage(*canonical_key);
-     return usage;
-@@ -4790,7 +4804,7 @@
+     usage += IndexedDBRegistry::the().usage(client().session(), *canonical_key);
+@@ -5494,7 +5508,7 @@ void WebContentPage::did_set_cookie(Optional<Web::HTML::EnvironmentId> environme
                  client().did_misbehave("did_set_cookie"sv, "HTTP cookie source"sv);
              return;
          }
@@ -76,7 +106,7 @@
          return;
      }
  
-@@ -4798,7 +4812,7 @@
+@@ -5502,7 +5516,7 @@ void WebContentPage::did_set_cookie(Optional<Web::HTML::EnvironmentId> environme
      if (!partition_context.has_value())
          return;
  
@@ -85,7 +115,7 @@
  }
  
  Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse WebContentPage::did_request_all_cookies_cookiestore(Web::HTML::EnvironmentId const& environment_id, URL::URL url)
-@@ -4807,7 +4821,7 @@
+@@ -5511,7 +5525,7 @@ Messages::WebContentClient::DidRequestAllCookiesCookiestoreResponse WebContentPa
      if (!partition_context.has_value())
          return Vector<HTTP::Cookie::Cookie> {};
  
@@ -94,7 +124,7 @@
  }
  
  Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request_cookie(Optional<Web::HTML::EnvironmentId> const& environment_id, URL::URL url, HTTP::Cookie::Source source)
-@@ -4823,7 +4837,7 @@
+@@ -5527,7 +5541,7 @@ Messages::WebContentClient::DidRequestCookieResponse WebContentPage::did_request
      }
  
      HTTP::Cookie::VersionedCookie cookie;
@@ -103,51 +133,29 @@
      if (source != HTTP::Cookie::Source::Http)
          cookie.cookie_version = view().document_cookie_version(url);
      return cookie;
---- a/Libraries/LibWebView/CookieJar.cpp
-+++ b/Libraries/LibWebView/CookieJar.cpp
-@@ -18,6 +18,7 @@
- #include <LibURL/Site.h>
- #include <LibURL/URL.h>
- #include <LibWebView/CookieJar.h>
-+#include <LibWebView/WebContentPage.h>
- #include <LibWebView/ViewImplementation.h>
+diff --git a/Libraries/LibWebView/WebContentPage.h b/Libraries/LibWebView/WebContentPage.h
+index 793472387c1..527ae8097bd 100644
+--- a/Libraries/LibWebView/WebContentPage.h
++++ b/Libraries/LibWebView/WebContentPage.h
+@@ -6,6 +6,7 @@
  
- namespace WebView {
-@@ -803,7 +804,7 @@
-     }
-
-     ViewImplementation::for_each_view([&](ViewImplementation& view) {
--        if (view.is_private() != m_is_private)
-+        if (&view.page().cookie_jar().m_transient_storage != this)
-             return IterationDecision::Continue;
+ #pragma once
  
-         auto retrieval_host_canonical = HTTP::Cookie::canonicalize_domain(view.url());
---- a/Libraries/LibWebView/Application.cpp
-+++ b/Libraries/LibWebView/Application.cpp
-@@ -3741,7 +3741,7 @@
-     if (!view.has_value())
-         return {};
++#include <AluminOSNativeRuntime/NativeStorageProfile.h>
+ #include <AK/HashTable.h>
+ #include <AK/Noncopyable.h>
+ #include <AK/Optional.h>
+@@ -243,10 +244,13 @@ public:
+     Optional<PresentedBackingStores> take_presented_backing_stores();
+     void release_presented_bitmap(i32 bitmap_id);
+     void reset_state_for_testing();
++    ErrorOr<void> set_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile>);
++    CookieJar& cookie_jar() const;
  
--    return view->session().cookie_jar->get_all_cookies();
-+    return view->page().cookie_jar().get_all_cookies();
- }
+ private:
+     void update_system_sleep_inhibitor();
  
- ErrorOr<void> Application::set_cookie(DevTools::TabDescription const& description, Optional<HTTP::Cookie::Cookie> old_cookie, HTTP::Cookie::Cookie cookie) const
-@@ -3758,7 +3758,7 @@
-     if (old_cookie.has_value())
-         old_key = CookieStorageKey { old_cookie->name, old_cookie->domain, old_cookie->host_only, old_cookie->path, old_cookie->partition_key };
- 
--    TRY(view->session().cookie_jar->set_cookie_from_devtools(*url, move(old_key), move(cookie)));
-+    TRY(view->page().cookie_jar().set_cookie_from_devtools(*url, move(old_key), move(cookie)));
-     return {};
- }
- 
-@@ -3769,7 +3769,7 @@
-         return;
- 
-     for (auto const& cookie : cookies)
--        view->session().cookie_jar->delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
-+        view->page().cookie_jar().delete_cookie({ cookie.name, cookie.domain, cookie.host_only, cookie.path, cookie.partition_key });
- }
- 
- void Application::listen_for_host_cookie_changes(DevTools::TabDescription const& description, OnHostCookieChange on_host_cookie_change) const
++    RefPtr<AluminOS::NativeStorageProfile> m_native_storage_profile;
+     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult);
+     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
+     bool holds_container_of(CanonicalNavigable const& child_frame, StringView message_name);

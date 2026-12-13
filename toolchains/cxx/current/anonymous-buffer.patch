@@ -1,3 +1,5 @@
+diff --git a/Libraries/LibCore/AnonymousBuffer.cpp b/Libraries/LibCore/AnonymousBuffer.cpp
+index f4e632657b1..009340363cb 100644
 --- a/Libraries/LibCore/AnonymousBuffer.cpp
 +++ b/Libraries/LibCore/AnonymousBuffer.cpp
 @@ -5,6 +5,11 @@
@@ -12,7 +14,7 @@
  #include <LibCore/AnonymousBuffer.h>
  #include <LibCore/System.h>
  #include <fcntl.h>
-@@ -20,8 +25,12 @@
+@@ -20,8 +25,12 @@ namespace Core {
  
  ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size)
  {
@@ -24,8 +26,8 @@
 +#endif
  }
  
- ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_anon_fd(int fd, size_t size)
-@@ -43,6 +52,12 @@
+ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_handle(Handle handle, size_t size)
+@@ -48,6 +57,12 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) c
      if (offset > this->size() || size > this->size() - offset)
          return Error::from_string_literal("Anonymous buffer snapshot range is out of bounds");
  
@@ -38,7 +40,7 @@
      bool is_size_sealed = false;
  
  #if defined(F_ADD_SEALS) && defined(F_GET_SEALS) && defined(F_SEAL_GROW) && defined(F_SEAL_SHRINK) && defined(F_SEAL_SEAL)
-@@ -100,6 +115,7 @@
+@@ -105,6 +120,7 @@ ErrorOr<AnonymousBuffer> AnonymousBuffer::snapshot(size_t offset, size_t size) c
  #endif
  
      return copy;
@@ -46,7 +48,7 @@
  }
  
  ErrorOr<void> AnonymousBuffer::validate_backing_size() const
-@@ -114,10 +130,14 @@
+@@ -119,10 +135,14 @@ ErrorOr<void> AnonymousBuffer::validate_backing_size() const
          TRY(Core::System::fcntl(fd(), F_ADD_SEALS, F_SEAL_SHRINK));
  #endif
  
@@ -61,7 +63,7 @@
  }
  
  void AnonymousBuffer::populate_for_reading() const
-@@ -138,8 +158,34 @@
+@@ -143,8 +163,34 @@ void AnonymousBuffer::populate_for_reading() const
  #endif
  }
  
@@ -80,23 +82,23 @@
 +        if (!data) return Error::from_errno(ENOMEM);
 +        memset(data, 0, allocation_size);
 +    }
-+    auto impl = AK::adopt_nonnull_ref_or_enomem(new (nothrow) AnonymousBufferImpl(-1, size, data));
++    auto impl = AK::adopt_nonnull_ref_or_enomem(new (nothrow) AnonymousBufferImpl(Handle {}, size, data));
 +    if (impl.is_error()) free(data);
 +    return impl;
 +}
 +#endif
 +
- ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(int fd, size_t size)
+ ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(Handle handle, size_t size)
  {
 +#ifdef AK_OS_ALUMINOS
 +    // No native descriptor ownership is acquired on rejection.
-+    (void)fd; (void)size;
++    (void)handle; (void)size;
 +    return Error::from_errno(ENOTSUP);
 +#else
      void* data = nullptr;
      // POSIX mmap rejects a zero length with EINVAL, so leave m_data null for zero-size buffers.
      if (size > 0) {
-@@ -157,10 +203,14 @@
+@@ -158,10 +204,14 @@ ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(Handle h
              munmap(data, round_up_to_power_of_two(size, PAGE_SIZE));
      }
      return impl_or_error;
@@ -108,14 +110,14 @@
 +#ifdef AK_OS_ALUMINOS
 +    free(m_data);
 +#else
-     if (m_fd != -1) {
-         auto rc = close(m_fd);
+     if (m_handle.is_valid()) {
+         auto rc = close(m_handle.release());
          VERIFY(rc == 0);
-@@ -169,6 +219,7 @@
+@@ -170,6 +220,7 @@ AnonymousBufferImpl::~AnonymousBufferImpl()
          auto rc = munmap(m_data, round_up_to_power_of_two(m_size, PAGE_SIZE));
          VERIFY(rc == 0);
      }
 +#endif
  }
  
- AnonymousBufferImpl::AnonymousBufferImpl(int fd, size_t size, void* data)
+ AnonymousBufferImpl::AnonymousBufferImpl(Handle handle, size_t size, void* data)

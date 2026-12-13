@@ -13,12 +13,14 @@ double default_device_pixel_ratio();
 #include <LibJS/Runtime/Array.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Runtime/PrimitiveString.h>
+#include <LibJS/Runtime/HostObject.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/ValueInlines.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/CustomEvent.h>
+#include <LibWeb/WebDriver/JSON.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/DOM/Document.h>
@@ -1155,10 +1157,12 @@ String desktop_state(u64 view)
     return envelope.serialized();
 }
 
-void deliver_desktop_state(u64 view, JS::VM& vm, String const& state)
+void deliver_desktop_state(u64 view, JS::VM&, String const& state)
 {
-    if (auto document = AluminOSShell::active_document(view))
-        document->dispatch_event(Web::DOM::create_custom_event(*vm.current_realm(), "derp-shell-state"_utf16_fly_string, js_string(vm, state)));
+    if (auto document = AluminOSShell::active_document(view); document && document->browsing_context()) {
+        if (auto event = Web::WebDriver::json_deserialize_into_custom_event(*document->browsing_context(), "derp-shell-state"_utf16_fly_string, JsonValue(state)); !event.is_error())
+            document->dispatch_event(event.release_value());
+    }
 }
 
 bool publish_desktop_state(u64 view)
@@ -1597,9 +1601,10 @@ JS::ThrowCompletionOr<Value> desktop_request(u64 view, JS::VM& vm)
     } else {
         response.set("error"sv, "Unknown desktop method"sv);
     }
-    auto& realm = *vm.current_realm();
-    document->dispatch_event(Web::DOM::create_custom_event(realm, "derp-shell-state"_utf16_fly_string,
-        js_string(vm, response.serialized())));
+    if (document->browsing_context()) {
+        if (auto event = Web::WebDriver::json_deserialize_into_custom_event(*document->browsing_context(), "derp-shell-state"_utf16_fly_string, JsonValue(response.serialized())); !event.is_error())
+            document->dispatch_event(event.release_value());
+    }
     return Value(true);
 }
 
@@ -1706,16 +1711,27 @@ JS::ThrowCompletionOr<Value> menu_choose(u64 view,JS::VM& vm) {
 }
 JS::ThrowCompletionOr<Value> menu_ready(u64 view,JS::VM&) {return Value(desktop_command([&] { return aluminos_shell_popup_ready_v1(view)!=0; }));}
 JS::ThrowCompletionOr<Value> menu_dismiss(u64 view,JS::VM&) {return Value(desktop_command([&] { return aluminos_shell_popup_close_v1(view)!=0; }));}
+static Web::HTML::Window* window_from_global(JS::Object const& global)
+{
+    if (!global.is_platform_object() || !JS::HostObject::is_engine_class_of(global))
+        return nullptr;
+    auto wrappable = static_cast<JS::HostObject const&>(global).wrappable();
+    if (!wrappable || !GC::cell_was_allocated_from(*wrappable, Web::HTML::Window::cell_allocator))
+        return nullptr;
+    return static_cast<Web::HTML::Window*>(wrappable.ptr());
+}
 u32 dispatch_menu_notification(MenuNotification const& notice, JS::VM& vm) {
     auto document = AluminOSShell::active_document(notice.parent);
-    if (!document || document->id() != notice.document) return 2;
-    auto& realm=*vm.current_realm();auto detail=JS::Object::create(realm,nullptr);
-    put(*detail,"token"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,notice.token));
-    put(*detail,"id"sv,Value(notice.selected));
-    auto event = Web::DOM::create_custom_event(realm, "aluminos-menu"_utf16_fly_string, detail);
-    auto* window=Web::HTML::window_from_global_object(realm.global_object());
+    if (!document || document->id() != notice.document || !document->browsing_context()) return 2;
+    auto& realm=*vm.current_realm();
+    JsonObject detail;
+    detail.set("token"sv, String::number(notice.token));
+    detail.set("id"sv, notice.selected);
+    auto event = Web::WebDriver::json_deserialize_into_custom_event(*document->browsing_context(), "aluminos-menu"_utf16_fly_string, JsonValue(move(detail)));
+    if (event.is_error()) return 2;
+    auto* window=window_from_global(realm.global_object());
     VERIFY(window);
-    window->dispatch_event(event);
+    window->dispatch_event(event.release_value());
     return 0;
 }
 void poll_menus() {
@@ -1752,9 +1768,9 @@ void install(JS::Realm& realm,JS::Object& global,u64 view)
 {
     AluminOSShell::Method const methods[] = { { "derpShellSend"sv, 1, desktop_request } };
     AluminOSShell::install_bindings(realm, global, view, {}, methods);
-    auto* window = Web::HTML::window_from_global_object(global);
+    auto* window = window_from_global(global);
     VERIFY(window);
-    window->associated_document().dispatch_event(Web::DOM::Event::create(global, "derp-shell-ready"_fly_string));
+    window->associated_document().dispatch_event(Web::DOM::Event::create(window->associated_document().relevant_settings_object(), "derp-shell-ready"_utf16_fly_string));
     String state;
     if (AluminOSShell::run_on_desktop([&] { state = desktop_state(view); }))
         deliver_desktop_state(view, realm.vm(), state);
@@ -1995,7 +2011,7 @@ void install_menu_bindings(JS::Realm& realm,JS::Object& global,u64 view) {
     Method const methods[]={{"open"sv,3,menu_open},{"snapshot"sv,0,menu_snapshot},{"ready"sv,0,menu_ready},{"choose"sv,2,menu_choose},{"dismiss"sv,0,menu_dismiss}};
     install_bindings(realm,global,view,"aluminosMenu"sv,methods);
     if (auto document = active_document(view))
-        document->dispatch_event(Web::DOM::Event::create(global, "aluminos-menu-ready"_fly_string));
+        document->dispatch_event(Web::DOM::Event::create(document->relevant_settings_object(), "aluminos-menu-ready"_utf16_fly_string));
 }
 void context_menu(u64 parent,Web::CSSPixelPoint position,String url) {
     run_on_desktop([&] {

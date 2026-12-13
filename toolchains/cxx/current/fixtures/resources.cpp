@@ -20,12 +20,12 @@ uint32_t current_resources_probe()
         installed_resource_fonts() = &Gfx::FontDatabase::the().install_system_font_provider(provider.release_value());
     }
     auto& fonts = *installed_resource_fonts();
-    auto sans = fonts.get_font("Liberation Sans"_fly_string, 14, 400, 5, 0);
-    auto serif = fonts.get_font("Liberation Serif"_fly_string, 14, 400, 5, 0);
-    auto mono = fonts.get_font("Liberation Mono"_fly_string, 14, 400, 5, 0);
+    auto sans = fonts.get_font("Liberation Sans"_utf16_fly_string, 14, 400, 5, 0);
+    auto serif = fonts.get_font("Liberation Serif"_utf16_fly_string, 14, 400, 5, 0);
+    auto mono = fonts.get_font("Liberation Mono"_utf16_fly_string, 14, 400, 5, 0);
     if (!sans || !serif || !mono || sans == serif || sans == mono) return 173;
-    auto generic = fonts.resolve_generic_family("sans-serif"sv, 400, 0);
-    if (!generic.has_value() || generic.value() != "Liberation Sans"sv) return 174;
+    auto generic = fonts.resolve_family("sans-serif"sv, 400, 0);
+    if (!generic.has_value() || generic.value() != "Liberation Sans"_utf16_fly_string) return 174;
     auto rules = WebView::load_site_compatibility_data();
     if (rules.is_error() || !rules.value().is_array() || rules.value().as_array().size() != 2) return 175;
     fprintf(stderr, "current-resources: uri=loaded site-compatibility=parsed fonts=three-families generic-sans=resolved provider=shared-catalog\n");

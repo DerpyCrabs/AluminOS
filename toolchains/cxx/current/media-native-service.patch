@@ -1,20 +1,79 @@
---- a/Services/MediaServer/ConnectionFromClient.h
-+++ b/Services/MediaServer/ConnectionFromClient.h
-@@ -36,6 +36,11 @@
-     ~ConnectionFromClient() override;
+diff --git a/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp b/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp
+index efd50853df7..09cf00a0f0b 100644
+--- a/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp
++++ b/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp
+@@ -14,6 +14,23 @@
  
-     virtual void die() override;
+ namespace Media {
+ 
 +#ifdef AK_OS_ALUMINOS
-+    static void start_native_service(Function<void()>);
-+    static void stop_native_service();
-+    static void submit_native_job(Function<void()>);
++// A USB completion timestamps a period on the controller owner. A render tick
++// near a frame boundary may see either side of that boundary on successive
++// refreshes. Prefer the first contiguous frame in this bounded interval.
++static constexpr i64 native_frame_margin_ns(i64 duration_ns)
++{
++    return min(static_cast<i64>(2'000'000), max(static_cast<i64>(0), duration_ns / 8));
++}
++static constexpr bool native_frame_due(i64 until_start_ns, i64 margin_ns, bool selected)
++{
++    return until_start_ns <= (selected ? -margin_ns : margin_ns);
++}
++static_assert(native_frame_due(400'000, native_frame_margin_ns(16'666'667), false));
++static_assert(!native_frame_due(-400'000, native_frame_margin_ns(16'666'667), true));
++static_assert(native_frame_due(-3'000'000, native_frame_margin_ns(16'666'667), true));
++#endif
++
+ ErrorOr<NonnullRefPtr<DisplayingVideoSink>> DisplayingVideoSink::try_create(MediaTimeReader time_reader)
+ {
+     return TRY(try_make_ref_counted<DisplayingVideoSink>(move(time_reader)));
+@@ -75,6 +92,15 @@ ErrorOr<void> DisplayingVideoSink::connect_input(NonnullRefPtr<VideoProducer> co
+         }();
+         if (!is_ticking() && !status_may_change)
+             return;
++#ifdef AK_OS_ALUMINOS
++        // Once the compositor is driving this sink, decoder queue wakes must
++        // not replace the selected frame between its tick and rasterization.
++        // Bootstrap, seek and recovery still need the wake to restart updates.
++        if (m_current_frame && m_last_update_may_require_updates && m_on_present_needed
++            && m_last_dispatched_status == PipelineStatus::HaveData && m_seek_status == SeekStatus::None
++            && !m_seek_resolution_is_pending_frame_at_target)
++            return;
++#endif
+         update(MonotonicTime::now());
+     });
+     if (m_ticking != VideoSinkTicking::Undecided) {
+@@ -241,8 +267,17 @@ DisplayingVideoSinkUpdateResult DisplayingVideoSink::update(MonotonicTime now)
+         }
+         if (m_seek_status != SeekStatus::None)
+             break;
++#ifdef AK_OS_ALUMINOS
++        auto margin_ns = (time_state.is_advancing && !seek_resolved_during_this_update && m_current_frame)
++            ? native_frame_margin_ns((m_next_frame->end() - m_next_frame->timestamp()).to_nanoseconds()) : 0;
++        if (!native_frame_due((m_next_frame->timestamp() - current_time).to_nanoseconds(), margin_ns, new_frame_available))
++            break;
++        auto late_threshold = m_next_frame->conservative_end() + AK::Duration::from_nanoseconds(margin_ns);
++#else
+         if (m_next_frame->timestamp() > current_time)
+             break;
++        auto late_threshold = m_next_frame->conservative_end();
 +#endif
  
-     // Controller only: asks the Browser for this server's connection to the AudioServer.
-     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();
+         if (last_passed_timestamp.has_value() && last_passed_timestamp.value() > m_next_frame->timestamp()) {
+             m_next_frame.clear();
+@@ -257,7 +292,7 @@ DisplayingVideoSinkUpdateResult DisplayingVideoSink::update(MonotonicTime now)
+ 
+         // Skip presenting frames that are late, unless we're resolving a seek. Seeks should always resolve with a
+         // frame regardless of whether it is late.
+-        if (!seek_resolved_during_this_update && current_time > m_next_frame->conservative_end()) {
++        if (!seek_resolved_during_this_update && current_time > late_threshold) {
+             auto next = m_input->peek();
+             last_status = next.status;
+             m_input_checkpoint = next.checkpoint;
+diff --git a/Services/MediaServer/ConnectionFromClient.cpp b/Services/MediaServer/ConnectionFromClient.cpp
+index cc8ea175445..32350785a78 100644
 --- a/Services/MediaServer/ConnectionFromClient.cpp
 +++ b/Services/MediaServer/ConnectionFromClient.cpp
-@@ -26,8 +26,15 @@
+@@ -27,8 +27,15 @@ namespace MediaServer {
  
  namespace Commands = Media::MediaSourceExtensions::Commands;
  
@@ -32,7 +91,7 @@
  
  static int allocate_client_id()
  {
-@@ -50,13 +57,56 @@
+@@ -51,13 +58,56 @@ ConnectionFromClient::~ConnectionFromClient()
      }
  }
  
@@ -90,7 +149,7 @@
  }
  
  ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
-@@ -193,6 +243,15 @@
+@@ -194,6 +244,15 @@ static Optional<Media::DecoderCapabilities> decoder_capabilities_for_codecs(Stri
  void ConnectionFromClient::request_file_media_support(u64 request_id, String type, String subtype, Optional<String> codecs_parameter)
  {
      auto& main_thread_event_loop = Core::EventLoop::current();
@@ -106,7 +165,7 @@
      auto thread = Threading::Thread::construct("MediaSupport"sv, [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, type = move(type), subtype = move(subtype), codecs_parameter = move(codecs_parameter)] mutable -> intptr_t {
          auto info = file_media_support_for(move(type), move(subtype), move(codecs_parameter));
          main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, info = move(info)] {
-@@ -203,11 +262,21 @@
+@@ -204,11 +263,21 @@ void ConnectionFromClient::request_file_media_support(u64 request_id, String typ
      });
      thread->start();
      thread->detach();
@@ -128,7 +187,7 @@
      auto thread = Threading::Thread::construct("Capabilities"sv, [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, codecs_parameter = move(codecs_parameter)] mutable -> intptr_t {
          auto capabilities = decoder_capabilities_for_codecs(codecs_parameter);
          main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, capabilities] {
-@@ -218,6 +287,7 @@
+@@ -219,6 +288,7 @@ void ConnectionFromClient::request_decoder_capabilities(u64 request_id, String c
      });
      thread->start();
      thread->detach();
@@ -136,7 +195,7 @@
  }
  
  struct DecodedAudioSamples {
-@@ -265,7 +335,12 @@
+@@ -266,7 +336,12 @@ void ConnectionFromClient::decode_audio_data(u64 request_id, Core::AnonymousBuff
      }
  
      auto& main_thread_event_loop = Core::EventLoop::current();
@@ -150,72 +209,19 @@
          auto result = decode_audio_data_to_shared_buffer(data, output_sample_rate);
          main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, result = move(result)] mutable {
              if (!strong_this->is_open())
---- a/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp
-+++ b/Libraries/LibMedia/Sinks/DisplayingVideoSink.cpp
-@@ -13,6 +13,23 @@
- #include "DisplayingVideoSink.h"
+diff --git a/Services/MediaServer/ConnectionFromClient.h b/Services/MediaServer/ConnectionFromClient.h
+index 5869a739214..c9b227fdfa1 100644
+--- a/Services/MediaServer/ConnectionFromClient.h
++++ b/Services/MediaServer/ConnectionFromClient.h
+@@ -36,6 +36,11 @@ public:
+     ~ConnectionFromClient() override;
  
- namespace Media {
-+
+     virtual void die() override;
 +#ifdef AK_OS_ALUMINOS
-+// A USB completion timestamps a period on the controller owner. A render tick
-+// near a frame boundary may see either side of that boundary on successive
-+// refreshes. Prefer the first contiguous frame in this bounded interval.
-+static constexpr i64 native_frame_margin_ns(i64 duration_ns)
-+{
-+    return min(static_cast<i64>(2'000'000), max(static_cast<i64>(0), duration_ns / 8));
-+}
-+static constexpr bool native_frame_due(i64 until_start_ns, i64 margin_ns, bool selected)
-+{
-+    return until_start_ns <= (selected ? -margin_ns : margin_ns);
-+}
-+static_assert(native_frame_due(400'000, native_frame_margin_ns(16'666'667), false));
-+static_assert(!native_frame_due(-400'000, native_frame_margin_ns(16'666'667), true));
-+static_assert(native_frame_due(-3'000'000, native_frame_margin_ns(16'666'667), true));
++    static void start_native_service(Function<void()>);
++    static void stop_native_service();
++    static void submit_native_job(Function<void()>);
 +#endif
  
- ErrorOr<NonnullRefPtr<DisplayingVideoSink>> DisplayingVideoSink::try_create(MediaTimeReader time_reader)
- {
-@@ -75,6 +92,15 @@
-         }();
-         if (!is_ticking() && !status_may_change)
-             return;
-+#ifdef AK_OS_ALUMINOS
-+        // Once the compositor is driving this sink, decoder queue wakes must
-+        // not replace the selected frame between its tick and rasterization.
-+        // Bootstrap, seek and recovery still need the wake to restart updates.
-+        if (m_current_frame && m_last_update_may_require_updates && m_on_present_needed
-+            && m_last_dispatched_status == PipelineStatus::HaveData && m_seek_status == SeekStatus::None
-+            && !m_seek_resolution_is_pending_frame_at_target)
-+            return;
-+#endif
-         update(MonotonicTime::now());
-     });
-     if (m_ticking != VideoSinkTicking::Undecided) {
-@@ -241,8 +267,17 @@
-         }
-         if (m_seek_status != SeekStatus::None)
-             break;
-+#ifdef AK_OS_ALUMINOS
-+        auto margin_ns = (time_state.is_advancing && !seek_resolved_during_this_update && m_current_frame)
-+            ? native_frame_margin_ns((m_next_frame->end() - m_next_frame->timestamp()).to_nanoseconds()) : 0;
-+        if (!native_frame_due((m_next_frame->timestamp() - current_time).to_nanoseconds(), margin_ns, new_frame_available))
-+            break;
-+        auto late_threshold = m_next_frame->conservative_end() + AK::Duration::from_nanoseconds(margin_ns);
-+#else
-         if (m_next_frame->timestamp() > current_time)
-             break;
-+        auto late_threshold = m_next_frame->conservative_end();
-+#endif
- 
-         if (last_passed_timestamp.has_value() && last_passed_timestamp.value() > m_next_frame->timestamp()) {
-             m_next_frame.clear();
-@@ -257,7 +292,7 @@
- 
-         // Skip presenting frames that are late, unless we're resolving a seek. Seeks should always resolve with a
-         // frame regardless of whether it is late.
--        if (!seek_resolved_during_this_update && current_time > m_next_frame->conservative_end()) {
-+        if (!seek_resolved_during_this_update && current_time > late_threshold) {
-             auto next = m_input->peek();
-             last_status = next.status;
-             m_input_checkpoint = next.checkpoint;
+     // Controller only: asks the Browser for this server's connection to the AudioServer.
+     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();

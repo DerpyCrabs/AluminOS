@@ -1,6 +1,8 @@
+diff --git a/Libraries/LibGC/Rust/src/block_pool.rs b/Libraries/LibGC/Rust/src/block_pool.rs
+index 09021e2c67f..2b13c85e196 100644
 --- a/Libraries/LibGC/Rust/src/block_pool.rs
 +++ b/Libraries/LibGC/Rust/src/block_pool.rs
-@@ -555,11 +555,18 @@
+@@ -555,11 +555,18 @@ impl DecommitWorker {
          // NB: The system calls happen outside the pool's lock, so that its heaps can go on allocating and freeing, and
          //     this yields now and then to leave the kernel's memory management to others as well.
          const BATCH: usize = 64;

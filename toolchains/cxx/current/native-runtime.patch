@@ -1,20 +1,11 @@
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -1,5 +1,6 @@
- [workspace]
- members = [
-+    "Libraries/AluminOSNativeRuntime",
-     "AK/Rust",
-     "Libraries/LibCompositing/Rust",
-     "Libraries/LibCompress/Rust",
+diff --git a/Cargo.lock b/Cargo.lock
+index 1f22d4d6bd0..5c330e1295b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -129,6 +129,28 @@
- dependencies = [
-  "libc",
+@@ -139,6 +139,29 @@ dependencies = [
   "pkg-config",
-+]
-+
+ ]
+ 
 +[[package]]
 +name = "aluminos_native_runtime"
 +version = "0.1.0"
@@ -23,6 +14,7 @@
 + "libdns_rust",
 + "libgc_rust",
 + "libgfx_rust",
++ "libhttp_rust",
 + "libimagedecoders_rust",
 + "libipc_rust",
 + "libjs_rust",
@@ -35,12 +27,27 @@
 + "libweb_content_blocker_rust",
 + "libwebview_rust",
 + "libxml_rust",
- ]
- 
++]
++
  [[package]]
+ name = "anstream"
+ version = "1.0.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index 2f0c0c28e9c..e5ade2c48ab 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ members = [
++    "Libraries/AluminOSNativeRuntime",
+     "AK/Rust",
+     "Libraries/LibCompositing/Rust",
+     "Libraries/LibCompress/Rust",
+diff --git a/Services/Compositor/Rust/Cargo.toml b/Services/Compositor/Rust/Cargo.toml
+index feb4fb089e9..6f0392f19af 100644
 --- a/Services/Compositor/Rust/Cargo.toml
 +++ b/Services/Compositor/Rust/Cargo.toml
-@@ -6,7 +6,7 @@
+@@ -5,7 +5,7 @@ edition = "2024"
  publish = false
  
  [lib]
