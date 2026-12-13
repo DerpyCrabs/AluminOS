@@ -84,10 +84,11 @@
 
 - Before running builds, tests, VMs, or other workloads on Spark nodes
   (`spark-1`, `spark-2`, `spark-3`), check `derp-llm-provider status` to see
-  which nodes are `[idle]` vs `[busy]` hosting an LLM. Use `[idle]` Spark nodes
-  (for example `spark-1` and `spark-2` when no LLM is loaded; check load/RAM on
-  `spark-1` as it may also run personal services), and avoid overloading a node
-  currently `[busy]` with a large LLM.
+  which nodes are `[idle]` vs `[busy]` hosting an LLM. `spark-3` is fine to use
+  for AluminOS builds, tests, and VMs even when `[busy]`, because it hosts a
+  lightweight model. For `spark-1` and `spark-2`, prefer `[idle]` nodes (check
+  load/RAM on `spark-1` as it may also run personal services) and avoid
+  overloading them while `[busy]` with a large LLM.
 - For bare-metal Mind deployments use `scripts/remote.sh deploy-physical` and its installer
   `toolchains/boot/install_physical.py`. Never hand-copy EFI files alone. Sync ext4
   `/res/` and `/licenses/` from the same build and verify Linux stays first in BootOrder.
