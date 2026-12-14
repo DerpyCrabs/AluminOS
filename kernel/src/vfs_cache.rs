@@ -947,7 +947,11 @@ pub fn namespace_gen() -> u64 {
 
 #[inline]
 pub fn bump_namespace_gen() -> u64 {
-    NAMESPACE_GEN.fetch_add(1, Ordering::AcqRel)
+    let prev = NAMESPACE_GEN.load(Ordering::Acquire);
+    let _ = crate::derpl_bridge::vj_epoch_bump(1);
+    let e = crate::derpl_bridge::vj_epoch_read();
+    NAMESPACE_GEN.store(e.dcache.saturating_add(1), Ordering::Release);
+    prev
 }
 
 #[inline]
@@ -957,8 +961,12 @@ pub fn icache_epoch() -> u64 {
 
 #[inline]
 pub fn bump_icache_epoch() -> u64 {
-    DIR_TREE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    ICACHE_EPOCH.fetch_add(1, Ordering::AcqRel)
+    let prev = ICACHE_EPOCH.load(Ordering::Acquire);
+    let _ = crate::derpl_bridge::vj_epoch_bump(6);
+    let e = crate::derpl_bridge::vj_epoch_read();
+    DIR_TREE_EPOCH.store(e.dircache.saturating_add(1), Ordering::Release);
+    ICACHE_EPOCH.store(e.icache.saturating_add(1), Ordering::Release);
+    prev
 }
 
 #[inline]
@@ -968,7 +976,11 @@ pub fn dir_tree_epoch() -> u64 {
 
 #[inline]
 pub fn bump_dir_tree_epoch() -> u64 {
-    DIR_TREE_EPOCH.fetch_add(1, Ordering::AcqRel)
+    let prev = DIR_TREE_EPOCH.load(Ordering::Acquire);
+    let _ = crate::derpl_bridge::vj_epoch_bump(4);
+    let e = crate::derpl_bridge::vj_epoch_read();
+    DIR_TREE_EPOCH.store(e.dircache.saturating_add(1), Ordering::Release);
+    prev
 }
 
 #[inline]
@@ -1665,13 +1677,13 @@ pub fn try_create_virtual(
         if r.is_ok() {
             PENDING_COUNT.store(ns.len(), Ordering::Release);
         }
-        r
+        let cur_ns = namespace_gen();
+        let cur_ep = icache_epoch();
+        r.map(|meta| (meta, cur_ns, cur_ep))
     };
     match res {
-        Ok(meta) => {
+        Ok((meta, cur_ns, cur_ep)) => {
             let ext4_meta = from_cached_metadata(meta);
-            let cur_ns = namespace_gen();
-            let cur_ep = icache_epoch();
             put_inode_if_gen(mount, ext4_meta, 0, cur_ns, cur_ep);
             put_dentry_if_gen(
                 mount,
@@ -1747,10 +1759,11 @@ pub fn try_remove_virtual(
     match res {
         Ok(mut removed) => {
             PENDING_COUNT.store(ns.len(), Ordering::Release);
-            drop(ns);
+            let _ = bump_namespace_gen();
             if removed.kind != EntryKind::Regular {
                 bump_dir_tree_epoch();
             }
+            drop(ns);
             invalidate_dentry(mount, live_parent, name);
             if live_parent != parent_ino {
                 invalidate_dentry(mount, parent_ino, name);
@@ -2057,13 +2070,18 @@ pub fn on_rename_commit_inodes(
     prep: RenamePrep,
     known_regular: bool,
 ) {
+    let ticket = crate::derpl_bridge::vj_reserve(
+        u64::from(src_parent.max(1)),
+        u64::from(dst_parent.max(1)),
+    );
     let prev_gen = bump_namespace_gen();
+    let fresh_prep = prev_gen == prep.ns_gen;
     let src_is_regular = known_regular
-        || prep.old_is_regular
+        || (fresh_prep && prep.old_is_regular)
         || (inodes[0] != 0 && is_proven_regular_inode(mount, inodes[0]));
     let dst_is_regular_or_none = known_regular
         || inodes[1] == 0
-        || prep.new_is_regular_or_missing
+        || (fresh_prep && prep.new_is_regular_or_missing)
         || is_proven_regular_inode(mount, inodes[1]);
     let pure_regular_rename = src_is_regular && dst_is_regular_or_none;
     if !pure_regular_rename {
@@ -2084,9 +2102,12 @@ pub fn on_rename_commit_inodes(
         if inodes[1] != 0 && inodes[1] != inodes[0] {
             invalidate_inode(mount, inodes[1]);
         }
+        if ticket != 0 {
+            let _ = crate::derpl_bridge::vj_release(ticket);
+        }
         return;
     }
-    if prev_gen == prep.ns_gen {
+    if fresh_prep {
         match (prep.old_entry, prep.new_entry) {
             (Some(old_opt), Some(new_opt)) => {
                 if let Some(ino) = old_opt {
@@ -2102,6 +2123,9 @@ pub fn on_rename_commit_inodes(
         }
     } else {
         bump_icache_epoch();
+    }
+    if ticket != 0 {
+        let _ = crate::derpl_bridge::vj_release(ticket);
     }
 }
 

@@ -1,0 +1,127 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import rules.{ N };
+
+const CAP: usize = 16usize;
+@repr(C)
+pub struct Message {
+    pub code: u32 = 0u32,
+    pub wparam: u64 = 0u64,
+    pub lparam: u64 = 0u64,
+}
+
+struct Queue {
+    pid: u32 = 0u32,
+    tid: u64 = 0u64,
+    head: usize = 0usize,
+    count: usize = 0usize,
+    fresh: bool = false,
+    data: [Message; CAP],
+}
+struct Registry { used: usize, list: [Queue; N] }
+static QUEUES: IrqOrderedMutex[Registry, 1] =
+IrqOrderedMutex::[Registry, 1].new(Registry { used: 0usize,
+        list: [Queue { data: [Message { ..default }; CAP], ..default }; N] });
+
+@max_stack(4096)
+fn index(head: usize, delta: usize) -> usize
+requires(head < CAP && delta < CAP)
+ensures(result < CAP)
+ensures(result == head + delta || result + CAP == head + delta) {
+    if head + delta >= CAP { return head + delta - CAP; }
+    return head + delta;
+}
+
+@max_stack(4096)
+fn find(r: Registry, tid: u64) -> usize
+ensures(result <= N) {
+    for i in 0usize..N {
+        if i >= r.used { break; }
+        if r.list[i].tid == tid { return i; }
+    }
+    return N;
+}
+
+@max_stack(4096)
+pub fn ensure(pid: u32, tid: u64) -> bool can(LockLevel <= 1) {
+    if pid == 0u32 || tid == 0u64 { return false; }
+    return QUEUES.with::[bool](|inout r| {
+            let i = find(r, tid);
+            if i < N { return r.list[i].pid == pid; }
+            for j in 0usize..N {
+                if r.list[j].tid == 0u64 {
+                    r.list[j].pid = pid;
+                    r.list[j].tid = tid;
+                    if j >= r.used { r.used = j + 1usize; }
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+pub fn registered(pid: u32, tid: u64) -> bool can(LockLevel <= 1) {
+    return QUEUES.with::[bool](|inout r| {
+            let i = find(r, tid);
+            return tid != 0u64 && i < N && r.list[i].pid == pid;
+        });
+}
+
+@max_stack(4096)
+pub fn retire(pid: u32, tid: u64) can(LockLevel <= 1) {
+    QUEUES.with::[()](|inout r| {
+            for i in 0usize..N {
+                if i >= r.used { break; }
+                let q = inout r.list[i];
+                if (pid != 0u32 && q.pid == pid) || (tid != 0u64 && q.tid == tid) {
+                    q.tid = 0u64;
+                    q.pid = 0u32;
+                    q.count = 0usize;
+                    q.head = 0usize;
+                    q.fresh = false;
+                }
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn post(tid: u64, m: Message) -> u32 can(LockLevel <= 1) {
+    return QUEUES.with::[u32](|inout r| {
+            let i = find(r, tid);
+            if tid == 0u64 || i >= N { return 1444u32; }
+            let q = inout r.list[i];
+            if q.count >= CAP || q.head >= CAP { return 1816u32; }
+            q.data[index(q.head, q.count)] = m;
+            q.count += 1usize;
+            q.fresh = true;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn peek(tid: u64, remove: bool, inout out: Message) -> bool can(LockLevel <= 1) {
+    return QUEUES.with::[bool](|inout r| {
+            let i = find(r, tid);
+            if tid == 0u64 || i >= N { return false; }
+            let q = inout r.list[i];
+            if q.count == 0usize || q.head >= CAP { return false; }
+            out = q.data[q.head];
+            if remove {
+                q.head = index(q.head, 1usize);
+                q.count -= 1usize;
+                if q.count == 0usize { q.fresh = false; }
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn posted(tid: u64) -> u32 can(LockLevel <= 1) {
+    return QUEUES.with::[u32](|inout r| {
+            let i = find(r, tid);
+            if tid == 0u64 || i >= N || r.list[i].count == 0usize { return 0u32; }
+            let fresh = r.list[i].fresh;
+            r.list[i].fresh = false;
+            return if fresh { 0x80008u32 } else { 0x80000u32 };
+        });
+}

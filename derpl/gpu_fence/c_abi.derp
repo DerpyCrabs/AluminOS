@@ -1,0 +1,277 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import timeline.{ successor, advance, classify, deadline };
+import leases.{ ENGINES, empty, register, request, pop, attach, publish, present, acknowledge, drain };
+
+const RUNNING: u32 = 1u32;
+const LOST: u32 = 2u32;
+const DRAINED: u32 = 3u32;
+
+// Rank 3 spans admission, the linear registry transition at rank 2 and
+// publication. Neither lock covers a hardware access or a scheduler wait.
+struct Device {
+    epoch: u64,
+    mode: u32,
+    serial: u64,
+    building: [u64; ENGINES],
+    rejected: [bool; ENGINES],
+    submitted: [u64; ENGINES],
+    retired: [u64; ENGINES],
+}
+static GPU: IrqOrderedMutex[Device, 3] = IrqOrderedMutex::[Device, 3].new(Device {
+        epoch: 0u64, mode: 0u32, serial: 0u64, building: [0u64; 16], rejected: [false; 16],
+        submitted: [0u64; 16], retired: [0u64; 16],
+    });
+
+@max_stack(4096)
+fn running(d: Device, epoch: u64) -> bool
+ensures(result == (epoch != 0u64 && d.epoch == epoch && d.mode == RUNNING)) {
+    return epoch != 0u64 && d.epoch == epoch && d.mode == RUNNING;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_device_open() -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            if (d.mode != 0u32 && d.mode != DRAINED) || !empty() { return 0u64; }
+            let epoch = successor(d.epoch);
+            if epoch == 0u64 { return 0u64; }
+            d.epoch = epoch;
+            d.mode = RUNNING;
+            d.serial = 0u64;
+            for q in 0usize..ENGINES {
+                d.building[q] = 0u64;
+                d.submitted[q] = 0u64;
+                d.retired[q] = 0u64;
+            }
+            return epoch;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_bo_register(epoch: u64, tag: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| { return running(d, epoch) && register(tag); });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_bo_retire_request(epoch: u64, tag: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| { return running(d, epoch) && request(tag); });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_bo_pop_reclaim(epoch: u64) -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            if epoch != d.epoch || (d.mode != RUNNING && d.mode != DRAINED) { return 0u64; }
+            return pop(d.retired);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_submit_begin(epoch: u64, q: usize) -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            if !running(d, epoch) || q >= ENGINES || d.building[q] != 0u64 || d.submitted[q] == u64.MAX { return 0u64; }
+            let ticket = successor(d.serial);
+            if ticket == 0u64 { return 0u64; }
+            d.serial = ticket;
+            d.building[q] = ticket;
+            d.rejected[q] = false;
+            return ticket;
+        });
+}
+
+@max_stack(4096)
+fn owns(d: Device, epoch: u64, q: usize, ticket: u64) -> bool
+ensures(!result || (ticket != 0u64 && q < ENGINES && d.building[q] == ticket && d.mode == RUNNING && epoch == d.epoch)) {
+    return running(d, epoch) && q < ENGINES && ticket != 0u64 && d.building[q] == ticket;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_submit_attach_bo(epoch: u64, q: usize, ticket: u64, tag: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !owns(d, epoch, q, ticket) || d.rejected[q] { return false; }
+            if attach(q, tag) { return true; }
+            d.rejected[q] = true;
+            return false;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_submit_abort(epoch: u64, q: usize, ticket: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !owns(d, epoch, q, ticket) || !publish(q, 0u64) { return false; }
+            d.building[q] = 0u64;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn commit(inout d: Device, q: usize) -> u64 can(LockLevel <= 2)
+requires(q < ENGINES)
+ensures(result == 0u64 || (d.submitted[q] == result && d.retired[q] < result && d.building[q] == 0u64)) {
+    let seq = successor(d.submitted[q]);
+    if seq == 0u64 || seq <= d.retired[q] || !publish(q, seq) { return 0u64; }
+    d.submitted[q] = seq;
+    d.building[q] = 0u64;
+    return seq;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_submit_commit(epoch: u64, q: usize, ticket: u64) -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            if !owns(d, epoch, q, ticket) || d.rejected[q] { return 0u64; }
+            return commit(inout d, q);
+        });
+}
+
+@max_stack(4096)
+fn observe(inout d: Device, q: usize, sample: u64) -> bool
+requires(q < ENGINES)
+ensures(!result || (d.retired[q] == sample && sample <= d.submitted[q] && sample != 0u64)) {
+    let hi = d.submitted[q];
+    let lo = d.retired[q];
+    if sample == 0u64 || sample < lo || sample > hi { return false; }
+    d.retired[q] = advance(hi, lo, sample);
+    return true;
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn gf_fence_advance(epoch: u64, q: usize, sample: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !running(d, epoch) || q >= ENGINES { return false; }
+            return observe(inout d, q, sample);
+        });
+}
+
+// A single observation for progress reporting. Mode zero rejects a stale
+// epoch or invalid engine. Drained timelines include cancelled work.
+@repr(C)
+pub struct FenceState {
+    pub submitted: u64 = 0u64,
+    pub retired: u64 = 0u64,
+    pub mode: u32 = 0u32,
+    pub building: bool = false,
+}
+
+@max_stack(4096)
+fn snapshot(d: Device, epoch: u64, q: usize) -> FenceState
+ensures(result.retired <= result.submitted && result.mode <= DRAINED)
+ensures(result.mode == 0u32 || (d.epoch == epoch && q < ENGINES && result.mode == d.mode &&
+    result.retired == d.retired[q] && result.submitted == d.submitted[q] && result.building == (d.building[q] != 0u64))) {
+    if epoch == 0u64 || d.epoch != epoch || d.mode > DRAINED || q >= ENGINES || d.retired[q] > d.submitted[q] {
+        return FenceState { ..default };
+    }
+    return FenceState { submitted: d.submitted[q], retired: d.retired[q], mode: d.mode, building: d.building[q] != 0u64 };
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_fence_snapshot(epoch: u64, q: usize) -> FenceState can(LockLevel <= 3) {
+    return GPU.with::[FenceState](|inout d| snapshot(d, epoch, q));
+}
+
+@max_stack(4096)
+fn status(d: Device, epoch: u64, q: usize, target: u64) -> u32
+ensures(result <= 3u32)
+ensures(result != 2u32 || (d.mode == RUNNING && d.epoch == epoch && q < ENGINES &&
+    target != 0u64 && target <= d.retired[q] && d.retired[q] <= d.submitted[q])) {
+    if epoch == 0u64 || epoch != d.epoch || q >= ENGINES { return 0u32; }
+    if d.mode != RUNNING || d.retired[q] > d.submitted[q] { return 3u32; }
+    return classify(d.submitted[q], d.retired[q], target);
+}
+
+// Consume only an already validated hardware retirement watermark.
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn gf_fence_fast_poll(epoch: u64, q: usize, target: u64, sample: u64) -> u32 can(LockLevel <= 3) {
+    return GPU.with::[u32](|inout d| {
+            if running(d, epoch) && q < ENGINES {
+                if target == 0u64 || target > d.submitted[q] || sample > d.submitted[q] { return 0u32; }
+                let _ = observe(inout d, q, sample);
+            }
+            return status(d, epoch, q, target);
+        });
+}
+
+// One initial check plus up to 64 retries. IRQ state is restored between
+// attempts. The Rust owner arms an event before checking and parks on 1.
+@export("C")
+@max_stack(4096)
+pub fn gf_fence_wait(epoch: u64, q: usize, target: u64, spins: u32) -> u32 can(LockLevel <= 3)
+ensures(result <= 3u32) {
+    var left = if spins > 64u32 { 64u32 } else { spins };
+    while left > 0u32 invariant(left <= 64u32) decreases(left) {
+        let s = GPU.with::[u32](|inout d| status(d, epoch, q, target));
+        if s != 1u32 && s <= 3u32 { return s; }
+        left -= 1u32;
+    }
+    let s = GPU.with::[u32](|inout d| status(d, epoch, q, target));
+    return if s <= 3u32 { s } else { 0u32 };
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_scanout_present(epoch: u64, head: usize, tag: u64) -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            if !running(d, epoch) { return 0u64; }
+            let flip = successor(d.serial);
+            if flip == 0u64 || !present(head, tag, flip, d.retired) { return 0u64; }
+            d.serial = flip;
+            return flip;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn gf_scanout_vblank(epoch: u64, head: usize, flip: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| { return running(d, epoch) && acknowledge(head, flip); });
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn gf_device_poison(epoch: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !running(d, epoch) { return false; }
+            d.mode = LOST;
+            return true;
+        });
+}
+
+// Only the device owner may attest both DMA quiescence and display stop.
+// Lost work is cancelled, never returned as a successful fence wait.
+@max_stack(4096)
+fn may_drain(d: Device, epoch: u64, dma_fenced: bool, display_stopped: bool) -> bool
+ensures(result == (d.mode == LOST && epoch == d.epoch && dma_fenced && display_stopped)) {
+    return d.mode == LOST && epoch == d.epoch && dma_fenced && display_stopped;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_device_drain(epoch: u64, dma_fenced: bool, display_stopped: bool) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !may_drain(d, epoch, dma_fenced, display_stopped) || !drain() { return false; }
+            for q in 0usize..ENGINES {
+                d.retired[q] = d.submitted[q];
+                d.building[q] = 0u64;
+            }
+            d.mode = DRAINED;
+            return true;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn gf_idle_deadline(wake_held: bool, wake_until: u64, boosted: bool, boost_until: u64) -> u64
+ensures(result == deadline(wake_held, wake_until, boosted, boost_until)) {
+    return deadline(wake_held, wake_until, boosted, boost_until);
+}

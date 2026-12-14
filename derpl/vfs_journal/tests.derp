@@ -1,0 +1,279 @@
+import c_abi.{ vj_read, vj_start, vj_open, vj_close, vj_lock, vj_begin_commit, vj_body_durable, vj_commit_durable, vj_checkpoint, vj_dirty, vj_unpin, vj_quarantine, vj_io_failure, vj_epoch_read, vj_epoch_bump, vj_order, vj_reserve, vj_release, vj_track, vj_inspect, vj_get, vj_put, vj_claim, vj_materialize, vj_unlink, vj_reap, vj_forget };
+import std.linux.thread.{ ThreadGroup };
+import journal.{ Journal, advance, releasable, ABORT, RUNNING, LOCKING, COMMITTING, COMMITTED, CHECKPOINTED };
+import ordering.{ Epochs, tick };
+import namespace.{ removable };
+
+@test
+@max_stack(4096)
+fn abort_blocks_progress_in_every_phase() can(Panic) {
+    for phase in 0u32..5u32 {
+        let s = Journal { running_tid: 9u64, committed_tid: 8u64, checkpointed_tid: 7u64, phase: phase, handles: 0u32, pins: 1u32, aborted: false, body_durable: false };
+        let aborted = advance(s, 9u64, ABORT);
+        assert(aborted.aborted && !releasable(aborted, 9u64, false));
+        assert(releasable(aborted, 9u64, true));
+        for event in 0u32..5u32 {
+            let blocked = advance(aborted, 9u64, event);
+            assert(blocked.aborted && blocked.phase == phase);
+            assert_eq(blocked.committed_tid, 8u64);
+            assert_eq(blocked.checkpointed_tid, 7u64);
+            assert_eq(advance(s, 8u64, event).phase, phase);
+        }
+    }
+}
+
+@test
+@max_stack(4096)
+fn no_counter_wrap_or_partial_bump() can(Panic) {
+    let s = Journal { running_tid: u64.MAX, committed_tid: u64.MAX, checkpointed_tid: u64.MAX, phase: CHECKPOINTED, handles: 0u32, pins: 0u32, aborted: false, body_durable: false };
+    assert_eq(advance(s, u64.MAX, RUNNING).phase, CHECKPOINTED);
+    let e = Epochs { dcache: 1u64, icache: u64.MAX, dircache: 2u64 };
+    let next = tick(e, 7u32);
+    assert_eq(next.dcache, 1u64);
+    assert_eq(next.icache, u64.MAX);
+    assert_eq(next.dircache, 2u64);
+    assert_eq(tick(e, 5u32).dircache, 3u64);
+}
+
+@test
+@max_stack(4096)
+fn handles_and_dirty_inodes_fence_commit() can(Panic, LockLevel <= 3) {
+    let before = vj_read();
+    let tid = vj_start();
+    assert_eq(tid, before.running_tid + 1u64);
+    assert_eq(vj_start(), 0u64);
+    assert(!vj_begin_commit(tid) && !vj_commit_durable(tid));
+    let a = vj_open(tid);
+    let b = vj_open(tid);
+    assert(a != 0u64 && b != 0u64 && a != b);
+    assert(vj_lock(tid));
+    assert_eq(vj_read().phase, LOCKING);
+    assert_eq(vj_open(tid), 0u64);
+    let pin = vj_dirty(tid, a, 17);
+    assert(pin != 0u64);
+    assert(!vj_close(tid, pin) && !vj_close(tid + 1u64, a));
+    assert(vj_close(tid, a) && !vj_close(tid, a));
+    assert_eq(vj_dirty(tid, a, 17), 0u64);
+    assert(!vj_begin_commit(tid) && !vj_unpin(tid, pin, 17));
+    assert(vj_close(tid, b) && vj_begin_commit(tid));
+    assert_eq(vj_read().phase, COMMITTING);
+    assert(!vj_unpin(tid, pin, 17) && !vj_checkpoint(tid));
+    assert(!vj_read().body_durable && !vj_commit_durable(tid));
+    assert(!vj_body_durable(tid + 1u64) && vj_body_durable(tid));
+    assert(!vj_body_durable(tid) && vj_commit_durable(tid));
+    assert_eq(vj_read().phase, COMMITTED);
+    assert_eq(vj_read().committed_tid, tid);
+    assert(!vj_checkpoint(tid) && !vj_quarantine(tid, pin, 17));
+    assert(!vj_unpin(tid, pin, 18) && !vj_unpin(tid, a, 17));
+    assert(vj_unpin(tid, pin, 17) && !vj_unpin(tid, pin, 17));
+    assert(vj_checkpoint(tid) && !vj_checkpoint(tid));
+    assert_eq(vj_read().checkpointed_tid, tid);
+}
+
+@test
+@max_stack(4096)
+fn bank_exhaustion_and_stale_slot() can(Panic, LockLevel <= 3) {
+    let tid = vj_start();
+    var slots = [0u64; 64];
+    for i in 0usize..64usize {
+        slots[i] = vj_open(tid);
+        assert(slots[i] != 0u64);
+    }
+    assert_eq(vj_open(tid), 0u64);
+    assert_eq(vj_dirty(tid, slots[0], 9), 0u64);
+    assert_eq(vj_read().handles, 64u32);
+    assert(vj_close(tid, slots[0]));
+    let new = vj_open(tid);
+    assert(new > slots[0] && !vj_close(tid, slots[0]));
+    assert(vj_close(tid, new));
+    for i in 1usize..64usize { assert(vj_close(tid, slots[i])); }
+    assert(vj_lock(tid) && vj_begin_commit(tid) && vj_body_durable(tid) && vj_commit_durable(tid) && vj_checkpoint(tid));
+}
+
+@test
+@max_stack(4096)
+fn top_down_materialization_and_orphans() can(Panic, LockLevel <= 3) {
+    let root = vj_track(2, 0, true, false);
+    assert(root != 0u64);
+    assert_eq(vj_track(2147483650, 0, true, false), 0u64);
+    let dir = vj_track(2147483650, root, true, false);
+    let file = vj_track(2147483651, dir, false, true);
+    assert(file != 0u64 && dir != 0u64 && vj_get(file));
+    assert_eq(vj_track(2147483652, file, false, false), 0u64);
+    assert_eq(vj_claim(file), 0u64);
+    assert(!vj_forget(root) && !vj_unlink(dir));
+    let first = vj_claim(dir);
+    assert(first != 0u64 && vj_claim(dir) == 0u64);
+    assert(vj_materialize(dir, first, 0));
+    let second = vj_claim(dir);
+    assert(!vj_materialize(dir, first, 4) && !vj_materialize(dir, second, 2));
+    assert(vj_materialize(dir, second, 4) && vj_forget(root));
+    assert(!vj_forget(dir));
+    let claim = vj_claim(file);
+    assert(claim != 0u64 && !vj_unlink(file));
+    assert(vj_materialize(file, claim, 5));
+    let n = vj_inspect(file);
+    assert_eq(n.real_ino, 5u32);
+    assert_eq(n.virtual_ino, 2147483651u32);
+    assert_eq(n.refs, 2u32);
+    assert(vj_forget(dir) && !vj_forget(file));
+    assert(vj_unlink(file) && !vj_get(file) && !vj_reap(file));
+    assert(vj_put(file) && !vj_reap(file));
+    assert(vj_put(file) && !vj_put(file) && vj_reap(file));
+    assert_eq(vj_inspect(file).ticket, 0u64);
+    let fresh = vj_track(5, 0, false, false);
+    assert(fresh != file && !vj_unlink(file) && vj_forget(fresh));
+}
+
+@test
+@max_stack(4096)
+fn pending_parent_remains_until_last_close() can(Panic, LockLevel <= 3) {
+    let root = vj_track(2, 0, true, false);
+    let child = vj_track(2147483650, root, false, true);
+    assert(vj_unlink(child) && !vj_reap(child));
+    assert(vj_put(child));
+    assert(!removable(vj_inspect(child), vj_inspect(0), false, false));
+    assert(!vj_unlink(root) && !vj_forget(root));
+    assert(vj_reap(child) && vj_forget(root));
+}
+
+@test
+@max_stack(4096)
+fn ledger_capacity() can(Panic, LockLevel <= 3) {
+    var ids = [0u64; 64];
+    for i in 0usize..64usize {
+        ids[i] = vj_track((i as u32) + 1u32, 0, false, false);
+        assert(ids[i] != 0u64);
+    }
+    assert_eq(vj_track(66, 0, false, false), 0u64);
+    for i in 0usize..64usize { assert(vj_forget(ids[i])); }
+}
+
+@test
+@max_stack(4096)
+fn pair_arbitration_and_epochs() can(Panic, LockLevel <= 3) {
+    let p = vj_order(u64.MAX, 1);
+    let q = vj_order(1, u64.MAX);
+    assert(p.first == q.first && p.last == q.last && p.first < p.last);
+    let a = vj_reserve(1, 2);
+    let b = vj_reserve(3, 3);
+    assert(a != 0u64 && b != 0u64);
+    assert_eq(vj_reserve(2, 1), 0u64);
+    assert_eq(vj_reserve(3, 4), 0u64);
+    assert(vj_release(a) && !vj_release(a) && vj_release(b));
+    let e = vj_epoch_read();
+    assert(!vj_epoch_bump(0) && !vj_epoch_bump(8) && vj_epoch_bump(5));
+    let after = vj_epoch_read();
+    assert_eq(after.dcache, e.dcache + 1u64);
+    assert_eq(after.icache, e.icache);
+    assert_eq(after.dircache, e.dircache + 1u64);
+}
+
+static ERRORS: AtomicU32 = AtomicU32.new(0u32);
+static WINNERS: AtomicU32 = AtomicU32.new(0u32);
+static WINNER: AtomicU64 = AtomicU64.new(0u64);
+
+@max_stack(4096)
+fn fail() { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); }
+
+@max_stack(4096)
+fn worker(own id: u64) can(Block, Alloc, Ffi, LockLevel <= 3) {
+    let tid = vj_read().running_tid;
+    let node = vj_track((id as u32) + 10u32, 0, false, true);
+    if node == 0u64 { fail(); }
+    let ticket = if id % 2u64 == 0u64 { vj_reserve(10, 11) } else { vj_reserve(11, 10) };
+    if ticket != 0u64 {
+        let _ = WINNERS.fetch_add(1u32, Ordering.Relaxed);
+        WINNER.store(ticket, Ordering.Relaxed);
+    }
+    for i in 0u64..32u64 {
+        let lease = vj_open(tid);
+        if lease == 0u64 || !vj_epoch_bump(7) || !vj_close(tid, lease) || vj_close(tid, lease) { fail(); }
+        if !vj_get(node) || vj_inspect(node).refs != 2u32 || !vj_put(node) { fail(); }
+    }
+    if !vj_put(node) || !vj_forget(node) { fail(); }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_rename_handles_and_invalidation() can(Panic, Block, Alloc, Ffi, LockLevel <= 3) {
+    let tid = vj_start();
+    let e = vj_epoch_read();
+    var group = ThreadGroup.new();
+    for i in 0u64..4u64 {
+        match group.start::[u64](i, worker) { Ok(_) => {}, Err(_) => fail() }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    assert_eq(WINNERS.load(Ordering.Relaxed), 1u32);
+    assert(vj_release(WINNER.load(Ordering.Relaxed)));
+    let next = vj_epoch_read();
+    assert_eq(next.dcache, e.dcache + 128u64);
+    assert_eq(next.icache, e.icache + 128u64);
+    assert_eq(next.dircache, e.dircache + 128u64);
+    assert_eq(vj_read().handles, 0u32);
+    assert(vj_lock(tid) && vj_begin_commit(tid) && vj_body_durable(tid) && vj_commit_durable(tid) && vj_checkpoint(tid));
+}
+
+static CLOSES: AtomicU32 = AtomicU32.new(0u32);
+static RETIRED: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn race_close(own lease: u64) can(Block, Alloc, Ffi, LockLevel <= 3) {
+    if vj_close(vj_read().running_tid, lease) { let _ = CLOSES.fetch_add(1u32, Ordering.Relaxed); }
+}
+
+@max_stack(4096)
+fn race_retire(own pin: u64) can(Block, Alloc, Ffi, LockLevel <= 3) {
+    if vj_unpin(vj_read().running_tid, pin, 99) { let _ = RETIRED.fetch_add(1u32, Ordering.Relaxed); }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_completions_consume_once() can(Panic, Block, Alloc, Ffi, LockLevel <= 3) {
+    let tid = vj_start();
+    let lease = vj_open(tid);
+    let pin = vj_dirty(tid, lease, 99);
+    assert(vj_lock(tid) && !vj_begin_commit(tid));
+    var closers = ThreadGroup.new();
+    for i in 0u64..4u64 {
+        match closers.start::[u64](lease, race_close) { Ok(_) => {}, Err(_) => fail() }
+    }
+    assert((move closers).join_all() == Ok(()));
+    assert_eq(CLOSES.load(Ordering.Relaxed), 1u32);
+    assert(vj_begin_commit(tid) && vj_body_durable(tid) && vj_commit_durable(tid));
+    assert(!vj_checkpoint(tid));
+    var writers = ThreadGroup.new();
+    for i in 0u64..4u64 {
+        match writers.start::[u64](pin, race_retire) { Ok(_) => {}, Err(_) => fail() }
+    }
+    assert((move writers).join_all() == Ok(()));
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    assert_eq(RETIRED.load(Ordering.Relaxed), 1u32);
+    assert(vj_checkpoint(tid));
+}
+
+// Last in the shared-process suite. Production has no reset after I/O failure.
+@test
+@max_stack(4096)
+fn terminal_io_failure_drains_without_checkpoint() can(Panic, LockLevel <= 3) {
+    let root = vj_track(2, 0, true, true);
+    let file = vj_track(2147483651, root, false, false);
+    let attempt = vj_claim(file);
+    let r = vj_reserve(1, 3);
+    let tid = vj_start();
+    let h = vj_open(tid);
+    let p = vj_dirty(tid, h, 99);
+    assert(p != 0u64 && vj_io_failure() && vj_io_failure());
+    assert(vj_read().aborted && vj_open(tid) == 0u64 && vj_start() == 0u64);
+    assert(vj_dirty(tid, h, 99) == 0u64 && !vj_lock(tid));
+    assert(!vj_unpin(tid, p, 99) && !vj_quarantine(tid, p, 99));
+    assert(vj_close(tid, h) && vj_quarantine(tid, p, 99));
+    assert(!vj_quarantine(tid, p, 99) && !vj_checkpoint(tid));
+    assert_eq(vj_read().pins, 0u32);
+    assert(vj_read().committed_tid < tid && vj_read().checkpointed_tid < tid);
+    assert(vj_release(r) && vj_reserve(1, 3) == 0u64);
+    assert(!vj_materialize(file, attempt, 9) && vj_materialize(file, attempt, 0));
+    assert(!vj_get(root) && vj_put(root) && !vj_unlink(file));
+    assert_eq(vj_inspect(file).real_ino, 0u32);
+}

@@ -575,7 +575,10 @@ impl<const N: usize> Drop for FrameLease<'_, N> {
     fn drop(&mut self) {
         // The private stable slot remains occupied for this lease's lifetime.
         // Only its immediate physical neighbors can coalesce; no slot is needed.
-        self.pool.state.lock().release(self.index);
+        // Hold the state lock across the free_bytes credit so a concurrent
+        // allocation cannot observe the freed extent and underflow free_bytes.
+        let mut state = self.pool.state.lock();
+        state.release(self.index);
         self.pool.free_bytes.fetch_add(self.range.page_count() * PAGE_SIZE, Ordering::Relaxed);
     }
 }

@@ -1,0 +1,399 @@
+import c_abi.{ ww_create_window, ww_bind_native, ww_hwnd_for_native, ww_info, ww_destroy_window,
+    ww_retire_thread, ww_retire_process, ww_pop_retired_native, ww_set_parent, ww_set_z_order, ww_raise,
+    ww_next_top, ww_set_visible, ww_set_foreground, ww_set_focus, ww_set_capture, ww_input,
+    ww_set_bounds, ww_hit_test_top, ww_subsurface_clip, ww_subsurface_layout, ww_set_dirty,
+    ww_get_queue_status, ww_ensure_queue, ww_has_queue, ww_post_thread_message, ww_peek_thread_message };
+import rules.{ N, MESSAGE, DESKTOP, issue, edge, distinct_ranks };
+import geometry.{ Rect, Bounds, shift };
+import queues.{ Message };
+import std.linux.thread.{ ThreadGroup };
+
+const P: u32 = 106u32;
+const T: u64 = 1113u64;
+const U: u64 = 0x100000459u64;
+
+@max_stack(4096)
+fn box_at(x: i32, y: i32, w: i32, h: i32) -> Bounds {
+    return Bounds { x: x, y: y, width: w, height: h, client_w: w, client_h: h };
+}
+
+@max_stack(4096)
+fn make(parent: u64, native: u64) -> u64 can(LockLevel <= 2, Panic) {
+    assert(ww_ensure_queue(P, T));
+    let h = ww_create_window(P, T, parent, native, box_at(0i32, 0i32, 100i32, 100i32), true);
+    assert(h >= 65536u64);
+    return h;
+}
+
+@max_stack(4096)
+fn finish(n: u32) can(LockLevel <= 2, Panic) {
+    assert_eq(ww_retire_process(P), n);
+    assert_eq(ww_next_top(0u64), 0u64);
+    assert(!ww_has_queue(P, T));
+}
+
+@test
+@max_stack(4096)
+fn serial_depth_and_rotation_boundaries() can(Panic) {
+    assert_eq(issue(0u64), 0x10000u64);
+    assert_eq(issue(0x10000u64), 0x10010u64);
+    assert_eq(issue(u64.MAX - 15u64), 0u64);
+    assert(edge(N, N - 1usize));
+    assert(!edge(N, N));
+    assert(distinct_ranks(1usize, N, 1usize, N, N));
+    assert(distinct_ranks(0usize, N, N, 1usize, N));
+}
+
+@test
+@max_stack(4096)
+fn exclusive_native_until_drained() can(LockLevel <= 2, Panic) {
+    assert(!ww_ensure_queue(0u32, T));
+    assert(!ww_ensure_queue(P, 0u64));
+    let a = make(0u64, 81u64);
+    let g = Bounds { ..default };
+    assert(!ww_ensure_queue(7u32, T));
+    assert_eq(ww_create_window(7u32, T, 0u64, 82u64, g, true), 0u64);
+    assert_eq(ww_create_window(P, T, 0u64, 81u64, g, true), 0u64);
+    assert_eq(ww_create_window(P, T, 999u64, 0u64, g, true), 0u64);
+    let b = make(0u64, 0u64);
+    assert_eq(b, a + 16u64);
+    assert_eq(ww_hwnd_for_native(0u64), 0u64);
+    assert(!ww_bind_native(b, 81u64));
+    assert(!ww_bind_native(a, 82u64));
+    assert_eq(ww_hwnd_for_native(81u64), a);
+    assert_eq(ww_destroy_window(a), 1u32);
+    assert_eq(ww_destroy_window(a), 0u32);
+    assert_eq(ww_hwnd_for_native(81u64), 0u64);
+    assert(!ww_bind_native(b, 81u64));
+    assert_eq(ww_create_window(P, T, 0u64, 81u64, g, true), 0u64);
+    assert_eq(ww_pop_retired_native(), 81u64);
+    assert(ww_bind_native(b, 81u64));
+    assert_eq(ww_hwnd_for_native(81u64), b);
+    let c = make(0u64, 82u64);
+    assert_eq(c, b + 16u64);
+    assert_eq(ww_info(a).hwnd, 0u64);
+    assert(!ww_bind_native(a, 83u64));
+    finish(2u32);
+    assert_eq(ww_pop_retired_native(), 82u64);
+    assert_eq(ww_pop_retired_native(), 81u64);
+    assert_eq(ww_pop_retired_native(), 0u64);
+}
+
+@test
+@max_stack(4096)
+fn popup_order_and_hit_testing() can(LockLevel <= 2, Panic) {
+    let a = make(0u64, 1u64);
+    let b = make(0u64, 2u64);
+    let child = make(a, 0u64);
+    let c = make(0u64, 3u64);
+    assert_eq(ww_next_top(0u64), c);
+    assert_eq(ww_next_top(c), b);
+    assert_eq(ww_next_top(b), a);
+    assert_eq(ww_next_top(a), 0u64);
+    assert(!ww_raise(child));
+    assert(!ww_set_z_order(b, child));
+    assert(ww_raise(a));
+    assert_eq(ww_next_top(a), c);
+    assert(ww_set_z_order(a, 1u64));
+    assert_eq(ww_next_top(b), a);
+    assert(ww_set_z_order(b, 0u64));
+    assert_eq(ww_next_top(0u64), b);
+    assert(ww_set_z_order(a, b));
+    assert_eq(ww_next_top(b), a);
+    assert_eq(ww_next_top(a), c);
+    assert(ww_set_z_order(b, c));
+    assert_eq(ww_next_top(c), b);
+    assert(ww_set_foreground(a));
+    assert(ww_raise(c));
+    assert_eq(ww_hit_test_top(0i32, 99i32), c);
+    assert_eq(ww_hit_test_top(100i32, 99i32), 0u64);
+    assert(ww_set_visible(c, false, false));
+    assert_eq(ww_next_top(0u64), c);
+    assert_eq(ww_hit_test_top(0i32, 0i32), a);
+    assert(ww_set_visible(b, true, true));
+    assert_eq(ww_input().focus, b);
+    assert_eq(ww_next_top(0u64), b);
+    assert(ww_set_bounds(b, box_at(0i32, 0i32, 99i32, 99i32), false));
+    assert_eq(ww_hit_test_top(0i32, 0i32), a);
+    assert_eq(ww_destroy_window(b), 1u32);
+    assert_eq(ww_next_top(b), 0u64);
+    assert_eq(ww_input().foreground, 0u64);
+    assert_eq(ww_pop_retired_native(), 2u64);
+    finish(3u32);
+    assert_eq(ww_pop_retired_native(), 1u64);
+    assert_eq(ww_pop_retired_native(), 3u64);
+}
+
+@test
+@max_stack(4096)
+fn cycles_and_subtree_reparenting() can(LockLevel <= 2, Panic) {
+    let root = make(0u64, 0u64);
+    let a = make(root, 0u64);
+    let b = make(a, 0u64);
+    let second = make(0u64, 0u64);
+    assert(!ww_set_parent(a, a));
+    assert(!ww_set_parent(root, b));
+    assert(!ww_set_parent(a, 777u64));
+    assert_eq(ww_info(root).parent, 0u64);
+    assert_eq(ww_info(b).depth, 3u32);
+    assert(ww_set_parent(root, second));
+    assert_eq(ww_info(b).depth, 4u32);
+    assert_eq(ww_next_top(second), 0u64);
+    assert(ww_set_parent(a, DESKTOP));
+    assert_eq(ww_info(b).depth, 2u32);
+    assert_eq(ww_next_top(second), a);
+    assert_eq(ww_destroy_window(second), 2u32);
+    assert_eq(ww_info(root).hwnd, 0u64);
+    assert_eq(ww_info(b).parent, a);
+    finish(2u32);
+}
+
+@test
+@max_stack(4096)
+fn retire_singleton_and_foreign_child() can(LockLevel <= 2, Panic) {
+    let msg = make(MESSAGE, 0u64);
+    assert_eq(ww_info(msg).parent, MESSAGE);
+    assert(!ww_info(msg).visible);
+    assert(!ww_bind_native(msg, 7u64));
+    assert_eq(ww_next_top(0u64), 0u64);
+    let root = make(0u64, 17u64);
+    assert(ww_ensure_queue(107u32, U));
+    let g = Bounds { ..default };
+    let other = ww_create_window(107u32, U, 0u64, 19u64, g, true);
+    let child = ww_create_window(107u32, U, root, 18u64, g, true);
+    assert_eq(ww_info(child).tid, U);
+    assert(!ww_set_parent(root, MESSAGE));
+    assert(ww_set_foreground(root));
+    assert(ww_set_capture(child));
+    assert(ww_set_focus(child));
+    assert(ww_set_dirty(child, true));
+    assert_eq(ww_retire_thread(T), 3u32);
+    assert_eq(ww_info(msg).hwnd, 0u64);
+    assert_eq(ww_info(child).hwnd, 0u64);
+    assert_eq(ww_next_top(0u64), other);
+    assert_eq(ww_get_queue_status(U), 0u32);
+    assert(ww_has_queue(107u32, U));
+    assert_eq(ww_input().foreground, 0u64);
+    assert_eq(ww_input().focus, 0u64);
+    assert_eq(ww_input().capture, 0u64);
+    assert_eq(ww_retire_thread(T), 0u32);
+    assert_eq(ww_create_window(P, T, 0u64, 12u64, g, true), 0u64);
+    assert_eq(ww_retire_process(107u32), 1u32);
+    assert_eq(ww_pop_retired_native(), 18u64);
+    assert_eq(ww_pop_retired_native(), 17u64);
+    assert_eq(ww_pop_retired_native(), 19u64);
+    assert_eq(ww_pop_retired_native(), 0u64);
+}
+
+@test
+@max_stack(4096)
+fn clip_extreme_and_empty() can(Panic) {
+    let all = Rect { left: i32.MIN, top: i32.MIN, right: i32.MAX, bottom: i32.MAX };
+    let part = Rect { left: -1i32, top: 0i32, right: 42i32, bottom: 1i32 };
+    let r = ww_subsurface_clip(all, part);
+    assert_eq(r.left, -1i32);
+    assert_eq(r.right, 42i32);
+    let touch = Rect { left: 42i32, right: i32.MAX, bottom: 5i32, ..default };
+    assert_eq(ww_subsurface_clip(part, touch).right, 0i32);
+    assert_eq(shift(i32.MAX, i32.MAX), i32.MAX);
+    assert_eq(shift(i32.MIN, i32.MIN), i32.MIN);
+    assert_eq(shift(i32.MIN, i32.MAX), -1i32);
+}
+
+@test
+@max_stack(4096)
+fn nested_cef_subsurface() can(LockLevel <= 2, Panic) {
+    let root = make(0u64, 19u64);
+    assert(ww_set_bounds(root, box_at(0i32, 0i32, 2560i32, 1600i32), true));
+    let c = make(root, 0u64);
+    let leaf = make(c, 0u64);
+    assert(ww_set_bounds(c, box_at(0i32, 0i32, 1i32, 1i32), true));
+    assert(ww_set_bounds(leaf, box_at(0i32, 0i32, 1280i32, 720i32), true));
+    assert_eq(ww_subsurface_layout(leaf).rect.right, 1i32);
+    assert(ww_set_bounds(c, box_at(1i32, 184i32, 2558i32, 1315i32), true));
+    assert(ww_set_bounds(leaf, box_at(0i32, 0i32, 2558i32, 1315i32), true));
+    assert(ww_bind_native(leaf, 20u64));
+    let view = ww_subsurface_layout(leaf);
+    assert_eq(view.root, 19u64);
+    assert_eq(view.rect.left, 1i32);
+    assert_eq(view.rect.top, 184i32);
+    assert_eq(view.rect.right, 2559i32);
+    assert_eq(view.rect.bottom, 1499i32);
+    assert(view.visible);
+    assert(ww_set_focus(leaf));
+    assert(ww_set_capture(leaf));
+    assert(ww_set_visible(c, false, false));
+    assert(!ww_subsurface_layout(leaf).visible);
+    assert_eq(ww_input().capture, 0u64);
+    assert_eq(ww_input().focus, 0u64);
+    assert(!ww_set_focus(leaf));
+    assert(!ww_set_bounds(c, box_at(0i32, 0i32, -1i32, 1i32), true));
+    assert(ww_set_bounds(leaf, box_at(i32.MAX, i32.MIN, 5i32, 4i32), true));
+    assert_eq(ww_subsurface_layout(leaf).rect.bottom, 0i32);
+    finish(3u32);
+    assert_eq(ww_pop_retired_native(), 20u64);
+    assert_eq(ww_pop_retired_native(), 19u64);
+}
+
+@test
+@max_stack(4096)
+fn queue_wrap_paint_and_retirement() can(LockLevel <= 2, Panic) {
+    let h = make(0u64, 0u64);
+    let m = Message { code: 0x400u32, wparam: u64.MAX, lparam: 7u64 };
+    assert_eq(ww_post_thread_message(U, m), 1444u32);
+    assert(ww_ensure_queue(P, U));
+    assert(ww_set_dirty(h, true));
+    for n in 0u32..16u32 {
+        assert_eq(ww_post_thread_message(T, Message { code: n, ..default }), 0u32);
+    }
+    assert_eq(ww_post_thread_message(T, m), 1816u32);
+    assert_eq(ww_get_queue_status(T), 0x280028u32);
+    assert_eq(ww_get_queue_status(T), 0x280000u32);
+    assert_eq(ww_get_queue_status(U), 0u32);
+    var out = Message { ..default };
+    assert(!ww_peek_thread_message(U, true, inout out));
+    assert(ww_peek_thread_message(T, false, inout out));
+    assert_eq(out.code, 0u32);
+    assert(ww_peek_thread_message(T, true, inout out));
+    assert_eq(out.code, 0u32);
+    assert_eq(ww_post_thread_message(T, m), 0u32);
+    for n in 1u32..16u32 {
+        assert(ww_peek_thread_message(T, true, inout out));
+        assert_eq(out.code, n);
+    }
+    assert(ww_peek_thread_message(T, true, inout out));
+    assert_eq(out.wparam, u64.MAX);
+    assert_eq(out.lparam, 7u64);
+    assert_eq(ww_get_queue_status(T), 0x200000u32);
+    assert(ww_info(h).dirty);
+    assert(ww_set_dirty(h, false));
+    assert_eq(ww_get_queue_status(T), 0u32);
+    assert_eq(ww_post_thread_message(U, m), 0u32);
+    finish(1u32);
+    assert(!ww_has_queue(P, U));
+    assert(ww_ensure_queue(P, U));
+    assert(!ww_peek_thread_message(U, true, inout out));
+    finish(0u32);
+}
+
+static START: AtomicBool = AtomicBool.new(false);
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+static BAD: AtomicBool = AtomicBool.new(false);
+struct Job { tid: u64, h: u64 }
+
+@max_stack(4096)
+fn worker(own j: Job) can(LockLevel <= 2) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    if ww_bind_native(j.h, 900u64) { let _ = WINS.fetch_add(1u32, Ordering.AcqRel); }
+    for k in 0u32..12u32 {
+        if !ww_raise(j.h) || !ww_set_dirty(j.h, true) || !ww_set_focus(j.h) {
+            BAD.store(true, Ordering.Release);
+        }
+        let child = ww_create_window(P, j.tid, j.h, 0u64, Bounds { ..default }, true);
+        if child == 0u64 || ww_info(child).parent != j.h || ww_destroy_window(child) != 1u32 {
+            BAD.store(true, Ordering.Release);
+        }
+        if ww_post_thread_message(j.tid, Message { code: k, ..default }) != 0u32 {
+            BAD.store(true, Ordering.Release);
+        }
+    }
+    if ww_retire_thread(j.tid) != 1u32 { BAD.store(true, Ordering.Release); }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_lease_and_retirement_stress() can(LockLevel <= 2, Block, Alloc, Panic) {
+    START.store(false, Ordering.Release);
+    WINS.store(0u32, Ordering.Release);
+    BAD.store(false, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u64..4u64 {
+        let tid = T + i;
+        assert(ww_ensure_queue(P, tid));
+        let h = ww_create_window(P, tid, 0u64, 0u64, Bounds { ..default }, true);
+        assert(h != 0u64);
+        match group.start::[Job](Job { tid: tid, h: h }, worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert(!BAD.load(Ordering.Acquire));
+    assert_eq(WINS.load(Ordering.Acquire), 1u32);
+    assert_eq(ww_input().focus, 0u64);
+    assert_eq(ww_pop_retired_native(), 900u64);
+    assert_eq(ww_pop_retired_native(), 0u64);
+    finish(0u32);
+}
+
+@test
+@max_stack(4096)
+fn full_depth_crash_and_backpressure() can(LockLevel <= 2, Panic) {
+    assert(ww_ensure_queue(P, T));
+    let g = Bounds { ..default };
+    let root = ww_create_window(P, T, 0u64, 1u64, g, true);
+    assert(root != 0u64);
+    var last = root;
+    for i in 1usize..N {
+        last = ww_create_window(P, T, last, (i as u64) + 1u64, g, true);
+        assert(last != 0u64);
+    }
+    assert_eq(ww_info(last).depth, N as u32);
+    assert(!ww_set_parent(root, last));
+    assert_eq(ww_create_window(P, T, 0u64, 513u64, g, true), 0u64);
+    assert_eq(ww_retire_thread(T), N as u32);
+    assert_eq(ww_info(last).hwnd, 0u64);
+    assert_eq(ww_next_top(0u64), 0u64);
+    assert(ww_ensure_queue(P, T));
+    assert_eq(ww_create_window(P, T, 0u64, 513u64, g, true), 0u64);
+    assert_eq(ww_pop_retired_native(), N as u64);
+    let next = ww_create_window(P, T, 0u64, 513u64, g, true);
+    assert_eq(next, last + 16u64);
+    finish(1u32);
+    for i in 1usize..N {
+        assert_eq(ww_pop_retired_native(), (N - i) as u64);
+    }
+    assert_eq(ww_pop_retired_native(), 513u64);
+    assert_eq(ww_pop_retired_native(), 0u64);
+}
+
+@max_stack(4096)
+fn race_exit(own op: u64) can(LockLevel <= 2) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    if op == 0u64 {
+        let _ = ww_retire_process(P);
+    } else {
+        let h = ww_create_window(P, T, 0u64, 800u64 + op, Bounds { ..default }, true);
+        if h != 0u64 { let _ = WINS.fetch_add(1u32, Ordering.AcqRel); }
+    }
+}
+
+@test
+@max_stack(4096)
+fn process_exit_closes_creation() can(LockLevel <= 2, Block, Alloc, Panic) {
+    assert(ww_ensure_queue(P, T));
+    START.store(false, Ordering.Release);
+    WINS.store(0u32, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u64..5u64 {
+        match group.start::[u64](i, race_exit) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert(!ww_has_queue(P, T));
+    assert_eq(ww_next_top(0u64), 0u64);
+    assert_eq(ww_create_window(P, T, 0u64, 999u64, Bounds { ..default }, true), 0u64);
+    var seen = [false; 5];
+    for i in 0u32..WINS.load(Ordering.Acquire) {
+        let id = ww_pop_retired_native();
+        assert(id > 800u64 && id <= 804u64);
+        let pos = (id - 800u64) as usize;
+        assert(!seen[pos]);
+        seen[pos] = true;
+    }
+    assert_eq(ww_pop_retired_native(), 0u64);
+}

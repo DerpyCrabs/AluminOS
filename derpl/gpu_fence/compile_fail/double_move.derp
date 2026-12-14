@@ -1,0 +1,7 @@
+import leases.{ BoLease };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own bo: BoLease) -> (BoLease, BoLease) {
+    return (move bo, move bo);
+}

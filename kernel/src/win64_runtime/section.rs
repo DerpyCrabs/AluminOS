@@ -6,6 +6,28 @@ use crate::arch::memory::owned::SharedPhysExtent;
 pub(super) struct Section {
     pub(super) len: usize,
     chunks: Vec<(u64, Arc<SharedPhysExtent>)>,
+    mf_frame: u64,
+    mf_grant: u64,
+    mf_pid: u32,
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        if self.mf_grant != 0 {
+            let _ = crate::derpl_bridge::mf_section_close(self.mf_pid, self.mf_grant);
+            loop {
+                let rec = crate::derpl_bridge::mf_pop_section();
+                if rec.section_id == 0 {
+                    break;
+                }
+                if rec.frame != 0 {
+                    let _ = crate::derpl_bridge::mf_unregister(rec.frame);
+                }
+            }
+        } else if self.mf_frame != 0 {
+            let _ = crate::derpl_bridge::mf_unregister(self.mf_frame);
+        }
+    }
 }
 
 impl Section {
@@ -27,7 +49,38 @@ impl Section {
             chunks.push((pos, SharedPhysExtent::new_data(pages)?));
             pos += n * PAGE_BYTES;
         }
-        Some(Arc::new(Self { len, chunks }))
+        let (mf_frame, mf_grant, mf_pid) = if chunks.len() == 1 {
+            let pid = win32_get_current_process_id().max(1);
+            let _ = crate::derpl_bridge::mf_configure(1);
+            let extent = &chunks[0].1;
+            let pages = extent.bytes() / PAGE_BYTES;
+            let frame = crate::derpl_bridge::mf_register(extent.phys_start(), 1, pages);
+            if frame != 0 {
+                let grant = crate::derpl_bridge::mf_section_create(
+                    pid,
+                    frame,
+                    (len as u64).max(1).min(extent.bytes()),
+                    3,
+                );
+                if grant != 0 {
+                    (frame, grant, pid)
+                } else {
+                    let _ = crate::derpl_bridge::mf_unregister(frame);
+                    (0, 0, 0)
+                }
+            } else {
+                (0, 0, 0)
+            }
+        } else {
+            (0, 0, 0)
+        };
+        Some(Arc::new(Self {
+            len,
+            chunks,
+            mf_frame,
+            mf_grant,
+            mf_pid,
+        }))
     }
 
     pub(super) fn map(

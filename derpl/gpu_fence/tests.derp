@@ -1,0 +1,338 @@
+import c_abi.{ gf_device_open, gf_device_poison, gf_device_drain, gf_bo_register, gf_bo_retire_request, gf_bo_pop_reclaim,
+    gf_submit_begin, gf_submit_attach_bo, gf_submit_commit, gf_submit_abort,
+    gf_fence_snapshot, gf_fence_advance, gf_fence_fast_poll, gf_fence_wait, gf_scanout_present, gf_scanout_vblank, gf_idle_deadline };
+import timeline.{ successor, advance, classify };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn start() -> u64 can(Panic, LockLevel <= 3) {
+    let epoch = gf_device_open();
+    assert(epoch > 0u64);
+    return epoch;
+}
+
+@max_stack(4096)
+fn stop(e: u64) can(Panic, LockLevel <= 3) {
+    assert(gf_device_poison(e));
+    assert(gf_device_drain(e, true, true));
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+}
+
+@max_stack(4096)
+fn submit(e: u64, q: usize, tag: u64) -> u64 can(Panic, LockLevel <= 3) {
+    let t = gf_submit_begin(e, q);
+    assert(t != 0u64);
+    assert(gf_submit_attach_bo(e, q, t, tag));
+    let s = gf_submit_commit(e, q, t);
+    assert(s != 0u64);
+    return s;
+}
+
+@test
+@max_stack(4096)
+fn deadlines_and_exhaustion() can(Panic) {
+    assert_eq(gf_idle_deadline(false, 10u64, false, 1u64), 0u64);
+    assert_eq(gf_idle_deadline(true, 0u64, true, u64.MAX), u64.MAX);
+    assert_eq(gf_idle_deadline(true, 5u64, true, 0u64), 5u64);
+    assert_eq(gf_idle_deadline(true, 5u64, true, 6u64), 5u64);
+    assert_eq(gf_idle_deadline(true, 6u64, true, 5u64), 5u64);
+    assert_eq(gf_idle_deadline(false, 1u64, true, 5u64), 5u64);
+    assert_eq(successor(u64.MAX - 1u64), u64.MAX);
+    assert_eq(successor(u64.MAX), 0u64);
+    assert_eq(advance(u64.MAX, u64.MAX, 1u64), u64.MAX);
+    assert_eq(classify(u64.MAX, u64.MAX, u64.MAX), 2u32);
+}
+
+@test
+@max_stack(4096)
+fn all_engines_must_retire() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let tag = e * 512u64 + 255u64;
+    assert(gf_bo_register(e, tag));
+    for q in 0usize..16usize { assert_eq(submit(e, q, tag), 1u64); }
+    assert_eq(submit(e, 0usize, tag), 2u64);
+    assert(gf_bo_retire_request(e, tag));
+    assert(gf_bo_retire_request(e, tag));
+    assert(!gf_bo_register(e, tag + 256u64));
+    assert_eq(gf_scanout_present(e, 0usize, tag), 0u64);
+    assert(!gf_fence_advance(e, 0usize, 3u64));
+    assert_eq(gf_fence_fast_poll(e, 0usize, 2u64, u64.MAX), 0u32);
+    assert_eq(gf_fence_fast_poll(e, 0usize, 0u64, 2u64), 0u32);
+    assert_eq(gf_fence_wait(e, 0usize, 3u64, 0u32), 0u32);
+    assert_eq(gf_fence_wait(e, 0usize, 0u64, 0u32), 0u32);
+    assert_eq(gf_fence_wait(e, 0usize, 1u64, u32.MAX), 1u32);
+    assert_eq(gf_fence_fast_poll(e, 0usize, 2u64, 1u64), 1u32);
+    assert_eq(gf_fence_wait(e, 0usize, 1u64, 0u32), 2u32);
+    let snap = gf_fence_snapshot(e, 0usize);
+    assert_eq(snap.submitted, 2u64);
+    assert_eq(snap.retired, 1u64);
+    assert_eq(snap.mode, 1u32);
+    assert(!snap.building);
+    for q in 1usize..16usize { assert(gf_fence_advance(e, q, 1u64)); }
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert_eq(gf_fence_fast_poll(e, 0usize, 2u64, 2u64), 2u32);
+    assert(!gf_fence_advance(e, 0usize, 1u64));
+    assert(gf_fence_advance(e, 0usize, 2u64));
+    assert_eq(gf_bo_pop_reclaim(e), tag);
+    assert(!gf_bo_register(e, tag));
+    assert(gf_bo_register(e, tag + 256u64));
+    assert(!gf_bo_retire_request(e, tag));
+    assert(gf_bo_retire_request(e, tag + 256u64));
+    assert_eq(gf_bo_pop_reclaim(e), tag + 256u64);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn staged_abort_and_stale_ticket() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let a = e * 512u64;
+    let b = a + 1u64;
+    assert(gf_bo_register(e, a));
+    assert(gf_bo_register(e, b));
+    let s = submit(e, 0usize, a);
+    let t = gf_submit_begin(e, 0usize);
+    assert_eq(gf_submit_begin(e, 0usize), 0u64);
+    assert_eq(gf_submit_commit(e, 0usize, t), 0u64);
+    assert(gf_submit_attach_bo(e, 0usize, t, a));
+    assert(gf_submit_attach_bo(e, 0usize, t, a));
+    assert(gf_submit_attach_bo(e, 0usize, t, b));
+    assert(gf_bo_retire_request(e, a));
+    assert(gf_bo_retire_request(e, b));
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(!gf_submit_attach_bo(e, 0usize, t, b + 1u64));
+    assert_eq(gf_submit_commit(e, 0usize, t), 0u64);
+    assert(gf_submit_abort(e, 0usize, t));
+    assert_eq(gf_bo_pop_reclaim(e), b);
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    let next = gf_submit_begin(e, 0usize);
+    assert(next != t);
+    assert(!gf_submit_abort(e, 0usize, t));
+    assert(!gf_submit_attach_bo(e, 0usize, next, a));
+    assert(gf_submit_abort(e, 0usize, next));
+    assert(gf_fence_advance(e, 0usize, s));
+    assert_eq(gf_bo_pop_reclaim(e), a);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn close_between_attach_and_commit() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let a = e * 512u64;
+    assert(gf_bo_register(e, a));
+    let t = gf_submit_begin(e, 3usize);
+    assert(gf_submit_attach_bo(e, 3usize, t, a));
+    assert_eq(gf_scanout_present(e, 0usize, a), 0u64);
+    assert(gf_bo_retire_request(e, a));
+    assert_eq(gf_submit_commit(e, 3usize, t), 1u64);
+    assert_eq(gf_submit_commit(e, 3usize, t), 0u64);
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_fence_advance(e, 3usize, 1u64));
+    assert_eq(gf_bo_pop_reclaim(e), a);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn pending_active_and_cloned_output() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let a = e * 512u64;
+    let b = a + 1u64;
+    assert(gf_bo_register(e, a));
+    assert(gf_bo_register(e, b));
+    let s = submit(e, 15usize, a);
+    assert_eq(gf_scanout_present(e, 0usize, a), 0u64);
+    assert(gf_fence_advance(e, 15usize, s));
+    let x = gf_scanout_present(e, 0usize, a);
+    let y = gf_scanout_present(e, 7usize, a);
+    assert(x != 0u64 && y != x);
+    assert_eq(gf_scanout_present(e, 0usize, b), 0u64);
+    assert(!gf_scanout_vblank(e, 0usize, y));
+    let t = gf_submit_begin(e, 1usize);
+    assert(!gf_submit_attach_bo(e, 1usize, t, a));
+    assert(gf_submit_abort(e, 1usize, t));
+    assert(gf_bo_retire_request(e, a));
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_scanout_vblank(e, 0usize, x));
+    assert(gf_scanout_vblank(e, 7usize, y));
+    let z = gf_scanout_present(e, 0usize, b);
+    assert(gf_bo_retire_request(e, b));
+    assert(!gf_scanout_vblank(e, 0usize, x));
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_scanout_vblank(e, 0usize, z));
+    let off = gf_scanout_present(e, 7usize, 0u64);
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_scanout_vblank(e, 7usize, off));
+    assert_eq(gf_bo_pop_reclaim(e), a);
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_scanout_vblank(e, 0usize, gf_scanout_present(e, 0usize, 0u64)));
+    assert_eq(gf_bo_pop_reclaim(e), b);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn lost_requires_both_fences_and_empty_registry() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let a = e * 512u64;
+    let b = a + 1u64;
+    assert_eq(gf_device_open(), 0u64);
+    assert(!gf_device_drain(e, true, true));
+    assert(!gf_bo_register(e, 0u64));
+    assert_eq(gf_submit_begin(e, 16usize), 0u64);
+    assert_eq(gf_scanout_present(e, 8usize, 0u64), 0u64);
+    assert(gf_bo_register(e, a));
+    assert(gf_bo_register(e, b));
+    let x = gf_scanout_present(e, 1usize, a);
+    let s = submit(e, 2usize, b);
+    let t = gf_submit_begin(e, 3usize);
+    assert(gf_submit_attach_bo(e, 3usize, t, b));
+    assert(gf_device_poison(e));
+    assert_eq(gf_fence_snapshot(e, 2usize).mode, 2u32);
+    assert(gf_fence_snapshot(e, 3usize).building);
+    assert(!gf_bo_register(e, b + 1u64));
+    assert_eq(gf_submit_begin(e, 0usize), 0u64);
+    assert_eq(gf_submit_commit(e, 3usize, t), 0u64);
+    assert_eq(gf_fence_wait(e, 2usize, s, 1u32), 3u32);
+    assert(!gf_fence_advance(e, 2usize, s));
+    assert(!gf_scanout_vblank(e, 1usize, x));
+    assert(!gf_device_drain(e, true, false));
+    assert(!gf_device_drain(e, false, true));
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_device_drain(e, true, true));
+    assert_eq(gf_device_open(), 0u64);
+    assert_eq(gf_fence_wait(e, 2usize, s, 0u32), 3u32);
+    let first = gf_bo_pop_reclaim(e);
+    let second = gf_bo_pop_reclaim(e);
+    assert((first == a && second == b) || (first == b && second == a));
+    assert_eq(gf_fence_snapshot(e, 2usize).mode, 3u32);
+    let newer = start();
+    assert_eq(gf_fence_snapshot(e, 2usize).mode, 0u32);
+    assert_eq(gf_fence_snapshot(newer, usize.MAX).mode, 0u32);
+    assert(newer > e);
+    assert(!gf_device_poison(e));
+    assert(!gf_bo_register(e, b + 2u64));
+    assert(gf_bo_register(newer, b + 2u64));
+    assert_eq(submit(newer, 2usize, b + 2u64), s);
+    assert(!gf_fence_advance(e, 2usize, s));
+    assert_eq(gf_fence_wait(newer, 2usize, s, 0u32), 1u32);
+    assert(gf_fence_advance(newer, 2usize, s));
+    assert(gf_bo_retire_request(newer, b + 2u64));
+    assert_eq(gf_bo_pop_reclaim(newer), b + 2u64);
+    stop(newer);
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static FINISHED: AtomicU32 = AtomicU32.new(0u32);
+static CLAIMS: AtomicU32 = AtomicU32.new(0u32);
+struct Worker { epoch: u64, q: usize }
+
+@max_stack(4096)
+fn stress(own w: Worker) can(LockLevel <= 3) {
+    let e = w.epoch;
+    let q = w.q;
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    for k in 0usize..32usize {
+        let t = gf_submit_begin(e, q);
+        if !gf_submit_attach_bo(e, q, t, e * 512u64) { return; }
+        let s = gf_submit_commit(e, q, t);
+        if s != (k as u64) + 1u64 || !gf_fence_advance(e, q, s) { return; }
+    }
+    let _ = FINISHED.fetch_add(1u32, Ordering.AcqRel);
+}
+
+@max_stack(4096)
+fn race_pop(own e: u64) can(LockLevel <= 3) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    if gf_bo_pop_reclaim(e) == e * 512u64 {
+        let _ = CLAIMS.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_submissions_and_exactly_one_reclaimer() can(LockLevel <= 3, Panic, Alloc, Block) {
+    let e = start();
+    assert(gf_bo_register(e, e * 512u64));
+    var group = ThreadGroup.new();
+    for q in 0usize..4usize {
+        match group.start::[Worker](Worker { epoch: e, q: q }, stress) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(FINISHED.load(Ordering.Acquire), 4u32);
+    GO.store(false, Ordering.Release);
+    assert(gf_bo_retire_request(e, e * 512u64));
+    var claimers = ThreadGroup.new();
+    for q in 0usize..4usize {
+        match claimers.start::[u64](e, race_pop) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move claimers).join_all() == Ok(()));
+    assert_eq(CLAIMS.load(Ordering.Acquire), 1u32);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn full_batch_and_two_staging_queues() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let base = e * 512u64;
+    let a = gf_submit_begin(e, 0usize);
+    let b = gf_submit_begin(e, 15usize);
+    for i in 0usize..256usize {
+        let tag = base + (i as u64);
+        assert(gf_bo_register(e, tag));
+        assert(gf_submit_attach_bo(e, 0usize, a, tag));
+        assert(gf_submit_attach_bo(e, 15usize, b, tag));
+        assert(gf_bo_retire_request(e, tag));
+    }
+    assert(!gf_bo_register(e, base + 256u64));
+    assert(gf_submit_abort(e, 0usize, a));
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert_eq(gf_submit_commit(e, 15usize, b), 1u64);
+    assert_eq(gf_bo_pop_reclaim(e), 0u64);
+    assert(gf_fence_advance(e, 15usize, 1u64));
+    var seen = [false; 256];
+    for i in 0usize..256usize {
+        let tag = gf_bo_pop_reclaim(e);
+        assert(tag >= base && tag < base + 256u64);
+        let id = (tag - base) as usize;
+        assert(!seen[id]);
+        seen[id] = true;
+    }
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn stale_flip_after_reopen() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let tag = e * 512u64;
+    assert(gf_bo_register(e, tag));
+    let first = gf_scanout_present(e, 0usize, tag);
+    assert(gf_scanout_vblank(e, 0usize, first));
+    assert(gf_device_poison(e));
+    assert(gf_device_drain(e, true, true));
+    assert_eq(gf_bo_pop_reclaim(e), tag);
+    let now = start();
+    assert(!gf_bo_register(now, tag));
+    assert(gf_bo_register(now, tag + 256u64));
+    let second = gf_scanout_present(now, 0usize, tag + 256u64);
+    assert_eq(first, second);
+    assert(!gf_scanout_vblank(e, 0usize, first));
+    assert_eq(gf_scanout_present(now, 0usize, 0u64), 0u64);
+    assert(gf_scanout_vblank(now, 0usize, second));
+    assert(!gf_scanout_vblank(now, 0usize, second));
+    assert(gf_bo_retire_request(now, tag + 256u64));
+    assert(gf_scanout_vblank(now, 0usize, gf_scanout_present(now, 0usize, 0u64)));
+    assert_eq(gf_bo_pop_reclaim(now), tag + 256u64);
+    stop(now);
+}

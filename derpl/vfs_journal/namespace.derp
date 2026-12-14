@@ -1,0 +1,186 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import ordering.{ bump };
+
+// Stable tickets survive rekeying. Parent links refer to tickets, never to
+// reusable disk inode numbers. A real inode has no pending dependency.
+@repr(C)
+pub struct Node {
+    pub ticket: u64,
+    pub parent: u64,
+    pub claim: u64,
+    pub virtual_ino: u32,
+    pub real_ino: u32,
+    pub refs: u32,
+    pub directory: bool,
+    pub orphan: bool,
+}
+
+const EMPTY: Node = Node {
+    ticket: 0u64, parent: 0u64, claim: 0u64, virtual_ino: 0u32, real_ino: 0u32,
+    refs: 0u32, directory: false, orphan: false
+};
+const VIRTUAL: u32 = 2147483648u32;
+struct Ledger { nodes: [Node; 64], serial: u64, claims: u64 }
+static NS: IrqOrderedMutex[Ledger, 2] = IrqOrderedMutex::[Ledger, 2].new(Ledger {
+        nodes: [EMPTY; 64], serial: 0u64, claims: 0u64
+    });
+
+@max_stack(4096)
+fn index(ticket: u64) -> usize
+ensures(result < 64usize) {
+    return (ticket % 64u64) as usize;
+}
+
+@max_stack(4096)
+fn lookup(l: Ledger, ticket: u64) -> Node
+ensures(result.ticket == 0u64 || result.ticket == ticket) {
+    let n = l.nodes[index(ticket)];
+    if n.ticket != ticket {
+        // Expose the sentinel field explicitly for the postcondition.
+        var missing = EMPTY;
+        missing.ticket = 0u64;
+        return missing;
+    }
+    return n;
+}
+
+@max_stack(4096)
+pub fn inspect(ticket: u64) -> Node can(LockLevel <= 2) {
+    return NS.with::[Node](|inout l| lookup(l, ticket));
+}
+
+@max_stack(4096)
+fn available(l: Ledger, ino: u32) -> usize
+ensures(result <= 64usize) {
+    var free = 64usize;
+    let limit = 64usize;
+    var i = 0usize;
+    while i < limit invariant(i <= limit && free <= limit) decreases(limit - i) {
+        let n = l.nodes[i];
+        if n.ticket == 0u64 { free = i; }
+        else if n.real_ino == ino || n.virtual_ino == ino { return 64usize; }
+        i += 1usize;
+    }
+    return free;
+}
+
+@max_stack(4096)
+pub fn track(ino: u32, parent: u64, directory: bool, opened: bool) -> u64 can(LockLevel <= 2) {
+    return NS.with::[u64](|inout l| {
+            let serial = l.serial;
+            if ino == 0u32 || serial >= u64.MAX / 64u64 { return 0u64; }
+            let i = available(l, ino);
+            if i >= 64usize { return 0u64; }
+            var n = EMPTY;
+            if ino >= VIRTUAL {
+                let p = lookup(l, parent);
+                if p.ticket == 0u64 || p.orphan || !p.directory { return 0u64; }
+                n.parent = parent;
+                n.virtual_ino = ino;
+                if !bump(7u32) { return 0u64; }
+            } else {
+                if parent != 0u64 { return 0u64; }
+                n.real_ino = ino;
+            }
+            let id = (serial + 1u64) * 64u64 + (i as u64);
+            n.ticket = id;
+            n.directory = directory;
+            if opened { n.refs = 1u32; }
+            l.serial = serial + 1u64;
+            l.nodes[i] = n;
+            return id;
+        });
+}
+
+@max_stack(4096)
+pub fn ready(n: Node, p: Node) -> bool
+ensures(!result || (n.ticket != 0u64 && n.real_ino == 0u32 && n.virtual_ino >= VIRTUAL && !n.orphan))
+ensures(!result || (p.ticket != 0u64 && p.ticket == n.parent && p.real_ino > 0u32 && p.real_ino < VIRTUAL && p.directory && !p.orphan)) {
+    return n.ticket != 0u64 && n.virtual_ino >= VIRTUAL && n.real_ino == 0u32 && !n.orphan
+    && p.ticket != 0u64 && p.ticket == n.parent && p.real_ino > 0u32 && p.real_ino < VIRTUAL && p.directory && !p.orphan;
+}
+
+@max_stack(4096)
+pub fn claim(ticket: u64) -> u64 can(LockLevel <= 2) {
+    return NS.with::[u64](|inout l| {
+            let n = lookup(l, ticket);
+            let seq = l.claims;
+            if n.claim != 0u64 || seq == u64.MAX || !ready(n, lookup(l, n.parent)) { return 0u64; }
+            l.claims = seq + 1u64;
+            l.nodes[index(ticket)].claim = seq + 1u64;
+            return seq + 1u64;
+        });
+}
+
+// A zero real inode cancels just this attempt. A late reply cannot complete
+// another claim after a failed create has been retried.
+@max_stack(4096)
+pub fn complete(ticket: u64, attempt: u64, real: u32) -> bool can(LockLevel <= 2) {
+    return NS.with::[bool](|inout l| {
+            var n = lookup(l, ticket);
+            if attempt == 0u64 || n.claim != attempt || real >= VIRTUAL { return false; }
+            if real != 0u32 {
+                if !ready(n, lookup(l, n.parent)) { return false; }
+                for i in 0usize..64usize {
+                    if l.nodes[i].real_ino == real { return false; }
+                }
+                if !bump(7u32) { return false; }
+                n.real_ino = real;
+                n.parent = 0u64;
+            }
+            n.claim = 0u64;
+            l.nodes[index(ticket)] = n;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn reference(ticket: u64, add: bool) -> bool can(LockLevel <= 2) {
+    return NS.with::[bool](|inout l| {
+            let n = lookup(l, ticket);
+            if n.ticket == 0u64 { return false; }
+            if add {
+                if n.orphan || n.refs == u32.MAX { return false; }
+                l.nodes[index(ticket)].refs = n.refs + 1u32;
+            } else {
+                if n.refs == 0u32 { return false; }
+                l.nodes[index(ticket)].refs = n.refs - 1u32;
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn removable(n: Node, p: Node, children: bool, forget: bool) -> bool
+ensures(!result || (n.ticket != 0u64 && n.refs == 0u32 && n.claim == 0u64 && !children))
+ensures(!result || (n.orphan != forget && (!forget || n.real_ino != 0u32)))
+ensures(!result || n.real_ino != 0u32 || (n.parent != 0u64 && p.ticket == n.parent && p.directory && !p.orphan)) {
+    if n.ticket == 0u64 || n.refs != 0u32 || n.claim != 0u64 || children || n.orphan == forget { return false; }
+    if n.real_ino != 0u32 { return true; }
+    return !forget && n.parent != 0u64 && p.ticket == n.parent && p.directory && !p.orphan;
+}
+
+pub const UNLINK: u32 = 1u32;
+pub const REAP: u32 = 2u32;
+pub const FORGET: u32 = 3u32;
+
+@max_stack(4096)
+pub fn remove(ticket: u64, action: u32) -> bool can(LockLevel <= 2) {
+    return NS.with::[bool](|inout l| {
+            let n = lookup(l, ticket);
+            if n.ticket == 0u64 || n.claim != 0u64 { return false; }
+            var children = false;
+            for i in 0usize..64usize {
+                if l.nodes[i].parent == ticket { children = true; break; }
+            }
+            if action == UNLINK {
+                if children || n.orphan || !bump(7u32) { return false; }
+                l.nodes[index(ticket)].orphan = true;
+                return true;
+            }
+            if action != REAP && action != FORGET { return false; }
+            if !removable(n, lookup(l, n.parent), children, action == FORGET) { return false; }
+            l.nodes[index(ticket)] = EMPTY;
+            return true;
+        });
+}

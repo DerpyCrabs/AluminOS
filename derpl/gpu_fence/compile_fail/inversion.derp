@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ gf_device_open };
+
+static LOW: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005
+@max_stack(4096)
+fn invert() -> u64 can(LockLevel <= 3) {
+    return LOW.with::[u64](|inout n| gf_device_open());
+}

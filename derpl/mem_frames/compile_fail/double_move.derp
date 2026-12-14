@@ -1,0 +1,6 @@
+import c_abi.{ MappingLease };
+// DL3102. One lease cannot back two retirements.
+@max_stack(4096)
+fn twice(own lease: MappingLease) -> (MappingLease, MappingLease) {
+    return (move lease, move lease);
+}

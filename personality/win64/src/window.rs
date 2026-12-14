@@ -497,6 +497,32 @@ impl WindowManager {
         ex_style: u32,
         native_id: u64,
     ) -> Option<u64> {
+        let hwnd = self.next_hwnd;
+        let next = hwnd.checked_add(16)?;
+        let created = self.create_window_with_hwnd(
+            hwnd, pid, class, title, x, y, width, height, style, ex_style, native_id,
+        )?;
+        self.next_hwnd = next;
+        Some(created)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_window_with_hwnd<'a>(
+        &mut self,
+        hwnd: u64,
+        pid: u32,
+        class: impl Into<ClassId<'a>>,
+        title: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        style: u32,
+        ex_style: u32,
+        native_id: u64,
+    ) -> Option<u64> {
+        if hwnd == 0 || self.windows.contains_key(&hwnd) {
+            return None;
+        }
         if native_id != 0 && self.hwnd_for_native(native_id).is_some() {
             return None;
         }
@@ -555,7 +581,6 @@ impl WindowManager {
                 }),
         };
         let (class_name, wnd_proc) = class_info?;
-        let hwnd = self.next_hwnd;
         let class_atom = self.class_by_name(pid, &class_name).map_or(0, |c| c.atom);
         let window = WindowState {
             owner_pid: pid,
@@ -581,7 +606,11 @@ impl WindowManager {
             nc_probed: false,
             nc_frame: None,
         };
-        self.next_hwnd = hwnd.checked_add(16)?;
+        if let Some(after) = hwnd.checked_add(16) {
+            if after > self.next_hwnd {
+                self.next_hwnd = after;
+            }
+        }
         self.windows.insert(hwnd, window);
         self.z_order.insert(0, hwnd);
         Some(hwnd)
@@ -782,6 +811,24 @@ impl WindowManager {
             .values()
             .find(|w| w.native_id == native_id)
             .map(|w| w.hwnd)
+    }
+    pub fn descendants(&self, ancestor: u64) -> Vec<u64> {
+        self.windows
+            .keys()
+            .copied()
+            .filter(|&h| h != ancestor && self.is_child(ancestor, h))
+            .collect()
+    }
+    pub fn clear_hidden_input_targets(&mut self, hwnd: u64) {
+        if self.foreground_hwnd == hwnd || self.is_child(hwnd, self.foreground_hwnd) {
+            self.foreground_hwnd = 0;
+        }
+        if self.focus_hwnd == hwnd || self.is_child(hwnd, self.focus_hwnd) {
+            self.focus_hwnd = 0;
+        }
+        if self.capture_hwnd == hwnd || self.is_child(hwnd, self.capture_hwnd) {
+            self.capture_hwnd = 0;
+        }
     }
     pub fn destroy_window(&mut self, hwnd: u64) -> Option<u64> {
         let window = self.windows.remove(&hwnd)?;

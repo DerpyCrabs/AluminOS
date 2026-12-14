@@ -1,0 +1,581 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex, IrqOrderedMutex };
+import ranges.{ N, window, Span, endpoint, insert, acknowledge, allows };
+import accounting.{ Counts, class_index, transfer, ABSENT, FREE, ALLOC, PENDING, QUARANTINE };
+
+@repr(C)
+pub struct Mapping {
+    pub id: u64 = 0,
+    pub frame: u64 = 0,
+    pub phys: u64 = 0,
+    pub base_va: u64 = 0,
+    pub page_count: u64 = 0,
+    pub tlb_gen: u64 = 0,
+    pub section_id: u64 = 0,
+    pub owner_pid: u32 = 0,
+    pub flags: u32 = 0,
+}
+
+@repr(C)
+pub struct Section {
+    pub section_id: u64 = 0,
+    pub frame: u64 = 0,
+    pub size_bytes: u64 = 0,
+    pub max_protect: u32 = 0,
+    pub refs: u32 = 0,
+    pub views: u32 = 0,
+    pub pending: u32 = 0,
+    pub pin_count: u32 = 0,
+}
+
+// The physical interval remains registered even between uses. Only FREE
+// intervals may leave this ledger or be assigned to a new owner.
+struct Block {
+    id: u64 = 0,
+    pages: u64 = 0,
+    units: u64 = 0,
+    kind: usize = 0,
+    state: u32 = 0,
+    section: Section,
+}
+struct Grant { id: u64 = 0, pid: u32 = 0, rights: u32 = 0, block: usize = 0 }
+struct Pin { id: u64 = 0, block: usize = 0 }
+// The slot owns the block reference. Keep its mapping details
+// alongside it, outside the linear array moved by the SDK disposer.
+pub linear struct MappingLease { block: usize }
+pub linear struct PendingShootdown { lease: MappingLease, waiting: u64 }
+enum Slot { Empty, Active(MappingLease), Pending(PendingShootdown) }
+
+struct Ledger {
+    cpus: u64,
+    epoch: u64,
+    serial: u64,
+    physical: [Span; N],
+    blocks: [Block; N],
+    grants: [Grant; N],
+    pins: [Pin; N],
+    reserved: [Span; N],
+    records: [Mapping; N],
+    slots: [Slot; N],
+}
+impl Ledger {
+    // Only a never-configured, unused table can be destroyed. The static
+    // mutex never transfers ownership of its payload to callers; omit @max_stack
+    // here because older clang versions spill by-value `own self` in dead dispose().
+    pub fn dispose(own self) requires(self.cpus == 0u64 && self.serial == 0u64) {
+        let Ledger { cpus: _, epoch: _, serial: _, physical: _, blocks: _, grants: _, pins: _, reserved: _, records: _, slots } = move self;
+        for slot in move slots {
+            match move slot {
+                Slot.Empty => {},
+                Slot.Active(a) => { let MappingLease { block: _ } = move a; },
+                Slot.Pending(p) => {
+                    let PendingShootdown { lease, waiting: _ } = move p;
+                    let MappingLease { block: _ } = move lease;
+                },
+            }
+        }
+    }
+}
+
+static TABLE: IrqLinearOrderedMutex[Ledger, 2] = IrqLinearOrderedMutex::[Ledger, 2].new(Ledger {
+        cpus: 0, epoch: 0, serial: 0, physical: [Span { ..default }; N],
+        blocks: [Block { section: Section { ..default }, ..default }; N], grants: [Grant { ..default }; N],
+        pins: [Pin { ..default }; N], reserved: [Span { ..default }; N], records: [Mapping { ..default }; N], slots: [Slot.Empty; N],
+    });
+static TOTALS: IrqOrderedMutex[[Counts; 3], 1] = IrqOrderedMutex::[[Counts; 3], 1].new([Counts { ..default }; 3]);
+
+@max_stack(4096)
+@export("C")
+pub fn mf_configure(mask: u64) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| {
+            if mask == 0u64 || (t.cpus != 0u64 && mask != t.cpus) { return false; }
+            t.cpus = mask;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn counts(class_pages: u64) -> Counts can(LockLevel <= 1) {
+    let k = class_index(class_pages);
+    return TOTALS.with::[Counts](|inout c| {
+            if k >= 3usize { return Counts { ..default }; }
+            return c[k];
+        });
+}
+
+@max_stack(4096)
+fn change(inout b: Block, dst: u32) -> bool can(LockLevel <= 1) {
+    let k = b.kind;
+    let src = b.state;
+    let n = b.units;
+    let ok = TOTALS.with::[bool](|inout c| {
+            if k >= 3usize { return false; }
+            let next = transfer(c[k], src, dst, n) ?? return false;
+            c[k] = next;
+            return true;
+        });
+    if ok { b.state = dst; }
+    return ok;
+}
+
+@max_stack(4096)
+fn find(t: Ledger, id: u64) -> usize
+ensures(result <= N) {
+    if id != 0u64 {
+        for i in 0usize..N { if t.blocks[i].id == id { return i; } }
+    }
+    return N;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_register(phys: u64, class_pages: u64, units: u64) -> u64 can(LockLevel <= 2) {
+    let k = class_index(class_pages);
+    if k >= 3usize || units == 0u64 || units > u64.MAX / 512u64 { return 0u64; }
+    let pages = units * class_pages;
+    let hi = endpoint(phys, pages);
+    if hi == 0u64 || (class_pages == 512u64 && phys % 2097152u64 != 0u64) { return 0u64; }
+    return TABLE.with::[u64](|inout t| {
+            if t.serial == u64.MAX || phys >= hi { return 0u64; }
+            let i = insert(inout t.physical, Span { pid: 1, lo: phys, hi: hi }, 0usize);
+            if i >= N { return 0u64; }
+            var b = Block { id: t.serial + 1u64, pages: pages, units: units, kind: k, state: ABSENT, section: Section { ..default } };
+            if !change(inout b, FREE) { t.physical[i] = Span { ..default }; return 0u64; }
+            t.serial = b.id;
+            t.blocks[i] = b;
+            return b.id;
+        });
+}
+
+@max_stack(4096)
+fn release(frame: u64, dst: u32) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| {
+            let i = find(t, frame);
+            if i >= N { return false; }
+            let src = t.blocks[i].state;
+            if dst == FREE {
+                if src != QUARANTINE { return false; }
+            } else if src != FREE || (dst != ABSENT && dst != QUARANTINE) { return false; }
+            if !change(inout t.blocks[i], dst) { return false; }
+            if dst == ABSENT {
+                t.physical[i] = Span { ..default };
+                t.blocks[i] = Block { section: Section { ..default }, ..default };
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_pin(frame: u64) -> u64 can(LockLevel <= 2) {
+    return TABLE.with::[u64](|inout t| {
+            let k = find(t, frame);
+            if k >= N || t.blocks[k].state != ALLOC || t.serial == u64.MAX { return 0u64; }
+            let s = t.blocks[k].section;
+            if s.pin_count >= (N as u32) || (s.refs == 0u32 && s.views == 0u32) { return 0u64; }
+            for i in 0usize..N {
+                if t.pins[i].id == 0u64 {
+                    t.serial += 1u64;
+                    t.pins[i] = Pin { id: t.serial, block: k };
+                    t.blocks[k].section.pin_count = s.pin_count + 1u32;
+                    return t.serial;
+                }
+            }
+            return 0u64;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_unpin(ticket: u64) -> bool can(LockLevel <= 2) {
+    if ticket == 0u64 { return false; }
+    return TABLE.with::[bool](|inout t| {
+            for i in 0usize..N {
+                if t.pins[i].id == ticket {
+                    let k = t.pins[i].block;
+                    if k >= N || t.blocks[k].section.pin_count == 0u32 { return false; }
+                    t.blocks[k].section.pin_count -= 1u32;
+                    t.pins[i] = Pin { ..default };
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+fn grant_index(t: Ledger, pid: u32, id: u64) -> usize
+ensures(result <= N) {
+    for i in 0usize..N {
+        if t.grants[i].id == id && t.grants[i].pid == pid { return i; }
+    }
+    return N;
+}
+
+// The original grant ID also names the section for queries. Closing that
+// grant does not revoke duplicates or existing views.
+@max_stack(4096)
+@export("C")
+pub fn mf_section_create(pid: u32, frame: u64, size_bytes: u64, max_protect: u32) -> u64 can(LockLevel <= 2) {
+    if pid == 0u32 || size_bytes == 0u64 || !allows(7u32, max_protect) { return 0u64; }
+    return TABLE.with::[u64](|inout t| {
+            let k = find(t, frame);
+            let i = grant_index(t, 0u32, 0u64);
+            if t.cpus == 0u64 || k >= N || i >= N || t.serial == u64.MAX || t.blocks[k].state != FREE { return 0u64; }
+            let span = t.physical[k];
+            if span.lo >= span.hi || size_bytes > span.hi - span.lo || !change(inout t.blocks[k], ALLOC) { return 0u64; }
+            t.serial += 1u64;
+            t.blocks[k].section = Section { section_id: t.serial, frame: frame, size_bytes: size_bytes,
+                max_protect: max_protect, refs: 1, ..default };
+            t.grants[i] = Grant { id: t.serial, pid: pid, rights: max_protect, block: k };
+            return t.serial;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_section_duplicate(pid: u32, grant: u64, dest_pid: u32, rights: u32) -> u64 can(LockLevel <= 2) {
+    if pid == 0u32 || dest_pid == 0u32 || grant == 0u64 { return 0u64; }
+    return TABLE.with::[u64](|inout t| {
+            let from = grant_index(t, pid, grant);
+            let i = grant_index(t, 0u32, 0u64);
+            if from >= N || i >= N || t.serial == u64.MAX { return 0u64; }
+            let g = t.grants[from];
+            let k = g.block;
+            if k >= N || !allows(g.rights, rights) || t.blocks[k].section.refs >= (N as u32) { return 0u64; }
+            t.serial += 1u64;
+            t.grants[i] = Grant { id: t.serial, pid: dest_pid, rights: rights, block: k };
+            t.blocks[k].section.refs += 1u32;
+            return t.serial;
+        });
+}
+
+// A shared block is counted once. It becomes pending only after the last
+// active view and grant are gone and an outstanding translation remains.
+@max_stack(4096)
+fn update(inout b: Block, s: Section) -> bool can(LockLevel <= 1) {
+    if s.refs == 0u32 && s.views == 0u32 && s.pending != 0u32 {
+        if !change(inout b, PENDING) { return false; }
+    }
+    b.section = s;
+    return true;
+}
+
+@max_stack(4096)
+fn close_at(inout t: Ledger, i: usize) -> bool can(LockLevel <= 1) {
+    if i >= N { return false; }
+    let k = t.grants[i].block;
+    if k >= N || t.grants[i].id == 0u64 { return false; }
+    var s = t.blocks[k].section;
+    if s.refs == 0u32 { return false; }
+    s.refs -= 1u32;
+    if !update(inout t.blocks[k], s) { return false; }
+    t.grants[i] = Grant { ..default };
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_section_close(pid: u32, grant: u64) -> bool can(LockLevel <= 2) {
+    if pid == 0u32 || grant == 0u64 { return false; }
+    return TABLE.with::[bool](|inout t| {
+            let i = grant_index(t, pid, grant);
+            return close_at(inout t, i);
+        });
+}
+
+@max_stack(4096)
+fn section(id: u64, pop: bool) -> Section can(LockLevel <= 2) {
+    return TABLE.with::[Section](|inout t| {
+            for k in 0usize..N {
+                let s = t.blocks[k].section;
+                if s.section_id == 0u64 { continue; }
+                if !pop {
+                    if s.section_id == id { return s; }
+                    continue;
+                }
+                if s.refs != 0u32 || s.views != 0u32 || s.pending != 0u32 || s.pin_count != 0u32 { continue; }
+                if !change(inout t.blocks[k], FREE) { return Section { ..default }; }
+                t.blocks[k].section = Section { ..default };
+                return s;
+            }
+            return Section { ..default };
+        });
+}
+
+// Direct mappings consume a whole free block. A grant authorizes a
+// page-aligned window, rounded up only for the final partial page.
+@max_stack(4096)
+fn map(pid: u32, base: u64, frame: u64, grant: u64, offset: u64, bytes: u64, flags: u32) -> u64 can(LockLevel <= 2) {
+    if pid == 0u32 || !allows(7u32, flags) || (grant == 0u64) == (frame == 0u64) { return 0u64; }
+    return TABLE.with::[u64](|inout t| {
+            if t.cpus == 0u64 || t.serial == u64.MAX || pid == 0u32 { return 0u64; }
+            var k = N;
+            if grant == 0u64 {
+                if offset != 0u64 || bytes != 0u64 { return 0u64; }
+                k = find(t, frame);
+                if k >= N || t.blocks[k].state != FREE { return 0u64; }
+            } else {
+                let g = grant_index(t, pid, grant);
+                if g >= N || !allows(t.grants[g].rights, flags) { return 0u64; }
+                k = t.grants[g].block;
+            }
+            if k >= N { return 0u64; }
+            let b = t.blocks[k];
+            var pages = b.pages;
+            if grant != 0u64 {
+                let extent = t.physical[k];
+                if extent.hi <= extent.lo { return 0u64; }
+                pages = window(extent.hi - extent.lo, b.section.size_bytes, offset, bytes);
+                if pages == 0u64 { return 0u64; }
+            }
+            let phys = t.physical[k].lo;
+            let hi = endpoint(base, pages);
+            if hi <= base || offset > u64.MAX - phys || b.section.views >= (N as u32) { return 0u64; }
+            let i = insert(inout t.reserved, Span { pid: pid, lo: base, hi: hi }, 0usize);
+            if i >= N { return 0u64; }
+            let slot = inout t.slots[i];
+            match move slot {
+                Slot.Active(old) => { slot = Slot.Active(move old); return 0u64; },
+                Slot.Pending(old) => { slot = Slot.Pending(move old); return 0u64; },
+                Slot.Empty => {
+                    if grant == 0u64 && !change(inout t.blocks[k], ALLOC) {
+                        t.reserved[i] = Span { ..default };
+                        slot = Slot.Empty;
+                        return 0u64;
+                    }
+                    t.serial += 1u64;
+                    t.blocks[k].section.views = b.section.views + 1u32;
+                    let record = Mapping { id: t.serial, frame: b.id, phys: phys + offset, base_va: base,
+                        page_count: pages, tlb_gen: t.epoch, section_id: b.section.section_id, owner_pid: pid, flags: flags };
+                    t.records[i] = record;
+                    slot = Slot.Active(MappingLease { block: k });
+                    return t.serial;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_lookup(id: u64) -> Mapping can(LockLevel <= 2) {
+    return TABLE.with::[Mapping](|inout t| {
+            for i in 0usize..N {
+                match t.slots[i] {
+                    Slot.Active(_) => { if t.records[i].id == id { return t.records[i]; } },
+                    Slot.Empty => {},
+                    Slot.Pending(_) => {},
+                }
+            }
+            return Mapping { ..default };
+        });
+}
+
+@max_stack(4096)
+fn detach(inout t: Ledger, i: usize, epoch: u64) -> bool can(LockLevel <= 1) {
+    if i >= N || t.cpus == 0u64 || epoch == 0u64 { return false; }
+    let slot = inout t.slots[i];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Pending(p) => { slot = Slot.Pending(move p); return false; },
+        Slot.Active(a) => {
+            let k = a.block;
+            if k >= N { slot = Slot.Active(move a); return false; }
+            var s = t.blocks[k].section;
+            if s.views == 0u32 || s.pending >= (N as u32) { slot = Slot.Active(move a); return false; }
+            s.views -= 1u32;
+            s.pending += 1u32;
+            if !update(inout t.blocks[k], s) { slot = Slot.Active(move a); return false; }
+            t.records[i].tlb_gen = epoch;
+            slot = Slot.Pending(PendingShootdown { lease: move a, waiting: t.cpus });
+            return true;
+        },
+    }
+}
+
+// One epoch covers the whole exit transaction. A pending range remains
+// reserved until pop, so even VA reuse must wait for the barrier.
+@max_stack(4096)
+fn retire(id: u64, pid: u32) -> u64 can(LockLevel <= 2) {
+    if (id == 0u64) == (pid == 0u32) { return 0u64; }
+    return TABLE.with::[u64](|inout t| {
+            if t.epoch == u64.MAX || t.cpus == 0u64 { return 0u64; }
+            let epoch = t.epoch + 1u64;
+            var found = false;
+            for i in 0usize..N {
+                let selected = match t.slots[i] {
+                    Slot.Active(_) => t.records[i].id == id || t.records[i].owner_pid == pid,
+                    Slot.Pending(_) => false,
+                    Slot.Empty => false,
+                };
+                if selected {
+                    if !detach(inout t, i, epoch) { return 0u64; }
+                    found = true;
+                }
+            }
+            if pid != 0u32 {
+                for i in 0usize..N {
+                    if t.grants[i].pid == pid {
+                        if !close_at(inout t, i) { return 0u64; }
+                        found = true;
+                    }
+                }
+            }
+            if !found { return 0u64; }
+            t.epoch = epoch;
+            return epoch;
+        });
+}
+
+@max_stack(4096)
+fn ack_slot(inout slot: Slot, required: u64, mask: u64, epoch: u64) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; },
+        Slot.Active(a) => { slot = Slot.Active(move a); },
+        Slot.Pending(p) => {
+            var pending = move p;
+            pending.waiting = acknowledge(pending.waiting, required, mask, epoch);
+            slot = Slot.Pending(move pending);
+        },
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_shootdown_ack(cpu_mask: u64, epoch: u64) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| {
+            if epoch == 0u64 || epoch > t.epoch || cpu_mask == 0u64 || (cpu_mask & ~t.cpus) != 0u64 { return false; }
+            for i in 0usize..N {
+                match t.slots[i] {
+                    Slot.Empty => {},
+                    Slot.Active(_) => {},
+                    Slot.Pending(_) => { ack_slot(inout t.slots[i], t.records[i].tlb_gen, cpu_mask, epoch); },
+                }
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn ready(waiting: u64, pins: u32, pending: u32) -> bool
+ensures(result == (waiting == 0u64 && pins == 0u32 && pending > 0u32)) {
+    return waiting == 0u64 && pins == 0u32 && pending > 0u32;
+}
+
+@max_stack(4096)
+fn consume(own p: PendingShootdown, s: Section) -> u32
+requires(p.waiting == 0u64 && s.pin_count == 0u32 && s.pending > 0u32)
+ensures(result + 1u32 == s.pending) {
+    let PendingShootdown { lease, waiting: _ } = move p;
+    let MappingLease { block: _ } = move lease;
+    return s.pending - 1u32;
+}
+
+@max_stack(4096)
+fn take(inout t: Ledger, i: usize) -> Mapping can(LockLevel <= 1) {
+    if i >= N { return Mapping { ..default }; }
+    let slot = inout t.slots[i];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return Mapping { ..default }; },
+        Slot.Active(a) => { slot = Slot.Active(move a); return Mapping { ..default }; },
+        Slot.Pending(p) => {
+            let k = p.lease.block;
+            if k >= N { slot = Slot.Pending(move p); return Mapping { ..default }; }
+            let s = t.blocks[k].section;
+            if !ready(p.waiting, s.pin_count, s.pending) {
+                slot = Slot.Pending(move p);
+                return Mapping { ..default };
+            }
+            if s.section_id == 0u64 && !change(inout t.blocks[k], FREE) {
+                slot = Slot.Pending(move p);
+                return Mapping { ..default };
+            }
+            let left = consume(move p, s);
+            let record = t.records[i];
+            t.records[i] = Mapping { ..default };
+            slot = Slot.Empty;
+            t.reserved[i] = Span { ..default };
+            t.blocks[k].section.pending = left;
+            return record;
+        },
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_pop_reclaimable() -> Mapping can(LockLevel <= 2) {
+    return TABLE.with::[Mapping](|inout t| {
+            for i in 0usize..N {
+                let candidate = match t.slots[i] {
+                    Slot.Pending(p) => p.waiting == 0u64,
+                    Slot.Active(_) => false,
+                    Slot.Empty => false,
+                };
+                if candidate {
+                    let r = take(inout t, i);
+                    if r.id != 0u64 { return r; }
+                }
+            }
+            return Mapping { ..default };
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_unregister(frame: u64) -> bool can(LockLevel <= 2) {
+    return release(frame, ABSENT);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_quarantine(frame: u64) -> bool can(LockLevel <= 2) {
+    return release(frame, QUARANTINE);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_restore(frame: u64) -> bool can(LockLevel <= 2) {
+    return release(frame, FREE);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_counts(class_pages: u64) -> Counts can(LockLevel <= 2) {
+    // A snapshot must not observe a partially retired process.
+    return TABLE.with::[Counts](|inout t| counts(class_pages));
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_map(pid: u32, base_va: u64, frame: u64, flags: u32) -> u64 can(LockLevel <= 2) {
+    return map(pid, base_va, frame, 0u64, 0u64, 0u64, flags);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_section_query(section_id: u64) -> Section can(LockLevel <= 2) {
+    return section(section_id, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_map_view(pid: u32, base_va: u64, grant: u64, offset: u64, bytes: u64, protect: u32) -> u64 can(LockLevel <= 2) {
+    return map(pid, base_va, 0u64, grant, offset, bytes, protect);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_unmap_begin(id: u64) -> u64 can(LockLevel <= 2) {
+    return retire(id, 0u32);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_retire_process(pid: u32) -> u64 can(LockLevel <= 2) {
+    return retire(0u64, pid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn mf_pop_section() -> Section can(LockLevel <= 2) {
+    return section(0u64, true);
+}

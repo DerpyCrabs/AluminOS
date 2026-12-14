@@ -1,0 +1,11 @@
+[package]
+name = "vfs_journal"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"
+
+[policy]
+forbid_caps = ["Asm", "Transmute", "Assume"]
+max_trust_per_file = 0
+max_extern_per_file = 0
+max_discarded_results_per_file = 0

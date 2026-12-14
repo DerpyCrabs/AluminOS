@@ -1,0 +1,42 @@
+// Zero is never issued. Exhaustion closes admission until a new epoch.
+@max_stack(4096)
+pub fn successor(n: u64) -> u64
+ensures((result == 0u64) == (n == u64.MAX))
+ensures(result == 0u64 || (result > n && result - n == 1u64)) {
+    if n == u64.MAX { return 0u64; }
+    return n + 1u64;
+}
+
+@max_stack(4096)
+pub fn advance(submitted: u64, retired: u64, sample: u64) -> u64
+requires(retired <= submitted)
+ensures(result >= retired && result <= submitted)
+ensures((sample > retired && sample <= submitted && result == sample) ||
+    ((sample <= retired || sample > submitted) && result == retired)) {
+    if sample <= retired || sample > submitted { return retired; }
+    return sample;
+}
+
+// Wait states: invalid, pending, retired. Poison is handled before this call.
+@max_stack(4096)
+pub fn classify(submitted: u64, retired: u64, target: u64) -> u32
+requires(retired <= submitted)
+ensures((result == 0u32) == (target == 0u64 || target > submitted))
+ensures((result == 1u32) == (target > retired && target <= submitted))
+ensures((result == 2u32) == (target != 0u64 && target <= retired))
+ensures(result <= 2u32) {
+    if target == 0u64 || target > submitted { return 0u32; }
+    if target > retired { return 1u32; }
+    return 2u32;
+}
+
+@max_stack(4096)
+pub fn deadline(wake: bool, a: u64, boost: bool, b: u64) -> u64
+ensures((result == 0u64) == ((!wake || a == 0u64) && (!boost || b == 0u64)))
+ensures(!wake || a == 0u64 || (result > 0u64 && result <= a))
+ensures(!boost || b == 0u64 || (result > 0u64 && result <= b))
+ensures(result == 0u64 || (wake && result == a) || (boost && result == b)) {
+    if !wake || a == 0u64 { return if boost { b } else { 0u64 }; }
+    if boost && b != 0u64 && b < a { return b; }
+    return a;
+}

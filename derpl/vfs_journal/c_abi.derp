@@ -1,0 +1,130 @@
+import namespace.{ Node, track, inspect, claim, complete, reference, remove, UNLINK, REAP, FORGET };
+import ordering.{ Pair, Epochs, order, reserve, release, bump, epochs };
+import journal.{ Journal, read, step, open, close, dirty, retire, admitted, ABORT, RUNNING, LOCKING, COMMITTING, COMMITTED, CHECKPOINTED, BODY_DURABLE };
+
+@max_stack(4096)
+@export("C")
+pub fn vj_read() -> Journal can(LockLevel <= 3) { return read(); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_start() -> u64 can(LockLevel <= 3) {
+    let tid = read().running_tid;
+    if tid == u64.MAX || !step(tid, RUNNING) { return 0u64; }
+    return tid + 1u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_lock(tid: u64) -> bool can(LockLevel <= 3) { return step(tid, LOCKING); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_begin_commit(tid: u64) -> bool can(LockLevel <= 3) { return step(tid, COMMITTING); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_body_durable(tid: u64) -> bool can(LockLevel <= 3) { return step(tid, BODY_DURABLE); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_commit_durable(tid: u64) -> bool can(LockLevel <= 3) { return step(tid, COMMITTED); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_checkpoint(tid: u64) -> bool can(LockLevel <= 3) { return step(tid, CHECKPOINTED); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_io_failure() -> bool can(LockLevel <= 3) { return step(0u64, ABORT); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_open(tid: u64) -> u64 can(LockLevel <= 3) { return open(tid); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_close(tid: u64, lease: u64) -> bool can(LockLevel <= 3) { return close(tid, lease); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_dirty(tid: u64, lease: u64, key: u64) -> u64 can(LockLevel <= 3) { return dirty(tid, lease, key); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_unpin(tid: u64, pin: u64, key: u64) -> bool can(LockLevel <= 3) { return retire(tid, pin, key, false); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_quarantine(tid: u64, pin: u64, key: u64) -> bool can(LockLevel <= 3) { return retire(tid, pin, key, true); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_order(a: u64, b: u64) -> Pair { return order(a, b); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_reserve(a: u64, b: u64) -> u64 can(LockLevel <= 3) {
+    return admitted(|| reserve(a, b));
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_release(ticket: u64) -> bool can(LockLevel <= 2) { return release(ticket); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_epoch_bump(mask: u32) -> bool can(LockLevel <= 1) { return bump(mask); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_epoch_read() -> Epochs can(LockLevel <= 1) { return epochs(); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_track(ino: u32, parent: u64, directory: bool, opened: bool) -> u64 can(LockLevel <= 3) {
+    return admitted(|| track(ino, parent, directory, opened));
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_inspect(ticket: u64) -> Node can(LockLevel <= 2) { return inspect(ticket); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_claim(ticket: u64) -> u64 can(LockLevel <= 3) {
+    return admitted(|| claim(ticket));
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_materialize(ticket: u64, attempt: u64, real: u32) -> bool can(LockLevel <= 3) {
+    if real == 0u32 { return complete(ticket, attempt, real); }
+    return admitted(|| if complete(ticket, attempt, real) { 1u64 } else { 0u64 }) != 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_get(ticket: u64) -> bool can(LockLevel <= 3) {
+    return admitted(|| if reference(ticket, true) { 1u64 } else { 0u64 }) != 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_put(ticket: u64) -> bool can(LockLevel <= 2) { return reference(ticket, false); }
+
+@max_stack(4096)
+@export("C")
+pub fn vj_unlink(ticket: u64) -> bool can(LockLevel <= 3) {
+    return admitted(|| if remove(ticket, UNLINK) { 1u64 } else { 0u64 }) != 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_reap(ticket: u64) -> bool can(LockLevel <= 3) {
+    return admitted(|| if remove(ticket, REAP) { 1u64 } else { 0u64 }) != 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vj_forget(ticket: u64) -> bool can(LockLevel <= 2) { return remove(ticket, FORGET); }

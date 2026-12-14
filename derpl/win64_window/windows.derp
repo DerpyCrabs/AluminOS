@@ -1,0 +1,637 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import rules.{ N, MESSAGE, DESKTOP, issue, edge, path_step, rotate, member };
+import geometry.{ Rect, Bounds, valid, project, hit };
+import queues.{ registered, retire, posted };
+
+// Slot indices never cross the ABI. A retired slot stays occupied until
+// the consumer takes its native ID. Every lease thus owns its queue space.
+pub linear struct WindowLease { hwnd: u64, pid: u32, tid: u64, native: u64 }
+enum Slot { Empty, Live(WindowLease) }
+enum Pending { Empty, Retired(WindowLease) }
+
+@repr(C)
+pub struct Input {
+    pub foreground: u64 = 0u64,
+    pub focus: u64 = 0u64,
+    pub capture: u64 = 0u64,
+}
+
+@repr(C)
+pub struct Info {
+    pub hwnd: u64 = 0u64,
+    pub pid: u32 = 0u32,
+    pub tid: u64 = 0u64,
+    pub native: u64 = 0u64,
+    pub parent: u64 = 0u64,
+    pub depth: u32 = 0u32,
+    pub visible: bool = false,
+    pub dirty: bool = false,
+}
+
+@repr(C)
+pub struct Layout {
+    pub root: u64 = 0u64,
+    pub rect: Rect,
+    pub visible: bool = false,
+}
+
+// N is the desktop, N+1 is HWND_MESSAGE. Rank zero means non-live.
+// next is a one-based link used only after removal.
+struct Node {
+    parent: usize = 0usize,
+    depth: usize = 0usize,
+    staged: usize = 0usize,
+    rank: usize = 0usize,
+    next: usize = 0usize,
+    bounds: Bounds,
+    shown: bool = false,
+    accepts: bool = false,
+    dirty: bool = false,
+    fresh: bool = false,
+    doomed: bool = false,
+}
+
+struct Table {
+    slots: [Slot; N],
+    pending: [Pending; N],
+    nodes: [Node; N],
+    used: usize,
+    count: usize,
+    last: u64,
+    head: usize,
+    tail: usize,
+    input: Input,
+}
+
+@max_stack(4096)
+fn consume(own w: WindowLease) -> u64 {
+    let WindowLease { hwnd: _, pid: _, tid: _, native } = move w;
+    return native;
+}
+
+@max_stack(4096)
+impl Table {
+    pub fn dispose(own self) can(Panic) {
+        let Table { slots, pending, nodes: _, used: _, count: _, last: _, head: _, tail: _, input: _ } = move self;
+        for s in move slots {
+            if let Slot.Live(w) = move s { let _ = consume(move w); }
+        }
+        for item in move pending {
+            if let Pending.Retired(w) = move item { let _ = consume(move w); }
+        }
+    }
+}
+
+static WINDOWS: IrqLinearOrderedMutex[Table, 2] =
+IrqLinearOrderedMutex::[Table, 2].new(Table { slots: [Slot.Empty; N], pending: [Pending.Empty; N],
+        nodes: [Node { bounds: Bounds { ..default }, ..default }; N],
+        used: 0usize, count: 0usize, last: 0u64, head: 0usize, tail: 0usize, input: Input { ..default } });
+
+@max_stack(4096)
+fn find(t: Table, h: u64) -> usize
+ensures(result <= N) {
+    for i in 0usize..N {
+        if i >= t.used { break; }
+        if let Slot.Live(w) = t.slots[i] {
+            if w.hwnd == h { return i; }
+        }
+    }
+    return N;
+}
+
+@max_stack(4096)
+fn handle(t: Table, i: usize) -> u64 {
+    if i < N {
+        if let Slot.Live(w) = t.slots[i] { return w.hwnd; }
+    }
+    return 0u64;
+}
+
+// Admission checks both halves of each reserved slot. Public reverse
+// lookup skips pending ownership, including immediately after a crash.
+@max_stack(4096)
+fn owner(s: Slot, ticket: Pending, id: u64, pending: bool) -> u64
+requires(id != 0u64)
+ensures(match s {
+        Slot.Live(w) => w.native != id || result == w.hwnd,
+        Slot.Empty => match ticket {
+            Pending.Empty => result == 0u64,
+            Pending.Retired(w) => if pending && w.native == id { result == w.hwnd } else { result == 0u64 },
+        },
+    }) {
+    if let Slot.Live(w) = s {
+        if w.native == id { return w.hwnd; }
+    }
+    if pending {
+        if let Pending.Retired(w) = ticket {
+            if w.native == id { return w.hwnd; }
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+fn reverse(t: Table, id: u64, pending: bool) -> u64
+ensures(id != 0u64 || result == 0u64) {
+    if id == 0u64 { return 0u64; }
+    for i in 0usize..N {
+        if i >= t.used { break; }
+        let h = owner(t.slots[i], t.pending[i], id, pending);
+        if h != 0u64 { return h; }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+pub fn hwnd_for_native(id: u64) -> u64 can(LockLevel <= 2) {
+    return WINDOWS.with::[u64](|inout t| { return reverse(t, id, false); });
+}
+
+@max_stack(4096)
+fn parent_index(t: Table, h: u64) -> usize
+ensures(result <= N + 2usize) {
+    if h == 0u64 || h == DESKTOP { return N; }
+    if h == MESSAGE { return N + 1usize; }
+    let i = find(t, h);
+    if i == N { return N + 2usize; }
+    return i;
+}
+
+@max_stack(4096)
+fn visible(t: Table, start: usize) -> bool {
+    if start >= N { return false; }
+    let origin = t.nodes[start].depth;
+    var i = start;
+    var hops = 0usize;
+    while i < N && hops < origin
+    invariant(hops <= origin && hops <= N)
+    decreases(origin - hops) {
+        if !t.nodes[i].shown || t.nodes[i].rank == 0usize { return false; }
+        let p = t.nodes[i].parent;
+        let base = if p < N { t.nodes[p].depth } else { 0usize };
+        if !path_step(origin, hops, t.nodes[i].depth, base) { return false; }
+        i = p;
+        hops += 1usize;
+    }
+    return i == N;
+}
+
+@max_stack(4096)
+pub fn info(h: u64) -> Info can(LockLevel <= 2) {
+    return WINDOWS.with::[Info](|inout t| {
+            let i = find(t, h);
+            if i < N {
+                if let Slot.Live(w) = t.slots[i] {
+                    let p = t.nodes[i].parent;
+                    return Info { hwnd: w.hwnd, pid: w.pid, tid: w.tid, native: w.native,
+                        parent: if p == N + 1usize { MESSAGE } else { handle(t, p) },
+                        depth: t.nodes[i].depth as u32, visible: visible(t, i), dirty: t.nodes[i].dirty };
+                }
+            }
+            return Info { ..default };
+        });
+}
+
+@max_stack(4096)
+fn reorder(inout t: Table, src: usize, dst: usize) {
+    let n = t.count;
+    if src == dst || src == 0usize || dst == 0usize || src > n || dst > n || n > N { return; }
+    for i in 0usize..N {
+        if i >= t.used { break; }
+        let r = t.nodes[i].rank;
+        if r <= n { t.nodes[i].rank = rotate(r, src, dst, n); }
+    }
+}
+
+@max_stack(4096)
+fn insert(inout t: Table, pid: u32, tid: u64, parent: u64, native: u64, g: Bounds, shown: bool) -> u64 {
+    let p = parent_index(t, parent);
+    if p > N + 1usize || (p > N && native != 0u64) || !valid(g) || t.count >= N { return 0u64; }
+    if reverse(t, native, true) != 0u64 { return 0u64; }
+    if native != 0u64 && p < N && proposed_depth(t, p, native) == 0usize { return 0u64; }
+    let base = if p < N { t.nodes[p].depth } else { 0usize };
+    if base >= N || !edge(base + 1usize, base) { return 0u64; }
+    if (t.last & 15u64) != 0u64 || (t.last != 0u64 && t.last < 65536u64) { return 0u64; }
+    let h = issue(t.last);
+    if h == 0u64 { return 0u64; }
+    for i in 0usize..N {
+        if let Pending.Retired(_) = t.pending[i] { continue; }
+        let s = inout t.slots[i];
+        match move s {
+            Slot.Live(w) => { s = Slot.Live(move w); },
+            Slot.Empty => {
+                s = Slot.Live(WindowLease { hwnd: h, pid: pid, tid: tid, native: native });
+                t.last = h;
+                if i >= t.used { t.used = i + 1usize; }
+                t.count += 1usize;
+                t.nodes[i] = Node { parent: p, depth: base + 1usize, rank: t.count,
+                    bounds: g, shown: shown, accepts: true, ..default };
+                return h;
+            },
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+pub fn create(pid: u32, tid: u64, parent: u64, native: u64, g: Bounds, shown: bool) -> u64 can(LockLevel <= 2) {
+    return WINDOWS.with::[u64](|inout t| {
+            if !registered(pid, tid) { return 0u64; }
+            let h = insert(inout t, pid, tid, parent, native, g, shown);
+            let n = t.count;
+            if h != 0u64 { reorder(inout t, n, 1usize); }
+            return h;
+        });
+}
+
+@max_stack(4096)
+pub fn bind(h: u64, id: u64) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            if i >= N || id == 0u64 || proposed_depth(t, i, id) == 0usize || reverse(t, id, true) != 0u64 { return false; }
+            let s = inout t.slots[i];
+            match move s {
+                Slot.Empty => { s = Slot.Empty; },
+                Slot.Live(w) => {
+                    if w.native == 0u64 {
+                        let WindowLease { hwnd, pid, tid, native: _ } = move w;
+                        s = Slot.Live(WindowLease { hwnd: hwnd, pid: pid, tid: tid, native: id });
+                        return true;
+                    }
+                    s = Slot.Live(move w);
+                },
+            }
+            return false;
+        });
+}
+
+// Evaluate the proposed forest under the lock before publishing any
+// depth. A cycle cannot reach either sentinel within N steps.
+@max_stack(4096)
+fn proposed_depth(t: Table, start: usize, native: u64) -> usize
+ensures(result <= N) {
+    var i = start;
+    var depth = 0usize;
+    let limit = N;
+    while i < N && depth < limit invariant(depth <= limit && limit == N) decreases(limit - depth) {
+        if t.nodes[i].rank == 0usize { return 0usize; }
+        i = t.nodes[i].parent;
+        depth += 1usize;
+    }
+    if i == N || (i == N + 1usize && native == 0u64) { return depth; }
+    return 0usize;
+}
+
+@max_stack(4096)
+fn certify(inout t: Table) -> bool {
+    for i in 0usize..N {
+        if i >= t.used { break; }
+        if let Slot.Live(w) = t.slots[i] {
+            let d = proposed_depth(t, i, w.native);
+            if d == 0usize { return false; }
+            t.nodes[i].staged = d;
+        }
+    }
+    for i in 0usize..N {
+        if i >= t.used { break; }
+        if t.nodes[i].rank == 0usize { continue; }
+        let p = t.nodes[i].parent;
+        let base = if p < N { t.nodes[p].staged } else { 0usize };
+        if !edge(t.nodes[i].staged, base) { return false; }
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn clear_hidden(inout t: Table) {
+    if !visible(t, find(t, t.input.foreground)) { t.input.foreground = 0u64; }
+    if !visible(t, find(t, t.input.focus)) { t.input.focus = 0u64; }
+    if !visible(t, find(t, t.input.capture)) { t.input.capture = 0u64; }
+}
+
+@max_stack(4096)
+pub fn set_parent(h: u64, parent: u64) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            let p = parent_index(t, parent);
+            if i >= N || p > N + 1usize || i == p { return false; }
+            let old = t.nodes[i].parent;
+            t.nodes[i].parent = p;
+            if !certify(inout t) {
+                t.nodes[i].parent = old;
+                return false;
+            }
+            for j in 0usize..N {
+                if j >= t.used { break; }
+                t.nodes[j].depth = t.nodes[j].staged;
+            }
+            if p != N && t.input.foreground == h { t.input.foreground = 0u64; }
+            clear_hidden(inout t);
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn set_z(h: u64, after: u64) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            if i >= N || t.nodes[i].parent != N { return false; }
+            let src = t.nodes[i].rank;
+            var dst = 1usize;
+            if after == 1u64 {
+                dst = t.count;
+            } else if after != 0u64 && after != u64.MAX && after != u64.MAX - 1u64 {
+                let j = find(t, after);
+                if j >= N || j == i || t.nodes[j].parent != N { return false; }
+                dst = t.nodes[j].rank;
+                if src > dst && dst < N { dst += 1usize; }
+            }
+            reorder(inout t, src, dst);
+            return true;
+        });
+}
+
+// Only a live lease can supply a candidate HWND, regardless of metadata.
+@max_stack(4096)
+fn candidate(s: Slot, node: Node, start: usize, best: usize, test: bool, x: i32, y: i32) -> u64
+ensures(match s { Slot.Empty => result == 0u64, Slot.Live(w) => result == 0u64 || result == w.hwnd })
+ensures(result == 0u64 || (node.rank > start && node.rank < best && node.parent == N)) {
+    if let Slot.Live(w) = s {
+        if !member(w.hwnd, node.rank, node.parent, start, best) { return 0u64; }
+        if test && (w.native == 0u64 || !node.shown || !node.accepts || !hit(node.bounds, x, y)) { return 0u64; }
+        return w.hwnd;
+    }
+    return 0u64;
+}
+
+// One rank per live slot, projected onto desktop siblings. Hidden roots
+// still enumerate. Input hit testing additionally checks eligibility.
+@max_stack(4096)
+pub fn first(after: u64, test: bool, x: i32, y: i32) -> u64 can(LockLevel <= 2) {
+    return WINDOWS.with::[u64](|inout t| {
+            var start = 0usize;
+            if after != 0u64 {
+                let i = find(t, after);
+                if i >= N || t.nodes[i].parent != N { return 0u64; }
+                start = t.nodes[i].rank;
+            }
+            var best = N + 1usize;
+            var result_h = 0u64;
+            for i in 0usize..N {
+                if i >= t.used { break; }
+                let h = candidate(t.slots[i], t.nodes[i], start, best, test, x, y);
+                if h != 0u64 {
+                    best = t.nodes[i].rank;
+                    result_h = h;
+                }
+            }
+            return result_h;
+        });
+}
+
+@max_stack(4096)
+pub fn set_visible(h: u64, shown: bool, activate: bool) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            if i >= N { return false; }
+            t.nodes[i].shown = shown;
+            if !shown { clear_hidden(inout t); }
+            if shown && activate && t.nodes[i].parent == N {
+                let rank = t.nodes[i].rank;
+                reorder(inout t, rank, 1usize);
+                t.input.foreground = h;
+                t.input.focus = h;
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn set_input(h: u64, kind: u32) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            if h != 0u64 && (i >= N || !visible(t, i)) { return false; }
+            if kind == 0u32 {
+                if i < N {
+                    if t.nodes[i].parent != N { return false; }
+                    let rank = t.nodes[i].rank;
+                    reorder(inout t, rank, 1usize);
+                }
+                t.input.foreground = h;
+            } else if kind == 1u32 {
+                t.input.focus = h;
+            } else {
+                t.input.capture = h;
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn input() -> Input can(LockLevel <= 2) {
+    return WINDOWS.with::[Input](|inout t| { return t.input; });
+}
+
+@max_stack(4096)
+pub fn set_bounds(h: u64, g: Bounds, accepts: bool) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            if i >= N || !valid(g) { return false; }
+            t.nodes[i].bounds = g;
+            t.nodes[i].accepts = accepts;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn layout(t: Table, start: usize) -> Layout {
+    let empty = Layout { rect: Rect { ..default }, ..default };
+    if start >= N || t.nodes[start].parent >= N { return empty; }
+    var r = Rect { right: t.nodes[start].bounds.width, bottom: t.nodes[start].bounds.height, ..default };
+    var cur = start;
+    var left = N;
+    while cur < N && left > 0usize invariant(left <= N) decreases(left) {
+        let p = t.nodes[cur].parent;
+        if p == N {
+            if let Slot.Live(w) = t.slots[cur] {
+                if w.native != 0u64 { return Layout { root: w.native, rect: r, visible: visible(t, start) }; }
+            }
+            return empty;
+        }
+        if p >= N { return empty; }
+        r = project(r, t.nodes[cur].bounds, t.nodes[p].bounds);
+        cur = p;
+        left -= 1usize;
+    }
+    return empty;
+}
+
+@max_stack(4096)
+pub fn subsurface(h: u64) -> Layout can(LockLevel <= 2) {
+    return WINDOWS.with::[Layout](|inout t| { return layout(t, find(t, h)); });
+}
+
+@max_stack(4096)
+pub fn dirty(h: u64, value: bool) -> bool can(LockLevel <= 2) {
+    return WINDOWS.with::[bool](|inout t| {
+            let i = find(t, h);
+            if i >= N { return false; }
+            t.nodes[i].dirty = value;
+            t.nodes[i].fresh = value;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn status(tid: u64) -> u32 can(LockLevel <= 2) {
+    return WINDOWS.with::[u32](|inout t| {
+            var bits = posted(tid);
+            for i in 0usize..N {
+                if i >= t.used { break; }
+                if let Slot.Live(w) = t.slots[i] {
+                    if w.tid == tid && t.nodes[i].dirty && visible(t, i) {
+                        bits |= 0x200000u32;
+                        if t.nodes[i].fresh { bits |= 0x20u32; }
+                        t.nodes[i].fresh = false;
+                    }
+                }
+            }
+            return bits;
+        });
+}
+
+// Resolve all descendants before unlinking anything. Destruction may
+// cross owner boundaries, but only the exiting owners lose their queues.
+@max_stack(4096)
+fn affected(t: Table, start: usize, h: u64, pid: u32, tid: u64) -> bool {
+    var i = start;
+    var left = N;
+    while i < N && left > 0usize invariant(left <= N) decreases(left) {
+        if let Slot.Live(w) = t.slots[i] {
+            if w.hwnd == h || w.pid == pid || w.tid == tid { return true; }
+        } else { return false; }
+        i = t.nodes[i].parent;
+        left -= 1usize;
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn detach(inout t: Table, i: usize) -> bool
+requires(i < N) {
+    let s = inout t.slots[i];
+    match move s {
+        Slot.Empty => { s = Slot.Empty; return false; },
+        Slot.Live(w) => {
+            if w.native == 0u64 {
+                let _ = consume(move w);
+                s = Slot.Empty;
+            } else {
+                let ticket = inout t.pending[i];
+                match move ticket {
+                    Pending.Empty => { s = Slot.Empty; ticket = Pending.Retired(move w); },
+                    Pending.Retired(old) => {
+                        ticket = Pending.Retired(move old);
+                        s = Slot.Live(move w);
+                        return false;
+                    },
+                }
+                let tail = t.tail;
+                if tail > 0usize && tail <= N { t.nodes[tail - 1usize].next = i + 1usize; }
+                else { t.head = i + 1usize; }
+                t.tail = i + 1usize;
+            }
+        },
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn unlink(inout t: Table, i: usize)
+requires(i < N) {
+    let h = handle(t, i);
+    if !detach(inout t, i) { return; }
+    if t.input.foreground == h { t.input.foreground = 0u64; }
+    if t.input.focus == h { t.input.focus = 0u64; }
+    if t.input.capture == h { t.input.capture = 0u64; }
+    let rank = t.nodes[i].rank;
+    let n = t.count;
+    reorder(inout t, rank, n);
+    t.nodes[i] = Node { bounds: Bounds { ..default }, ..default };
+    if n > 0usize { t.count = n - 1usize; }
+}
+
+@max_stack(4096)
+fn trim(inout t: Table) {
+    var n = t.used;
+    while n > 0usize && n <= N invariant(n <= t.used) decreases(n) {
+        if let Pending.Retired(_) = t.pending[n - 1usize] { break; }
+        if let Slot.Empty = t.slots[n - 1usize] { n -= 1usize; }
+        else { break; }
+    }
+    t.used = n;
+}
+
+@max_stack(4096)
+pub fn destroy(h: u64, pid: u32, tid: u64) -> u32 can(LockLevel <= 2) {
+    if h == 0u64 && pid == 0u32 && tid == 0u64 { return 0u32; }
+    return WINDOWS.with::[u32](|inout t| {
+            if pid != 0u32 || tid != 0u64 { retire(pid, tid); }
+            var total = 0usize;
+            var pos = 0usize;
+            let limit = N;
+            while pos < limit && pos < t.used
+            invariant(total <= pos && pos <= limit && limit == N)
+            decreases(limit - pos) {
+                if affected(t, pos, h, pid, tid) {
+                    t.nodes[pos].doomed = true;
+                    total += 1usize;
+                }
+                pos += 1usize;
+            }
+            // Child surfaces precede their parent. Equal depths use slot order.
+            for k in 0usize..N {
+                if k >= total { break; }
+                var depth = 0usize;
+                var victim = N;
+                for j in 0usize..N {
+                    if j >= t.used { break; }
+                    if t.nodes[j].doomed && t.nodes[j].depth > depth {
+                        depth = t.nodes[j].depth;
+                        victim = j;
+                    }
+                }
+                if victim < N { unlink(inout t, victim); }
+            }
+            trim(inout t);
+            return total as u32;
+        });
+}
+
+@max_stack(4096)
+fn take(inout t: Table) -> u64 {
+    let head = t.head;
+    if head == 0usize || head > N { return 0u64; }
+    let i = head - 1usize;
+    let s = inout t.pending[i];
+    match move s {
+        Pending.Empty => { s = Pending.Empty; },
+        Pending.Retired(w) => {
+            s = Pending.Empty;
+            t.head = t.nodes[i].next;
+            t.nodes[i].next = 0usize;
+            if t.head == 0usize { t.tail = 0usize; }
+            return consume(move w);
+        },
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+pub fn pop() -> u64 can(LockLevel <= 2) {
+    return WINDOWS.with::[u64](|inout t| {
+            let id = take(inout t);
+            trim(inout t);
+            return id;
+        });
+}

@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import journal.{ Journal, read };
+static CLOCK: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. Epoch publication cannot call back into the journal.
+@max_stack(4096)
+fn invert() -> Journal can(LockLevel <= 3) {
+    return CLOCK.with::[Journal](|inout e| read());
+}

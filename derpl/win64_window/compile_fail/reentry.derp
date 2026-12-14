@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ ww_destroy_window };
+
+static SAME: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(0u64);
+
+// DL4005
+@max_stack(4096)
+fn reenter() -> u32 can(LockLevel <= 2) {
+    return SAME.with::[u32](|inout hwnd| { return ww_destroy_window(hwnd); });
+}

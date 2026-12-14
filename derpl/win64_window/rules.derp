@@ -1,0 +1,70 @@
+pub const N: usize = 512usize;
+pub const MESSAGE: u64 = 0xfffffffffffffffdu64;
+pub const DESKTOP: u64 = 0x7fff00000001u64;
+
+@max_stack(4096)
+pub fn issue(last: u64) -> u64
+requires((last & 15u64) == 0u64 && (last == 0u64 || last >= 65536u64))
+ensures(result == 0u64 || (result > last && result >= 65536u64 && result < MESSAGE))
+ensures((result & 15u64) == 0u64)
+ensures(last != 0u64 || result == 65536u64)
+ensures(last == 0u64 || last > u64.MAX - 16u64 || result == last + 16u64) {
+    if last == 0u64 { return 65536u64; }
+    if last > u64.MAX - 16u64 { return 0u64; }
+    return last + 16u64;
+}
+
+// Every accepted edge strictly lowers a natural number on the way to
+// the root. Depth zero is reserved for the desktop and HWND_MESSAGE.
+@max_stack(4096)
+pub fn edge(child: usize, parent: usize) -> bool
+ensures(result == (parent < N && child == parent + 1usize))
+ensures(!result || (parent < child && child <= N && child > 0usize)) {
+    return parent < N && child == parent + 1usize;
+}
+
+// Induction step for any path of accepted edges. After another hop, the
+// remaining depth plus the path length is still the starting depth.
+// No nonempty prefix can return to the start, even at depth N.
+@max_stack(4096)
+pub fn path_step(origin: usize, hops: usize, here: usize, parent: usize) -> bool
+ensures(!result || (hops < origin && origin <= N && parent < here && here <= origin))
+ensures(!result || (parent + (hops + 1usize) == origin && parent != origin)) {
+    if origin > N || hops >= origin || here != origin - hops { return false; }
+    return edge(here, parent);
+}
+
+// A move rotates exactly one interval of the dense 1-based ranks. New
+// entries start at n+1. Removal rotates to n before shrinking the domain.
+@max_stack(4096)
+pub fn rotate(r: usize, src: usize, dst: usize, n: usize) -> usize
+requires(0usize < src && src <= n && 0usize < dst && dst <= n && r <= n && n <= N)
+ensures(result <= n && (result == 0usize) == (r == 0usize))
+ensures((result == dst) == (r == src))
+ensures(r < dst || r >= src || result == r + 1usize)
+ensures(r <= src || r > dst || result == r - 1usize)
+ensures(r == src || (dst <= r && r < src) || (src < r && r <= dst) || result == r) {
+    if r == src { return dst; }
+    if r >= dst && r < src { return r + 1usize; }
+    if r > src && r <= dst { return r - 1usize; }
+    return r;
+}
+
+// Arbitrary distinct live slots stay distinct. Zero cannot enter the
+// enumeration. When deleting, no survivor can retain the dropped last rank.
+@max_stack(4096)
+pub fn distinct_ranks(a: usize, b: usize, src: usize, dst: usize, n: usize) -> bool
+requires(0usize < src && src <= n && 0usize < dst && dst <= n && n <= N)
+requires(a <= n && b <= n && a != b)
+ensures(result) {
+    let x = rotate(a, src, dst, n);
+    let y = rotate(b, src, dst, n);
+    return x != y && (a == 0usize || x > 0usize) && (dst != n || b == src || y < n);
+}
+
+@max_stack(4096)
+pub fn member(hwnd: u64, rank: usize, parent: usize, after: usize, best: usize) -> bool
+ensures(result == (hwnd != 0u64 && parent == N && rank > after && rank < best))
+ensures(!result || (hwnd != 0u64 && rank != 0usize)) {
+    return hwnd != 0u64 && parent == N && rank > after && rank < best;
+}

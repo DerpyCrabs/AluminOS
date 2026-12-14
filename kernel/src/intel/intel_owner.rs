@@ -23,17 +23,7 @@ static FAST_ACK_HW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 static FAST_ACK_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static IDLE_POWER_DEADLINE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 fn publish_idle_power_deadline(wake_held: bool, wake_until: u64, boosted: bool, boost_until: u64) {
-    let mut deadline = 0u64;
-    if wake_held && wake_until != 0 {
-        deadline = wake_until;
-    }
-    if boosted && boost_until != 0 {
-        deadline = if deadline == 0 {
-            boost_until
-        } else {
-            deadline.min(boost_until)
-        };
-    }
+    let deadline = crate::derpl_bridge::gf_idle_deadline(wake_held, wake_until, boosted, boost_until);
     IDLE_POWER_DEADLINE_NS.store(deadline, core::sync::atomic::Ordering::Release);
 }
 pub(crate) fn idle_power_due(now_ns: u64) -> bool {

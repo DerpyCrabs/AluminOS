@@ -279,6 +279,10 @@ const DERPL_CRATES: &[&str] = &[
     "va_folio",
     "win64_pipes",
     "dma_rings",
+    "vfs_journal",
+    "gpu_fence",
+    "win64_window",
+    "mem_frames",
 ];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {

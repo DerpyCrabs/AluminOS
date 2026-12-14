@@ -311,8 +311,11 @@ fn ensure_user_queue() {
     let marker = teb + core::mem::offset_of!(aluminos_win64::teb::Teb, user_queue) as u64;
     if crate::win64_extended::get::<u32>(marker) == Some(1) { return; }
     crate::win64_extended::kernel(|_| {
+        let tid = current_win64_tid(teb);
+        let pid = win32_get_current_process_id().max(1);
         if let Some(p) = ACTIVE.lock().as_mut() {
-            p.windows.ensure_queue(current_win64_tid(teb));
+            p.windows.ensure_queue(tid);
+            let _ = crate::derpl_bridge::ww_ensure_queue(pid, tid.max(1));
             crate::win64_extended::put(marker, 1u32);
         }
     });
@@ -2119,6 +2122,7 @@ impl MappingData {
 struct MappedViewBacking {
     path: Arc<str>,
     file_offset: u64,
+    buf_offset: usize,
     view_len: usize,
     file_size: u64,
 }
@@ -2421,7 +2425,7 @@ fn flush_mapped_view_entry(data: &MappingData, backing: &MappedViewBacking, rel_
     if len == 0 {
         return true;
     }
-    let abs_start = (backing.file_offset as usize).saturating_add(rel_off);
+    let abs_start = backing.buf_offset.saturating_add(rel_off);
     const VIEW_FLUSH_CHUNK: usize = 1024 * 1024;
     let mut done = 0usize;
     while done < len {
@@ -3217,6 +3221,8 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
     for hwnd in thread_hwnds {
         remove_window(hwnd);
     }
+    let _ = crate::derpl_bridge::ww_retire_thread(tid);
+    while crate::derpl_bridge::ww_pop_retired_native() != 0 {}
     win64_event(format_args!("finish tid={tid} exit={exit_code}"));
     if WIN32_THREAD_PRIORITIES_COUNT.load(Ordering::Acquire) != 0 {
         let mut map = WIN32_THREAD_PRIORITIES.lock();
@@ -6198,6 +6204,8 @@ fn retire_process(env: &HostEnv) {
         }
         crate::desktop_window::aluminos_desktop_sdl_stop();
     }
+    let _ = crate::derpl_bridge::ww_retire_process(win32_get_current_process_id().max(1));
+    while crate::derpl_bridge::ww_pop_retired_native() != 0 {}
     reset_sysv_thunks();
     crate::win64_crt::reset_crt_state();
     crate::win64_extended::reset_fls();
@@ -13573,7 +13581,7 @@ fn win32_create_window_ex_a(
                 y,
                 width,
                 height,
-                current_win64_tid(teb) as u32,
+                current_win64_tid(teb),
                 teb,
                 parent,
                 menu,
@@ -13617,7 +13625,7 @@ fn win32_create_window_ex_w(
                 y,
                 width,
                 height,
-                current_win64_tid(teb) as u32,
+                current_win64_tid(teb),
                 teb,
                 parent,
                 menu,
@@ -13646,9 +13654,13 @@ fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
                 p.windows.focus_hwnd = hwnd;
                 p.windows.raise_window(hwnd);
             } else if !visible {
-                if p.windows.foreground_hwnd == hwnd { p.windows.foreground_hwnd = 0; }
-                if p.windows.focus_hwnd == hwnd { p.windows.focus_hwnd = 0; }
+                p.windows.clear_hidden_input_targets(hwnd);
             }
+            let _ = crate::derpl_bridge::ww_set_visible(
+                hwnd,
+                visible,
+                visible && id != 0 && !matches!(cmd, 4 | 7 | 8),
+            );
             (old, id)
         };
         if old != visible {
@@ -14768,11 +14780,29 @@ fn win32_vk_create_win32_surface(
                             height: clipped.bottom.saturating_sub(clipped.top).max(0) as u32,
                         };
                         crate::desktop_window::set_subsurface(created, parent_nid, rect, visible);
+                        let mut discard = false;
                         if let Some(p) = ACTIVE.lock().as_mut() {
-                            p.subsurface_native_ids.insert(info.hwnd, created);
-                            p.native_window_ids.push(created);
+                            if let Some(existing) = p
+                                .windows
+                                .presentation_id(info.hwnd)
+                                .or_else(|| p.subsurface_native_ids.get(&info.hwnd).copied())
+                            {
+                                native_id = existing;
+                                discard = true;
+                            } else if p.windows.get(info.hwnd).is_none() {
+                                discard = true;
+                            } else {
+                                let _ = crate::derpl_bridge::ww_bind_native(info.hwnd, created);
+                                p.subsurface_native_ids.insert(info.hwnd, created);
+                                p.native_window_ids.push(created);
+                                native_id = created;
+                            }
+                        } else {
+                            discard = true;
                         }
-                        native_id = created;
+                        if discard {
+                            aluminos_window_v1_destroy(created);
+                        }
                     }
                 }
             }
@@ -15930,6 +15960,7 @@ fn win32_map_view_of_file(
                         obj.writable_backing.as_ref().map(|(path, file_size)| MappedViewBacking {
                             path: Arc::clone(path),
                             file_offset: offset,
+                            buf_offset: offset as usize,
                             view_len,
                             file_size: *file_size,
                         })
@@ -16043,6 +16074,7 @@ fn win32_map_view_of_file(
                             Some(MappedViewBacking {
                                 path: Arc::clone(path),
                                 file_offset: offset,
+                                buf_offset: 0,
                                 view_len,
                                 file_size,
                             })
@@ -16490,31 +16522,48 @@ const _: () = {
 
 // Called with kernel GS and without the process or GDI locks.
 fn remove_window(hwnd: u64) -> bool {
-    let nids = {
+    let (removed_hwnds, nids) = {
         let mut guard = ACTIVE.lock();
         let Some(p) = guard.as_mut() else { return false };
-        let affected: Vec<u64> = p
-            .subsurface_native_ids
-            .keys()
-            .copied()
-            .filter(|&sub| sub == hwnd || p.windows.is_child(hwnd, sub))
-            .collect();
-        let Some(id) = p.windows.destroy_window(hwnd) else { return false };
-        let mut nids = Vec::new();
-        if id != 0 {
-            p.native_window_ids.retain(|&x| x != id);
-            nids.push(id);
+        if p.windows.get(hwnd).is_none() {
+            return false;
         }
-        for sub in affected {
-            if let Some(sub_nid) = p.subsurface_native_ids.remove(&sub) {
+        let mut targets = p.windows.descendants(hwnd);
+        targets.push(hwnd);
+        let mut nids = Vec::new();
+        for &target in &targets {
+            if let Some(id) = p.windows.destroy_window(target) {
+                if id != 0 {
+                    p.native_window_ids.retain(|&x| x != id);
+                    if !nids.contains(&id) {
+                        nids.push(id);
+                    }
+                }
+            }
+            if let Some(sub_nid) = p.subsurface_native_ids.remove(&target) {
                 p.native_window_ids.retain(|&x| x != sub_nid);
-                nids.push(sub_nid);
+                if !nids.contains(&sub_nid) {
+                    nids.push(sub_nid);
+                }
             }
         }
-        nids
+        let _ = crate::derpl_bridge::ww_destroy_window(hwnd);
+        loop {
+            let retired = crate::derpl_bridge::ww_pop_retired_native();
+            if retired == 0 {
+                break;
+            }
+            p.native_window_ids.retain(|&x| x != retired);
+            if !nids.contains(&retired) {
+                nids.push(retired);
+            }
+        }
+        (targets, nids)
     };
-    crate::win64_user_gdi_ext::retire_timers(Some(hwnd), 0);
-    crate::win64_gdi::forget_window(hwnd);
+    for h in removed_hwnds {
+        crate::win64_user_gdi_ext::retire_timers(Some(h), 0);
+        crate::win64_gdi::forget_window(h);
+    }
     for nid in nids {
         unsafe { aluminos_window_v1_destroy(nid) };
     }
@@ -16785,7 +16834,7 @@ fn create_win32_window_common(
     y: i32,
     width: i32,
     height: i32,
-    owner_tid: u32,
+    owner_tid: u64,
     teb: u64,
     parent: u64,
     menu: u64,
@@ -16843,10 +16892,62 @@ fn create_win32_window_common(
             } else {
                 ClassId::Atom(class_arg as u16)
             };
-            if let Some(hwnd) = p.windows.create_window(
-                win32_get_current_process_id(), class_id, title, wx, wy, ww, wh, style, ex_style, native_id,
-            ) {
-                p.windows.set_owner_tid(hwnd, u64::from(owner_tid));
+            let pid = win32_get_current_process_id().max(1);
+            let ww_tid = owner_tid.max(1);
+            let _ = crate::derpl_bridge::ww_ensure_queue(pid, ww_tid);
+            let ww_parent = if parent == 0xFFFF_FFFF_FFFF_FFFD {
+                0xFFFF_FFFF_FFFF_FFFD
+            } else if (style & 0x4000_0000) != 0 && parent != 0 {
+                parent
+            } else {
+                0
+            };
+            let bounds = crate::derpl_bridge::WwBounds {
+                x: wx,
+                y: wy,
+                width: (ww as i32).max(0),
+                height: (wh as i32).max(0),
+                client_w: (ww as i32).max(0),
+                client_h: (wh as i32).max(0),
+            };
+            let ww_hwnd = crate::derpl_bridge::ww_create_window(
+                pid,
+                ww_tid,
+                ww_parent,
+                native_id,
+                bounds,
+                (style & 0x1000_0000) != 0,
+            );
+            let created_hwnd = if ww_hwnd != 0 {
+                p.windows.create_window_with_hwnd(
+                    ww_hwnd,
+                    win32_get_current_process_id(),
+                    class_id,
+                    title,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    style,
+                    ex_style,
+                    native_id,
+                )
+            } else {
+                p.windows.create_window(
+                    win32_get_current_process_id(),
+                    class_id,
+                    title,
+                    wx,
+                    wy,
+                    ww,
+                    wh,
+                    style,
+                    ex_style,
+                    native_id,
+                )
+            };
+            if let Some(hwnd) = created_hwnd {
+                p.windows.set_owner_tid(hwnd, owner_tid);
                 if let Some(window) = p.windows.get_mut(hwnd) {
                     window.dpi_context = dpi_context;
                     window.parent = parent;
@@ -16858,6 +16959,10 @@ fn create_win32_window_common(
                 let wnd_proc = p.windows.get(hwnd).map_or(0, |w| w.wnd_proc);
                 Some((hwnd, wnd_proc))
             } else {
+                if ww_hwnd != 0 {
+                    let _ = crate::derpl_bridge::ww_destroy_window(ww_hwnd);
+                    while crate::derpl_bridge::ww_pop_retired_native() != 0 {}
+                }
                 None
             }
         } else {
@@ -16899,11 +17004,11 @@ fn create_win32_window_common(
         let cs_ptr = &cs as *const Win32CreateStruct as u64;
         let ok = unsafe {
             let nc = call_win64_callback(wnd_proc, hwnd, u64::from(WM_NCCREATE), 0, cs_ptr, teb) as i64;
-            if nc == 0 {
+            if nc == 0 || ACTIVE.lock().as_ref().is_none_or(|p| p.windows.get(hwnd).is_none()) {
                 false
             } else {
                 let cr = call_win64_callback(wnd_proc, hwnd, u64::from(WM_CREATE), 0, cs_ptr, teb) as i64;
-                cr != -1
+                cr != -1 && ACTIVE.lock().as_ref().is_some_and(|p| p.windows.get(hwnd).is_some())
             }
         };
         if !ok {

@@ -33,6 +33,26 @@ mod dma_rings_ffi {
     include!(concat!(env!("OUT_DIR"), "/dma_rings_ffi.rs"));
 }
 
+#[allow(dead_code, non_camel_case_types)]
+mod vfs_journal_ffi {
+    include!(concat!(env!("OUT_DIR"), "/vfs_journal_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod gpu_fence_ffi {
+    include!(concat!(env!("OUT_DIR"), "/gpu_fence_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_window_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_window_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod mem_frames_ffi {
+    include!(concat!(env!("OUT_DIR"), "/mem_frames_ffi.rs"));
+}
+
 pub(crate) use scheduler_sync_ffi::{Apc, Entity as SchedEntity, WakeList as SchedWakeList};
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
@@ -45,6 +65,21 @@ pub(crate) use win64_pipes_ffi::{
 pub(crate) use dma_rings_ffi::{
     NvmeReceipt as DmaNvmeReceipt, RxFrame as DmaRxFrame, RxState as DmaRxState,
     Ticket as DmaBlockTicket, TxReceipt as DmaTxReceipt,
+};
+#[allow(unused_imports)]
+pub(crate) use vfs_journal_ffi::{
+    Epochs as VjEpochs, Journal as VjJournal, Node as VjNode, Pair as VjPair,
+};
+#[allow(unused_imports)]
+pub(crate) use gpu_fence_ffi::FenceState as GfFenceState;
+#[allow(unused_imports)]
+pub(crate) use win64_window_ffi::{
+    Bounds as WwBounds, Info as WwInfo, Input as WwInput, Layout as WwLayout,
+    Message as WwMessage, Rect as WwRect,
+};
+#[allow(unused_imports)]
+pub(crate) use mem_frames_ffi::{
+    Counts as MfCounts, Mapping as MfMapping, Section as MfSection,
 };
 
 /// Non-returning trap entry required by freestanding DerpL libraries.
@@ -706,4 +741,379 @@ pub(crate) fn dma_block_poll(ch: usize, epoch: u64, peek: bool) -> DmaBlockTicke
 
 pub(crate) fn dma_block_close(ch: usize, epoch: u64) -> bool {
     dma_rings_ffi::dma_block_close(ch, epoch)
+}
+
+// ============================================================================
+// vfs_journal: IRQ-safe DerpL VFS/ext4 transaction, rename order & epoch core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn vj_read() -> VjJournal {
+    vfs_journal_ffi::vj_read()
+}
+
+pub(crate) fn vj_io_failure() -> bool {
+    vfs_journal_ffi::vj_io_failure()
+}
+
+#[allow(dead_code)]
+pub(crate) fn vj_order(a: u64, b: u64) -> VjPair {
+    vfs_journal_ffi::vj_order(a, b)
+}
+
+pub(crate) fn vj_reserve(a: u64, b: u64) -> u64 {
+    vfs_journal_ffi::vj_reserve(a, b)
+}
+
+pub(crate) fn vj_release(ticket: u64) -> bool {
+    vfs_journal_ffi::vj_release(ticket)
+}
+
+pub(crate) fn vj_epoch_bump(mask: u32) -> bool {
+    vfs_journal_ffi::vj_epoch_bump(mask)
+}
+
+pub(crate) fn vj_epoch_read() -> VjEpochs {
+    vfs_journal_ffi::vj_epoch_read()
+}
+
+// ============================================================================
+// gpu_fence: IRQ-safe DerpL GPU timeline, fence, BO/scanout & power deadline core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn gf_device_open() -> u64 {
+    gpu_fence_ffi::gf_device_open()
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_bo_register(epoch: u64, tag: u64) -> bool {
+    gpu_fence_ffi::gf_bo_register(epoch, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_bo_retire_request(epoch: u64, tag: u64) -> bool {
+    gpu_fence_ffi::gf_bo_retire_request(epoch, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_bo_pop_reclaim(epoch: u64) -> u64 {
+    gpu_fence_ffi::gf_bo_pop_reclaim(epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_submit_begin(epoch: u64, q: usize) -> u64 {
+    gpu_fence_ffi::gf_submit_begin(epoch, q)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_submit_attach_bo(epoch: u64, q: usize, ticket: u64, tag: u64) -> bool {
+    gpu_fence_ffi::gf_submit_attach_bo(epoch, q, ticket, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_submit_abort(epoch: u64, q: usize, ticket: u64) -> bool {
+    gpu_fence_ffi::gf_submit_abort(epoch, q, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_submit_commit(epoch: u64, q: usize, ticket: u64) -> u64 {
+    gpu_fence_ffi::gf_submit_commit(epoch, q, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_fence_advance(epoch: u64, q: usize, sample: u64) -> bool {
+    gpu_fence_ffi::gf_fence_advance(epoch, q, sample)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_fence_snapshot(epoch: u64, q: usize) -> GfFenceState {
+    gpu_fence_ffi::gf_fence_snapshot(epoch, q)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_fence_fast_poll(epoch: u64, q: usize, target: u64, sample: u64) -> u32 {
+    gpu_fence_ffi::gf_fence_fast_poll(epoch, q, target, sample)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_fence_wait(epoch: u64, q: usize, target: u64, spins: u32) -> u32 {
+    gpu_fence_ffi::gf_fence_wait(epoch, q, target, spins)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_scanout_present(epoch: u64, head: usize, tag: u64) -> u64 {
+    gpu_fence_ffi::gf_scanout_present(epoch, head, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_scanout_vblank(epoch: u64, head: usize, flip: u64) -> bool {
+    gpu_fence_ffi::gf_scanout_vblank(epoch, head, flip)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_device_poison(epoch: u64) -> bool {
+    gpu_fence_ffi::gf_device_poison(epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn gf_device_drain(epoch: u64, dma_fenced: bool, display_stopped: bool) -> bool {
+    gpu_fence_ffi::gf_device_drain(epoch, dma_fenced, display_stopped)
+}
+
+pub(crate) fn gf_idle_deadline(
+    wake_held: bool,
+    wake_until: u64,
+    boosted: bool,
+    boost_until: u64,
+) -> u64 {
+    gpu_fence_ffi::gf_idle_deadline(wake_held, wake_until, boosted, boost_until)
+}
+
+// ============================================================================
+// win64_window: IRQ-safe DerpL Win64 HWND/native lease, Z-order & queue core
+// ============================================================================
+
+pub(crate) fn ww_create_window(
+    pid: u32,
+    tid: u64,
+    parent: u64,
+    native: u64,
+    g: WwBounds,
+    shown: bool,
+) -> u64 {
+    win64_window_ffi::ww_create_window(pid, tid, parent, native, g, shown)
+}
+
+pub(crate) fn ww_bind_native(h: u64, id: u64) -> bool {
+    win64_window_ffi::ww_bind_native(h, id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_hwnd_for_native(id: u64) -> u64 {
+    win64_window_ffi::ww_hwnd_for_native(id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_info(h: u64) -> WwInfo {
+    win64_window_ffi::ww_info(h)
+}
+
+pub(crate) fn ww_destroy_window(h: u64) -> u32 {
+    win64_window_ffi::ww_destroy_window(h)
+}
+
+pub(crate) fn ww_retire_thread(tid: u64) -> u32 {
+    win64_window_ffi::ww_retire_thread(tid)
+}
+
+pub(crate) fn ww_retire_process(pid: u32) -> u32 {
+    win64_window_ffi::ww_retire_process(pid)
+}
+
+pub(crate) fn ww_pop_retired_native() -> u64 {
+    win64_window_ffi::ww_pop_retired_native()
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_parent(h: u64, parent: u64) -> bool {
+    win64_window_ffi::ww_set_parent(h, parent)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_z_order(h: u64, after: u64) -> bool {
+    win64_window_ffi::ww_set_z_order(h, after)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_raise(h: u64) -> bool {
+    win64_window_ffi::ww_raise(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_next_top(after: u64) -> u64 {
+    win64_window_ffi::ww_next_top(after)
+}
+
+pub(crate) fn ww_set_visible(h: u64, shown: bool, activate: bool) -> bool {
+    win64_window_ffi::ww_set_visible(h, shown, activate)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_foreground(h: u64) -> bool {
+    win64_window_ffi::ww_set_foreground(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_focus(h: u64) -> bool {
+    win64_window_ffi::ww_set_focus(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_capture(h: u64) -> bool {
+    win64_window_ffi::ww_set_capture(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_input() -> WwInput {
+    win64_window_ffi::ww_input()
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_bounds(h: u64, g: WwBounds, accepts: bool) -> bool {
+    win64_window_ffi::ww_set_bounds(h, g, accepts)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_hit_test_top(x: i32, y: i32) -> u64 {
+    win64_window_ffi::ww_hit_test_top(x, y)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_subsurface_clip(a: WwRect, b: WwRect) -> WwRect {
+    win64_window_ffi::ww_subsurface_clip(a, b)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_subsurface_layout(h: u64) -> WwLayout {
+    win64_window_ffi::ww_subsurface_layout(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_set_dirty(h: u64, value: bool) -> bool {
+    win64_window_ffi::ww_set_dirty(h, value)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_get_queue_status(tid: u64) -> u32 {
+    win64_window_ffi::ww_get_queue_status(tid)
+}
+
+pub(crate) fn ww_ensure_queue(pid: u32, tid: u64) -> bool {
+    win64_window_ffi::ww_ensure_queue(pid, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_has_queue(pid: u32, tid: u64) -> bool {
+    win64_window_ffi::ww_has_queue(pid, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_post_thread_message(tid: u64, m: WwMessage) -> u32 {
+    win64_window_ffi::ww_post_thread_message(tid, m)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ww_peek_thread_message(tid: u64, remove: bool, out: &mut WwMessage) -> bool {
+    win64_window_ffi::ww_peek_thread_message(tid, remove, out)
+}
+
+// ============================================================================
+// mem_frames: IRQ-safe DerpL mapping ledger, TLB shootdown & section core
+// ============================================================================
+
+pub(crate) fn mf_configure(mask: u64) -> bool {
+    mem_frames_ffi::mf_configure(mask)
+}
+
+pub(crate) fn mf_register(phys: u64, class_pages: u64, units: u64) -> u64 {
+    mem_frames_ffi::mf_register(phys, class_pages, units)
+}
+
+pub(crate) fn mf_unregister(frame: u64) -> bool {
+    mem_frames_ffi::mf_unregister(frame)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_quarantine(frame: u64) -> bool {
+    mem_frames_ffi::mf_quarantine(frame)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_restore(frame: u64) -> bool {
+    mem_frames_ffi::mf_restore(frame)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_counts(class_pages: u64) -> MfCounts {
+    mem_frames_ffi::mf_counts(class_pages)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_pin(frame: u64) -> u64 {
+    mem_frames_ffi::mf_pin(frame)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_unpin(ticket: u64) -> bool {
+    mem_frames_ffi::mf_unpin(ticket)
+}
+
+pub(crate) fn mf_section_create(
+    pid: u32,
+    frame: u64,
+    size_bytes: u64,
+    max_protect: u32,
+) -> u64 {
+    mem_frames_ffi::mf_section_create(pid, frame, size_bytes, max_protect)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_section_duplicate(pid: u32, grant: u64, dest_pid: u32, rights: u32) -> u64 {
+    mem_frames_ffi::mf_section_duplicate(pid, grant, dest_pid, rights)
+}
+
+pub(crate) fn mf_section_close(pid: u32, grant: u64) -> bool {
+    mem_frames_ffi::mf_section_close(pid, grant)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_section_query(section_id: u64) -> MfSection {
+    mem_frames_ffi::mf_section_query(section_id)
+}
+
+pub(crate) fn mf_pop_section() -> MfSection {
+    mem_frames_ffi::mf_pop_section()
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_map(pid: u32, base_va: u64, frame: u64, flags: u32) -> u64 {
+    mem_frames_ffi::mf_map(pid, base_va, frame, flags)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_map_view(
+    pid: u32,
+    base_va: u64,
+    grant: u64,
+    offset: u64,
+    bytes: u64,
+    protect: u32,
+) -> u64 {
+    mem_frames_ffi::mf_map_view(pid, base_va, grant, offset, bytes, protect)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_lookup(id: u64) -> MfMapping {
+    mem_frames_ffi::mf_lookup(id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_unmap_begin(id: u64) -> u64 {
+    mem_frames_ffi::mf_unmap_begin(id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_retire_process(pid: u32) -> u64 {
+    mem_frames_ffi::mf_retire_process(pid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_shootdown_ack(cpu_mask: u64, epoch: u64) -> bool {
+    mem_frames_ffi::mf_shootdown_ack(cpu_mask, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn mf_pop_reclaimable() -> MfMapping {
+    mem_frames_ffi::mf_pop_reclaimable()
 }

@@ -1,0 +1,8 @@
+import windows.{ WindowLease };
+
+// DL3102
+@max_stack(4096)
+fn twice(own w: WindowLease, consume: fn(own WindowLease)) {
+    consume(move w);
+    consume(move w);
+}

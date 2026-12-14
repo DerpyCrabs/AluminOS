@@ -1018,10 +1018,14 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                         idle_since = None;
                         continue;
                     }
-                    if {
-                        let _mask = crate::ext4_channel::Mask::new(self.host);
-                        crate::file_cache::has_failed_writeback(mount_id)
-                    } {
+                    if shutdown_mat_failed
+                        || {
+                            let _mask = crate::ext4_channel::Mask::new(self.host);
+                            crate::file_cache::has_failed_writeback(mount_id)
+                                || crate::vfs_cache::has_linked_pending_nodes(Some(mount_id))
+                        }
+                    {
+                        let _ = crate::derpl_bridge::vj_io_failure();
                         return Err(Error::State);
                     }
                     if uncheckpointed {

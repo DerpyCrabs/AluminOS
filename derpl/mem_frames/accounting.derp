@@ -1,0 +1,80 @@
+// Counts are in units of the selected class. Even the 4 KiB class fits in
+// 52 bits in a 64-bit physical address domain.
+pub const FREE: u32 = 0u32;
+pub const ALLOC: u32 = 1u32;
+pub const PENDING: u32 = 2u32;
+pub const QUARANTINE: u32 = 3u32;
+pub const ABSENT: u32 = 4u32;
+const MAX: u64 = 0xfffffffffffffu64;
+
+@repr(C)
+pub struct Counts {
+    pub total_registered: u64 = 0,
+    pub free: u64 = 0,
+    pub allocated: u64 = 0,
+    pub pending: u64 = 0,
+    pub quarantine: u64 = 0,
+}
+
+@max_stack(4096)
+pub fn class_index(pages: u64) -> usize
+ensures((result == 0usize) == (pages == 1u64))
+ensures((result == 1usize) == (pages == 16u64))
+ensures((result == 2usize) == (pages == 512u64))
+ensures(result <= 3usize) {
+    if pages == 1u64 { return 0usize; }
+    if pages == 16u64 { return 1usize; }
+    if pages == 512u64 { return 2usize; }
+    return 3usize;
+}
+
+@max_stack(4096)
+fn balanced(c: Counts) -> bool
+ensures(!result || (c.total_registered <= MAX && c.allocated <= MAX && c.free <= MAX &&
+    c.pending <= MAX && c.quarantine <= MAX &&
+    c.free + c.allocated + c.pending + c.quarantine == c.total_registered)) {
+    if c.total_registered > MAX || c.free > MAX || c.allocated > MAX || c.pending > MAX || c.quarantine > MAX { return false; }
+    return c.free + c.allocated + c.pending + c.quarantine == c.total_registered;
+}
+
+// All registration, transfer and removal goes through this transaction.
+// Reject impossible debits before changing any counter.
+@max_stack(4096)
+pub fn transfer(c: Counts, src: u32, dst: u32, n: u64) -> Option[Counts]
+ensures(match result { Some(r) => r.free + r.allocated + r.pending + r.quarantine == r.total_registered, None => true })
+ensures(match result { Some(r) => (src == ABSENT || dst == ABSENT || r.total_registered == c.total_registered), None => true })
+ensures(match result { Some(r) => (src != ABSENT || r.total_registered == c.total_registered + n), None => true })
+ensures(match result { Some(r) => (dst != ABSENT || r.total_registered + n == c.total_registered), None => true })
+ensures(match result { Some(r) => (src != FREE || r.free + n == c.free) && (dst != FREE || r.free == c.free + n), None => true })
+ensures(match result { Some(r) => (src != ALLOC || r.allocated + n == c.allocated) && (dst != ALLOC || r.allocated == c.allocated + n), None => true })
+ensures(match result { Some(r) => (src != PENDING || r.pending + n == c.pending) && (dst != PENDING || r.pending == c.pending + n), None => true })
+ensures(match result { Some(r) => (src != QUARANTINE || r.quarantine + n == c.quarantine) && (dst != QUARANTINE || r.quarantine == c.quarantine + n), None => true }) {
+    if !balanced(c) || src > ABSENT || dst > ABSENT || src == dst || n == 0u64 || n > MAX { return None; }
+    var r = c;
+    if src == FREE {
+        if n > c.free { return None; }
+        r.free -= n;
+    } else if src == ALLOC {
+        if n > c.allocated { return None; }
+        r.allocated -= n;
+    } else if src == PENDING {
+        if n > c.pending { return None; }
+        r.pending -= n;
+    } else if src == QUARANTINE {
+        if n > c.quarantine { return None; }
+        r.quarantine -= n;
+    } else {
+        if n > MAX - c.total_registered { return None; }
+        r.total_registered += n;
+    }
+    if dst == FREE { r.free += n; }
+    else if dst == ALLOC { r.allocated += n; }
+    else if dst == PENDING { r.pending += n; }
+    else if dst == QUARANTINE { r.quarantine += n; }
+    else {
+        if n > c.total_registered { return None; }
+        r.total_registered -= n;
+    }
+    if !balanced(r) { return None; }
+    return Some(r);
+}

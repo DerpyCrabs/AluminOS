@@ -1,0 +1,86 @@
+@repr(C)
+pub struct Rect {
+    pub left: i32 = 0i32,
+    pub top: i32 = 0i32,
+    pub right: i32 = 0i32,
+    pub bottom: i32 = 0i32,
+}
+
+@max_stack(4096)
+fn lower(a: i32, b: i32) -> i32
+ensures(result >= a && result >= b && (result == a || result == b)) {
+    if a > b { return a; }
+    return b;
+}
+
+@max_stack(4096)
+fn upper(a: i32, b: i32) -> i32
+ensures(result <= a && result <= b && (result == a || result == b)) {
+    if a < b { return a; }
+    return b;
+}
+
+// Half-open rectangles, canonical zero for every empty intersection.
+// Max/min on endpoints never subtracts opposite signed extremes.
+@max_stack(4096)
+pub fn intersect(a: Rect, b: Rect) -> Rect
+ensures((result.left < result.right && result.top < result.bottom) ==
+    (a.left < a.right && b.left < b.right && a.top < a.bottom && b.top < b.bottom &&
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom))
+ensures(result.left < result.right || (result.left == 0i32 && result.right == 0i32 && result.top == 0i32 && result.bottom == 0i32))
+ensures(result.left == result.right || (result.left >= a.left && result.left >= b.left && (result.left == a.left || result.left == b.left)
+    && result.top >= a.top && result.top >= b.top && (result.top == a.top || result.top == b.top)
+    && result.right <= a.right && result.right <= b.right && (result.right == a.right || result.right == b.right)
+    && result.bottom <= a.bottom && result.bottom <= b.bottom && (result.bottom == a.bottom || result.bottom == b.bottom))) {
+    let l = lower(a.left, b.left);
+    let t = lower(a.top, b.top);
+    let r = upper(a.right, b.right);
+    let d = upper(a.bottom, b.bottom);
+    if l >= r || t >= d { return Rect { ..default }; }
+    return Rect { left: l, top: t, right: r, bottom: d };
+}
+
+// Saturate only at the i32 domain boundary, before intersecting with
+// an i32 parent client. A region wholly outside stays empty.
+@max_stack(4096)
+pub fn shift(x: i32, offset: i32) -> i32
+ensures((x as i64) + (offset as i64) <= (i32.MAX as i64) || result == i32.MAX)
+ensures((x as i64) + (offset as i64) >= (i32.MIN as i64) || result == i32.MIN)
+ensures((x as i64) + (offset as i64) > (i32.MAX as i64) || (x as i64) + (offset as i64) < (i32.MIN as i64)
+    || (result as i64) == (x as i64) + (offset as i64)) {
+    let s = (x as i64) + (offset as i64);
+    if s > (i32.MAX as i64) { return i32.MAX; }
+    if s < (i32.MIN as i64) { return i32.MIN; }
+    return s as i32;
+}
+
+@repr(C)
+pub struct Bounds {
+    pub x: i32 = 0i32,
+    pub y: i32 = 0i32,
+    pub width: i32 = 0i32,
+    pub height: i32 = 0i32,
+    pub client_w: i32 = 0i32,
+    pub client_h: i32 = 0i32,
+}
+
+@max_stack(4096)
+pub fn valid(g: Bounds) -> bool
+ensures(result == (g.width >= 0i32 && g.height >= 0i32 && g.client_w >= 0i32 && g.client_h >= 0i32)) {
+    return g.width >= 0i32 && g.height >= 0i32 && g.client_w >= 0i32 && g.client_h >= 0i32;
+}
+
+@max_stack(4096)
+pub fn hit(g: Bounds, x: i32, y: i32) -> bool
+ensures(result == (x >= g.x && y >= g.y && (x as i64) < (g.x as i64) + (g.width as i64)
+    && (y as i64) < (g.y as i64) + (g.height as i64))) {
+    return x >= g.x && y >= g.y && (x as i64) < (g.x as i64) + (g.width as i64)
+    && (y as i64) < (g.y as i64) + (g.height as i64);
+}
+
+@max_stack(4096)
+pub fn project(r: Rect, child: Bounds, parent: Bounds) -> Rect {
+    let moved = Rect { left: shift(r.left, child.x), top: shift(r.top, child.y),
+        right: shift(r.right, child.x), bottom: shift(r.bottom, child.y) };
+    return intersect(moved, Rect { right: parent.client_w, bottom: parent.client_h, ..default });
+}

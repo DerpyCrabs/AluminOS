@@ -1,0 +1,7 @@
+import windows.{ WindowLease };
+
+// DL2001. Private fields prevent manufacturing a live native owner.
+@max_stack(4096)
+fn forge() -> WindowLease {
+    return WindowLease { hwnd: 65536u64, pid: 1u32, tid: 2u64, native: 100u64 };
+}

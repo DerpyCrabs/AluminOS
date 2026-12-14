@@ -1,0 +1,114 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+@repr(C)
+pub struct Pair { pub first: u64, pub last: u64 }
+
+// Every nontrivial dependency strictly increases the unsigned inode rank.
+// A path of increasing edges cannot end back at its starting rank.
+@max_stack(4096)
+pub fn order(a: u64, b: u64) -> Pair
+ensures((result.first == a && result.last == b) || (result.first == b && result.last == a))
+ensures(result.first <= result.last)
+ensures(a == b || result.first < result.last)
+ensures((result.first == result.last) == (a == b)) {
+    if a <= b { return Pair { first: a, last: b }; }
+    return Pair { first: b, last: a };
+}
+
+@max_stack(4096)
+pub fn conflicts(p: Pair, q: Pair) -> bool
+requires(p.first <= p.last && q.first <= q.last)
+ensures(result == (p.first == q.first || p.first == q.last || p.last == q.first || p.last == q.last))
+ensures(p.first == p.last || q.first == q.last || !(p.first == q.last && p.last == q.first)) {
+    return p.first == q.first || p.first == q.last || p.last == q.first || p.last == q.last;
+}
+
+struct Reservation { pair: Pair, ticket: u64 }
+const EMPTY: Reservation = Reservation { pair: Pair { first: 0u64, last: 0u64 }, ticket: 0u64 };
+struct Arbiter { held: [Reservation; 16], serial: u64 }
+static LOCKS: IrqOrderedMutex[Arbiter, 2] = IrqOrderedMutex::[Arbiter, 2].new(Arbiter {
+        held: [EMPTY; 16], serial: 0u64
+    });
+
+// Reserve both or neither. No spinlock survives a call into the owner.
+@max_stack(4096)
+pub fn reserve(a: u64, b: u64) -> u64 can(LockLevel <= 2) {
+    if a == 0u64 || b == 0u64 { return 0u64; }
+    return LOCKS.with::[u64](|inout locks| {
+            let p = order(a, b);
+            let serial = locks.serial;
+            if serial == u64.MAX { return 0u64; }
+            var free = 16usize;
+            let limit = 16usize;
+            var i = 0usize;
+            while i < limit invariant(i <= limit && free <= limit) decreases(limit - i) {
+                let item = locks.held[i];
+                if item.ticket == 0u64 { free = i; }
+                else if item.pair.first > item.pair.last || conflicts(p, item.pair) { return 0u64; }
+                i += 1usize;
+            }
+            if free >= 16usize { return 0u64; }
+            locks.serial = serial + 1u64;
+            locks.held[free] = Reservation { pair: p, ticket: serial + 1u64 };
+            return serial + 1u64;
+        });
+}
+
+@max_stack(4096)
+pub fn release(ticket: u64) -> bool can(LockLevel <= 2) {
+    if ticket == 0u64 { return false; }
+    return LOCKS.with::[bool](|inout locks| {
+            for i in 0usize..16usize {
+                if locks.held[i].ticket == ticket {
+                    locks.held[i] = EMPTY;
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@repr(C)
+pub struct Epochs { pub dcache: u64, pub icache: u64, pub dircache: u64 }
+static CLOCK: IrqOrderedMutex[Epochs, 1] = IrqOrderedMutex::[Epochs, 1].new(Epochs {
+        dcache: 0u64, icache: 0u64, dircache: 0u64
+    });
+
+@max_stack(4096)
+pub fn tick(e: Epochs, mask: u32) -> Epochs
+ensures(mask != 7u32 || e.dcache == u64.MAX || e.icache == u64.MAX || e.dircache == u64.MAX || (result.dcache > e.dcache && result.icache > e.icache && result.dircache > e.dircache))
+ensures(result.dcache >= e.dcache && result.icache >= e.icache && result.dircache >= e.dircache)
+ensures(result.dcache == e.dcache || ((mask & 1u32) != 0u32 && result.dcache == e.dcache + 1u64))
+ensures(result.icache == e.icache || ((mask & 2u32) != 0u32 && result.icache == e.icache + 1u64))
+ensures(result.dircache == e.dircache || ((mask & 4u32) != 0u32 && result.dircache == e.dircache + 1u64)) {
+    var next = e;
+    if mask > 7u32 { return e; }
+    if (mask & 1u32) != 0u32 {
+        if e.dcache == u64.MAX { return e; }
+        next.dcache = e.dcache + 1u64;
+    }
+    if (mask & 2u32) != 0u32 {
+        if e.icache == u64.MAX { return e; }
+        next.icache = e.icache + 1u64;
+    }
+    if (mask & 4u32) != 0u32 {
+        if e.dircache == u64.MAX { return e; }
+        next.dircache = e.dircache + 1u64;
+    }
+    return next;
+}
+
+@max_stack(4096)
+pub fn bump(mask: u32) -> bool can(LockLevel <= 1) {
+    return CLOCK.with::[bool](|inout e| {
+            let next = tick(e, mask);
+            if next.dcache == e.dcache && next.icache == e.icache && next.dircache == e.dircache { return false; }
+            e = next;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn epochs() -> Epochs can(LockLevel <= 1) {
+    return CLOCK.with::[Epochs](|inout e| e);
+}

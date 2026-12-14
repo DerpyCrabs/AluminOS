@@ -1,0 +1,8 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ mf_unmap_begin };
+static COUNTS: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+// DL4005. Accounting callbacks cannot reenter the mapping ledger.
+@max_stack(4096)
+fn invert(id: u64) -> u64 can(LockLevel <= 2) {
+    return COUNTS.with::[u64](|inout n| mf_unmap_begin(id));
+}

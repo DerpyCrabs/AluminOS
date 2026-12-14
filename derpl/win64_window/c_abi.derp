@@ -1,0 +1,166 @@
+import geometry.{ Rect, Bounds, intersect };
+import queues.{ Message, ensure, registered, peek, post };
+import windows.{ Input, Info, Layout, create, bind, info, hwnd_for_native, set_parent, set_z, first,
+    set_visible, set_input, input, set_bounds, subsurface, dirty, status, destroy, pop };
+
+@max_stack(4096)
+@export("C")
+pub fn ww_create_window(pid: u32, tid: u64, parent: u64, native: u64, g: Bounds, shown: bool) -> u64 can(LockLevel <= 2) {
+    return create(pid, tid, parent, native, g, shown);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_bind_native(h: u64, id: u64) -> bool can(LockLevel <= 2) {
+    return bind(h, id);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_hwnd_for_native(id: u64) -> u64 can(LockLevel <= 2) {
+    return hwnd_for_native(id);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_info(h: u64) -> Info can(LockLevel <= 2) {
+    return info(h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_destroy_window(h: u64) -> u32 can(LockLevel <= 2) {
+    return destroy(h, 0u32, 0u64);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_retire_thread(tid: u64) -> u32 can(LockLevel <= 2) {
+    return destroy(0u64, 0u32, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_retire_process(pid: u32) -> u32 can(LockLevel <= 2) {
+    return destroy(0u64, pid, 0u64);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_pop_retired_native() -> u64 can(LockLevel <= 2) {
+    return pop();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_parent(h: u64, parent: u64) -> bool can(LockLevel <= 2) {
+    return set_parent(h, parent);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_z_order(h: u64, after: u64) -> bool can(LockLevel <= 2) {
+    return set_z(h, after);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_raise(h: u64) -> bool can(LockLevel <= 2) {
+    return set_z(h, 0u64);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_next_top(after: u64) -> u64 can(LockLevel <= 2) {
+    return first(after, false, 0i32, 0i32);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_visible(h: u64, shown: bool, activate: bool) -> bool can(LockLevel <= 2) {
+    return set_visible(h, shown, activate);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_foreground(h: u64) -> bool can(LockLevel <= 2) {
+    return set_input(h, 0u32);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_focus(h: u64) -> bool can(LockLevel <= 2) {
+    return set_input(h, 1u32);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_capture(h: u64) -> bool can(LockLevel <= 2) {
+    return set_input(h, 2u32);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_input() -> Input can(LockLevel <= 2) {
+    return input();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_bounds(h: u64, g: Bounds, accepts: bool) -> bool can(LockLevel <= 2) {
+    return set_bounds(h, g, accepts);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_hit_test_top(x: i32, y: i32) -> u64 can(LockLevel <= 2) {
+    return first(0u64, true, x, y);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_subsurface_clip(a: Rect, b: Rect) -> Rect {
+    return intersect(a, b);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_subsurface_layout(h: u64) -> Layout can(LockLevel <= 2) {
+    return subsurface(h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_set_dirty(h: u64, value: bool) -> bool can(LockLevel <= 2) {
+    return dirty(h, value);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_get_queue_status(tid: u64) -> u32 can(LockLevel <= 2) {
+    return status(tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_ensure_queue(pid: u32, tid: u64) -> bool can(LockLevel <= 1) {
+    return ensure(pid, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_has_queue(pid: u32, tid: u64) -> bool can(LockLevel <= 1) {
+    return registered(pid, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_post_thread_message(tid: u64, m: Message) -> u32 can(LockLevel <= 1) {
+    return post(tid, m);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ww_peek_thread_message(tid: u64, remove: bool, inout out: Message) -> bool can(LockLevel <= 1) {
+    return peek(tid, remove, inout out);
+}

@@ -1,0 +1,355 @@
+import c_abi.{ mf_configure, mf_register, mf_unregister, mf_quarantine, mf_restore, mf_counts, mf_pin,
+    mf_unpin, mf_map, mf_lookup, mf_section_create, mf_section_duplicate, mf_section_close,
+    mf_section_query, mf_map_view, mf_unmap_begin, mf_retire_process, mf_shootdown_ack,
+    mf_pop_reclaimable, mf_pop_section };
+import accounting.{ Counts, transfer, ABSENT, ALLOC, FREE, PENDING, QUARANTINE };
+import ranges.{ N };
+import std.linux.thread.{ ThreadGroup };
+
+const MASK: u64 = 0x8000000000000007u64;
+const VA: u64 = 0x10000000u64;
+const PA: u64 = 0x20000000u64;
+
+@max_stack(4096)
+fn setup() can(Panic, LockLevel <= 2) {
+    assert(!mf_configure(0u64));
+    assert(mf_configure(MASK));
+    assert(!mf_configure(1u64));
+}
+
+@max_stack(4096)
+fn check_counts(k: u64, free: u64, allocated: u64, pending: u64, quarantine: u64) can(Panic, LockLevel <= 2) {
+    let c = mf_counts(k);
+    assert_eq(c.free, free);
+    assert_eq(c.allocated, allocated);
+    assert_eq(c.pending, pending);
+    assert_eq(c.quarantine, quarantine);
+    assert_eq(c.total_registered, free + allocated + pending + quarantine);
+}
+
+@test
+@max_stack(4096)
+fn exact_conservation() can(Panic) {
+    let empty = Counts { ..default };
+    assert(transfer(empty, FREE, ALLOC, 1u64) == None);
+    let all = transfer(empty, ABSENT, FREE, 0xfffffffffffffu64) ?? panic("register");
+    assert(transfer(all, ABSENT, FREE, 1u64) == None);
+    let a = transfer(all, FREE, ALLOC, 99u64) ?? panic("alloc");
+    let b = transfer(a, ALLOC, PENDING, 21u64) ?? panic("detach");
+    let c = transfer(b, FREE, QUARANTINE, 17u64) ?? panic("hold");
+    assert_eq(c.free + c.allocated + c.pending + c.quarantine, c.total_registered);
+    assert_eq(c.allocated, 78u64);
+    assert_eq(c.pending, 21u64);
+    assert_eq(c.quarantine, 17u64);
+    assert(transfer(c, QUARANTINE, FREE, 18u64) == None);
+    assert(transfer(Counts { free: 1, ..default }, FREE, ALLOC, 1u64) == None);
+}
+
+@test
+@max_stack(4096)
+fn physical_overlap_geometry_and_quarantine() can(Panic, LockLevel <= 2) {
+    setup();
+    assert_eq(mf_register(0u64, 1u64, 1u64), 0u64);
+    assert_eq(mf_register(PA, 2u64, 1u64), 0u64);
+    assert_eq(mf_register(PA, 1u64, 0u64), 0u64);
+    assert_eq(mf_register(PA, 512u64, u64.MAX), 0u64);
+    assert_eq(mf_register(u64.MAX - 4095u64, 1u64, 1u64), 0u64);
+    assert_eq(mf_register(PA + 4096u64, 512u64, 1u64), 0u64);
+    let a = mf_register(PA, 512u64, 2u64);
+    let b = mf_register(PA + 4198400u64, 16u64, 3u64);
+    assert(a != 0u64 && b != 0u64);
+    assert_eq(mf_register(PA + 4096u64, 16u64, 1u64), 0u64);
+    assert_eq(mf_register(PA - 4096u64, 1u64, 2u64), 0u64);
+    assert(mf_quarantine(b));
+    assert(!mf_quarantine(b));
+    assert(!mf_unregister(b));
+    assert_eq(mf_pin(b), 0u64);
+    assert_eq(mf_map(7u32, VA, b, 3u32), 0u64);
+    check_counts(16u64, 0u64, 0u64, 0u64, 3u64);
+    assert(mf_restore(b));
+    assert(!mf_restore(b));
+    check_counts(16u64, 3u64, 0u64, 0u64, 0u64);
+    check_counts(512u64, 2u64, 0u64, 0u64, 0u64);
+    assert(mf_unregister(a) && mf_unregister(b));
+    assert(!mf_unregister(b));
+    check_counts(16u64, 0u64, 0u64, 0u64, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn address_space_and_retired_holes() can(Panic, LockLevel <= 2) {
+    setup();
+    let a = mf_register(PA, 1u64, 3u64);
+    let b = mf_register(PA + 12288u64, 1u64, 2u64);
+    let c = mf_register(PA + 20480u64, 1u64, 1u64);
+    assert_eq(mf_map(0u32, VA, a, 3u32), 0u64);
+    assert_eq(mf_map(1u32, VA + 1u64, a, 3u32), 0u64);
+    assert_eq(mf_map(1u32, u64.MAX - 4095u64, a, 3u32), 0u64);
+    assert_eq(mf_map(1u32, VA, a, 8u32), 0u64);
+    let first = mf_map(1u32, VA, a, 3u32);
+    assert(first != 0u64);
+    assert_eq(mf_lookup(first).page_count, 3u64);
+    assert_eq(mf_map(2u32, VA, a, 3u32), 0u64);
+    assert_eq(mf_map(1u32, VA - 4096u64, b, 1u32), 0u64);
+    assert_eq(mf_map(1u32, VA + 8192u64, b, 1u32), 0u64);
+    assert_eq(mf_map(1u32, VA + 4096u64, c, 1u32), 0u64);
+    let second = mf_map(2u32, VA, b, 1u32);
+    let third = mf_map(1u32, VA + 12288u64, c, 1u32);
+    assert(second != 0u64 && third != 0u64);
+    let e = mf_retire_process(1u32);
+    assert(e != 0u64);
+    assert_eq(mf_lookup(first).id, 0u64);
+    assert_eq(mf_lookup(third).id, 0u64);
+    assert_eq(mf_lookup(second).owner_pid, 2u32);
+    assert_eq(mf_retire_process(1u32), 0u64);
+    check_counts(1u64, 0u64, 2u64, 4u64, 0u64);
+    assert(mf_shootdown_ack(MASK, e));
+    let x = mf_pop_reclaimable();
+    let y = mf_pop_reclaimable();
+    assert(x.id != y.id && x.tlb_gen == e && y.tlb_gen == e);
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    let fresh = mf_map(1u32, VA, a, 1u32);
+    assert(fresh > first);
+    assert_eq(mf_unmap_begin(first), 0u64);
+    let e2 = mf_unmap_begin(second);
+    let e3 = mf_unmap_begin(fresh);
+    assert(e3 > e2 && e2 > e);
+    assert(mf_shootdown_ack(MASK, e3));
+    assert(mf_pop_reclaimable().id != 0u64 && mf_pop_reclaimable().id != 0u64);
+    assert(mf_unregister(a) && mf_unregister(b) && mf_unregister(c));
+}
+
+@test
+@max_stack(4096)
+fn all_cpus_newer_epochs_and_pins() can(Panic, LockLevel <= 2) {
+    setup();
+    let a = mf_register(PA, 512u64, 1u64);
+    let b = mf_register(PA + 2097152u64, 512u64, 1u64);
+    let x = mf_map(1u32, VA, a, 3u32);
+    let p = mf_pin(a);
+    let q = mf_pin(a);
+    assert(p != 0u64 && q > p);
+    let e = mf_unmap_begin(x);
+    assert(e != 0u64 && !mf_unregister(a) && !mf_quarantine(a));
+    assert_eq(mf_map(1u32, VA, b, 3u32), 0u64);
+    assert_eq(mf_pin(a), 0u64);
+    assert_eq(mf_unmap_begin(x), 0u64);
+    let y = mf_map(1u32, VA + 2097152u64, b, 3u32);
+    let e2 = mf_unmap_begin(y);
+    assert(!mf_shootdown_ack(MASK, e2 + 1u64));
+    assert(!mf_shootdown_ack(8u64, e2));
+    assert(!mf_shootdown_ack(0u64, e2));
+    assert(!mf_shootdown_ack(MASK, 0u64));
+    assert(mf_shootdown_ack(7u64, e2) && mf_shootdown_ack(7u64, e2));
+    assert(mf_shootdown_ack(MASK, e));
+    assert(mf_unpin(p) && !mf_unpin(p));
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    check_counts(512u64, 0u64, 0u64, 2u64, 0u64);
+    assert(mf_shootdown_ack(MASK - 7u64, e2));
+    assert_eq(mf_pop_reclaimable().id, y);
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    assert(mf_unpin(q));
+    let done = mf_pop_reclaimable();
+    assert(done.id == x && done.phys == PA && done.frame == a && done.tlb_gen == e);
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    check_counts(512u64, 2u64, 0u64, 0u64, 0u64);
+    assert(mf_unregister(a) && mf_unregister(b));
+}
+
+@test
+@max_stack(4096)
+fn shared_grants_and_last_view() can(Panic, LockLevel <= 2) {
+    setup();
+    let f = mf_register(PA, 16u64, 2u64);
+    assert_eq(mf_section_create(1u32, f, 131073u64, 1u32), 0u64);
+    let s = mf_section_create(1u32, f, 65537u64, 3u32);
+    let g = mf_section_duplicate(1u32, s, 2u32, 1u32);
+    assert(s != 0u64 && g > s);
+    assert_eq(mf_section_duplicate(2u32, g, 3u32, 3u32), 0u64);
+    assert_eq(mf_map_view(2u32, VA, s, 0u64, 4096u64, 1u32), 0u64);
+    assert_eq(mf_map_view(2u32, VA, g, 0u64, 4096u64, 2u32), 0u64);
+    assert_eq(mf_map_view(2u32, VA, g, 1u64, 4096u64, 1u32), 0u64);
+    assert_eq(mf_map_view(2u32, VA, g, 65536u64, 2u64, 1u32), 0u64);
+    let x = mf_map_view(1u32, VA, s, 0u64, 65537u64, 3u32);
+    let y = mf_map_view(2u32, VA, g, 65536u64, 1u64, 1u32);
+    assert(x != 0u64 && y != 0u64);
+    assert_eq(mf_lookup(x).page_count, 17u64);
+    assert_eq(mf_lookup(y).phys, PA + 65536u64);
+    assert_eq(mf_lookup(y).flags, 1u32);
+    assert_eq(mf_section_query(s).views, 2u32);
+    assert_eq(mf_section_query(s).refs, 2u32);
+    assert(!mf_section_close(1u32, g));
+    let e = mf_retire_process(1u32);
+    let live = mf_section_query(s);
+    assert(live.refs == 1u32 && live.views == 1u32 && live.pending == 1u32);
+    assert(mf_section_close(2u32, g) && !mf_section_close(2u32, g));
+    assert_eq(mf_lookup(y).section_id, s);
+    check_counts(16u64, 0u64, 2u64, 0u64, 0u64);
+    let pin = mf_pin(f);
+    let e2 = mf_retire_process(2u32);
+    assert(e2 > e && mf_shootdown_ack(MASK, e2));
+    assert_eq(mf_pop_section().section_id, 0u64);
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    assert_eq(mf_section_query(s).pin_count, 1u32);
+    assert(mf_unpin(pin));
+    check_counts(16u64, 0u64, 0u64, 2u64, 0u64);
+    assert_eq(mf_pop_reclaimable().section_id, s);
+    assert_eq(mf_pop_section().section_id, 0u64);
+    assert_eq(mf_pop_reclaimable().section_id, s);
+    assert(!mf_unregister(f));
+    assert_eq(mf_pop_section().frame, f);
+    assert_eq(mf_section_query(s).section_id, 0u64);
+    assert_eq(mf_pop_section().section_id, 0u64);
+    assert(mf_unregister(f));
+}
+
+@test
+@max_stack(4096)
+fn grant_only_exit_waits_for_dma() can(Panic, LockLevel <= 2) {
+    setup();
+    let f = mf_register(PA, 1u64, 1u64);
+    let s = mf_section_create(9u32, f, 4096u64, 1u32);
+    let p = mf_pin(f);
+    assert(mf_retire_process(9u32) != 0u64);
+    assert_eq(mf_pop_section().section_id, 0u64);
+    assert(mf_unpin(p));
+    assert_eq(mf_pop_section().section_id, s);
+    assert(mf_unregister(f));
+}
+
+@test
+@max_stack(4096)
+fn full_table_preserves_last_interval() can(Panic, LockLevel <= 2) {
+    setup();
+    let f = mf_register(PA, 1u64, 1u64);
+    let s = mf_section_create(3u32, f, 4096u64, 1u32);
+    for i in 0usize..N {
+        assert(mf_map_view(3u32, VA + (i as u64) * 4096u64, s, 0u64, 4096u64, 1u32) != 0u64);
+    }
+    assert_eq(mf_map_view(3u32, VA * 2u64, s, 0u64, 4096u64, 1u32), 0u64);
+    assert_eq(mf_section_query(s).views, N as u32);
+    let e = mf_retire_process(3u32);
+    assert(e != 0u64 && mf_shootdown_ack(MASK, e));
+    for i in 0usize..N { assert_eq(mf_pop_reclaimable().section_id, s); }
+    assert_eq(mf_pop_section().section_id, s);
+    assert(mf_unregister(f));
+}
+
+static START: AtomicBool = AtomicBool.new(false);
+static RELEASED: AtomicU32 = AtomicU32.new(0u32);
+static BAD: AtomicBool = AtomicBool.new(false);
+
+// Every completed producer has made one more record eligible. A concurrent
+// consumer can take any such record, including one created by another CPU.
+@max_stack(4096)
+fn worker(own cpu: u32) can(LockLevel <= 2) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    for j in 0u64..16u64 {
+        let n = (cpu as u64) * 16u64 + j;
+        let f = mf_register(PA + n * 4096u64, 1u64, 1u64);
+        let id = mf_map(cpu, VA + j * 4096u64, f, 3u32);
+        let p = mf_pin(f);
+        let epoch = mf_unmap_begin(id);
+        if f == 0u64 || id == 0u64 || p == 0u64 || epoch == 0u64 ||
+        !mf_shootdown_ack(7u64, epoch) || !mf_shootdown_ack(MASK - 7u64, epoch) || !mf_unpin(p) {
+            BAD.store(true, Ordering.Release);
+            return;
+        }
+        let r = mf_pop_reclaimable();
+        if r.id == 0u64 || !mf_unregister(r.frame) {
+            BAD.store(true, Ordering.Release);
+            return;
+        }
+        let _ = RELEASED.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_map_pin_ack_and_reclaim() can(Panic, Alloc, Block, LockLevel <= 2) {
+    setup();
+    var group = ThreadGroup.new();
+    for i in 1u32..5u32 {
+        match group.start::[u32](i, worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert(!BAD.load(Ordering.Acquire));
+    assert_eq(RELEASED.load(Ordering.Acquire), 64u32);
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    check_counts(1u64, 0u64, 0u64, 0u64, 0u64);
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static WON: AtomicU32 = AtomicU32.new(0u32);
+static REAPED: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn contender(own frame: u64) can(LockLevel <= 2) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    if mf_map(11u32, VA, frame, 1u32) != 0u64 {
+        let _ = WON.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@max_stack(4096)
+fn reaper(own epoch: u64) can(LockLevel <= 2) {
+    let _ = mf_shootdown_ack(MASK, epoch);
+    if mf_pop_reclaimable().id != 0u64 { let _ = REAPED.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@test
+@max_stack(4096)
+fn competing_va_and_duplicate_acks() can(Panic, Alloc, Block, LockLevel <= 2) {
+    setup();
+    var group = ThreadGroup.new();
+    var frames = [0u64; 4];
+    for i in 0usize..4usize {
+        frames[i] = mf_register(PA + (i as u64) * 4096u64, 1u64, 1u64);
+        match group.start::[u64](frames[i], contender) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WON.load(Ordering.Acquire), 1u32);
+    let e = mf_retire_process(11u32);
+    var drain = ThreadGroup.new();
+    for i in 0usize..4usize {
+        match drain.start::[u64](e, reaper) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move drain).join_all() == Ok(()));
+    assert_eq(REAPED.load(Ordering.Acquire), 1u32);
+    for i in 0usize..4usize { assert(mf_unregister(frames[i])); }
+}
+
+@test
+@max_stack(4096)
+fn last_grant_closes_during_shootdown() can(Panic, LockLevel <= 2) {
+    setup();
+    let f = mf_register(PA, 1u64, 2u64);
+    let s = mf_section_create(9u32, f, 8192u64, 1u32);
+    let a = mf_map_view(9u32, VA, s, 0u64, 4096u64, 1u32);
+    let b = mf_map_view(9u32, VA + 4096u64, s, 4096u64, 4096u64, 1u32);
+    let e = mf_unmap_begin(a);
+    let later = mf_unmap_begin(b);
+    assert(e != 0u64 && later > e);
+    check_counts(1u64, 0u64, 2u64, 0u64, 0u64);
+    assert(mf_section_close(9u32, s));
+    check_counts(1u64, 0u64, 0u64, 2u64, 0u64);
+    assert(mf_shootdown_ack(MASK, e));
+    assert_eq(mf_pop_reclaimable().id, a);
+    assert_eq(mf_pop_reclaimable().id, 0u64);
+    assert_eq(mf_pop_section().section_id, 0u64);
+    assert(mf_shootdown_ack(MASK, later));
+    assert_eq(mf_pop_reclaimable().id, b);
+    assert_eq(mf_pop_section().section_id, s);
+    assert(mf_unregister(f));
+}

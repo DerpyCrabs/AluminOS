@@ -1,0 +1,4 @@
+import c_abi.{ PendingShootdown };
+// DL3101. A pending shootdown also requires linear custody.
+@max_stack(4096)
+fn abandon(own pending: PendingShootdown) {}

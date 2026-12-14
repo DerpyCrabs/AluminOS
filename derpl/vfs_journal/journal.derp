@@ -1,0 +1,251 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex, IrqOrderedMutex };
+
+// Checkpointed (including the initial empty journal) is represented by zero.
+pub const CHECKPOINTED: u32 = 0u32;
+pub const RUNNING: u32 = 1u32;
+pub const LOCKING: u32 = 2u32;
+pub const COMMITTING: u32 = 3u32;
+pub const COMMITTED: u32 = 4u32;
+pub const ABORT: u32 = 5u32;
+pub const BODY_DURABLE: u32 = 6u32;
+const CAP: usize = 64usize;
+
+@repr(C)
+pub struct Journal {
+    pub running_tid: u64,
+    pub committed_tid: u64,
+    pub checkpointed_tid: u64,
+    pub phase: u32,
+    pub handles: u32,
+    pub pins: u32,
+    pub aborted: bool,
+    pub body_durable: bool,
+}
+
+// The owner supplies the destination phase. A stale completion is a no-op.
+// BODY_DURABLE acknowledges the ordered data and journal body flush.
+// COMMITTED acknowledges a durable commit record. CHECKPOINTED follows
+// durable home writes and pin retirement.
+@max_stack(4096)
+pub fn advance(s: Journal, tid: u64, event: u32) -> Journal
+requires(s.checkpointed_tid <= s.committed_tid && s.committed_tid <= s.running_tid)
+ensures(result.checkpointed_tid <= result.committed_tid && result.committed_tid <= result.running_tid)
+ensures(result.running_tid >= s.running_tid && result.committed_tid >= s.committed_tid && result.checkpointed_tid >= s.checkpointed_tid)
+ensures(result.handles == s.handles && result.pins == s.pins)
+ensures(!s.aborted || (result.aborted && result.phase == s.phase && result.body_durable == s.body_durable))
+ensures(!result.body_durable || s.body_durable || (event == BODY_DURABLE && s.phase == COMMITTING && tid == s.running_tid && !s.aborted))
+ensures(result.phase != RUNNING || s.phase == RUNNING || (s.phase == CHECKPOINTED && result.running_tid > s.running_tid && !result.body_durable))
+ensures(result.phase != LOCKING || s.phase == LOCKING || s.phase == RUNNING)
+ensures(result.phase != COMMITTED || s.phase == COMMITTED || (s.phase == COMMITTING && s.body_durable && s.handles == 0u32))
+ensures(result.phase != CHECKPOINTED || s.phase == CHECKPOINTED || (s.phase == COMMITTED && s.pins == 0u32 && s.committed_tid == tid))
+ensures(event != ABORT || result.aborted)
+ensures(result.phase == s.phase || (!s.aborted && tid == s.running_tid && result.phase == event))
+ensures(result.running_tid == s.running_tid || (s.phase == CHECKPOINTED && result.phase == RUNNING && result.running_tid == s.running_tid + 1u64))
+ensures(result.phase != COMMITTING || s.phase == COMMITTING || (s.phase == LOCKING && s.handles == 0u32))
+ensures(result.committed_tid == s.committed_tid || (s.phase == COMMITTING && result.phase == COMMITTED && s.handles == 0u32 && result.committed_tid == tid))
+ensures(result.checkpointed_tid == s.checkpointed_tid || (s.phase == COMMITTED && s.pins == 0u32 && result.checkpointed_tid == tid)) {
+    var next = s;
+    if event == ABORT { next.aborted = true; return next; }
+    if s.aborted || s.running_tid != tid { return s; }
+    if event == RUNNING && s.phase == CHECKPOINTED && tid < u64.MAX && s.checkpointed_tid == tid && s.handles == 0u32 && s.pins == 0u32 {
+        next.running_tid = tid + 1u64;
+        next.phase = RUNNING;
+        next.body_durable = false;
+    } else if event == LOCKING && s.phase == RUNNING {
+        next.phase = LOCKING;
+    } else if event == COMMITTING && s.phase == LOCKING && s.handles == 0u32 {
+        next.phase = COMMITTING;
+    } else if event == BODY_DURABLE && s.phase == COMMITTING && s.handles == 0u32 {
+        next.body_durable = true;
+    } else if event == COMMITTED && s.phase == COMMITTING && s.handles == 0u32 && s.body_durable {
+        next.committed_tid = tid;
+        next.phase = COMMITTED;
+    } else if event == CHECKPOINTED && s.phase == COMMITTED && s.committed_tid == tid && s.pins == 0u32 && s.handles == 0u32 {
+        next.checkpointed_tid = tid;
+        next.phase = CHECKPOINTED;
+    }
+    return next;
+}
+
+pub linear struct TxLease { tid: u64, ticket: u64 }
+pub linear struct BufferPin { tid: u64, ticket: u64, key: u64 }
+enum Slot { Empty, Handle(TxLease), Dirty(BufferPin) }
+struct Bank { slots: [Slot; CAP], used: u32, serial: u64 }
+
+@max_stack(4096)
+impl Bank {
+    pub fn dispose(own self) requires(self.used == 0u32) {
+        let Bank { slots, used: _, serial: _ } = move self;
+        for slot in move slots {
+            match move slot {
+                Slot.Empty => {},
+                Slot.Handle(h) => { let TxLease { tid: _, ticket: _ } = move h; },
+                Slot.Dirty(p) => { let BufferPin { tid: _, ticket: _, key: _ } = move p; },
+            }
+        }
+    }
+}
+
+static HEAD: IrqOrderedMutex[Journal, 3] = IrqOrderedMutex::[Journal, 3].new(Journal { running_tid: 0u64, committed_tid: 0u64, checkpointed_tid: 0u64, phase: 0u32, handles: 0u32, pins: 0u32, aborted: false, body_durable: false });
+static BANK: IrqLinearOrderedMutex[Bank, 2] = IrqLinearOrderedMutex::[Bank, 2].new(Bank {
+        slots: [Slot.Empty; CAP], used: 0u32, serial: 0u64
+    });
+
+@max_stack(4096)
+pub fn read() -> Journal can(LockLevel <= 3) {
+    return HEAD.with::[Journal](|inout s| s);
+}
+
+@max_stack(4096)
+pub fn step(tid: u64, event: u32) -> bool can(LockLevel <= 3) {
+    return HEAD.with::[bool](|inout s| {
+            if s.checkpointed_tid > s.committed_tid || s.committed_tid > s.running_tid { return false; }
+            let before = s.phase;
+            let flushed = s.body_durable;
+            s = advance(s, tid, event);
+            return s.phase != before || flushed != s.body_durable || event == ABORT;
+        });
+}
+
+// Never race a namespace admission against the sticky abort latch.
+@max_stack(4096)
+pub fn admitted(body: inout scoped fn() -> u64 can(LockLevel <= 2)) -> u64 can(LockLevel <= 3) {
+    return HEAD.with::[u64](|inout s| {
+            if s.aborted { return 0u64; }
+            return body();
+        });
+}
+
+@max_stack(4096)
+fn insert(inout bank: Bank, tid: u64, key: u64) -> u64 {
+    let n = bank.used;
+    let serial = bank.serial;
+    if n >= 64u32 || serial >= u64.MAX / 64u64 { return 0u64; }
+    var i = 0usize;
+    let limit = CAP;
+    while i < limit invariant(i <= limit) decreases(limit - i) {
+        let slot = inout bank.slots[i];
+        match move slot {
+            Slot.Handle(h) => { slot = Slot.Handle(move h); },
+            Slot.Dirty(p) => { slot = Slot.Dirty(move p); },
+            Slot.Empty => {
+                let ticket = (serial + 1u64) * 64u64 + (i as u64);
+                if key == 0u64 {
+                    slot = Slot.Handle(TxLease { tid: tid, ticket: ticket });
+                } else {
+                    slot = Slot.Dirty(BufferPin { tid: tid, ticket: ticket, key: key });
+                }
+                bank.used = n + 1u32;
+                bank.serial = serial + 1u64;
+                return ticket;
+            },
+        }
+        i += 1usize;
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+fn handle(inout bank: Bank, tid: u64, ticket: u64, close: bool) -> bool {
+    let n = bank.used;
+    if n == 0u32 { return false; }
+    let slot = inout bank.slots[(ticket % 64u64) as usize];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Dirty(p) => { slot = Slot.Dirty(move p); return false; },
+        Slot.Handle(h) => {
+            let valid = h.tid == tid && h.ticket == ticket;
+            if valid && close {
+                let TxLease { tid: _, ticket: _ } = move h;
+                slot = Slot.Empty;
+                bank.used = n - 1u32;
+            } else { slot = Slot.Handle(move h); }
+            return valid;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn writable(s: Journal, tid: u64, existing: bool) -> bool
+ensures(!result || (tid != 0u64 && tid == s.running_tid && !s.aborted))
+ensures(!result || s.phase == RUNNING || (existing && s.phase == LOCKING))
+ensures(!result || !existing || s.handles > 0u32) {
+    if tid == 0u64 || s.aborted || s.running_tid != tid { return false; }
+    if existing { return s.handles > 0u32 && (s.phase == RUNNING || s.phase == LOCKING); }
+    return s.phase == RUNNING;
+}
+
+@max_stack(4096)
+pub fn open(tid: u64) -> u64 can(LockLevel <= 3) {
+    return HEAD.with::[u64](|inout s| {
+            let count = s.handles;
+            if !writable(s, tid, false) || count >= 64u32 { return 0u64; }
+            let ticket = BANK.with::[u64](|inout b| insert(inout b, tid, 0u64));
+            if ticket != 0u64 { s.handles = count + 1u32; }
+            return ticket;
+        });
+}
+
+@max_stack(4096)
+pub fn close(tid: u64, ticket: u64) -> bool can(LockLevel <= 3) {
+    return HEAD.with::[bool](|inout s| {
+            let count = s.handles;
+            if count == 0u32 || s.running_tid != tid { return false; }
+            if !BANK.with::[bool](|inout b| handle(inout b, tid, ticket, true)) { return false; }
+            s.handles = count - 1u32;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn dirty(tid: u64, lease: u64, key: u64) -> u64 can(LockLevel <= 3) {
+    return HEAD.with::[u64](|inout s| {
+            let n = s.pins;
+            if !writable(s, tid, true) || key == 0u64 || n >= 64u32 { return 0u64; }
+            let ticket = BANK.with::[u64](|inout b| {
+                if !handle(inout b, tid, lease, false) { return 0u64; }
+                return insert(inout b, tid, key);
+            });
+            if ticket != 0u64 { s.pins = n + 1u32; }
+            return ticket;
+        });
+}
+
+@max_stack(4096)
+pub fn releasable(s: Journal, tid: u64, quarantine: bool) -> bool
+ensures(!result || (tid != 0u64 && tid == s.running_tid && s.pins > 0u32))
+ensures(!result || quarantine || (!s.aborted && tid <= s.committed_tid && s.phase == COMMITTED))
+ensures(!result || !quarantine || (s.aborted && s.handles == 0u32)) {
+    if tid == 0u64 || tid != s.running_tid || s.pins == 0u32 { return false; }
+    if quarantine { return s.aborted && s.handles == 0u32; }
+    return !s.aborted && tid <= s.committed_tid && s.phase == COMMITTED;
+}
+
+@max_stack(4096)
+pub fn retire(tid: u64, ticket: u64, key: u64, quarantine: bool) -> bool can(LockLevel <= 3) {
+    return HEAD.with::[bool](|inout s| {
+            let count = s.pins;
+            if count == 0u32 || !releasable(s, tid, quarantine) { return false; }
+            let ok = BANK.with::[bool](|inout b| {
+                let n = b.used;
+                if n == 0u32 { return false; }
+                let slot = inout b.slots[(ticket % 64u64) as usize];
+                match move slot {
+                    Slot.Empty => { slot = Slot.Empty; return false; },
+                    Slot.Handle(h) => { slot = Slot.Handle(move h); return false; },
+                    Slot.Dirty(p) => {
+                        if p.tid != tid || p.ticket != ticket || p.key != key {
+                            slot = Slot.Dirty(move p);
+                            return false;
+                        }
+                        let BufferPin { tid: _, ticket: _, key: _ } = move p;
+                        slot = Slot.Empty;
+                        b.used = n - 1u32;
+                        return true;
+                    },
+                }
+            });
+            if ok { s.pins = count - 1u32; }
+            return ok;
+        });
+}

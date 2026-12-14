@@ -1,0 +1,6 @@
+import c_abi.{ MappingLease };
+// DL2001. Foreign code cannot mint a reference from a numeric index.
+@max_stack(4096)
+fn forge() -> MappingLease {
+    return MappingLease { block: 0usize };
+}

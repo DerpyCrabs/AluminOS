@@ -1,0 +1,4 @@
+import c_abi.{ MappingLease };
+// DL3101. An active lease cannot disappear on early return.
+@max_stack(4096)
+fn lose(own lease: MappingLease) {}

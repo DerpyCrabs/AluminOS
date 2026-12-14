@@ -1,0 +1,359 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+
+pub const ENGINES: usize = 16usize;
+const OUTPUTS: usize = 8usize;
+const SIZE: usize = 256usize;
+
+pub linear struct BoLease { closing: bool }
+pub linear struct PinLease { tag: u64, flip: u64 }
+enum Slot { Empty, Held(BoLease) }
+enum Pin { Empty, Held(PinLease) }
+
+// Only the highest committed use on each ordered engine matters. Build
+// pins are independent so abort can never erase an older committed use.
+struct Uses {
+    last: [u64; ENGINES],
+    staged: u32,
+}
+struct Batch { count: usize, ids: [u8; SIZE] }
+struct Registry {
+    slots: [Slot; SIZE],
+    generations: [u64; SIZE],
+    uses: [Uses; SIZE],
+    batches: [Batch; ENGINES],
+    active: [Pin; OUTPUTS],
+    pending: [Pin; OUTPUTS],
+    count: usize,
+    cursor: usize,
+}
+
+impl Registry {
+    // The IRQ mutex owns this permanent table. Only an empty registry
+    // can ever be disposed by the SDK; omit @max_stack here because older
+    // clang versions spill the by-value `own self` parameter in dead dispose().
+    pub fn dispose(own self) requires(self.count == 0usize) {
+        let Registry { slots, generations: _, uses: _, batches: _, active, pending, count: _, cursor: _ } = move self;
+        for slot in move slots {
+            match move slot {
+                Slot.Empty => {},
+                Slot.Held(bo) => { let BoLease { closing: _ } = move bo; },
+            }
+        }
+        for pin in move active { discard(move pin); }
+        for pin in move pending { discard(move pin); }
+    }
+}
+
+@max_stack(4096)
+fn discard(own pin: Pin) {
+    match move pin {
+        Pin.Empty => {},
+        Pin.Held(p) => { let PinLease { tag: _, flip: _ } = move p; },
+    }
+}
+
+static BOS: IrqLinearOrderedMutex[Registry, 2] = IrqLinearOrderedMutex::[Registry, 2].new(Registry {
+        slots: [Slot.Empty; SIZE], generations: [0u64; SIZE],
+        uses: [Uses { last: [0u64; 16], staged: 0u32 }; SIZE],
+        batches: [Batch { count: 0usize, ids: [0u8; SIZE] }; ENGINES],
+        active: [Pin.Empty; OUTPUTS], pending: [Pin.Empty; OUTPUTS], count: 0usize, cursor: 0usize,
+    });
+
+@max_stack(4096)
+fn index(tag: u64) -> usize
+ensures(result < SIZE) {
+    return (tag % 256u64) as usize;
+}
+
+@max_stack(4096)
+fn available(r: Registry, tag: u64) -> bool {
+    match r.slots[index(tag)] {
+        Slot.Empty => return false,
+        Slot.Held(bo) => return !bo.closing && r.generations[index(tag)] == tag,
+    }
+}
+
+@max_stack(4096)
+pub fn empty() -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| { return r.count == 0usize; });
+}
+
+@max_stack(4096)
+pub fn register(tag: u64) -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            let i = index(tag);
+            if r.count >= SIZE || tag <= r.generations[i] { return false; }
+            let slot = inout r.slots[i];
+            match move slot {
+                Slot.Held(bo) => { slot = Slot.Held(move bo); return false; },
+                Slot.Empty => {
+                    slot = Slot.Held(BoLease { closing: false });
+                    r.generations[i] = tag;
+                    r.uses[i] = Uses { last: [0u64; 16], staged: 0u32 };
+                    r.count += 1usize;
+                    return true;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+fn close(inout slot: Slot) -> bool {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Held(bo) => {
+            var held = move bo;
+            held.closing = true;
+            slot = Slot.Held(move held);
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+fn closing(slot: Slot) -> bool {
+    match slot {
+        Slot.Empty => return false,
+        Slot.Held(bo) => return bo.closing,
+    }
+}
+
+@max_stack(4096)
+pub fn request(tag: u64) -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            let i = index(tag);
+            if r.generations[i] != tag { return false; }
+            return close(inout r.slots[i]);
+        });
+}
+
+@max_stack(4096)
+fn contains(pins: [Pin; OUTPUTS], tag: u64) -> bool
+ensures(result || (
+    (match pins[0] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[1] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[2] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[3] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[4] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[5] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[6] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }) &&
+    (match pins[7] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))) {
+    let n = OUTPUTS;
+    var h = 0usize;
+    while h < n
+    invariant(n == 8usize && h <= n)
+    invariant(h <= 0usize || (match pins[0] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 1usize || (match pins[1] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 2usize || (match pins[2] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 3usize || (match pins[3] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 4usize || (match pins[4] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 5usize || (match pins[5] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 6usize || (match pins[6] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    invariant(h <= 7usize || (match pins[7] { Pin.Empty => true, Pin.Held(p) => p.tag != tag }))
+    decreases(n - h) {
+        match pins[h] {
+            Pin.Empty => {},
+            Pin.Held(p) => { if p.tag == tag { return true; } },
+        }
+        h += 1usize;
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn displayed(r: Registry, tag: u64) -> bool {
+    return contains(r.active, tag) || contains(r.pending, tag);
+}
+
+@max_stack(4096)
+pub fn attach(q: usize, tag: u64) -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            let i = index(tag);
+            if q >= ENGINES || !available(r, tag) || displayed(r, tag) { return false; }
+            let bit = 1u32 << (q as u32);
+            if (r.uses[i].staged & bit) != 0u32 { return true; }
+            let n = r.batches[q].count;
+            if n >= SIZE { return false; }
+            r.batches[q].ids[n] = i as u8;
+            r.batches[q].count = n + 1usize;
+            r.uses[i].staged = r.uses[i].staged | bit;
+            return true;
+        });
+}
+
+// A zero sequence cancels an unpublished batch.
+@max_stack(4096)
+fn finish(inout r: Registry, q: usize, seq: u64) -> bool
+requires(q < ENGINES)
+ensures(!result || r.batches[q].count == 0usize) {
+    let n = r.batches[q].count;
+    if n > SIZE || (n == 0usize && seq != 0u64) { return false; }
+    let bit = 1u32 << (q as u32);
+    var k = 0usize;
+    while k < n invariant(k <= n && n <= SIZE && q < ENGINES) decreases(n - k) {
+        let i = r.batches[q].ids[k] as usize;
+        if seq != 0u64 { r.uses[i].last[q] = seq; }
+        r.uses[i].staged = r.uses[i].staged & ~bit;
+        k += 1usize;
+    }
+    r.batches[q].count = 0usize;
+    return true;
+}
+
+@max_stack(4096)
+pub fn publish(q: usize, seq: u64) -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            if q >= ENGINES { return false; }
+            return finish(inout r, q, seq);
+        });
+}
+
+@max_stack(4096)
+fn idle(u: Uses, done: [u64; ENGINES]) -> bool
+ensures(result == (u.staged == 0u32 &&
+    u.last[0] <= done[0] && u.last[1] <= done[1] &&
+    u.last[2] <= done[2] && u.last[3] <= done[3] &&
+    u.last[4] <= done[4] && u.last[5] <= done[5] &&
+    u.last[6] <= done[6] && u.last[7] <= done[7] &&
+    u.last[8] <= done[8] && u.last[9] <= done[9] &&
+    u.last[10] <= done[10] && u.last[11] <= done[11] &&
+    u.last[12] <= done[12] && u.last[13] <= done[13] &&
+    u.last[14] <= done[14] && u.last[15] <= done[15])) {
+    if u.staged != 0u32 { return false; }
+    var q = 0usize;
+    let n = ENGINES;
+    while q < n
+    invariant(n == 16usize && q <= n)
+    invariant(q <= 0usize || u.last[0] <= done[0])
+    invariant(q <= 1usize || u.last[1] <= done[1])
+    invariant(q <= 2usize || u.last[2] <= done[2])
+    invariant(q <= 3usize || u.last[3] <= done[3])
+    invariant(q <= 4usize || u.last[4] <= done[4])
+    invariant(q <= 5usize || u.last[5] <= done[5])
+    invariant(q <= 6usize || u.last[6] <= done[6])
+    invariant(q <= 7usize || u.last[7] <= done[7])
+    invariant(q <= 8usize || u.last[8] <= done[8])
+    invariant(q <= 9usize || u.last[9] <= done[9])
+    invariant(q <= 10usize || u.last[10] <= done[10])
+    invariant(q <= 11usize || u.last[11] <= done[11])
+    invariant(q <= 12usize || u.last[12] <= done[12])
+    invariant(q <= 13usize || u.last[13] <= done[13])
+    invariant(q <= 14usize || u.last[14] <= done[14])
+    invariant(q <= 15usize || u.last[15] <= done[15])
+    decreases(n - q) {
+        if u.last[q] > done[q] { return false; }
+        q += 1usize;
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn present(h: usize, tag: u64, flip: u64, done: [u64; ENGINES]) -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            if h >= OUTPUTS || flip == 0u64 { return false; }
+            // Zero queues a disable. Even disable must receive its own ack.
+            if tag != 0u64 {
+                let i = index(tag);
+                if !available(r, tag) || !idle(r.uses[i], done) { return false; }
+            }
+            let slot = inout r.pending[h];
+            match move slot {
+                Pin.Held(p) => { slot = Pin.Held(move p); return false; },
+                Pin.Empty => { slot = Pin.Held(PinLease { tag: tag, flip: flip }); return true; },
+            }
+        });
+}
+
+@max_stack(4096)
+fn release(inout slot: Pin) {
+    discard(move slot);
+    slot = Pin.Empty;
+}
+
+@max_stack(4096)
+fn latch(inout current: Pin, inout slot: Pin, flip: u64) -> bool
+ensures(!result || (match slot { Pin.Empty => true, Pin.Held(_) => false }))
+ensures(!result || (match current { Pin.Empty => true, Pin.Held(p) => p.tag != 0u64 && p.flip == flip })) {
+    match move slot {
+        Pin.Empty => { slot = Pin.Empty; return false; },
+        Pin.Held(p) => {
+            if p.flip != flip { slot = Pin.Held(move p); return false; }
+            slot = Pin.Empty;
+            discard(move current);
+            if p.tag == 0u64 {
+                let PinLease { tag: _, flip: _ } = move p;
+                current = Pin.Empty;
+            } else {
+                current = Pin.Held(move p);
+            }
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn acknowledge(h: usize, flip: u64) -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            if h >= OUTPUTS { return false; }
+            return latch(inout r.active[h], inout r.pending[h], flip);
+        });
+}
+
+@max_stack(4096)
+pub fn drain() -> bool can(LockLevel <= 2) {
+    return BOS.with::[bool](|inout r| {
+            for h in 0usize..OUTPUTS {
+                release(inout r.active[h]);
+                release(inout r.pending[h]);
+            }
+            for q in 0usize..ENGINES {
+                if !finish(inout r, q, 0u64) { return false; }
+            }
+            for i in 0usize..SIZE { let _ = close(inout r.slots[i]); }
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn reclaim(inout slot: Slot, tag: u64, u: Uses, done: [u64; ENGINES], pinned: bool) -> u64
+ensures(result == 0u64 || (result == tag && !pinned && idle(u, done)))
+ensures(result == 0u64 || (match slot { Slot.Empty => true, Slot.Held(_) => false })) {
+    if pinned || !idle(u, done) || tag == 0u64 { return 0u64; }
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return 0u64; },
+        Slot.Held(bo) => {
+            if !bo.closing { slot = Slot.Held(move bo); return 0u64; }
+            let BoLease { closing: _ } = move bo;
+            slot = Slot.Empty;
+            return tag;
+        },
+    }
+}
+
+@max_stack(4096)
+fn take(inout r: Registry, done: [u64; ENGINES]) -> u64
+ensures(result == 0u64 || (r.count < SIZE && r.cursor < SIZE)) {
+    if r.count == 0usize || r.count > SIZE || r.cursor >= SIZE { return 0u64; }
+    var k = 0usize;
+    let n = SIZE;
+    while k < n invariant(n == SIZE && k <= n && r.cursor < SIZE) decreases(n - k) {
+        let i = (r.cursor + k) % SIZE;
+        if closing(r.slots[i]) {
+            let tag = r.generations[i];
+            let pinned = displayed(r, tag);
+            let freed = reclaim(inout r.slots[i], tag, r.uses[i], done, pinned);
+            if freed != 0u64 {
+                r.cursor = (i + 1usize) % SIZE;
+                r.count -= 1usize;
+                return freed;
+            }
+        }
+        k += 1usize;
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+pub fn pop(done: [u64; ENGINES]) -> u64 can(LockLevel <= 2) {
+    return BOS.with::[u64](|inout r| take(inout r, done));
+}

@@ -1,0 +1,88 @@
+pub const N: usize = 128usize;
+pub const PAGE: u64 = 4096u64;
+
+@max_stack(4096)
+pub fn endpoint(base: u64, pages: u64) -> u64
+ensures(result == 0u64 || (base != 0u64 && base % PAGE == 0u64 && result > base &&
+    (result - base) / PAGE == pages && result % PAGE == 0u64)) {
+    if base == 0u64 || base % PAGE != 0u64 || pages == 0u64 || pages > (u64.MAX - base) / PAGE { return 0u64; }
+    return base + pages * PAGE;
+}
+
+pub struct Span { pub pid: u32 = 0, pub lo: u64 = 0, pub hi: u64 = 0 }
+
+@max_stack(4096)
+pub fn separate(a: Span, b: Span) -> bool
+ensures(result == (a.pid != b.pid || a.hi <= b.lo || b.hi <= a.lo))
+ensures(!result || !(a.pid == b.pid && a.lo < b.hi && b.lo < a.hi)) {
+    return a.pid != b.pid || a.hi <= b.lo || b.hi <= a.lo;
+}
+
+// The witness is arbitrary. It has no role in the executable scan. For any
+// slot already visited, success implies disjointness with the candidate.
+@max_stack(4096)
+pub fn vacant(spans: [Span; N], candidate: Span, witness: usize) -> usize
+requires(witness < N)
+ensures(result <= N)
+ensures(result == N || spans[result].pid == 0u32)
+ensures(result == N || spans[witness].pid != candidate.pid ||
+    spans[witness].hi <= candidate.lo || candidate.hi <= spans[witness].lo) {
+    var i = 0usize;
+    var free = N;
+    let limit = N;
+    while i < limit
+    invariant(i <= limit && limit == N && free <= N)
+    invariant(free == N || spans[free].pid == 0u32)
+    invariant(i <= witness || spans[witness].pid != candidate.pid ||
+        spans[witness].hi <= candidate.lo || candidate.hi <= spans[witness].lo)
+    decreases(limit - i) {
+        let span = spans[i];
+        if !separate(span, candidate) { return N; }
+        if span.pid == 0u32 && free == N { free = i; }
+        i += 1usize;
+    }
+    return free;
+}
+
+@max_stack(4096)
+pub fn acknowledge(waiting: u64, required: u64, mask: u64, epoch: u64) -> u64
+ensures(epoch >= required || result == waiting)
+ensures(epoch < required || result == (waiting & ~mask))
+ensures((result & ~waiting) == 0u64)
+ensures(waiting == 0u64 || result != 0u64 || (epoch >= required && (waiting & mask) == waiting)) {
+    if epoch < required { return waiting; }
+    return waiting & ~mask;
+}
+
+@max_stack(4096)
+pub fn allows(grant: u32, flags: u32) -> bool
+ensures(result == (flags != 0u32 && (flags & ~grant) == 0u32))
+ensures(!result || (grant & flags) == flags) {
+    return flags != 0u32 && (flags & ~grant) == 0u32;
+}
+
+// Successful insertion changes exactly one empty cell. Every other
+// occupied interval is unchanged and disjoint from the new one.
+@max_stack(4096)
+pub fn insert(inout spans: [Span; N], candidate: Span, witness: usize) -> usize
+requires(witness < N && candidate.pid != 0u32 && candidate.lo < candidate.hi)
+ensures(result <= N)
+ensures(result == N || (spans[result].pid == candidate.pid &&
+    spans[result].lo == candidate.lo && spans[result].hi == candidate.hi))
+ensures(result == N || witness == result || spans[witness].pid != candidate.pid ||
+    spans[witness].hi <= candidate.lo || candidate.hi <= spans[witness].lo) {
+    let i = vacant(spans, candidate, witness);
+    if i < N { spans[i] = candidate; }
+    return i;
+}
+
+// A partial final page is allowed only within the registered physical run.
+@max_stack(4096)
+pub fn window(capacity: u64, size: u64, offset: u64, bytes: u64) -> u64
+ensures(result == 0u64 || (offset % PAGE == 0u64 && bytes != 0u64 &&
+    offset + bytes <= size && size <= capacity && offset + result * PAGE <= capacity))
+ensures(result == 0u64 || ((result - 1u64) * PAGE < bytes && bytes <= result * PAGE)) {
+    if capacity % PAGE != 0u64 || size > capacity || offset % PAGE != 0u64 ||
+    offset >= size || bytes == 0u64 || bytes > size - offset { return 0u64; }
+    return (bytes - 1u64) / PAGE + 1u64;
+}

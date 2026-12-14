@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ ww_retire_thread };
+
+static QUEUE: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005
+@max_stack(4096)
+fn invert() -> u32 can(LockLevel <= 2) {
+    return QUEUE.with::[u32](|inout tid| { return ww_retire_thread(tid); });
+}

@@ -1,0 +1,4 @@
+import journal.{ TxLease };
+// DL3101. Even a failed operation must return its transaction lease.
+@max_stack(4096)
+fn lose(own lease: TxLease) {}

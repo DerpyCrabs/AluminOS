@@ -1,0 +1,4 @@
+import journal.{ BufferPin };
+// DL3101. Dirty buffers cannot be silently dropped on the abort branch.
+@max_stack(4096)
+fn lose(own pin: BufferPin) {}

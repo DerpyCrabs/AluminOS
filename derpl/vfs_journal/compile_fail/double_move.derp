@@ -1,0 +1,6 @@
+import journal.{ TxLease };
+// DL3102. Two completions cannot share a transaction lease.
+@max_stack(4096)
+fn duplicate(own lease: TxLease) -> (TxLease, TxLease) {
+    return (move lease, move lease);
+}
