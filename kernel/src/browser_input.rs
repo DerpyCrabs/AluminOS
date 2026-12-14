@@ -340,6 +340,11 @@ impl Seat {
             desktop.window_at(p)
                 .filter(|&id|desktop.content_bounds(id).is_some_and(|b|p.y>=b.y))
         };
+        if let Some(Some(captured)) = self.view_capture
+            && desktop.input_bounds(captured).is_none()
+        {
+            self.release_pointer(out);
+        }
         let target=self.view_capture.unwrap_or(hit);
         let coordinate=|target:Option<WindowId>|target.and_then(|id|desktop.content_bounds(id)).map_or((p.x,p.y),|b|(p.x-b.x,p.y-b.y));
         let (x,y)=coordinate(target);

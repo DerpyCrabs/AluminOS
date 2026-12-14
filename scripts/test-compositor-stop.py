@@ -58,6 +58,13 @@ struct Services;impl Services{fn get(&self)->&'static Owner{OWNER.with(|o|unsafe
 static SERVICES:Services=Services;
 mod mesa_runtime{pub fn clear_stack(){super::note("compiler-release");}}
 mod browser_guest{pub fn native_failure(_:std::fmt::Arguments){super::note("proof");}}
+mod desktop_window{
+ use std::sync::atomic::{AtomicBool,Ordering};
+ pub static READY:AtomicBool=AtomicBool::new(true);
+ pub fn begin_shutdown(){}
+ pub fn tick(_:&super::Owner)->bool{false}
+ pub fn can_retire_gpu()->bool{READY.load(Ordering::Acquire)}
+}
 '''+tick+r'''
 fn main(){
  let o=SERVICES.get();assert_eq!(aluminos_compositor_v1_tick(),1);assert_eq!(events(),["input"]);
@@ -68,7 +75,11 @@ fn main(){
  assert_eq!(events(),["poll","ack","paint-drain","shutdown","proof","compiler-release"]);assert!(o.compositor_stopped());
  assert_eq!(aluminos_compositor_v1_tick(),2);assert!(events().is_empty());
  o.request_compositor_stop();events();assert!(o.compositor_stopped());
- let empty=owner(false);empty.request_compositor_stop();events();assert!(empty.retire_compositor());
+ let empty=owner(false);empty.request_compositor_stop();events();
+ desktop_window::READY.store(false,Ordering::Release);
+ assert!(!empty.retire_compositor());assert!(events().is_empty());assert!(!empty.compositor_stopped());
+ desktop_window::READY.store(true,Ordering::Release);
+ assert!(empty.retire_compositor());
  assert_eq!(events(),["poll","paint-drain","shutdown","proof","compiler-release"]);
  let paint=owner(false);paint.gpu.borrow_mut().painting=true;paint.request_compositor_stop();events();
  assert!(!paint.retire_compositor());assert_eq!(events(),["poll","paint-drain"]);assert!(!paint.compositor_stopped());

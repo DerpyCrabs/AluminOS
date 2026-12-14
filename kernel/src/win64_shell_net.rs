@@ -202,7 +202,7 @@ fn registry_status(code: u32) -> i32 {
     }
 }
 
-fn nt_key(out: u64, attrs: u64, create: bool, disposition: u64) -> i32 {
+fn nt_key(out: u64, access: u32, attrs: u64, create: bool, disposition: u64) -> i32 {
     kernel(|_| {
         if out == 0 { return STATUS_INVALID_PARAMETER; }
         let Some(oa) = get::<ObjectAttributes>(attrs) else { return STATUS_INVALID_PARAMETER };
@@ -211,9 +211,9 @@ fn nt_key(out: u64, attrs: u64, create: bool, disposition: u64) -> i32 {
         let Some((root, path)) = native_key_path(oa.root_directory, &name) else { return STATUS_OBJECT_NAME_NOT_FOUND };
         let result = if create {
             let now = rt::clock();
-            with_registry(|r| r.create_key(root, Some(path), None, now))
+            with_registry(|r| r.create_key_access(root, Some(path), None, now, access))
         } else {
-            with_registry(|r| r.open_key(root, Some(path)).map(|k| (k, 2)))
+            with_registry(|r| r.open_key_access(root, Some(path), access).map(|k| (k, 2)))
         };
         match result {
             Ok((key, action)) => {
@@ -227,13 +227,13 @@ fn nt_key(out: u64, attrs: u64, create: bool, disposition: u64) -> i32 {
 }
 
 win64_fn! {
-pub(crate) fn NtOpenKeyEx(out: u64, _access: u32, attrs: u64, options: u32) -> i32 {
+pub(crate) fn NtOpenKeyEx(out: u64, access: u32, attrs: u64, options: u32) -> i32 {
     if options != 0 { return STATUS_NOT_IMPLEMENTED; }
-    nt_key(out, attrs, false, 0)
+    nt_key(out, access, attrs, false, 0)
 }
-pub(crate) fn NtCreateKey(out: u64, _access: u32, attrs: u64, _title: u32, _class: u64, options: u32, disposition: u64) -> i32 {
+pub(crate) fn NtCreateKey(out: u64, access: u32, attrs: u64, _title: u32, _class: u64, options: u32, disposition: u64) -> i32 {
     if options & !1 != 0 { return STATUS_NOT_IMPLEMENTED; }
-    nt_key(out, attrs, true, disposition)
+    nt_key(out, access, attrs, true, disposition)
 }
 pub(crate) fn NtDeleteKey(key: u64) -> i32 {
     kernel(|_| {
@@ -1059,9 +1059,9 @@ fn OpenServiceW(scm: u64, name: u64, _access: u32) -> u64 {
     }
 }
 fn RegCreateKeyTransactedW(
-    hkey: u64, subkey: u64, res: u32, class: u64, opts: u32, sam: u32, sec: u64, out: u64, disp: u64, _txn: u64, _ext: u64,
+    hkey: u64, subkey: u64, res: u32, class: u64, opts: u32, sam: u32, sec: u64, out: u64, disp: u64, txn: u64, ext: u64,
 ) -> u32 {
-    crate::win64_registry::RegCreateKeyExW(hkey, subkey, res, class, opts, sam, sec, out, disp)
+    crate::win64_registry::RegCreateKeyTransactedW(hkey, subkey, res, class, opts, sam, sec, out, disp, txn, ext)
 }
 fn RegSetKeyValueW(hkey: u64, subkey: u64, val_name: u64, ty: u32, data: u64, len: u32) -> u32 {
     if subkey == 0 || wide(subkey).is_none_or(|s| s.is_empty()) {
@@ -1090,11 +1090,11 @@ fn RegDeleteKeyValueW(hkey: u64, subkey: u64, val_name: u64) -> u32 {
     r
 }
 fn RegDeleteTreeW(hkey: u64, subkey: u64) -> u32 {
-    if subkey == 0 { return 0; }
-    let _ = crate::win64_registry::RegDeleteKeyW(hkey, subkey);
-    0
+    crate::win64_registry::RegDeleteTreeW(hkey, subkey)
 }
-fn RegRenameKey(_hkey: u64, _subkey: u64, _new_name: u64) -> u32 { 0 }
+fn RegRenameKey(hkey: u64, subkey: u64, new_name: u64) -> u32 {
+    crate::win64_registry::RegRenameKey(hkey, subkey, new_name)
+}
 
 // --- shlwapi.dll & api-ms-win-core-path ---
 fn PathAppendW(path_buf: u64, more: u64) -> u32 {

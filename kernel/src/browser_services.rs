@@ -995,7 +995,7 @@ impl State {
     fn complete_gpu_receipts(&mut self,ns:u64) {
         while let Some(receipt) = self.window_receipts.take_independent() {
             let (chain, serial) = receipt.value;
-            crate::desktop_window::presented(chain, serial);
+            crate::desktop_window::complete_publication(chain, serial, !receipt.outputs.is_empty(), ns);
         }
         while let Some(receipt)=self.gpu_receipts.take_ready() {receipt.value.complete_outputs(ns,&receipt.outputs);}
     }

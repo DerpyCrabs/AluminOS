@@ -399,6 +399,7 @@ impl BrowserOwner {
     }
     pub(crate) fn request_compositor_stop(&self) {
         self.assert_owner();
+        crate::desktop_window::begin_shutdown();
         let _=self.compositor_stop.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);
         self.notify_compositor();
     }
@@ -407,6 +408,8 @@ impl BrowserOwner {
     }
     fn retire_compositor(&self)->bool {
         if self.compositor_stopped() {return true;}
+        let _ = crate::desktop_window::tick(self);
+        if !crate::desktop_window::can_retire_gpu() {return false;}
         if let Some((index,..))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
             self.state(|s|s.complete_gpu_frame(index,self.host.now_ns()).unwrap_or_else(|_|self.die()));
         }
@@ -560,6 +563,7 @@ impl BrowserOwner {
             let mode=self.state(|s| {
                 let mode=s.poll_output(|bytes|self.ensure_heap(bytes)).unwrap_or_else(|_|self.die());
                 if mode.is_some() {s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}
+                crate::desktop_window::sync_session(s);
                 (mode,s.output_suspended())
             });
             let (mode,suspended)=mode;

@@ -977,6 +977,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         require(THREADS.get().reap());
         if shutdown_requested() {
             native_failure(format_args!("system-shutdown requested"));
+            crate::desktop_window::begin_shutdown();
             if crate::browser_diagnostics::BrowserProfile::DeadlineTrace.selected() { crate::deadline_trace::report(native_failure); }
             crate::win64_runtime::join_shutdown(services().unwrap().host);
             crate::linux_runtime::join_shutdown(services().unwrap().host);

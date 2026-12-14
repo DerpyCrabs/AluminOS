@@ -6226,10 +6226,7 @@ fn retire_process(env: &HostEnv) {
     crate::win64_sysapi::reset_process_state();
     crate::win64_winhttp::reset_process_state();
     crate::win64_audio::reset_process();
-    let reg_snap = crate::win64_registry::serialize_snapshot();
-    if !reg_snap.is_empty() {
-        let _ = write_ext4_file_opt("/native/win64/registry.bin", &reg_snap);
-    }
+    let _ = crate::win64_registry::flush_snapshot();
     crate::win64_registry::reset_process();
     crate::win64_gdi::reset_process();
 
@@ -10932,13 +10929,23 @@ fn win32_duplicate_handle(
                 win32_set_last_error_teb(teb_va,50);
                 return 0;
             }
-            if is_mapping_handle(src_handle) || crate::win64_security::is_token(src_handle) || crate::win64_multiprocess::is_named_pipe_handle_range(src_handle) {
+            if is_mapping_handle(src_handle)
+                || crate::win64_security::is_token(src_handle)
+                || crate::win64_multiprocess::is_named_pipe_handle_range(src_handle)
+                || crate::win64_registry::is_registry_handle(src_handle)
+            {
                 let process = |h| if h == u64::MAX {
                     Some(win32_get_current_process_id())
                 } else {
                     crate::win64_multiprocess::process_handle_pid(h)
                 };
                 let Some(src) = process(src_proc) else { win32_set_last_error_teb(teb_va, 6); return 0; };
+                if crate::win64_registry::is_registry_handle(src_handle) {
+                    return match crate::win64_registry::duplicate(src, src_handle, process(dst_proc), access, options) {
+                        Ok(h) => { if !dst_handle.is_null() { dst_handle.write(h); } 1 }
+                        Err(e) => { win32_set_last_error_teb(teb_va, e); 0 }
+                    };
+                }
                 if crate::win64_multiprocess::is_named_pipe_handle_range(src_handle) {
                     return match crate::win64_multiprocess::duplicate_pipe(src,src_handle,process(dst_proc),access,inherit!=0,options) {
                         Ok(h) => {if !dst_handle.is_null(){dst_handle.write(h);} 1}

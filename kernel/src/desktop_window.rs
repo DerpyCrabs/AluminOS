@@ -5,7 +5,8 @@ use core::ffi::c_void;
 use crate::local_lock::LocalLock;
 use aluminos_scheduler::Thread;
 use crate::mesa_gpu::PublishedGpuImage;
-use crate::native_window::{Geometry,Output};
+use crate::native_window::{Geometry,Input,Output};
+use crate::derpl_bridge::{self as bs, BsSeat, BsSurface, BsDamage};
 use crate::browser_owner::{BrowserOwner,shell_owner};
 use aluminos_browser_interaction::NativeServices;
 use aluminos_desktop::WindowId;
@@ -45,7 +46,15 @@ pub(crate) fn install_nvidia(owner:usize,info:crate::nvidia_gsp_init::RenderInfo
         assert!(endpoint.replace(Endpoint::Nvidia{owner,info,mode}).is_none());
     });
 }
-pub(crate) fn uninstall(){ENDPOINT.with(Option::take);}
+pub(crate) fn uninstall() {
+    // Both hardware backends enter here immediately before device teardown.
+    // A caller which bypasses the normal stop gate must not release live DMA.
+    begin_shutdown();
+    if !can_retire_gpu() {
+        crate::application_runtime::fatal("desktop GPU retirement with live clients");
+    }
+    ENDPOINT.with(Option::take);
+}
 fn endpoint()->Option<Endpoint>{ENDPOINT.with(|endpoint| *endpoint)}
 use core::sync::atomic::{AtomicU64,AtomicU8,Ordering};
 const DESKTOP:u8=0;
@@ -56,7 +65,7 @@ static SCANOUT:AtomicU8=AtomicU8::new(DESKTOP);
 static PUBLISHED_FRAMES:AtomicU64=AtomicU64::new(0);
 static INPUT_EPOCH:AtomicU64=AtomicU64::new(0);
 static DRAINED_EPOCH:AtomicU64=AtomicU64::new(0);
-static RELATIVE_POINTER_WINDOW:AtomicU64=AtomicU64::new(0);
+
 static SHARED_CLIPBOARD:spin::Mutex<Option<alloc::string::String>>=spin::Mutex::new(None);
 static CLIPBOARD_PUSH_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static CLIPBOARD_LAST_GEN:AtomicU64=AtomicU64::new(0);
@@ -87,13 +96,314 @@ pub(crate) fn clipboard_set(text:Option<alloc::string::String>){
     }
 }
 
-pub(crate) fn set_relative_pointer(id:u64,enabled:bool){
-    if enabled {
-        RELATIVE_POINTER_WINDOW.store(id,Ordering::Release);
-    } else {
-        let _ = RELATIVE_POINTER_WINDOW.compare_exchange(id,0,Ordering::AcqRel,Ordering::Acquire);
+// A native ID is the non-reusable DerpL lease itself. Keep only the ABI
+// delivery state and foreign resources which the scalar session cannot own.
+// Lock order is owner State (or provider State) -> SESSION, never the reverse.
+#[derive(Default)]
+struct Client {
+    hidden: bool,
+    parent: Option<u64>,
+    relative_on_map: bool,
+    buttons: u32,
+    held: alloc::vec::Vec<Input>,
+    input_ns: u64,
+    pending: Option<(usize, u64)>,
+    flight: Option<Submission>,
+}
+struct Session {
+    clients: BTreeMap<u64, Client>,
+    events: VecDeque<Input>,
+    // Relative is a property of the current DerpL client grab. Shell focus
+    // (editor, decoration or popup) temporarily excludes native keyboard input.
+    relative: bool,
+    shell_focus: bool,
+    stopping: bool,
+}
+static SESSION: LocalLock<Session> = LocalLock::new(Session {
+    clients: BTreeMap::new(), events: VecDeque::new(),
+    relative: false, shell_focus: false, stopping: false,
+});
+
+impl Session {
+    fn focus(&self) -> u64 {
+        if self.shell_focus { 0 } else { bs::bs_input_state().focus }
+    }
+
+    fn pointer_target(&self, x: i32, y: i32) -> u64 {
+        // Child surfaces participate in pacing, but Win32 dispatches their
+        // input through the top-level HWND selected by the desktop.
+        let id = bs::bs_pointer_target(x, y);
+        self.clients.get(&id).and_then(|c| c.parent).unwrap_or(id)
+    }
+
+    fn hide(&self, id: u64) {
+        for (&candidate, client) in &self.clients {
+            if candidate == id || client.parent == Some(id) {
+                let mut surface = bs::bs_surface_info(candidate).surface;
+                surface.visible = false;
+                bs::bs_surface_configure(candidate, surface);
+            }
+        }
+    }
+
+    fn relative_target(&self) -> u64 {
+        if self.relative { bs::bs_input_state().capture } else { 0 }
+    }
+
+    fn enqueue(&mut self, event: Input) {
+        self.events.push_back(event);
+        INPUT_EPOCH.fetch_add(1, Ordering::Release);
+    }
+
+    fn lose_input(&mut self, id: u64) {
+        // Do not lose a release already owed to the consumer, even when the
+        // ordinary queue is full. Only synthesize for downs actually delivered.
+        self.events.retain(|e| e.window != id || e.kind == 7 ||
+            (e.flags == 0 && matches!(e.kind, 1 | 3)));
+        let Some(client) = self.clients.get_mut(&id) else { return };
+        client.relative_on_map = false;
+        client.input_ns = 0;
+        client.buttons = 0;
+        for mut event in core::mem::take(&mut client.held) {
+            event.flags = 0;
+            if !self.events.iter().any(|e| e.window == id && e.kind == event.kind && e.code == event.code) {
+                self.enqueue(event);
+            }
+        }
+        self.enqueue(Input { window: id, kind: 5, ..Default::default() });
+    }
+
+    fn reconcile(&mut self, old: BsSeat, old_focus: u64) {
+        let seat = bs::bs_input_state();
+        let focus = self.focus();
+        let lost = old.capture != 0 && old.capture != seat.capture && !old.moving;
+        if lost || old_focus != focus {
+            self.relative = false;
+            if old_focus != 0 {
+                bs::bs_release_capture(old_focus);
+                self.lose_input(old_focus);
+            }
+            if focus != 0 {
+                self.enqueue(Input { window: focus, kind: 5, flags: 1, ..Default::default() });
+            }
+        }
+        if let Some(client) = self.clients.get_mut(&focus)
+            && core::mem::take(&mut client.relative_on_map) {
+            self.relative = bs::bs_capture(focus, false);
+        }
+    }
+
+    fn transition(&mut self, change: impl FnOnce(&mut Self)) {
+        let old = bs::bs_input_state();
+        let focus = self.focus();
+        change(self);
+        self.reconcile(old, focus);
+    }
+
+    fn dequeue(&mut self) -> Option<Input> {
+        while let Some(event) = self.events.pop_front() {
+            let id = event.window;
+            let info = bs::bs_surface_info(id);
+            if info.owner == 0 { continue; }
+            let release = event.flags == 0 && matches!(event.kind, 1 | 3 | 5);
+            if !release && event.kind != 7 {
+                let seat = bs::bs_input_state();
+                let surface = info.surface;
+                if self.stopping || !surface.visible || surface.minimized || surface.workspace != seat.workspace ||
+                    (matches!(event.kind, 1 | 5) && id != self.focus()) ||
+                    (event.kind == 2 && (event.flags == 1) != (id == self.relative_target())) {
+                    continue;
+                }
+            }
+            let client = self.clients.get_mut(&id)?;
+            if matches!(event.kind, 1 | 3) {
+                client.held.retain(|e| e.kind != event.kind || e.code != event.code);
+                if !release { client.held.push(event); }
+            }
+            if matches!(event.kind, 1..=4) && client.input_ns == 0 && info.surface.visible {
+                client.input_ns = event.time;
+            }
+            return Some(event);
+        }
+        None
     }
 }
+
+pub(crate) fn register(owner: u64, g: Geometry, refresh: u32) -> u64 {
+    SESSION.with(|session| {
+        if session.stopping { return 0; }
+        // The virtual software output has no EDID refresh.
+        let rate = if refresh == 0 { 60_000 } else { u64::from(refresh) };
+        let surface = BsSurface {
+            workspace: bs::bs_input_state().workspace, x: g.x, y: g.y,
+            width: g.width, height: g.height, visible: false, minimized: false,
+            fullscreen: false, csd: false,
+        };
+        let id = bs::bs_surface_create(owner, surface, 1_000_000_000_000 / rate);
+        if id != 0 { session.clients.insert(id, Client::default()); }
+        id
+    })
+}
+
+pub(crate) fn unregister(id: u64) {
+    SESSION.with(|session| {
+        session.transition(|session| {
+            session.hide(id);
+            bs::bs_surface_destroy(id);
+        });
+        if let Some(client) = session.clients.remove(&id)
+            && let Some(f) = client.flight && f.chain == 0 && f.committed {
+            SOFTWARE_RECEIPTS.with(|receipts| receipts.remove(&f.receipt));
+        }
+        session.events.retain(|e| e.window != id);
+    });
+    take_close(id);
+}
+
+pub(crate) fn configure_direct(id: u64, g: Geometry, fullscreen: bool, visible: Option<bool>) {
+    SESSION.with(|session| session.transition(|session| {
+        let Some(client) = session.clients.get_mut(&id) else { return };
+        if let Some(show) = visible {
+            client.hidden = !show;
+            if !show { client.relative_on_map = false; }
+        }
+        let mut surface = bs::bs_surface_info(id).surface;
+        surface.x = g.x;
+        surface.y = g.y;
+        surface.width = g.width;
+        surface.height = g.height;
+        surface.fullscreen = fullscreen;
+        surface.workspace = bs::bs_input_state().workspace;
+        if let Some(show) = visible { surface.visible = show; }
+        if bs::bs_surface_configure(id, surface) && visible == Some(true) {
+            session.shell_focus = false;
+            bs::bs_focus(id);
+        }
+    }));
+}
+
+pub(crate) fn direct_input() -> (u64, bool) {
+    SESSION.with(|session| {
+        let id = session.focus();
+        (id, id != 0 && session.relative_target() == id)
+    })
+}
+
+pub(crate) fn queue_direct(event: Input) {
+    SESSION.with(|session| {
+        if session.focus() != event.window { return; }
+        if event.kind == 3 && let Some(client) = session.clients.get_mut(&event.window) {
+            let bit = 1u32 << event.code;
+            if event.flags != 0 {
+                client.buttons |= bit;
+                bs::bs_capture(event.window, false);
+            } else {
+                client.buttons &= !bit;
+                if !session.relative && client.buttons == 0 { bs::bs_release_capture(event.window); }
+            }
+        }
+        session.enqueue(event);
+    });
+}
+
+pub(crate) fn set_relative_pointer(id: u64, enabled: bool) {
+    SESSION.with(|session| {
+        let focus = session.focus();
+        let Some(client) = session.clients.get_mut(&id) else { return };
+        // A game may enable relative mode before its first swapchain image.
+        client.relative_on_map = enabled && !client.hidden && !bs::bs_surface_info(id).surface.visible;
+        if focus != id { return; }
+        let seat = bs::bs_input_state();
+        if enabled {
+            session.relative = !seat.moving && (seat.capture == id || bs::bs_capture(id, false));
+        } else if session.relative {
+            session.relative = false;
+            if client.buttons == 0 { bs::bs_release_capture(id); }
+        }
+        session.events.retain(|e| e.window != id || e.kind != 2);
+    });
+}
+
+// Visible windows on other outputs share the active seat domain. Inactive
+// workspaces retain their scene pixels without becoming eligible for input.
+pub(crate) fn sync_session(s: &crate::browser_services::State) {
+    project_windows(&s.desktop, &s.sdl_windows);
+}
+
+fn project_windows(desktop: &aluminos_desktop::Desktop, windows: &Windows) {
+    if windows.mapped.is_empty() && windows.subsurfaces.is_empty() { return; }
+    let layout = desktop.output_layout();
+    let output = layout.for_rect(aluminos_desktop::shell::active_output(desktop));
+    let workspace = ((output as u64) << 8) | u64::from(desktop.active_workspace(output));
+    let focused = desktop.focused().and_then(|w| windows.native_id(w));
+    SESSION.with(|session| {
+        if session.stopping || scanout_exclusive() { return; }
+        session.transition(|session| {
+            let old = bs::bs_input_state();
+            if old.workspace != workspace { bs::bs_workspace_switch(workspace); }
+            for (&id, &(w, _, _)) in &windows.mapped {
+                let Some(client) = session.clients.get(&id) else { continue };
+                let Some(bounds) = desktop.content_bounds(w) else { continue };
+                let active = desktop.input_bounds(w).is_some();
+                let slot = desktop.window_workspace(w).unwrap_or_default();
+                let monitor = layout.for_rect(desktop.bounds(w).unwrap_or(bounds));
+                let on_workspace = desktop.active_workspace(monitor) == slot;
+                let surface = BsSurface {
+                    workspace: if on_workspace { workspace } else { ((monitor as u64) << 8) | u64::from(slot) },
+                    x: bounds.x, y: bounds.y, width: bounds.width.max(1), height: bounds.height.max(1),
+                    visible: !client.hidden && !windows.hidden.contains(&id),
+                    minimized: on_workspace && !active,
+                    fullscreen: desktop.is_fullscreen(w), csd: desktop.is_client_decorated(w),
+                };
+                if old.moving && old.capture == id && desktop.pointer_capture() == Some(w) {
+                    bs::bs_drag_move(id, bounds.x, bounds.y);
+                }
+                let previous = bs::bs_surface_info(id).surface;
+                if (previous.width, previous.height) != (surface.width, surface.height)
+                    && let Some(client) = session.clients.get_mut(&id) {
+                    client.pending = None;
+                }
+                if previous != surface {
+                    bs::bs_surface_configure(id, surface);
+                }
+            }
+            let top = bs::bs_input_state();
+            for (&id, &(parent, rect, shown)) in &windows.subsurfaces {
+                let Some(client) = session.clients.get_mut(&id) else { continue };
+                client.parent = Some(parent);
+                let base = bs::bs_surface_info(parent).surface;
+                let surface = BsSurface {
+                    x: base.x.saturating_add(rect.x), y: base.y.saturating_add(rect.y),
+                    width: rect.width.max(1), height: rect.height.max(1),
+                    workspace: base.workspace, minimized: base.minimized, csd: true, fullscreen: false,
+                    visible: shown && !client.hidden && base.visible && windows.mapped.contains_key(&parent)
+                        && rect.width != 0 && rect.height != 0,
+                };
+                let previous = bs::bs_surface_info(id).surface;
+                if previous != surface {
+                    if (previous.width, previous.height) != (surface.width, surface.height) {
+                        client.pending = None;
+                    }
+                    bs::bs_surface_configure(id, surface);
+                }
+            }
+            if let Some(id) = focused {
+                if old.focus != id { session.shell_focus = false; }
+                if bs::bs_input_state().focus != id && bs::bs_focus(id) && top.capture == id {
+                    // Configuring a newly mapped child can temporarily raise
+                    // it above its parent within this one seat transaction.
+                    bs::bs_capture(id, top.moving);
+                }
+            } else {
+                session.shell_focus = true;
+            }
+            if old.moving && desktop.pointer_capture().and_then(|w| windows.native_id(w)) != Some(old.capture) {
+                bs::bs_release_capture(old.capture);
+            }
+        });
+    });
+}
+
 pub(crate) fn input_epoch()->u64{INPUT_EPOCH.load(Ordering::Acquire)}
 pub(crate) fn has_pending_input()->bool{INPUT_EPOCH.load(Ordering::Acquire)!=DRAINED_EPOCH.load(Ordering::Acquire)}
 pub(crate) fn mark_input_drained(epoch:u64){DRAINED_EPOCH.store(epoch,Ordering::Release);}
@@ -141,26 +451,28 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
     }
     // Windowed FPS relative-mouse mode: intercept unclamped relative deltas
     // before the desktop cursor clamps at screen edges.
-    let rel_window = RELATIVE_POINTER_WINDOW.load(Ordering::Acquire);
-    if rel_window != 0 {
-        let mut dx = 0i32;
-        let mut dy = 0i32;
-        for batch in batches.iter_mut() {
-            batch.retain(|ev| match *ev {
-                aluminos_input::Event::Relative { axis: aluminos_input::Axis::X, delta } => {
-                    dx = dx.saturating_add(i32::from(delta));
-                    false
-                }
-                aluminos_input::Event::Relative { axis: aluminos_input::Axis::Y, delta } => {
-                    dy = dy.saturating_add(i32::from(delta));
-                    false
-                }
-                _ => true,
-            });
-        }
-        batches.retain(|b| !b.is_empty());
-        if dx != 0 || dy != 0 {
-            WINDOW_INPUT.with(|queue| {
+    let now = shell_owner().application_time();
+    SESSION.with(|session| {
+        let rel_window = session.relative_target();
+        if rel_window != 0 {
+            let mut dx = 0i32;
+            let mut dy = 0i32;
+            for batch in batches.iter_mut() {
+                batch.retain(|ev| match *ev {
+                    aluminos_input::Event::Relative { axis: aluminos_input::Axis::X, delta } => {
+                        dx = dx.saturating_add(i32::from(delta));
+                        false
+                    }
+                    aluminos_input::Event::Relative { axis: aluminos_input::Axis::Y, delta } => {
+                        dy = dy.saturating_add(i32::from(delta));
+                        false
+                    }
+                    _ => true,
+                });
+            }
+            batches.retain(|b| !b.is_empty());
+            if dx != 0 || dy != 0 {
+                let queue = &mut session.events;
                 if let Some(last) = queue.back_mut()
                     && last.kind == 2 && last.flags == 1 && last.window == rel_window
                 {
@@ -168,7 +480,7 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
                     last.y += dy as f32;
                 } else if queue.len() < 256 {
                     queue.push_back(crate::native_window::Input {
-                        window: rel_window,
+                        window: rel_window, time: now,
                         kind: 2,
                         flags: 1,
                         x: dx as f32,
@@ -177,9 +489,9 @@ pub(crate) fn route_input(batches:&mut alloc::vec::Vec<alloc::vec::Vec<aluminos_
                     });
                 }
                 INPUT_EPOCH.fetch_add(1, Ordering::Release);
-            });
+            }
         }
-    }
+    });
 }
 
 pub(crate) fn poll_input(sink:&mut dyn aluminos_input::InputSink){
@@ -194,6 +506,11 @@ pub(crate) fn release_scanout(){
     if SCANOUT.compare_exchange(EXCLUSIVE,RESTORING,Ordering::AcqRel,Ordering::Acquire).is_ok(){
         crate::arch::runtime::set_gpu_priority(false);
         INPUT.with(Option::take);
+        SESSION.with(|session| session.transition(|session| {
+            let focus = session.focus();
+            if focus != 0 { session.hide(focus); }
+            session.shell_focus = true;
+        }));
         push(Update::Resume);
     } else {
         let _=SCANOUT.compare_exchange(REQUESTED,DESKTOP,Ordering::AcqRel,Ordering::Acquire);
@@ -251,31 +568,46 @@ pub(crate) fn launch_vkquake(arguments:&[u8])->bool {
     matches!(endpoint(),Some(Endpoint::Intel{..}|Endpoint::Nvidia{..})) && unsafe{aluminos_vkquake_launch(arguments.as_ptr(),arguments.len(),crate::shell_native::aluminos_shell_launch_source_v1())}
 }
 static SDL_APPLICATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static SDL_REFCOUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+// The ABI has paired starts/stops, including concurrent Win64 clients.
+// Do not expose a half-installed provider or admit another during teardown.
+static SDL_TICKETS: LocalLock<alloc::vec::Vec<u64>> = LocalLock::new(alloc::vec::Vec::new());
+
+pub(crate) fn stopping() -> bool { SESSION.with(|s| s.stopping) }
+
+pub(crate) fn begin_shutdown() {
+    SESSION.with(|session| {
+        if !session.stopping {
+            session.stopping = true;
+            session.transition(|_| bs::bs_shutdown_begin());
+        }
+    });
+}
+
+pub(crate) fn can_retire_gpu() -> bool {
+    bs::bs_can_retire_gpu() && crate::native_application::retired()
+        && SESSION.with(|session| session.clients.is_empty()) && !has_pending_updates()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->bool {
     let Some(e)=endpoint() else{return false};
     if application == 0 || (matches!(e,Endpoint::Software(_)) && application != 5) { return false; }
     let tagged = (source << 8) | u64::from(application);
-    let cur = SDL_APPLICATION.load(Ordering::Acquire);
-    if cur != 0 {
-        // Allow concurrent Win64 processes (app 5) to share the active desktop GPU session.
-        if (cur & 0xFF) == u64::from(application) && application == 5 {
-            SDL_REFCOUNT.fetch_add(1, Ordering::AcqRel);
-            return true;
-        }
-        return false;
-    }
-    if SDL_APPLICATION.compare_exchange(0, tagged, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    let first = SDL_TICKETS.with(|tickets| {
+        let first = tickets.is_empty();
         let cur = SDL_APPLICATION.load(Ordering::Acquire);
-        if (cur & 0xFF) == u64::from(application) && application == 5 {
-            SDL_REFCOUNT.fetch_add(1, Ordering::AcqRel);
-            return true;
+        if first {
+            if cur != 0 || !crate::native_application::retired() { return None; }
+        } else if application != 5 || cur & 0xff != 5 {
+            return None;
         }
-        return false;
-    }
-    SDL_REFCOUNT.store(1, Ordering::Release);
-    CLOSED_WINDOWS.with(|set| set.clear());
+        let ticket = bs::bs_producer_start();
+        if ticket == 0 { return None; }
+        tickets.push(ticket);
+        Some(first)
+    });
+    let Some(first) = first else { return false };
+    if !first { return true; }
     match e {
         Endpoint::Software(mode)=>crate::native_application::start_software_desktop(mode,shell_owner().application_frames()),
         Endpoint::Intel{scanout,owner,snapshot,mode,frames}=>crate::native_application::start_desktop(scanout,owner as *mut c_void,snapshot,mode,frames),
@@ -283,18 +615,21 @@ pub extern "C" fn aluminos_desktop_sdl_start(application: u32, source: u64)->boo
             crate::native_application::start_nvidia_desktop(owner as *mut c_void,info,mode,shell_owner().application_frames())
         }
     }
+    SDL_APPLICATION.store(tagged, Ordering::Release);
     true
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_desktop_sdl_stop(){
-    let prev = SDL_REFCOUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(1))).unwrap_or(0);
-    if prev > 1 {
-        return;
+    let Some((ticket, last)) = SDL_TICKETS.with(|tickets| {
+        let ticket = tickets.pop()?;
+        Some((ticket, tickets.is_empty()))
+    }) else { return };
+    if last {
+        crate::native_application::stop();
+        release_scanout();
+        SDL_APPLICATION.store(0, Ordering::Release);
     }
-    crate::native_application::stop();
-    release_scanout();
-    CLOSED_WINDOWS.with(|set| set.clear());
-    SDL_APPLICATION.store(0, Ordering::Release);
+    if bs::bs_producer_join(ticket) { shell_owner().notify_compositor(); }
 }
 
 enum Update {
@@ -329,13 +664,14 @@ unsafe impl Send for Update {}
 static UPDATES:LocalLock<VecDeque<Update>>=LocalLock::new(VecDeque::new());
 static RESUME_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static CLOSED_WINDOWS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
+
 pub(crate) fn has_pending_updates()->bool{
     RESUME_PENDING.load(Ordering::Acquire)
         || UPDATES.with(|state| !state.is_empty())
 }
 pub(crate) fn publish_software_frame(id:u64,requested:Rect,bgra:alloc::vec::Vec<u8>){
     let (width, height) = (requested.width, requested.height);
-    if id == 0 || width == 0 || height == 0 || endpoint().is_none() { return; }
+    if id == 0 || width == 0 || height == 0 || endpoint().is_none() || stopping() || bs::bs_surface_info(id).owner == 0 { return; }
     let Ok(image) = aluminos_scene::Frame::from_bgrx(width, height, bgra) else { return; };
     let application = {
         let cur = SDL_APPLICATION.load(Ordering::Acquire);
@@ -365,8 +701,17 @@ pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled
 pub(crate) fn client_decorated(id:u64,enabled:bool){push(Update::ClientDecorated(id,enabled));}
 pub(crate) fn set_position(id:u64,x:i32,y:i32){push(Update::Position(id,x,y));}
 pub(crate) fn set_visible(id:u64,visible:bool){
-    if !visible { WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id)); }
-    push(Update::Visible(id,visible));
+    let changed = SESSION.with(|session| {
+        let Some(client) = session.clients.get_mut(&id) else { return false };
+        if client.hidden == !visible { return false; }
+        client.hidden = !visible;
+        if !visible {
+            client.relative_on_map = false;
+            session.transition(|session| session.hide(id));
+        }
+        true
+    });
+    if changed { push(Update::Visible(id,visible)); }
 }
 pub(crate) fn set_subsurface(id:u64,parent:u64,rect:Rect,visible:bool){
     push(Update::Subsurface { id, parent, rect, visible });
@@ -374,11 +719,12 @@ pub(crate) fn set_subsurface(id:u64,parent:u64,rect:Rect,visible:bool){
 pub(crate) fn begin_move(id:u64){push(Update::BeginMove(id));}
 pub(crate) fn set_title(id:u64,title:alloc::string::String){push(Update::Title(id,title));}
 pub(crate) fn close(id:u64){
-    CLOSED_WINDOWS.with(|set| { set.insert(id); });
+    if !CLOSED_WINDOWS.with(|set| set.insert(id)) { return; }
+    unregister(id);
     unmap(id);
 }
 pub(crate) fn unmap(id:u64){
-    WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id));
+    set_visible(id, false);
     push(Update::Close(id));
 }
 #[repr(C)]
@@ -408,10 +754,10 @@ unsafe extern "C" fn aluminos_desktop_frame_publish(id:u64,chain:usize,receipt:u
         if regions.iter().any(|r| r.layer != 0) { return -3; }
         Some(regions.iter().map(|r| Rect{x:r.x,y:r.y,width:r.width,height:r.height}).collect())
     };
-    if receipt == 0 { return -3; }
+    if receipt == 0 || stopping() || bs::bs_surface_info(id).owner == 0 { return -3; }
     PRESENTED.with(|timelines| { timelines.entry(chain).or_insert(Some(0)); });
     let image = unsafe {image.read()};
-    let frame = PUBLISHED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let frame = PUBLISHED_FRAMES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if matches!(frame, 1 | 2 | 5 | 10 | 30) || frame % 60 == 0 {
         crate::application_runtime::log_line(format_args!(
             "AluminOS: desktop-window-present id={id} frame={frame} extent={}x{} mailbox={mailbox}",
@@ -441,9 +787,139 @@ extern "C" fn aluminos_desktop_frame_retire(id:u64,chain:usize){
     push(Update::Retire(id,chain));
 }
 
+#[derive(Clone, Copy)]
+struct Submission {
+    chain: usize,
+    receipt: u64,
+    frame: bs::BsFrame,
+    committed: bool,
+}
+
+fn clip_damage(rect: Rect, surface: BsSurface) -> Option<BsDamage> {
+    let edge = |start: i32, size: u32, limit: u32|
+        (i64::from(start) + i64::from(size)).clamp(0, i64::from(limit)) as u32;
+    let damage = BsDamage {
+        left: rect.x.max(0) as u32, top: rect.y.max(0) as u32,
+        right: edge(rect.x, rect.width, surface.width),
+        bottom: edge(rect.y, rect.height, surface.height),
+    };
+    (damage.left < damage.right && damage.top < damage.bottom).then_some(damage)
+}
+
+// The queue retains the pixels. Only its per-window head can enter DerpL,
+// so a later FIFO publication or chain cannot steal an earlier receipt.
+// Err means retry, None is an unmapped or inactive retained scene update.
+fn pace(id: u64, chain: usize, receipt: u64, regions: Option<&[Rect]>, now: u64)
+    -> Result<Option<bs::BsFrame>, ()>
+{
+    SESSION.with(|session| {
+        if session.stopping { return Ok(None); }
+        let Some(client) = session.clients.get_mut(&id) else { return Ok(None) };
+        if let Some(submission) = client.flight
+            && !submission.committed && (submission.chain, submission.receipt) == (chain, receipt) {
+            return Ok(Some(submission.frame));
+        }
+        let surface = bs::bs_surface_info(id).surface;
+        if !surface.visible || surface.minimized || surface.workspace != bs::bs_input_state().workspace {
+            return Ok(None);
+        }
+        if client.pending != Some((chain, receipt)) {
+            let input = core::mem::take(&mut client.input_ns);
+            let mut sequence = 0;
+            if let Some(regions) = regions {
+                for &rect in regions {
+                    if let Some(damage) = clip_damage(rect, surface) {
+                        sequence = bs::bs_frame_request(id, now, input, damage);
+                    }
+                }
+            }
+            if sequence == 0 {
+                let full = BsDamage { left: 0, top: 0, right: surface.width, bottom: surface.height };
+                sequence = bs::bs_frame_request(id, now, input, full);
+            }
+            if sequence == 0 { return Ok(None); }
+            client.pending = Some((chain, receipt));
+        }
+        let frame = bs::bs_frame_take(id, now);
+        if frame.sequence == 0 { return Err(()); }
+        client.pending = None;
+        client.flight = Some(Submission { chain, receipt, frame, committed: false });
+        Ok(Some(frame))
+    })
+}
+
+// WSI acknowledgements and timing have different lifetimes. In particular
+// hidden no-op receipts must unblock the producer without recording latency.
+fn finish_frame(id: u64, client: &mut Client, displayed: bool, ns: u64) {
+    let Some(submission) = client.flight else { return };
+    let result = bs::bs_present_complete(id, submission.frame.sequence, ns);
+    if result.sequence == 0 { return; }
+    client.flight = None;
+    if submission.chain == 0 {
+        SOFTWARE_RECEIPTS.with(|receipts| receipts.remove(&submission.receipt));
+    }
+    if displayed && result.sampled {
+        crate::ux_trace::record(ns, 67, id, result.sequence, result.latency_ns);
+    }
+}
+
+pub(crate) fn complete_publication(chain: usize, receipt: u64, displayed: bool, ns: u64) {
+    presented(chain, receipt);
+    SESSION.with(|session| {
+        for (&id, client) in &mut session.clients {
+            if client.flight.is_some_and(|f| f.chain == chain && f.receipt == receipt) {
+                finish_frame(id, client, displayed, ns);
+                break;
+            }
+        }
+    });
+}
+
+fn commit_frame(id: u64, chain: usize, receipt: u64) -> Option<u64> {
+    SESSION.with(|session| {
+        let flight = session.clients.get_mut(&id)?.flight.as_mut()?;
+        if (flight.chain, flight.receipt) != (chain, receipt) || flight.committed { return None; }
+        flight.committed = true;
+        if chain == 0 {
+            flight.receipt = flight.frame.sequence;
+            SOFTWARE_RECEIPTS.with(|receipts| receipts.insert(flight.receipt, false));
+        }
+        Some(flight.receipt)
+    })
+}
+
+// The original two-argument WSI callback also acknowledges publications
+// with no affected outputs. Drain these without attributing display latency.
+// A timestamped completion consumes its flight immediately.
+fn observe_receipts(now: u64) {
+    SESSION.with(|session| {
+        for (&id, client) in &mut session.clients {
+            if let Some(f) = client.flight && f.committed {
+                let ready = if f.chain == 0 {
+                    SOFTWARE_RECEIPTS.with(|receipts| receipts.get(&f.receipt) == Some(&true))
+                } else {
+                    aluminos_desktop_present_status(f.chain, f.receipt) != 1
+                };
+                if ready { finish_frame(id, client, false, now); }
+            }
+            // A retirement can overtake a pending, not-yet-due paint.
+            // Consume it at its original deadline, without a display sample.
+            if let Some((chain, receipt)) = client.pending && chain != 0
+                && aluminos_desktop_present_status(chain, receipt) != 1 {
+                let frame = bs::bs_frame_take(id, now);
+                if frame.sequence != 0 {
+                    bs::bs_present_complete(id, frame.sequence, now);
+                    client.pending = None;
+                }
+            }
+        }
+    });
+}
+
 // Tokens outlive queued work without borrowing a producer's C pointer. A late
 // flip or retire can never acknowledge a new swapchain at a recycled address.
 static PRESENTED: LocalLock<BTreeMap<usize, Option<u64>>> = LocalLock::new(BTreeMap::new());
+static SOFTWARE_RECEIPTS: LocalLock<BTreeMap<u64, bool>> = LocalLock::new(BTreeMap::new());
 #[unsafe(no_mangle)]
 extern "C" fn aluminos_desktop_chain_open() -> usize {
     static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
@@ -459,6 +935,12 @@ extern "C" fn aluminos_desktop_present_status(chain: usize, receipt: u64) -> i32
 }
 
 pub(crate) fn presented(chain: usize, receipt: u64) {
+    if chain == 0 {
+        SOFTWARE_RECEIPTS.with(|receipts| {
+            if let Some(done) = receipts.get_mut(&receipt) { *done = true; }
+        });
+        return;
+    }
     PRESENTED.with(|timelines| {
         if let Some(Some(done)) = timelines.get_mut(&chain) { *done = (*done).max(receipt); }
     });
@@ -483,6 +965,25 @@ pub(crate) struct Windows {
     titles: BTreeMap<u64,alloc::string::String>,
 }
 impl Windows {
+    fn accepts_software(&self, id: u64) -> bool {
+        !self.hidden.contains(&id) && !self.subsurfaces.contains_key(&id)
+            && !self.mapped.get(&id).is_some_and(|&(_, chain, _)| chain != 0)
+    }
+
+    fn retire_window(&mut self, desktop: &mut aluminos_desktop::Desktop, id: u64,
+                     window: WindowId, chain: usize, snapshot: Option<aluminos_scene::Image>) -> bool {
+        // Snapshot collection dropped the state lock. Only the matching
+        // adoption may now release the GPU content and resume software paints.
+        let Some(entry) = self.mapped.get_mut(&id) else { return false };
+        if entry.0 != window || entry.1 != chain { return false; }
+        if let Err(err) = desktop.replace_content_quiet(window, snapshot) {
+            crate::application_runtime::record(format_args!("desktop window={id} replace_content_quiet failed: {err:?}"));
+            return false;
+        }
+        entry.1 = 0;
+        true
+    }
+
     pub(crate) fn application(&self, window: WindowId) -> Option<u8> {
         self.mapped.values().find_map(|&(w, _, app)| (w == window).then_some(app))
     }
@@ -495,14 +996,26 @@ impl Windows {
     }
 }
 static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
-static WINDOW_INPUT:LocalLock<VecDeque<crate::native_window::Input>>=LocalLock::new(VecDeque::new());
 pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)->crate::browser_input::Dispatch {
-    use crate::{browser_input::{Command,Dispatch},native_window::Input};
-    let mut event=Input{window:id,..Default::default()};
+    use crate::browser_input::{Command,Dispatch};
+    let owner = shell_owner();
+    let focused = owner.state(|s| {
+        sync_session(s);
+        s.desktop.focused().and_then(|w| s.sdl_windows.native_id(w))
+    });
+    let mut event=Input{window:id,time:owner.application_time(),..Default::default()};
     match command {
         Command::ViewFocus{active,..}=>{
-            if !active { set_relative_pointer(id, false); }
-            event.kind=5;event.flags=u32::from(active);
+            SESSION.with(|session| session.transition(|session| {
+                if active {
+                    if focused == Some(id) && bs::bs_focus(id) {
+                        session.shell_focus = false;
+                    }
+                } else if session.focus() == id {
+                    session.shell_focus = true;
+                }
+            }));
+            return Dispatch::Completed;
         }
         Command::ViewKey{key,state,..}=>{
             if state==aluminos_input::KeyState::Repeat{return Dispatch::Completed;}
@@ -519,18 +1032,40 @@ pub(crate) fn route_window_command(id:u64,command:crate::browser_input::Command)
         Command::ViewResize{width,height,..}=>{event.kind=7;event.geometry.width=width;event.geometry.height=height;}
         _=>return Dispatch::Completed,
     }
-    WINDOW_INPUT.with(|queue|{
-        if event.kind==2 && let Some(last)=queue.back_mut() && last.kind==2 && last.window==id {
-            *last=event;
-        }else{
-            if queue.len()>=256{return Dispatch::Busy;}
-            queue.push_back(event);
+    SESSION.with(|session| {
+        let info = bs::bs_surface_info(id);
+        if info.owner == 0 || session.stopping { return Dispatch::Completed; }
+        if event.kind == 1 && session.focus() != id { return Dispatch::Completed; }
+        if let Command::ViewPointer { x, y, .. } = command {
+            let surface = info.surface;
+            if session.pointer_target(surface.x.saturating_add(x), surface.y.saturating_add(y)) != id {
+                return Dispatch::Completed;
+            }
         }
-        INPUT_EPOCH.fetch_add(1,Ordering::Release);
+        if event.kind == 2 {
+            if session.relative_target() == id { return Dispatch::Completed; }
+            if let Some(last) = session.events.back_mut()
+                && last.kind == 2 && last.flags == 0 && last.window == id {
+                *last = event;
+                INPUT_EPOCH.fetch_add(1, Ordering::Release);
+                return Dispatch::Completed;
+            }
+        }
+        if session.events.len() >= 256 { return Dispatch::Busy; }
+        if let Command::ViewPointer { kind, buttons, .. } = command {
+            if let Some(client) = session.clients.get_mut(&id) { client.buttons = buttons; }
+            let seat = bs::bs_input_state();
+            if kind == 0 && seat.focus == id && seat.capture == 0 {
+                if !bs::bs_capture(id, false) { return Dispatch::Completed; }
+            } else if kind == 1 && buttons == 0 && !session.relative {
+                bs::bs_release_capture(id);
+            }
+        }
+        session.enqueue(event);
         Dispatch::Completed
     })
 }
-pub(crate) fn next_window_input()->Option<crate::native_window::Input>{WINDOW_INPUT.with(VecDeque::pop_front)}
+pub(crate) fn next_window_input()->Option<Input>{SESSION.with(Session::dequeue)}
 pub(crate) fn request_close(id:u64) {
     CLOSE_REQUESTS.with(|state| state.insert(id));
     INPUT_EPOCH.fetch_add(1,Ordering::Release);
@@ -571,6 +1106,9 @@ pub(crate) fn sync_clipboard(owner: &BrowserOwner) {
 }
 
 pub(crate) fn tick(owner:&BrowserOwner)->bool {
+    if crate::browser_guest::shutdown_requested() { begin_shutdown(); }
+    observe_receipts(owner.application_time());
+    owner.state(|s| sync_session(s));
     // Handle Resume out-of-band before queued Update::Frame entries so a
     // mailbox frame waiting for window_output_ready can never deadlock
     // SCANOUT == RESTORING.
@@ -711,7 +1249,13 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
         }),
         Update::BeginMove(id)=>owner.state(|s|{
             if let Some(&(window,_,_))=s.sdl_windows.mapped.get(&id) {
-                let _ = s.desktop.begin_move(window);
+                if s.desktop.begin_move(window) == Ok(true) {
+                    SESSION.with(|session| {
+                        session.relative = false;
+                        bs::bs_release_capture(id);
+                        if bs::bs_focus(id) { bs::bs_capture(id, true); }
+                    });
+                }
             }
         }),
         Update::Title(id,title)=>owner.state(|s|{
@@ -739,7 +1283,7 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
         Update::Frame(id,chain,receipt,mailbox,application,image,damage)=>{
             let width=image.width;
             let height=image.height;
-            let closed = retired || CLOSED_WINDOWS.with(|set| set.contains(&id));
+            let closed = retired || stopping() || bs::bs_surface_info(id).owner == 0;
             let (subsurface, hidden, parent_mapped) = owner.state(|s| {
                 let sub = s.sdl_windows.subsurfaces.get(&id).copied();
                 let parent_mapped = sub.and_then(|(p, _, _)| s.sdl_windows.mapped.get(&p).map(|e| e.0));
@@ -753,6 +1297,13 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                 let window = parent_mapped.or_else(|| s.sdl_windows.mapped.get(&id).map(|entry| entry.0));
                 s.window_output_ready(window)
             });
+            let admission = if closed || drop_acknowledged || blocked { Ok(None) }
+                else { pace(id, chain, receipt, damage.as_deref(), owner.application_time()) };
+            let blocked = blocked || admission.is_err();
+            let taken = admission.ok().flatten();
+            // An imported publication may still be waiting for its fence.
+            // Keep an already taken sequence paired with those exact pixels.
+            let mailbox = mailbox && taken.is_none();
             let frame=match if closed { Err(0) } else if drop_acknowledged { Err(2) } else if blocked { Err(1) } else { owner.import_window_image(&image) } {
                 Ok(frame)=>frame.with_opaque_alpha(),
                 Err(error)=>{
@@ -770,7 +1321,6 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         let Some(image)=displaced else{return false;};
                         image
                     } else if error == 2 {
-                        presented(chain, receipt);
                         image
                     } else {
                         reject(chain);
@@ -779,11 +1329,20 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         }
                         image
                     };
+                    if error != 1 {
+                        complete_publication(chain, receipt, false, owner.application_time());
+                    }
                     unsafe{(image.release)(image.owner)};
                     return true;
                 }
             };
             let mut adopted = false;
+            let merged = taken.map(|f| Rect {
+                x: f.damage.left as i32, y: f.damage.top as i32,
+                width: f.damage.right - f.damage.left, height: f.damage.bottom - f.damage.top,
+            });
+            let damage = if damage.is_some() && merged.is_some() { Some(merged.as_slice()) }
+                else { damage.as_deref() };
             owner.state(|s|{
                 if let Some((parent_id, rect, visible)) = s.sdl_windows.subsurfaces.get(&id).copied() {
                     if !visible || rect.width == 0 || rect.height == 0 {
@@ -796,11 +1355,12 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         adopted = true;
                         return;
                     };
-                    if let Err(err) = s.desktop.set_subsurface_gpu_content(parent_window, id, rect, frame, damage.as_deref()) {
+                    if let Err(err) = s.desktop.set_subsurface_gpu_content(parent_window, id, rect, frame, damage) {
                         crate::application_runtime::record(format_args!("desktop subsurface={id} parent={parent_id} failed: {err:?}"));
                         return;
                     }
                     s.sdl_windows.subsurface_chains.insert(id, chain);
+                    commit_frame(id, chain, receipt);
                     s.window_publication(parent_window, chain, receipt);
                     adopted = true;
                     s.render();
@@ -890,29 +1450,33 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                     }
                 }
                 let Some(entry) = s.sdl_windows.mapped.get_mut(&id) else { return; };
-                if let Err(err) = s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()) {
+                if let Err(err) = s.desktop.set_configured_gpu_content(entry.0,frame,0,damage) {
                     crate::application_runtime::record(format_args!("desktop window={id} set_configured_gpu_content failed: {err:?}"));
                     return;
                 }
                 entry.1=chain;
                 let window = entry.0;
+                if taken.is_none() {
+                    sync_session(s);
+                    let _ = pace(id, chain, receipt, damage, owner.application_time());
+                }
+                commit_frame(id, chain, receipt);
                 s.window_publication(window, chain, receipt);
                 adopted = true;
                 s.render();
             });
-            if !adopted { reject(chain); }
+            if !adopted {
+                reject(chain);
+                complete_publication(chain, receipt, false, owner.application_time());
+            }
         }
         Update::SoftwareFrame(id,application,requested,image)=>{
-            if CLOSED_WINDOWS.with(|set| set.contains(&id)) { return true; }
+            if stopping() || bs::bs_surface_info(id).owner == 0 { return true; }
+            let mut publication = None;
+            let mut blocked = false;
+            let mut image = Some(image);
             owner.state(|s|{
-                if s.sdl_windows.hidden.contains(&id) || s.sdl_windows.subsurfaces.contains_key(&id) {
-                    return;
-                }
-                // Never overwrite an active Vulkan/DXGI swapchain with a stray
-                // GDI BeginPaint/EndPaint software surface.
-                if s.sdl_windows.mapped.get(&id).is_some_and(|&(_, chain, _)| chain != 0) {
-                    return;
-                }
+                if !s.sdl_windows.accepts_software(id) { return; }
                 let fullscreen=s.sdl_windows.fullscreen.contains(&id);
                 let csd=s.sdl_windows.client_decorated.contains(&id);
                 let title = if csd { 0 } else { s.desktop.title_height() };
@@ -967,14 +1531,42 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         s.shell_revision+=1;
                     }
                 }
-                let Some(entry) = s.sdl_windows.mapped.get_mut(&id) else { return; };
-                if let Err(err) = s.desktop.set_configured_content(entry.0, image, 0) {
+                sync_session(s);
+                let Some(&(window, _, _)) = s.sdl_windows.mapped.get(&id) else { return; };
+                if pace(id, 0, 0, None, owner.application_time()).is_err() {
+                    blocked = true;
+                    return;
+                }
+                let Some(pixels) = image.take() else { return };
+                if let Err(err) = s.desktop.set_configured_content(window, pixels, 0) {
+                    if let Some(receipt) = commit_frame(id, 0, 0) {
+                        publication = Some((receipt, false));
+                    }
                     crate::application_runtime::record(format_args!("desktop window={id} set_configured_content failed: {err:?}"));
                     return;
                 }
-                entry.1=0;
-                if s.desktop.has_damage() { s.render(); }
+                let visible = s.desktop.has_damage() && !s.desktop.window_is_occluded(window)
+                    && !s.output_suspended();
+                if let Some(receipt) = commit_frame(id, 0, 0) {
+                    if visible && owner.has_gpu() { s.window_publication(window, 0, receipt); }
+                    else { publication = Some((receipt, visible)); }
+                }
+                if s.desktop.has_damage() && (owner.has_gpu() || !visible) { s.render(); }
             });
+            if blocked && let Some(image) = image {
+                UPDATES.with(|q| {
+                    if !matches!(q.get(index), Some(Update::SoftwareFrame(w,..)) if *w == id) {
+                        q.insert(index, Update::SoftwareFrame(id, application, requested, image));
+                    }
+                });
+                return false;
+            }
+            if let Some((receipt, visible)) = publication {
+                // CPU desktops run on the browser owner. Its synchronous
+                // presentation path returns only after the display accepts it.
+                if visible { owner.composition_changed(); }
+                complete_publication(0, receipt, visible, owner.application_time());
+            }
         }
         Update::Retire(id,chain)=>{
             // Query target window/subsurface screen rect without holding the
@@ -1035,28 +1627,15 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         false
                     }
                 }
-                RetireTarget::Window(w, _) => {
-                    if let Some(entry) = s.sdl_windows.mapped.get_mut(&id)
-                        && entry.0 == w
-                        && entry.1 == chain
-                    {
-                        if let Err(err) = s.desktop.replace_content_quiet(w, snapshot) {
-                            crate::application_runtime::record(format_args!("desktop window={id} replace_content_quiet failed: {err:?}"));
-                            false
-                        } else {
-                            entry.1 = 0;
-                            true
-                        }
-                    } else {
-                        false
-                    }
-                }
+                RetireTarget::Window(w, _) =>
+                    s.sdl_windows.retire_window(&mut s.desktop, id, w, chain, snapshot),
             });
             if released && owner.has_gpu() {
                 let _ = owner.with_gpu(|gpu| gpu.collect_gpu_images());
             }
         }
         Update::Close(id)=>owner.state(|s|{
+            CLOSED_WINDOWS.with(|set| set.remove(&id));
             set_relative_pointer(id, false);
             s.sdl_windows.fullscreen.remove(&id);
             s.sdl_windows.client_decorated.remove(&id);
@@ -1096,6 +1675,131 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
             }
         }),
     }
+    owner.state(|s| sync_session(s));
     if let Some(window) = focus { owner.workspace_focus(window); }
     true
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    // Shutdown is terminal. Exercise the complete boot lifetime in one test.
+    #[test]
+    fn native_session_lifetime() {
+        let publisher = bs::bs_producer_start();
+        assert_ne!(publisher, 0);
+        let g = Geometry { x: 10, y: 80, width: 200, height: 100 };
+        let a = register(1, g, 60_000);
+        let b = register(2, g, 0);
+        assert!(a != 0 && b > a);
+        configure_direct(a, g, false, Some(true));
+        configure_direct(b, g, false, Some(true));
+        assert_eq!(direct_input(), (b, false));
+        configure_direct(b, g, false, Some(false));
+        assert_eq!(direct_input(), (a, false));
+        unregister(b);
+        while let Some(e) = next_window_input() { assert_eq!(e.window, a); }
+
+        let mut desktop = aluminos_desktop::Desktop::new(1024, 768).unwrap();
+        let bounds = Rect { x: g.x, y: g.y, width: g.width, height: g.height };
+        let w = desktop.add_window(bounds, Color::rgba(0, 0, 0, 255)).unwrap();
+        let mut windows = Windows::default();
+        windows.mapped.insert(a, (w, 0, 5));
+        desktop.focus_window(w).unwrap();
+        project_windows(&desktop, &windows);
+        set_relative_pointer(a, true);
+        assert_eq!(direct_input(), (a, true));
+        queue_direct(Input { window: a, kind: 3, flags: 1, code: 1, ..Default::default() });
+        let down = next_window_input().unwrap();
+        assert_eq!((down.kind, down.flags), (3, 1));
+        for _ in 0..256 {
+            queue_direct(Input { window: a, kind: 2, flags: 1, ..Default::default() });
+        }
+        let initial = desktop.active_workspace(0);
+        desktop.switch_workspace(0, initial + 1).unwrap();
+        project_windows(&desktop, &windows);
+        assert_eq!(bs::bs_input_state().capture, 0);
+        let up = next_window_input().unwrap();
+        assert_eq!((up.kind, up.flags, up.code), (3, 0, 1));
+        assert_eq!(next_window_input().unwrap().kind, 5);
+        assert!(next_window_input().is_none());
+        desktop.switch_workspace(0, initial).unwrap();
+        desktop.focus_window(w).unwrap();
+        project_windows(&desktop, &windows);
+        assert_eq!(direct_input(), (a, false));
+        set_relative_pointer(a, true);
+        desktop.minimize_group(w).unwrap();
+        project_windows(&desktop, &windows);
+        assert_eq!(direct_input(), (0, false));
+        desktop.select_group_tab(w).unwrap();
+        project_windows(&desktop, &windows);
+        assert_eq!(direct_input(), (a, false));
+
+        set_relative_pointer(a, true);
+        desktop.move_focused_to_workspace(0, initial + 1).unwrap();
+        project_windows(&desktop, &windows);
+        assert_eq!(bs::bs_input_state().capture, 0);
+        desktop.focus_window(w).unwrap();
+        project_windows(&desktop, &windows);
+        let child = register(2, g, 60_000);
+        let rect = Rect { x: 2, y: 1, width: 66, height: 22 };
+        set_relative_pointer(a, true);
+        windows.subsurfaces.insert(child, (a, rect, true));
+        project_windows(&desktop, &windows);
+        assert_eq!(direct_input(), (a, true));
+        let base = bs::bs_surface_info(a).surface;
+        set_relative_pointer(a, false);
+        assert_eq!(SESSION.with(|s| s.pointer_target(base.x + 5, base.y + 3)), a);
+        assert!(pace(child, 7, 1, None, 50).unwrap().is_some());
+        assert_eq!(commit_frame(child, 7, 1), Some(1));
+        complete_publication(7, 1, true, 55);
+        unregister(child);
+        windows.subsurfaces.clear();
+
+        while next_window_input().is_some() {}
+        queue_direct(Input { window: a, kind: 1, code: 4, flags: 1, time: 87, ..Default::default() });
+        assert_eq!(next_window_input().unwrap().time, 87);
+        let damage = [Rect { x: -2, y: 3, width: 12, height: 4 },
+            Rect { x: 50, y: 1, width: 5, height: 4 }];
+        let frame = pace(a, 9, 1, Some(&damage), 100).unwrap().unwrap();
+        assert_eq!(frame.input_ns, 87);
+        assert_eq!(frame.damage, BsDamage { left: 0, top: 1, right: 55, bottom: 7 });
+        assert_eq!(pace(a, 9, 1, None, 101).unwrap(), Some(frame));
+        assert_eq!(commit_frame(a, 9, 1), Some(1));
+        assert!(pace(a, 0, 0, None, 102).is_err());
+        complete_publication(8, 1, true, 104);
+        assert!(pace(a, 0, 0, None, 105).is_err());
+        complete_publication(9, 1, true, 106);
+        windows.mapped.insert(a, (w, 9, 5));
+        assert!(!windows.retire_window(&mut desktop, a, w, 8, None));
+        assert!(!windows.accepts_software(a));
+        assert!(windows.retire_window(&mut desktop, a, w, 9, None));
+        assert!(windows.accepts_software(a));
+        let due = bs::bs_next_deadline(107, 0, u64::MAX);
+        assert!(due > 107 && pace(a, 0, 0, None, due - 1).is_err());
+        let next = pace(a, 0, 0, None, due).unwrap().unwrap();
+        assert!(next.sequence > frame.sequence);
+        assert_eq!(commit_frame(a, 0, 0), Some(next.sequence));
+        complete_publication(0, next.sequence, false, due);
+        set_relative_pointer(a, true);
+        unregister(a);
+        assert_eq!(bs::bs_input_state().capture, 0);
+        assert!(next_window_input().is_none());
+
+        let ids: alloc::vec::Vec<_> = (0..128).map(|_| register(1, g, 0)).collect();
+        assert!(ids.iter().all(|&id| id > a));
+        assert_eq!(register(1, g, 0), 0);
+        let tickets: alloc::vec::Vec<_> = (1..128).map(|_| bs::bs_producer_start()).collect();
+        assert!(tickets.iter().all(|&ticket| ticket > publisher));
+        assert_eq!(bs::bs_producer_start(), 0);
+        for ticket in tickets { assert!(bs::bs_producer_join(ticket)); }
+        begin_shutdown();
+        assert_eq!(register(1, g, 60_000), 0);
+        assert!(!can_retire_gpu());
+        assert!(bs::bs_producer_join(publisher));
+        assert!(!can_retire_gpu());
+        for id in ids { unregister(id); }
+        assert!(can_retire_gpu());
+    }
 }
