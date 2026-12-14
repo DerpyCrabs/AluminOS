@@ -470,8 +470,8 @@ fn selecting_tab_keeps_previous_pixels_until_matching_strip_arrives() {
     let red = [200, 0, 0, 255];
     let blue = [0, 0, 200, 255];
     let green = [0, 200, 0, 255];
-    desktop.set_content(b, image(100, 64, red)).unwrap();
-    desktop.set_content(a, image(100, 64, blue)).unwrap();
+    desktop.set_content(b, image(100, 68, red)).unwrap();
+    desktop.set_content(a, image(100, 68, blue)).unwrap();
     desktop.set_decoration(b, 7, 1, image(100, 100, green), vec![]).unwrap();
     desktop.select_group_tab(a).unwrap();
     let mut frame = Frame::new(240, 180, 960).unwrap();

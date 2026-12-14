@@ -60,6 +60,17 @@ static RELATIVE_POINTER_WINDOW:AtomicU64=AtomicU64::new(0);
 static SHARED_CLIPBOARD:spin::Mutex<Option<alloc::string::String>>=spin::Mutex::new(None);
 static CLIPBOARD_PUSH_PENDING:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 static CLIPBOARD_LAST_GEN:AtomicU64=AtomicU64::new(0);
+static DESKTOP_UI_SCALE_PERCENT:core::sync::atomic::AtomicU32=core::sync::atomic::AtomicU32::new(100);
+
+pub(crate) fn set_ui_scale_percent(percent: u32) {
+    DESKTOP_UI_SCALE_PERCENT.store(percent.clamp(100, 300), Ordering::Release);
+}
+pub(crate) fn ui_scale_percent() -> u32 {
+    DESKTOP_UI_SCALE_PERCENT.load(Ordering::Acquire)
+}
+pub(crate) fn desktop_dpi() -> u32 {
+    (96 * ui_scale_percent() + 50) / 100
+}
 
 pub(crate) fn clipboard_get()->Option<alloc::string::String>{
     SHARED_CLIPBOARD.lock().clone()
@@ -288,6 +299,12 @@ pub extern "C" fn aluminos_desktop_sdl_stop(){
 
 enum Update {
     Fullscreen(u64,bool),
+    ClientDecorated(u64,bool),
+    Position(u64,i32,i32),
+    Visible(u64,bool),
+    Subsurface { id: u64, parent: u64, rect: Rect, visible: bool },
+    BeginMove(u64),
+    Title(u64,alloc::string::String),
     Resume,
     Frame(u64,usize,u64,bool,u64,PublishedGpuImage,Option<alloc::vec::Vec<Rect>>),
     SoftwareFrame(u64,u64,Rect,aluminos_scene::Image),
@@ -298,7 +315,9 @@ impl Update {
     fn window(&self) -> u64 {
         match self {
             Self::Frame(id,..) | Self::SoftwareFrame(id,..) | Self::Fullscreen(id,..)
-                | Self::Close(id) | Self::Retire(id,..) => *id,
+                | Self::ClientDecorated(id,..) | Self::Position(id,..) | Self::Visible(id,..)
+                | Self::Subsurface { id, .. } | Self::BeginMove(id)
+                | Self::Title(id,..) | Self::Close(id) | Self::Retire(id,..) => *id,
             Self::Resume => 0,
         }
     }
@@ -343,6 +362,17 @@ fn push(update:Update){
     shell_owner().notify_input();
 }
 pub(crate) fn fullscreen(id:u64,enabled:bool){push(Update::Fullscreen(id,enabled));}
+pub(crate) fn client_decorated(id:u64,enabled:bool){push(Update::ClientDecorated(id,enabled));}
+pub(crate) fn set_position(id:u64,x:i32,y:i32){push(Update::Position(id,x,y));}
+pub(crate) fn set_visible(id:u64,visible:bool){
+    if !visible { WINDOW_INPUT.with(|queue|queue.retain(|e|e.window!=id)); }
+    push(Update::Visible(id,visible));
+}
+pub(crate) fn set_subsurface(id:u64,parent:u64,rect:Rect,visible:bool){
+    push(Update::Subsurface { id, parent, rect, visible });
+}
+pub(crate) fn begin_move(id:u64){push(Update::BeginMove(id));}
+pub(crate) fn set_title(id:u64,title:alloc::string::String){push(Update::Title(id,title));}
 pub(crate) fn close(id:u64){
     CLOSED_WINDOWS.with(|set| { set.insert(id); });
     unmap(id);
@@ -444,7 +474,13 @@ fn reject(chain: usize) {
 pub(crate) struct Windows {
     mapped: BTreeMap<u64,(WindowId,usize,u8)>,
     requested: BTreeMap<u64,Rect>,
+    positions: BTreeMap<u64,(i32,i32)>,
     fullscreen: alloc::collections::BTreeSet<u64>,
+    client_decorated: alloc::collections::BTreeSet<u64>,
+    hidden: alloc::collections::BTreeSet<u64>,
+    subsurfaces: BTreeMap<u64,(u64,Rect,bool)>,
+    subsurface_chains: BTreeMap<u64,usize>,
+    titles: BTreeMap<u64,alloc::string::String>,
 }
 impl Windows {
     pub(crate) fn application(&self, window: WindowId) -> Option<u8> {
@@ -452,6 +488,10 @@ impl Windows {
     }
     pub(crate) fn native_id(&self, window:WindowId)->Option<u64>{
         self.mapped.iter().find_map(|(&id,&(w,_,_))|(w==window).then_some(id))
+    }
+    pub(crate) fn title(&self, window: WindowId) -> Option<&str> {
+        let id = self.native_id(window)?;
+        self.titles.get(&id).map(alloc::string::String::as_str).filter(|t| !t.is_empty())
     }
 }
 static CLOSE_REQUESTS:LocalLock<alloc::collections::BTreeSet<u64>>=LocalLock::new(alloc::collections::BTreeSet::new());
@@ -582,6 +622,111 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                 }
             }
         }),
+        Update::ClientDecorated(id,enabled)=>owner.state(|s|{
+            let changed = if enabled {
+                s.sdl_windows.client_decorated.insert(id)
+            } else {
+                s.sdl_windows.client_decorated.remove(&id)
+            };
+            if changed && let Some(&(window,_,_))=s.sdl_windows.mapped.get(&id) {
+                let was_csd = s.desktop.is_client_decorated(window);
+                if let Err(err) = s.desktop.set_client_decorated(window, enabled) {
+                    crate::application_runtime::record(format_args!("desktop window={id} set_client_decorated({enabled}) failed: {err:?}"));
+                } else {
+                    if was_csd != enabled && !s.desktop.is_fullscreen(window)
+                        && let Some(current) = s.desktop.bounds(window)
+                    {
+                        let title = s.desktop.title_height();
+                        let target = if enabled {
+                            Rect {
+                                y: current.y.saturating_add(title as i32),
+                                height: current.height.saturating_sub(title).max(1),
+                                ..current
+                            }
+                        } else {
+                            Rect {
+                                y: current.y.saturating_sub(title as i32),
+                                height: current.height.saturating_add(title),
+                                ..current
+                            }
+                        };
+                        if let Ok(bounds) = aluminos_desktop::shell::fit_on_output_for(
+                            target,
+                            aluminos_desktop::shell::active_output(&s.desktop),
+                            s.desktop.panel_height(),
+                            if enabled { 0 } else { title },
+                        ) {
+                            let app = s.window_registry.live().find(|(_,_,w,_,_)| *w == window).map(|(app,_,_,_,_)| app);
+                            if let Some(app) = app {
+                                let _ = s.window_registry.set_bounds(&mut s.desktop, app, bounds);
+                            }
+                        }
+                    }
+                    if enabled {
+                        s.decoration_views.retain(|_, w| *w != window);
+                    }
+                    s.shell_revision += 1;
+                    if s.desktop.has_damage() {
+                        s.render();
+                    }
+                }
+            }
+        }),
+        Update::Position(id, x, y) => owner.state(|s| {
+            s.sdl_windows.positions.insert(id, (x, y));
+        }),
+        Update::Visible(id, visible) => owner.state(|s| {
+            if visible {
+                s.sdl_windows.hidden.remove(&id);
+                return;
+            }
+            s.sdl_windows.hidden.insert(id);
+            set_relative_pointer(id, false);
+            if let Some((w, _, _)) = s.sdl_windows.mapped.remove(&id) {
+                let app = s.window_registry.live().find(|(_, _, window, _, _)| *window == w).map(|(app, _, _, _, _)| app);
+                if let Some(app) = app {
+                    if let Ok(close) = s.window_registry.begin_close(app) {
+                        let _ = s.window_registry.finish_close(&mut s.desktop, close, true);
+                    }
+                }
+                focus = Some(s.desktop.focused());
+                s.shell_revision += 1;
+                s.render();
+            }
+        }),
+        Update::Subsurface { id, parent, rect, visible } => owner.state(|s| {
+            let previous = s.sdl_windows.subsurfaces.insert(id, (parent, rect, visible));
+            if let Some((old_parent, _, _)) = previous && old_parent != parent {
+                if let Some(&(pw, _, _)) = s.sdl_windows.mapped.get(&old_parent) {
+                    let _ = s.desktop.remove_subsurface(pw, id);
+                    if s.desktop.has_damage() { s.render(); }
+                }
+            }
+            if (!visible || rect.width == 0 || rect.height == 0)
+                && let Some(&(pw, _, _)) = s.sdl_windows.mapped.get(&parent)
+            {
+                let _ = s.desktop.remove_subsurface(pw, id);
+                if s.desktop.has_damage() { s.render(); }
+            }
+        }),
+        Update::BeginMove(id)=>owner.state(|s|{
+            if let Some(&(window,_,_))=s.sdl_windows.mapped.get(&id) {
+                let _ = s.desktop.begin_move(window);
+            }
+        }),
+        Update::Title(id,title)=>owner.state(|s|{
+            let changed = if title.is_empty() {
+                s.sdl_windows.titles.remove(&id).is_some()
+            } else if s.sdl_windows.titles.get(&id).map(alloc::string::String::as_str) != Some(title.as_str()) {
+                s.sdl_windows.titles.insert(id, title);
+                true
+            } else {
+                false
+            };
+            if changed && s.sdl_windows.mapped.contains_key(&id) {
+                s.shell_revision += 1;
+            }
+        }),
         Update::Resume=>{
             if let Err(error) = owner.with_gpu(|gpu| gpu.restore_desktop_queue()) {
                 crate::application_runtime::log_line(format_args!(
@@ -595,11 +740,20 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
             let width=image.width;
             let height=image.height;
             let closed = retired || CLOSED_WINDOWS.with(|set| set.contains(&id));
-            let blocked = mailbox && !closed && !owner.state(|s| {
-                let window = s.sdl_windows.mapped.get(&id).map(|entry| entry.0);
+            let (subsurface, hidden, parent_mapped) = owner.state(|s| {
+                let sub = s.sdl_windows.subsurfaces.get(&id).copied();
+                let parent_mapped = sub.and_then(|(p, _, _)| s.sdl_windows.mapped.get(&p).map(|e| e.0));
+                (sub, s.sdl_windows.hidden.contains(&id), parent_mapped)
+            });
+            let drop_acknowledged = !closed && match subsurface {
+                Some((_, rect, visible)) => !visible || rect.width == 0 || rect.height == 0 || parent_mapped.is_none(),
+                None => hidden,
+            };
+            let blocked = mailbox && !closed && !drop_acknowledged && !owner.state(|s| {
+                let window = parent_mapped.or_else(|| s.sdl_windows.mapped.get(&id).map(|entry| entry.0));
                 s.window_output_ready(window)
             });
-            let frame=match if closed { Err(0) } else if blocked { Err(1) } else { owner.import_window_image(&image) } {
+            let frame=match if closed { Err(0) } else if drop_acknowledged { Err(2) } else if blocked { Err(1) } else { owner.import_window_image(&image) } {
                 Ok(frame)=>frame.with_opaque_alpha(),
                 Err(error)=>{
                     let image=if error==1 {
@@ -615,6 +769,9 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         });
                         let Some(image)=displaced else{return false;};
                         image
+                    } else if error == 2 {
+                        presented(chain, receipt);
+                        image
                     } else {
                         reject(chain);
                         if !closed {
@@ -628,14 +785,53 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
             };
             let mut adopted = false;
             owner.state(|s|{
+                if let Some((parent_id, rect, visible)) = s.sdl_windows.subsurfaces.get(&id).copied() {
+                    if !visible || rect.width == 0 || rect.height == 0 {
+                        presented(chain, receipt);
+                        adopted = true;
+                        return;
+                    }
+                    let Some(&(parent_window, _, _)) = s.sdl_windows.mapped.get(&parent_id) else {
+                        presented(chain, receipt);
+                        adopted = true;
+                        return;
+                    };
+                    if let Err(err) = s.desktop.set_subsurface_gpu_content(parent_window, id, rect, frame, damage.as_deref()) {
+                        crate::application_runtime::record(format_args!("desktop subsurface={id} parent={parent_id} failed: {err:?}"));
+                        return;
+                    }
+                    s.sdl_windows.subsurface_chains.insert(id, chain);
+                    s.window_publication(parent_window, chain, receipt);
+                    adopted = true;
+                    s.render();
+                    return;
+                }
+                if s.sdl_windows.hidden.contains(&id) {
+                    presented(chain, receipt);
+                    adopted = true;
+                    return;
+                }
                 let fullscreen=s.sdl_windows.fullscreen.contains(&id);
+                let csd=s.sdl_windows.client_decorated.contains(&id);
+                let title = if csd { 0 } else { s.desktop.title_height() };
                 if !s.sdl_windows.mapped.contains_key(&id) {
-                    let bounds=Rect{x:0,y:0,width,height:height.saturating_add(s.desktop.title_height())};
-                    let Ok(bounds)=aluminos_desktop::shell::fit_on_output(bounds,aluminos_desktop::shell::active_output(&s.desktop)) else {
+                    let (px, py) = s.sdl_windows.positions.get(&id).copied().unwrap_or((0, 0));
+                    let bounds=Rect{x:px,y:py,width,height:height.saturating_add(title)};
+                    let Ok(bounds)=aluminos_desktop::shell::fit_on_output_for(
+                        bounds,
+                        aluminos_desktop::shell::active_output(&s.desktop),
+                        s.desktop.panel_height(),
+                        title,
+                    ) else {
                         crate::application_runtime::record(format_args!("desktop window={id} fit_on_output failed for {width}x{height}"));
                         return;
                     };
-                    let Ok(app)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,bounds,Color::rgba(0,0,0,255)) else {
+                    let initial_bounds = if csd && bounds.height < s.desktop.title_height() {
+                        Rect { height: s.desktop.title_height(), ..bounds }
+                    } else {
+                        bounds
+                    };
+                    let Ok(app)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,initial_bounds,Color::rgba(0,0,0,255)) else {
                         crate::application_runtime::record(format_args!("desktop window={id} registry create failed"));
                         return;
                     };
@@ -643,6 +839,12 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                         crate::application_runtime::record(format_args!("desktop window={id} missing registered window"));
                         return;
                     };
+                    if csd {
+                        let _ = s.desktop.set_client_decorated(w, true);
+                        if initial_bounds != bounds {
+                            let _ = s.window_registry.set_bounds(&mut s.desktop, app, bounds);
+                        }
+                    }
                     let source = crate::shell_native::launch_workspace(application >> 8);
                     let app_name = match application as u8 {
                         3 => "vkquake.desktop",
@@ -668,6 +870,24 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                     crate::application_runtime::record(format_args!("desktop SDL window={id} frame={width}x{height}"));
                     focus = Some(s.desktop.focused());
                     s.sdl_windows.mapped.insert(id, (w,chain,application as u8));
+                } else if !fullscreen {
+                    let w = s.sdl_windows.mapped[&id].0;
+                    if let Some(current) = s.desktop.bounds(w)
+                        && (current.width != width || current.height != height.saturating_add(title))
+                    {
+                        let target = Rect { x: current.x, y: current.y, width, height: height.saturating_add(title) };
+                        if let Ok(bounds) = aluminos_desktop::shell::fit_on_output_for(
+                            target,
+                            aluminos_desktop::shell::active_output(&s.desktop),
+                            s.desktop.panel_height(),
+                            title,
+                        ) {
+                            let app = s.window_registry.live().find(|(_,_,window,_,_)| *window == w).map(|(app,_,_,_,_)| app);
+                            if let Some(app) = app && s.window_registry.set_bounds(&mut s.desktop, app, bounds).is_ok() {
+                                s.shell_revision += 1;
+                            }
+                        }
+                    }
                 }
                 let Some(entry) = s.sdl_windows.mapped.get_mut(&id) else { return; };
                 if let Err(err) = s.desktop.set_configured_gpu_content(entry.0,frame,0,damage.as_deref()) {
@@ -685,16 +905,41 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
         Update::SoftwareFrame(id,application,requested,image)=>{
             if CLOSED_WINDOWS.with(|set| set.contains(&id)) { return true; }
             owner.state(|s|{
+                if s.sdl_windows.hidden.contains(&id) || s.sdl_windows.subsurfaces.contains_key(&id) {
+                    return;
+                }
+                // Never overwrite an active Vulkan/DXGI swapchain with a stray
+                // GDI BeginPaint/EndPaint software surface.
+                if s.sdl_windows.mapped.get(&id).is_some_and(|&(_, chain, _)| chain != 0) {
+                    return;
+                }
                 let fullscreen=s.sdl_windows.fullscreen.contains(&id);
-                let title = s.desktop.title_height();
+                let csd=s.sdl_windows.client_decorated.contains(&id);
+                let title = if csd { 0 } else { s.desktop.title_height() };
                 let outer = Rect { y:requested.y.saturating_sub(title as i32),
                     height:requested.height.saturating_add(title), ..requested };
-                let Ok(bounds)=aluminos_desktop::shell::fit_on_output(outer,aluminos_desktop::shell::active_output(&s.desktop)) else { return; };
+                let Ok(bounds)=aluminos_desktop::shell::fit_on_output_for(
+                    outer,
+                    aluminos_desktop::shell::active_output(&s.desktop),
+                    s.desktop.panel_height(),
+                    title,
+                ) else { return; };
                 if !s.sdl_windows.mapped.contains_key(&id) {
-                    let Ok(app)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,bounds,Color::rgba(0,0,0,255)) else {
+                    let initial_bounds = if csd && bounds.height < s.desktop.title_height() {
+                        Rect { height: s.desktop.title_height(), ..bounds }
+                    } else {
+                        bounds
+                    };
+                    let Ok(app)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Application,initial_bounds,Color::rgba(0,0,0,255)) else {
                         return;
                     };
                     let Some(w)=s.window_registry.window(app) else { return; };
+                    if csd {
+                        let _ = s.desktop.set_client_decorated(w, true);
+                        if initial_bounds != bounds {
+                            let _ = s.window_registry.set_bounds(&mut s.desktop, app, bounds);
+                        }
+                    }
                     let source = crate::shell_native::launch_workspace(application >> 8);
                     let app_name = match application as u8 {
                         3 => "vkquake.desktop",
@@ -731,19 +976,100 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                 if s.desktop.has_damage() { s.render(); }
             });
         }
-        Update::Retire(id,chain)=>owner.state(|s|{
-            if let Some((w,current,_))=s.sdl_windows.mapped.get(&id) && *current==chain {
-                if let Err(err) = s.desktop.clear_content(*w) {
-                    crate::application_runtime::record(format_args!("desktop window={id} clear_content failed: {err:?}"));
-                } else if s.desktop.has_damage() {
-                    s.render();
-                }
+        Update::Retire(id,chain)=>{
+            // Query target window/subsurface screen rect without holding the
+            // state lock across GPU snapshot / lease collection.
+            enum RetireTarget {
+                None,
+                Subsurface(WindowId, Rect),
+                Window(WindowId, Rect),
             }
-        }),
+            let target = owner.state(|s| {
+                if s.sdl_windows.subsurface_chains.get(&id) == Some(&chain) {
+                    if let Some(&(parent_id, rect, _)) = s.sdl_windows.subsurfaces.get(&id)
+                        && let Some(&(pw, _, _)) = s.sdl_windows.mapped.get(&parent_id)
+                        && let Some(bounds) = s.desktop.bounds(pw)
+                    {
+                        let frameless = s.desktop.is_fullscreen(pw) || s.desktop.is_client_decorated(pw);
+                        let inset = if frameless { 0 } else { s.desktop.title_height() };
+                        let screen = Rect {
+                            x: bounds.x.saturating_add(rect.x),
+                            y: bounds.y.saturating_add(inset as i32).saturating_add(rect.y),
+                            width: rect.width,
+                            height: rect.height,
+                        };
+                        return RetireTarget::Subsurface(pw, screen);
+                    }
+                    s.sdl_windows.subsurface_chains.remove(&id);
+                    return RetireTarget::None;
+                }
+                if let Some(&(w, current, _)) = s.sdl_windows.mapped.get(&id) && current == chain
+                    && let Some(bounds) = s.desktop.bounds(w)
+                {
+                    let frameless = s.desktop.is_fullscreen(w) || s.desktop.is_client_decorated(w);
+                    let inset = if frameless { 0 } else { s.desktop.title_height() };
+                    let body = Rect {
+                        x: bounds.x,
+                        y: bounds.y.saturating_add(inset as i32),
+                        width: bounds.width,
+                        height: bounds.height.saturating_sub(inset),
+                    };
+                    return RetireTarget::Window(w, body);
+                }
+                RetireTarget::None
+            });
+            let snapshot = match target {
+                RetireTarget::None => None,
+                RetireTarget::Subsurface(_, rect) | RetireTarget::Window(_, rect) => {
+                    owner.has_gpu().then(|| owner.with_gpu(|gpu| gpu.snapshot_rect(rect))).flatten()
+                }
+            };
+            let released = owner.state(|s| match target {
+                RetireTarget::None => false,
+                RetireTarget::Subsurface(pw, _) => {
+                    if s.sdl_windows.subsurface_chains.get(&id) == Some(&chain) {
+                        s.sdl_windows.subsurface_chains.remove(&id);
+                        let _ = s.desktop.replace_subsurface_quiet(pw, id, snapshot);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                RetireTarget::Window(w, _) => {
+                    if s.sdl_windows.mapped.get(&id).is_some_and(|&(mw, current, _)| mw == w && current == chain) {
+                        if let Err(err) = s.desktop.replace_content_quiet(w, snapshot) {
+                            crate::application_runtime::record(format_args!("desktop window={id} replace_content_quiet failed: {err:?}"));
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+            });
+            if released && owner.has_gpu() {
+                let _ = owner.with_gpu(|gpu| gpu.collect_gpu_images());
+            }
+        }
         Update::Close(id)=>owner.state(|s|{
             set_relative_pointer(id, false);
             s.sdl_windows.fullscreen.remove(&id);
+            s.sdl_windows.client_decorated.remove(&id);
+            s.sdl_windows.hidden.remove(&id);
             s.sdl_windows.requested.remove(&id);
+            s.sdl_windows.positions.remove(&id);
+            s.sdl_windows.titles.remove(&id);
+            if let Some(chain) = s.sdl_windows.subsurface_chains.remove(&id) {
+                reject(chain);
+            }
+            if let Some((parent_id, _, _)) = s.sdl_windows.subsurfaces.remove(&id)
+                && let Some(&(pw, _, _)) = s.sdl_windows.mapped.get(&parent_id)
+            {
+                if s.desktop.remove_subsurface(pw, id).is_ok() && s.desktop.has_damage() {
+                    s.render();
+                }
+            }
             if let Some((w,chain,_))=s.sdl_windows.mapped.remove(&id){
                 if chain != 0 { reject(chain); }
                 let app = s.window_registry.live().find(|(_,_,window,_,_)|*window==w).map(|(app,_,_,_,_)| app);

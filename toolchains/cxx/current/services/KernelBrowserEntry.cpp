@@ -1812,10 +1812,10 @@ u32 AluminOSShell::open_context_menu(u64 view, u32 width, u32 height, InstallBin
     auto url = URL::Parser::basic_parse("resource://ladybird/desktop/context-menu.html"sv).value();
     return open_application_document(view, width, height, move(url), {}, installer, nullptr, true).status;
 }
-u32 AluminOSShell::open_applet_surface(u64 view, u32 width, u32 height, u64 output,
+u32 AluminOSShell::open_applet_surface(u64 view, u32 width, u32 height, u32 max_height, u32 output_height, u64 output,
     StringView menu, bool keyboard, u64 group, bool context, InstallBindings installer)
 {
-    if (!installer || !output || !menu.is_one_of("task"sv, "launcher"sv, "sound"sv, "resources"sv, "clock"sv, "calendar"sv, "power"sv, "network"sv, "clipboard"sv, "keyboard"sv, "notifications"sv, "toast"sv, "audio-osd"sv, "blackout"sv))
+    if (!installer || !output || !menu.is_one_of("task"sv, "launcher"sv, "sound"sv, "resources"sv, "clock"sv, "calendar"sv, "battery"sv, "power"sv, "network"sv, "clipboard"sv, "keyboard"sv, "notifications"sv, "toast"sv, "audio-osd"sv, "blackout"sv))
         return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     StringView service;
     if (menu == "sound"sv) service = "&service=Sound"sv;
@@ -1824,14 +1824,21 @@ u32 AluminOSShell::open_applet_surface(u64 view, u32 width, u32 height, u64 outp
     if (menu == "keyboard"sv) service = "&service=Keyboard"sv;
     if (menu == "clipboard"sv) service = "&service=Clipboard"sv;
     if (menu == "network"sv) service = "&service=Network"sv;
+    if (menu == "battery"sv) service = "&service=Battery"sv;
     if (menu == "power"sv) service = "&service=Power"sv;
     if (menu == "calendar"sv) service = "&service=Calendar"sv;
+    double scale = AluminOS::default_device_pixel_ratio();
+    if (scale <= 0.0) scale = 1.0;
+    auto to_css = [scale](u32 px) { return static_cast<u32>(max(1L, lround(px / scale))); };
+    auto css_width = to_css(width);
+    auto css_max_height = to_css(max_height ? max_height : height);
+    auto css_output_height = to_css(output_height ? output_height : height);
     auto entry = !service.is_empty() || menu.is_one_of("launcher"sv, "task"sv, "toast"sv) ? "group.html"sv : "index.html"sv;
     auto address = menu.is_one_of("audio-osd"sv, "blackout"sv)
         ? MUST(String::formatted("resource://ladybird/desktop/group.html#page={}&output={}&viewId={}", menu, output, view))
         : MUST(String::formatted(
         "resource://ladybird/desktop/{}#menu={}&output={}&viewId={}&keys={}&popupLeft=0&popupTop=0&popupWidth={}&maxWidth={}&popupMaxHeight={}&outputHeight={}{}",
-        entry, menu, output, view, keyboard ? 1 : 0, width, width, height, height, service));
+        entry, menu, output, view, keyboard ? 1 : 0, css_width, css_width, css_max_height, css_output_height, service));
     if (menu == "task"sv) {
         if (!group) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
         address = MUST(String::formatted("{}&group={}&context={}", address, group, context ? 1 : 0));

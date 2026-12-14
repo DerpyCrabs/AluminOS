@@ -1,30 +1,41 @@
 /// Device-independent output level. Keep mute and the saved level in one
 /// atomic word so that input and PCM workers never need a shared lock.
-pub(crate) struct OutputVolume(core::sync::atomic::AtomicU8);
+pub(crate) struct OutputVolume(core::sync::atomic::AtomicU8, core::sync::atomic::AtomicU32);
 pub(crate) static OUTPUT_VOLUME: OutputVolume = OutputVolume::new();
 #[derive(Clone, Copy)]
 pub(crate) enum Adjustment { Louder, Quieter, ToggleMute }
 
 impl OutputVolume {
     const MUTED: u8 = 128;
-    const fn new() -> Self { Self(core::sync::atomic::AtomicU8::new(100)) }
+    const fn new() -> Self {
+        Self(
+            core::sync::atomic::AtomicU8::new(100),
+            core::sync::atomic::AtomicU32::new(0),
+        )
+    }
 
     pub(crate) fn setting(&self) -> (u8, bool) {
         let state = self.0.load(core::sync::atomic::Ordering::Relaxed);
         (state & !Self::MUTED, state & Self::MUTED != 0)
     }
 
+    pub(crate) fn generation(&self) -> u32 {
+        self.1.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn set_level(&self, percent: u8) -> bool {
         if percent > 100 { return false; }
-        use core::sync::atomic::Ordering::Relaxed;
+        use core::sync::atomic::Ordering::{AcqRel, Relaxed};
         let _ = self.0.try_update(Relaxed, Relaxed, |state| Some((state & Self::MUTED) | percent));
+        self.1.fetch_add(1, AcqRel);
         true
     }
 
     pub(crate) fn set_muted(&self, muted: bool) {
-        use core::sync::atomic::Ordering::Relaxed;
+        use core::sync::atomic::Ordering::{AcqRel, Relaxed};
         if muted { self.0.fetch_or(Self::MUTED, Relaxed); }
         else { self.0.fetch_and(!Self::MUTED, Relaxed); }
+        self.1.fetch_add(1, AcqRel);
     }
 
     pub(crate) fn percent(&self) -> u8 {
@@ -33,7 +44,7 @@ impl OutputVolume {
     }
 
     pub(crate) fn adjust(&self, change: Adjustment) {
-        use core::sync::atomic::Ordering::Relaxed;
+        use core::sync::atomic::Ordering::{AcqRel, Relaxed};
         let _ = self.0.try_update(Relaxed, Relaxed, |state| {
             let level = state & !Self::MUTED;
             Some(match change {
@@ -42,6 +53,7 @@ impl OutputVolume {
                 Adjustment::ToggleMute => state ^ Self::MUTED,
             })
         });
+        self.1.fetch_add(1, AcqRel);
     }
 }
 #[cfg(test)]

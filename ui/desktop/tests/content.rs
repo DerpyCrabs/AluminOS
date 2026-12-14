@@ -32,17 +32,17 @@ fn owned_window_surface_is_clipped_below_title_and_replaced() {
     let mut frame=Frame::new(32,48,128).unwrap();
     desktop.render(&mut frame);
     let pixel=|f:&Frame,x:usize,y:usize| -> [u8;4] { f.bytes()[y*128+x*4..y*128+x*4+4].try_into().unwrap() };
-    assert_eq!(pixel(&frame,2,38),[60,86,140,255]);
-    assert_eq!(pixel(&frame,2,39),[255,0,0,255]);
+    assert_eq!(pixel(&frame,2,34),[60,86,140,255]);
+    assert_eq!(pixel(&frame,2,35),[255,0,0,255]);
     assert_eq!(pixel(&frame,21,42),[255,0,0,255]);
-    assert_eq!(pixel(&frame,22,39),[24,28,38,255]);
+    assert_eq!(pixel(&frame,22,35),[24,28,38,255]);
     assert_eq!(pixel(&frame,2,43),[24,28,38,255]);
     let mut replacement=Frame::new(1,1,4).unwrap();
     replacement.bytes_mut().copy_from_slice(&[0,255,0,255]);
     desktop.set_content(window,replacement.freeze().unwrap()).unwrap();
     desktop.render(&mut frame);
-    assert_eq!(pixel(&frame,2,39),[0,255,0,255]);
-    assert_eq!(pixel(&frame,3,39),[0,0,0,255]);
+    assert_eq!(pixel(&frame,2,35),[0,255,0,255]);
+    assert_eq!(pixel(&frame,3,35),[0,0,0,255]);
 }
 
 #[test]
@@ -112,9 +112,9 @@ fn direct_chrome_matches_composition_without_touching_browser_body() {
     let mut pool = SurfacePool::new(1);
     let id = pool.create(32,48,128,PixelFormat::Bgra8Premultiplied).unwrap();
     let frame = pool.begin_write(id).unwrap();
-    for p in frame.bytes_mut()[36*128..].chunks_exact_mut(4) { p.copy_from_slice(&[70,80,90,255]); }
+    for p in frame.bytes_mut()[32*128..].chunks_exact_mut(4) { p.copy_from_slice(&[70,80,90,255]); }
     pool.finish_write(id).unwrap();
-    desktop.set_content(window, pool.image(id).unwrap().region(0,36,32,12).unwrap()).unwrap();
+    desktop.set_content(window, pool.image(id).unwrap().region(0,32,32,16).unwrap()).unwrap();
     let mut expected = Frame::new(32,48,128).unwrap();
     desktop.render(&mut expected);
     desktop.clear_content(window).unwrap();
@@ -149,11 +149,11 @@ fn pending_damage_restores_removed_content_without_repainting_clean_output() {
     let mut frame=Frame::new(200,100,800).unwrap();
     assert_eq!(d.render_pending(&mut frame).unwrap(),vec![Rect{x:0,y:0,width:200,height:100}]);
     assert!(d.render_pending(&mut frame).unwrap().is_empty());
-    let mut body=Frame::new(120,44,480).unwrap();
+    let mut body=Frame::new(120,48,480).unwrap();
     for p in body.bytes_mut().chunks_exact_mut(4) {p.copy_from_slice(&[30,40,50,255]);}
     d.set_content(w,body.freeze().unwrap()).unwrap();
     let dirty=d.render_pending(&mut frame).unwrap();
-    assert_eq!(dirty,vec![Rect{x:10,y:46,width:120,height:44}]);
+    assert_eq!(dirty,vec![Rect{x:10,y:42,width:120,height:48}]);
     let mut full=Frame::new(200,100,800).unwrap();d.render(&mut full);
     assert_eq!(frame,full);
     // A clean sentinel is deliberately outside the invalidated window extent.
@@ -198,7 +198,7 @@ fn replacement_content_compares_dirty_tiles_and_skips_unchanged_pixels() {
     let mut output=Frame::new(128,100,512).unwrap();d.render_pending(&mut output).unwrap();
     source.bytes_mut()[40*512+40*4..40*512+40*4+4].copy_from_slice(&[40,50,60,255]);
     d.set_content(w,snapshot(&source)).unwrap();
-    assert_eq!(d.render_pending(&mut output).unwrap(),vec![Rect{x:32,y:68,width:32,height:32}]);
+    assert_eq!(d.render_pending(&mut output).unwrap(),vec![Rect{x:32,y:64,width:32,height:32}]);
     let mut full=Frame::new(128,100,512).unwrap();d.render(&mut full);assert_eq!(output,full);
     d.set_content(w,source.freeze().unwrap()).unwrap();assert!(d.render_pending(&mut output).unwrap().is_empty());
 }

@@ -7,6 +7,30 @@ use aluminos_input::{
     Capabilities, Error, Event, InputSink, InputSource, Led,
     ps2::Set1Decoder,
 };
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+static PS2_PROBED: AtomicBool = AtomicBool::new(false);
+static PS2_POLLS: AtomicU64 = AtomicU64::new(0);
+static PS2_BYTES: AtomicU64 = AtomicU64::new(0);
+static PS2_AUX_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static PS2_EVENTS: AtomicU64 = AtomicU64::new(0);
+static PS2_LAST_STATUS: AtomicU8 = AtomicU8::new(0);
+static PS2_LAST_BYTE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn describe(out: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        out,
+        "ps2 probed={} polls={} st={:#04x} bytes={} aux={} events={} last={:#04x}",
+        PS2_PROBED.load(Ordering::Relaxed),
+        PS2_POLLS.load(Ordering::Relaxed),
+        PS2_LAST_STATUS.load(Ordering::Relaxed),
+        PS2_BYTES.load(Ordering::Relaxed),
+        PS2_AUX_SKIPPED.load(Ordering::Relaxed),
+        PS2_EVENTS.load(Ordering::Relaxed),
+        PS2_LAST_BYTE.load(Ordering::Relaxed),
+    );
+}
 
 const PS2_DATA_PORT: u64 = 0x60;
 const PS2_STATUS_PORT: u64 = 0x64;
@@ -145,6 +169,8 @@ impl NativePs2 {
             scan_ack = Some(ack as u8);
         }
         drain_output(host, &status, &data);
+        PS2_PROBED.store(true, Ordering::Release);
+        PS2_LAST_STATUS.store(initial, Ordering::Relaxed);
 
         Some(Self {
             host,
@@ -183,6 +209,7 @@ impl InputSource for NativePs2 {
     }
 
     fn poll(&mut self, budget: usize, sink: &mut dyn InputSink) -> Result<usize, Error> {
+        PS2_POLLS.fetch_add(1, Ordering::Relaxed);
         let limit = budget.min(64);
         let mut events = [Event::Resynchronize; 32];
         let mut emitted = 0usize;
@@ -194,6 +221,7 @@ impl InputSource for NativePs2 {
                 .host
                 .io_read(&self.status, 0, Width::U8)
                 .map_err(|_| Error::Device)? as u8;
+            PS2_LAST_STATUS.store(st, Ordering::Relaxed);
             if st == 0xff || (st & STATUS_OBF) == 0 {
                 break;
             }
@@ -201,18 +229,22 @@ impl InputSource for NativePs2 {
                 .host
                 .io_read(&self.data, 0, Width::U8)
                 .map_err(|_| Error::Device)? as u8;
+            PS2_BYTES.fetch_add(1, Ordering::Relaxed);
+            PS2_LAST_BYTE.store(byte, Ordering::Relaxed);
             processed += 1;
             // Skip auxiliary (PS/2 mouse/touchpad) bytes so they never desync keyboard decoding.
             if (st & STATUS_AUXB) != 0 {
+                PS2_AUX_SKIPPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if let Some(event) = self.decoder.feed(byte) {
-                crate::intel_backlight::observe_event(event);
+                observe_media_key(event);
                 events[emitted] = event;
                 emitted += 1;
             }
         }
         if emitted > 0 {
+            PS2_EVENTS.fetch_add(emitted as u64, Ordering::Relaxed);
             sink.batch_at(&events[..emitted], observed_ns);
         }
         Ok(processed)
@@ -221,4 +253,20 @@ impl InputSource for NativePs2 {
     fn set_led(&mut self, _led: Led, _enabled: bool) -> Result<(), Error> {
         Ok(())
     }
+}
+
+fn observe_media_key(event: Event) {
+    use aluminos_input::{Key, KeyState, MediaKey};
+    use crate::audio_session::Adjustment;
+    crate::intel_backlight::observe_event(event);
+    let Event::Key { key: Key::Media(key), state } = event else {
+        return;
+    };
+    let change = match (key, state) {
+        (MediaKey::VolumeUp, KeyState::Pressed | KeyState::Repeat) => Adjustment::Louder,
+        (MediaKey::VolumeDown, KeyState::Pressed | KeyState::Repeat) => Adjustment::Quieter,
+        (MediaKey::Mute, KeyState::Pressed) => Adjustment::ToggleMute,
+        _ => return,
+    };
+    crate::audio_session::OUTPUT_VOLUME.adjust(change);
 }

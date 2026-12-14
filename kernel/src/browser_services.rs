@@ -201,6 +201,34 @@ impl State {
     pub fn configure_applied(&mut self,view:u64,generation:u64) {
         if let Some(configure)=self.configures.get_mut(&view) {configure.applied=generation;}
     }
+    pub(crate) fn reflow_ui_scale(&mut self) -> Option<Vec<(WindowId, u64, u32, u32)>> {
+        let title_height = self.desktop.title_height();
+        let live: Vec<_> = self.window_registry.live()
+            .filter(|(_, _, _, _, closing)| !closing)
+            .map(|(app, view, window, _, _)| (app, view, window))
+            .collect();
+        let mut resizes = Vec::new();
+        for (app, view, window) in live {
+            let _ = self.window_registry.observe_bounds(&self.desktop, app);
+            if self.sdl_windows.native_id(window).is_some() { continue; }
+            let Some(bounds) = self.desktop.bounds(window) else { continue; };
+            if self.desktop.is_fullscreen(window) { continue; }
+            let Some(height) = bounds.height.checked_sub(title_height).filter(|&h| h > 0) else { continue; };
+            self.next_configure = self.next_configure.checked_add(1)?;
+            let generation = self.next_configure;
+            self.configures.insert(view.0, Configure {
+                generation,
+                applied: generation,
+                bounds,
+                pending: false,
+                reflow: false,
+                maximize: None,
+                fullscreen: None,
+            });
+            resizes.push((window, generation, bounds.width, height));
+        }
+        Some(resizes)
+    }
     pub fn header_target(&self, parent: u64) -> Option<(u64, aluminos_scene::Rect)> {
         let request = self.configures.get(&parent)?;
         (request.pending && request.fullscreen != Some(true))

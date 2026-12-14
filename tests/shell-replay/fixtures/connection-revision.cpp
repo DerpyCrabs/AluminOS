@@ -28,8 +28,8 @@ struct Power { int flags, percent, ac, minutes; unsigned char profile; int rate_
 Power aluminos_shell_power_v1() { return {-1, 0, 0, 0, 1, -1}; }
 int aluminos_shell_wifi_count_v1() { return -1; }
 unsigned aluminos_shell_input_method_v1() { return 0; }
-struct Mixer { unsigned available, level, muted; };
-Mixer aluminos_shell_mixer_v1() { return {1, 80, 0}; }
+struct Mixer { unsigned available, level, muted, brightness_percent, volume_gen, brightness_gen; };
+Mixer aluminos_shell_mixer_v1() { return {1, 80, 0, 50, 0, 0}; }
 ShellWindow window_record{1, 1, 32, 72, 960, 640, 0, 0};
 ShellWindow aluminos_shell_window_v1(u32) { return window_record; }
 Metadata metadata(u64) { return {String("Browser"), String("https://aluminos.test")}; }

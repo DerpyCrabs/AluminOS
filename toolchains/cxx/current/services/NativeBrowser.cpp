@@ -222,8 +222,10 @@ void NativeBrowserView::finish_clipboard_read(u64 request, Optional<ByteString> 
 void NativeBrowserView::resize(Web::DevicePixelSize size)
 {
     VERIFY(!size.is_empty());
-    if (m_size == size) return;
+    auto target_dpr = default_device_pixel_ratio();
+    if (m_size == size && m_device_pixel_ratio == target_dpr) return;
     m_size = size;
+    m_device_pixel_ratio = target_dpr;
     m_frame_capture = nullptr;
     page().async_set_native_viewport(size, device_pixel_ratio(), is_fullscreen(), {});
     handle_resize();
@@ -233,11 +235,16 @@ ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCaptur
     if (!m_displayed) return Error::from_errno(EACCES);
     if (capture->view != m_native_id) return Error::from_errno(EINVAL);
     if (capture->width > INT_MAX || capture->height > INT_MAX) return Error::from_errno(EINVAL);
+    auto target_dpr = default_device_pixel_ratio();
+    bool dpr_changed = m_device_pixel_ratio != target_dpr;
+    m_device_pixel_ratio = target_dpr;
     m_frame_capture = capture;
     m_size = { capture->width, capture->height };
     if (fullscreen.has_value()) set_is_fullscreen(fullscreen.value());
     page().async_set_native_viewport(m_size, device_pixel_ratio(), is_fullscreen(), move(capture));
     handle_resize();
+    if (dpr_changed && refresh_browser_snapshot)
+        refresh_browser_snapshot();
     return {};
 }
 void NativeBrowserView::retire(NonnullRefPtr<NativeRetirement> retirement)

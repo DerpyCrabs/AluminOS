@@ -374,7 +374,9 @@ impl Port {
             return;
         }
         let target_millinits = DEFAULT_OLED_NITS.saturating_mul(1000);
-        let _ = write_edp_luminance_millinits(target_millinits, |tx, rx| self.exchange(bus, tx, rx));
+        if let Ok(applied) = write_edp_luminance_millinits(target_millinits, |tx, rx| self.exchange(bus, tx, rx)) {
+            super::intel_backlight::mark_available(applied / 1000);
+        }
         // Only toggle DPCD 0x720 bit 0 when the panel advertises AUX enable cap;
         // PIN-enable panels (e.g. ThinkPad OLED general_cap1=0x9b) enable via PP_CONTROL.
         if enable_display && caps.general_cap1 & 0x04 != 0 {

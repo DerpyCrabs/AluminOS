@@ -11,11 +11,12 @@ pub struct ViewId(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRole { Browser, Application, Shell }
 pub const PANEL_HEIGHT:u32=32;
+pub const TITLE_HEIGHT:u32=32;
 /// Native frame layout, independent of frontend DOM refresh. The overlay itself
 /// occupies the full output; ordinary/app frames keep their complete title and
 /// a positive content viewport below its panel.
 pub fn fit_window(desktop:&Desktop,bounds:Rect)->Result<Rect,Error> {
-    fit_to_output(bounds,desktop.width,desktop.height)
+    fit_to_output_for(bounds,desktop.width,desktop.height,desktop.panel_height(),desktop.title_height())
 }
 /// New windows follow the focused window's monitor, then the pointer, then
 /// the primary output. Existing windows may still span monitor boundaries.
@@ -26,7 +27,7 @@ pub fn active_output(desktop:&Desktop)->Rect {
     layout.outputs()[index]
 }
 pub fn fit_on_output(bounds:Rect,output:Rect)->Result<Rect,Error> {
-    fit_on_output_for(bounds, output, PANEL_HEIGHT, 36)
+    fit_on_output_for(bounds, output, PANEL_HEIGHT, TITLE_HEIGHT)
 }
 pub fn fit_on_output_for(bounds:Rect,output:Rect,panel_height:u32,title_height:u32)->Result<Rect,Error> {
     let local=Rect{x:bounds.x.saturating_sub(output.x),y:bounds.y.saturating_sub(output.y),..bounds};
@@ -36,7 +37,7 @@ pub fn fit_on_output_for(bounds:Rect,output:Rect,panel_height:u32,title_height:u
 /// Shell geometry requires its panel, complete title and positive body.
 /// Hardware may advertise smaller modes; its consumer must suspend those.
 pub fn validate_output(width:u32,height:u32)->Result<(),Error> {
-    validate_output_for(width, height, PANEL_HEIGHT, 36)
+    validate_output_for(width, height, PANEL_HEIGHT, TITLE_HEIGHT)
 }
 pub fn validate_output_for(width:u32,height:u32,panel_height:u32,title_height:u32)->Result<(),Error> {
     let min_height = panel_height.saturating_add(title_height).saturating_add(1);
@@ -46,14 +47,14 @@ pub fn validate_output_for(width:u32,height:u32,panel_height:u32,title_height:u3
     Ok(())
 }
 pub fn work_area(output: Rect) -> Result<Rect, Error> {
-    work_area_for(output, PANEL_HEIGHT, 36)
+    work_area_for(output, PANEL_HEIGHT, TITLE_HEIGHT)
 }
 pub fn work_area_for(output: Rect, panel_height: u32, title_height: u32) -> Result<Rect, Error> {
     validate_output_for(output.width, output.height, panel_height, title_height)?;
     Ok(Rect { height: output.height - panel_height, ..output })
 }
 fn fit_to_output(bounds:Rect,width:u32,height:u32)->Result<Rect,Error> {
-    fit_to_output_for(bounds, width, height, PANEL_HEIGHT, 36)
+    fit_to_output_for(bounds, width, height, PANEL_HEIGHT, TITLE_HEIGHT)
 }
 fn fit_to_output_for(bounds:Rect,width:u32,height:u32,panel_height:u32,title_height:u32)->Result<Rect,Error> {
     let area = work_area_for(Rect { x: 0, y: 0, width, height }, panel_height, title_height)?;

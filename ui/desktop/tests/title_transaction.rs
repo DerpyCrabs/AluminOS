@@ -20,7 +20,7 @@ fn replace(ordinal:usize,pending:bool)->usize {
     }else{result.unwrap();}
     assert_eq!(d.title_content_bounds(window),Some(Rect{x:68,y:46,width:20,height:10}));d.render_pending(&mut frame).unwrap();
     for y in 0..240usize{for x in 0..320usize{
-        let color=if (68..88).contains(&x)&&(46..56).contains(&y){[30,40,200,255]}else if (20..220).contains(&x)&&(40..76).contains(&y){[60,86,140,255]}else if (20..220).contains(&x)&&(76..200).contains(&y){[34,45,56,255]}else{[24,28,38,255]};let i=y*1280+x*4;assert_eq!(&frame.bytes()[i..i+4],&color,"pixel {x},{y}");
+        let color=if (68..88).contains(&x)&&(46..56).contains(&y){[30,40,200,255]}else if (20..220).contains(&x)&&(40..72).contains(&y){[60,86,140,255]}else if (20..220).contains(&x)&&(72..200).contains(&y){[34,45,56,255]}else{[24,28,38,255]};let i=y*1280+x*4;assert_eq!(&frame.bytes()[i..i+4],&color,"pixel {x},{y}");
     }}
     if ordinal==0 {
         let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join("target/title-transaction");let out=root.join(format!("render-{}-{}-{pending}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir_all(&out).unwrap();std::fs::write(out.join("before.rgba"),&before).unwrap();std::fs::write(out.join("after.rgba"),frame.bytes()).unwrap();

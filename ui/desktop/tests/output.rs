@@ -25,8 +25,8 @@ fn shrinking_below_window_size_keeps_title_body_and_handle_consistent() {
  assert_eq!(d.bounds(w),Some(Rect{x:0,y:0,width:640,height:480}));
  let mut f=Frame::new(640,480,2560).unwrap();d.render_pending(&mut f).unwrap();
  let p=|x:usize,y:usize|{let i=y*f.stride()+x*4;&f.bytes()[i..i+4]};
- assert_eq!(p(639,35),[60,86,140,255]);
- assert_eq!(p(639,36),[10,200,30,255]);assert_eq!(p(631,471),[60,86,140,255]);
+ assert_eq!(p(639,31),[60,86,140,255]);
+ assert_eq!(p(639,32),[10,200,30,255]);assert_eq!(p(631,471),[60,86,140,255]);
  assert!(d.resize_output(0,480).is_err());assert_eq!(d.bounds(w).unwrap().width,640);
 }
 #[test]
@@ -90,14 +90,14 @@ fn shell_input_regions_are_memory_backed_and_keep_coordinate_validation() {
 fn body_attestation_rejects_white_and_unregistered_occlusion_without_palette_assumptions() {
  let mut d=Desktop::new(160,140).unwrap();
  let w=d.add_window(Rect{x:10,y:10,width:140,height:120},Color::rgba(255,255,255,255)).unwrap();
- let mut body=Frame::new(140,84,560).unwrap();
- for y in 0..84 {for x in 0..140 {let i=y*560+x*4;body.bytes_mut()[i..i+4].copy_from_slice(if x<70{&[49,134,255,255]}else{&[252,65,61,255]});}}
+ let mut body=Frame::new(140,88,560).unwrap();
+ for y in 0..88 {for x in 0..140 {let i=y*560+x*4;body.bytes_mut()[i..i+4].copy_from_slice(if x<70{&[49,134,255,255]}else{&[252,65,61,255]});}}
  d.set_content(w,body.freeze().unwrap()).unwrap();let mut frame=Frame::new(160,140,640).unwrap();d.render_pending(&mut frame).unwrap();
  let p=d.body_proof(w,&frame).unwrap();assert!(p.nonuniform);assert_eq!(p.source,p.output);
  let mut white=Frame::new(160,140,640).unwrap();for p in white.bytes_mut().chunks_exact_mut(4){p.copy_from_slice(&[255;4]);}
  let p=d.body_proof(w,&white).unwrap();assert_ne!(p.source,p.output,"blank output cannot pass because title/DOM is ready");
- let n=46*640+10*4;frame.bytes_mut()[n..n+4].copy_from_slice(&[0,0,0,255]);let p=d.body_proof(w,&frame).unwrap();assert_ne!(p.source,p.output,"unregistered occlusion changes a sampled source pixel");
- d.set_shell_interactive_regions(vec![Rect{x:10,y:46,width:20,height:20}]).unwrap();d.invalidate_all();d.render_pending(&mut frame).unwrap();
+ let n=42*640+10*4;frame.bytes_mut()[n..n+4].copy_from_slice(&[0,0,0,255]);let p=d.body_proof(w,&frame).unwrap();assert_ne!(p.source,p.output,"unregistered occlusion changes a sampled source pixel");
+ d.set_shell_interactive_regions(vec![Rect{x:10,y:42,width:20,height:20}]).unwrap();d.invalidate_all();d.render_pending(&mut frame).unwrap();
  let p=d.body_proof(w,&frame).unwrap();assert_eq!(p.source,p.output,"registered UI region is excluded from browser proof");
 }
 #[test]

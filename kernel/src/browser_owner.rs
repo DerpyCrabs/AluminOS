@@ -13,8 +13,29 @@ use aluminos_scheduler::{ThreadId, home::Access};
 use crate::executor_wake::ExecutorWake;
 use core::{
     cell::RefCell,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
+
+static INPUT_POLL_TICKS: AtomicU64 = AtomicU64::new(0);
+static INPUT_DEVICES_COUNT: AtomicUsize = AtomicUsize::new(0);
+static INPUT_POLL_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+static INPUT_PHYS_EVENTS: AtomicU64 = AtomicU64::new(0);
+static INPUT_LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn describe_input(out: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        out,
+        "input-poll ticks={} devices={} cpu={} phys_events={} last_ms={}",
+        INPUT_POLL_TICKS.load(Ordering::Relaxed),
+        INPUT_DEVICES_COUNT.load(Ordering::Relaxed),
+        INPUT_POLL_CPU.load(Ordering::Relaxed),
+        INPUT_PHYS_EVENTS.load(Ordering::Relaxed),
+        INPUT_LAST_POLL_MS.load(Ordering::Relaxed),
+    );
+    crate::ps2_device::describe(out);
+    crate::lpss_i2c_device::describe(out);
+}
 #[path="compositor_deadline.rs"]
 mod compositor_deadline;
 
@@ -367,6 +388,7 @@ impl BrowserOwner {
         let interaction=Box::leak(Box::new(aluminos_browser_interaction::Runtime::new(self)));
         INTERACTION.install(interaction)
     }
+    pub(crate) fn has_gpu(&self) -> bool { self.gpu.is_some() }
     pub(crate) fn with_gpu<T>(&self,run:impl FnOnce(&mut crate::browser_gpu::Backend)->T)->T {
         self.check();
         if crate::arch::runtime::host_mask_depth()!=0 || self.compositor.load(Ordering::Acquire)!=self.wake.current_id().unwrap_or_else(|_|self.die()).get() {self.die();}
@@ -551,9 +573,17 @@ impl BrowserOwner {
             // here loses key/release reports during a burst.
             {
                 let mut batches=crate::browser_input::Batches::default();
+                INPUT_POLL_TICKS.fetch_add(1, Ordering::Relaxed);
+                INPUT_DEVICES_COUNT.store(input.devices.len(), Ordering::Relaxed);
+                INPUT_POLL_CPU.store(crate::arch::runtime::current_cpu_index().unwrap_or(usize::MAX), Ordering::Relaxed);
+                INPUT_LAST_POLL_MS.store(self.host.now_ns() / 1_000_000, Ordering::Relaxed);
                 for device in &mut input.devices {
                     batches.device_boundary();
                     device.poll(256,&mut batches).unwrap_or_else(|_|self.die());
+                }
+                if !batches.0.is_empty() {
+                    let count: usize = batches.0.iter().map(|b| b.len()).sum();
+                    INPUT_PHYS_EVENTS.fetch_add(count as u64, Ordering::Relaxed);
                 }
                 if let Some([modifiers, key]) = crate::remote_control::take_keypress() {
                     // A single request releases the key before releasing its modifiers,
@@ -649,7 +679,10 @@ impl BrowserOwner {
         }
         if self.gpu.is_some() && self.with_gpu(|gpu|gpu.can_compose()).unwrap_or_else(|_|self.die())
             && let Some((index,frame,expected,serial,rows))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
-            self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial,rows)).unwrap_or_else(|_|self.die());
+            self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial,rows)).unwrap_or_else(|error|{
+                crate::browser_guest::native_failure(format_args!("gpu-submit failed index={index} serial={serial} error={error}"));
+                self.die()
+            });
             {unsafe extern "C" {fn aluminos_gpu_renderer_activity();} unsafe {aluminos_gpu_renderer_activity();}}
             drop(frame);
             gpu_progress=true;

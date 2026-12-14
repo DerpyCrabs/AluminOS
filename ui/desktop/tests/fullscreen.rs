@@ -59,7 +59,7 @@ fn borderless_output_pixels_input_and_restore() {
     assert_eq!(d.bounds(w),Some(output));
     assert!(d.is_fullscreen(w));
     assert_eq!(d.set_fullscreen(w,false).unwrap(),original);
-    assert_eq!(d.content_bounds(w),Some(Rect{y:86,height:124,..original}));
+    assert_eq!(d.content_bounds(w),Some(Rect{y:82,height:128,..original}));
     assert!(!d.is_fullscreen(w));
     assert!(d.shell_interactive_hit(Point{x:350,y:10}));
     d.render_pending(&mut frame).unwrap();

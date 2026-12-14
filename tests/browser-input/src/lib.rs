@@ -33,7 +33,7 @@ mod tests {
                 assert!(q.iter().any(|c|matches!(c,Command::Wheel{x:10,y:10,dy:120,..})));
             }
             d.set_fullscreen(w,false).unwrap();q.clear();
-            seat.batch(&mut d,w,&point((original.x+10) as u16,(original.y+46) as u16),&mut q).unwrap();
+            seat.batch(&mut d,w,&point((original.x+10) as u16,(original.y+42) as u16),&mut q).unwrap();
             assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{kind:2,x:10,y:10,..}|Command::Pointer{kind:2,x:10,y:10,..})));
         }
     }
@@ -113,7 +113,7 @@ mod tests {
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
         seat.batch(&mut d,w,&point(200,450),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();
-        assert_eq!(q.pop_front(),Some(Command::Wheel{precise:false,x:168,y:382,dx:0,dy:120,buttons:0,modifiers:0}));
+        assert_eq!(q.pop_front(),Some(Command::Wheel{precise:false,x:168,y:386,dx:0,dy:120,buttons:0,modifiers:0}));
         assert!(!shell_redraw(&[scroll]));
         seat.batch(&mut d,w,&point(200,40),&mut q).unwrap();q.clear();
         seat.batch(&mut d,w,&[scroll],&mut q).unwrap();assert!(q.is_empty());
@@ -190,11 +190,11 @@ mod tests {
     #[test] fn complete_pointer_report_and_outside_release() {
         let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
         seat.batch(&mut d,w,&point(100,320),&mut q).unwrap();
-        assert_eq!(q.pop_front(),Some(Command::Pointer{kind:2,x:68,y:252,button:0,buttons:0,modifiers:0}));
+        assert_eq!(q.pop_front(),Some(Command::Pointer{kind:2,x:68,y:256,button:0,buttons:0,modifiers:0}));
         seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
         assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:0,buttons:1,..})));
         seat.batch(&mut d,w,&point(0,0),&mut q).unwrap();
-        assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:2,x:-32,y:-68,buttons:1,..})));
+        assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:2,x:-32,y:-64,buttons:1,..})));
         seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
         assert!(matches!(q.pop_front(),Some(Command::Pointer{kind:1,buttons:0,..})));
     }
@@ -228,7 +228,7 @@ mod tests {
         seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
         seat.batch(&mut d,w,&point(868,632),&mut q).unwrap();
         seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
-        assert!(q.contains(&Command::Resize{width:840,height:568}));
+        assert!(q.contains(&Command::Resize{width:840,height:572}));
         assert!(q.iter().all(|c|!matches!(c,Command::Pointer{kind:0|1,..})),"shell capture leaked to DOM");
         assert_eq!(d.bounds(w),Some(Rect{x:32,y:32,width:840,height:604}));
         q.clear();seat.batch(&mut d,w,&point(100,320),&mut q).unwrap();q.clear();
@@ -273,7 +273,7 @@ mod shell_routing_tests {
   for i in 0..2000 {seat.batch(&mut d,w,&motion(201+i%100,220),&mut q).unwrap();}
   assert_eq!(q.front().copied(),front,"the front can be inside a reentrant foreign dispatch");
   assert_eq!(q.len(),2,"undelivered motion must not accumulate behind the front");
-  assert!(matches!(q.back(),Some(Command::ViewPointer{kind:2,x:268,y:112,..})));
+  assert!(matches!(q.back(),Some(Command::ViewPointer{kind:2,x:268,y:116,..})));
   seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
   for i in 0..2000 {seat.batch(&mut d,w,&motion(210+i%100,230),&mut q).unwrap();}
   seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false}],&mut q).unwrap();
@@ -314,8 +314,8 @@ mod shell_routing_tests {
   seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true}],&mut q).unwrap();
   seat.batch(&mut d,w,&motion(700,600),&mut q).unwrap();
   seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:false},Event::Key{key:Key::Us('a'),state:KeyState::Pressed}],&mut q).unwrap();
-  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:0,x:100,y:64,..} if *id==extra)));
-  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:1,x:600,y:464,..} if *id==extra)));
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:0,x:100,y:68,..} if *id==extra)));
+  assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:1,x:600,y:468,..} if *id==extra)));
   assert!(q.iter().any(|c|matches!(c,Command::ViewKey{window:Some(id),key:Key::Us('a'),..} if *id==extra)));
  }
  #[test]
@@ -361,12 +361,12 @@ fn ui_view_key_modifiers_are_engine_encoded_and_text_preserves_shift_caps() {
 #[test]
 fn shell_bounds_admit_only_supported_nonempty_browser_viewports() {
  use routing::view_content_size;
- for (width,height) in [(0,100),(100,0),(100,35),(100,36),(u32::MAX,100),(100,u32::MAX)] {
+ for (width,height) in [(0,100),(100,0),(100,31),(100,32),(u32::MAX,100),(100,u32::MAX)] {
   assert_eq!(view_content_size(width,height),None,"unsupported bounds {width}x{height}");
  }
- assert_eq!(view_content_size(1,37),Some((1,1)));
- assert_eq!(view_content_size(8192,8228),Some((8192,8192)));
- assert_eq!(view_content_size(16384,16420),Some((16384,16384)));
+ assert_eq!(view_content_size(1,33),Some((1,1)));
+ assert_eq!(view_content_size(8192,8224),Some((8192,8192)));
+ assert_eq!(view_content_size(16384,16416),Some((16384,16384)));
 }
 #[test]
 fn preedit_size_preserves_positive_font_api_sizes_without_clamping() {

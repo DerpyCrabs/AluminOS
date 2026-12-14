@@ -725,7 +725,9 @@ pub unsafe fn start(
                         info.protocol, info.previous_millinits, info.applied_millinits
                     ).ok();
                 }
-                Err(crate::intel_backlight::Error::UnsupportedPanel) => {}
+                Err(crate::intel_backlight::Error::UnsupportedPanel) => {
+                    writeln!(console, "AluminOS: Intel eDP backlight unsupported-panel").ok();
+                }
                 Err(error) => {
                     writeln!(console, "AluminOS: Intel eDP backlight skipped={error:?}").ok();
                 }

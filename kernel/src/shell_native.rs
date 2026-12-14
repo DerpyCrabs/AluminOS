@@ -139,18 +139,43 @@ pub unsafe extern "C" fn aluminos_shell_wifi_connect_v1(generation: u64, index: 
     // The shell binding lends a live immutable UTF-8 string for this call.
     let password = unsafe { core::slice::from_raw_parts(password, length) };
     let Ok(profile) = aluminos_network::wifi::PersonalProfile::new(&net.ssid[..usize::from(net.length)], password) else { return 0 };
-    WIFI_REQUEST.with(|request| {
+    let queued = WIFI_REQUEST.with(|request| {
         if request.is_some() { return 0; }
         *request = Some(WifiRequest { bssid: net.bssid, profile });
         1
-    })
+    });
+    if queued != 0 {
+        drop(AUTOCONNECT_PROFILE.with(Option::take));
+    }
+    queued
 }
 
-pub(crate) fn autoconnect(profile: aluminos_network::wifi::PersonalProfile) {
+static AUTOCONNECT_PROFILE: crate::local_lock::LocalLock<Option<(aluminos_network::wifi::PersonalProfile, u8)>> =
+    crate::local_lock::LocalLock::new(None);
+
+fn try_dispatch_autoconnect() {
+    if WIFI_LINK.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        drop(AUTOCONNECT_PROFILE.with(Option::take));
+        return;
+    }
+    if WIFI_REQUEST.with(|slot| slot.is_some()) {
+        return;
+    }
+    let Some((profile, retries_left)) = AUTOCONNECT_PROFILE.with(Option::take) else {
+        return;
+    };
     if let Some(network) = WIFI_NETWORKS.with(|scan| scan.networks.iter().find(|net|
         net.personal != 0 && &net.ssid[..usize::from(net.length)] == profile.ssid()).copied()) {
         drop(WIFI_REQUEST.with(|slot| slot.replace(WifiRequest { bssid: network.bssid, profile })));
+    } else if retries_left > 0 {
+        drop(AUTOCONNECT_PROFILE.with(|slot| slot.replace((profile, retries_left - 1))));
+        SCAN_REQUESTED.store(true, core::sync::atomic::Ordering::Release);
     }
+}
+
+pub(crate) fn autoconnect(profile: aluminos_network::wifi::PersonalProfile) {
+    drop(AUTOCONNECT_PROFILE.with(|slot| slot.replace((profile, 6))));
+    try_dispatch_autoconnect();
 }
 
 static NETWORK_LEASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -178,6 +203,9 @@ fn link_id(bssid: [u8; 6]) -> u64 {
 
 pub(crate) fn publish_wifi_link(bssid: Option<[u8; 6]>) {
     WIFI_LINK.store(bssid.map_or(0, link_id), core::sync::atomic::Ordering::Release);
+    if bssid.is_some() {
+        drop(AUTOCONNECT_PROFILE.with(Option::take));
+    }
 }
 
 struct WifiScan {
@@ -199,6 +227,7 @@ pub fn publish_wifi_scan(networks: &[aluminos_iwlwifi::station::Bss]) {
         scan.generation = scan.generation.checked_add(1).expect("Wi-Fi scan generation");
         core::mem::replace(&mut scan.networks, entries)
     }));
+    try_dispatch_autoconnect();
 }
 
 static SCAN_REQUESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -323,7 +352,7 @@ pub extern "C" fn aluminos_shell_request_shutdown_v1() {
 }
 
 #[repr(C)]
-pub struct ShellMixer { available: u8, level: u8, muted: u8 }
+pub struct ShellMixer { available: u8, level: u8, muted: u8, brightness_percent: u8, volume_gen: u32, brightness_gen: u32 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_mixer_v1() -> ShellMixer {
@@ -331,7 +360,14 @@ pub extern "C" fn aluminos_shell_mixer_v1() -> ShellMixer {
         || crate::native_usb_audio::aluminos_usb_audio_v1_home() >= 0
         || crate::native_virtio_audio::aluminos_virtio_audio_v1_home() >= 0;
     let (level, muted) = crate::audio_session::OUTPUT_VOLUME.setting();
-    ShellMixer { available: u8::from(available), level, muted: u8::from(muted) }
+    ShellMixer {
+        available: u8::from(available),
+        level,
+        muted: u8::from(muted),
+        brightness_percent: crate::intel::intel_backlight::percent(),
+        volume_gen: crate::audio_session::OUTPUT_VOLUME.generation(),
+        brightness_gen: crate::intel::intel_backlight::generation(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -525,6 +561,25 @@ pub unsafe extern "C" fn aluminos_shell_workspace_text_v1(output: u32, slot: u8,
     })
 }
 
+/// # Safety
+/// A non-null buffer holds at least capacity writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aluminos_shell_window_title_v1(id: u64, buf: *mut u8, capacity: usize) -> usize {
+    let owner = shell_owner();
+    owner.assert_owner();
+    owner.state(|s| {
+        let Some((_, _, w, _, _)) = s.window_registry.live().find(|(app, _, _, _, _)| app.0 == id) else {
+            return 0;
+        };
+        let Some(title) = s.sdl_windows.title(w) else { return 0 };
+        if !buf.is_null() && capacity >= title.len() {
+            // SAFETY: the documented caller buffer does not alias the desktop-owned title.
+            unsafe { core::ptr::copy_nonoverlapping(title.as_ptr(), buf, title.len()) };
+        }
+        title.len()
+    })
+}
+
 #[repr(C)]
 pub struct WorkspaceCommand { output: u32, kind: u8, slot: u8, mode: u8, group: u64, text: *const u8, length: usize }
 
@@ -566,11 +621,21 @@ pub unsafe extern "C" fn aluminos_shell_workspace_batch_v1(version: u32, expecte
     owner.assert_owner();
     let result = owner.state(|s| {
         let before = s.desktop.focused();
+        let scale_before = s.desktop.ui_scale_percent();
         s.desktop.apply_batch(version, &mut s.shell_revision, expected, &commands).ok()?;
-        Some((before, s.desktop.focused()))
+        let resizes = if s.desktop.ui_scale_percent() != scale_before {
+            crate::desktop_window::set_ui_scale_percent(s.desktop.ui_scale_percent());
+            s.reflow_ui_scale()?
+        } else {
+            alloc::vec::Vec::new()
+        };
+        Some((before, s.desktop.focused(), resizes))
     });
-    let Some((before, after)) = result else { return false };
+    let Some((before, after, resizes)) = result else { return false };
     if before != after { owner.workspace_focus(after); }
+    for (window, generation, width, height) in resizes {
+        owner.shell_resize_view(window, generation, width, height);
+    }
     true
 }
 
@@ -930,6 +995,7 @@ pub extern "C" fn aluminos_shell_decoration_v1(id:u64)->u64 {
     let owner=shell_owner();owner.assert_owner();
     owner.state(|s| {
         let Some(window)=s.window_registry.window(aluminos_desktop::shell::AppWindowId(id)) else{return 0;};
+        if s.desktop.is_client_decorated(window) {return 0;}
         if let Some((&view,_))=s.decoration_views.iter().find(|(_,w)|**w==window) {return view;}
         if s.desktop.set_resizable(window,true).is_err() {return 0;}
         let Ok(view)=s.window_registry.allocate_surface_view() else{return 0;};

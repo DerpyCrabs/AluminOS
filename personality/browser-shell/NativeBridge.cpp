@@ -55,7 +55,7 @@ ShellCpuTime aluminos_shell_cpu_time_v1(u32);
 struct ShellPower { i32 flags, percent, ac, minutes; u8 profile; i32 rate_mw; };
 ShellPower aluminos_shell_power_v1();
 bool aluminos_shell_set_power_profile_v1(u8);
-struct ShellMixer { u8 available, level, muted; };
+struct ShellMixer { u8 available, level, muted, brightness_percent; u32 volume_gen, brightness_gen; };
 ShellMixer aluminos_shell_mixer_v1();
 void aluminos_shell_request_shutdown_v1();
 bool aluminos_shell_can_reboot_v1();
@@ -87,6 +87,7 @@ u32 aluminos_shell_wifi_connect_v1(u64, u32, u8 const*, size_t);
 WifiNetwork aluminos_shell_wifi_network_v1(u64, u32);
 struct WorkspaceCommand { u32 output; u8 kind, slot, mode; u64 group { 0 }; u8 const* text { nullptr }; size_t length { 0 }; };
 size_t aluminos_shell_workspace_text_v1(u32, u8, bool, u8*, size_t);
+size_t aluminos_shell_window_title_v1(u64, u8*, size_t);
 bool aluminos_shell_workspace_batch_v1(u32, u64, WorkspaceCommand const*, size_t);
 struct ShellOutput {i32 x,y;u32 width,height,workspace,workspace_count;};
 u32 aluminos_shell_group_tab_v1(u64 group, u64 member, bool detach);
@@ -200,6 +201,15 @@ void restore_launch_rules()
             launch_text(app), launch_text(rule.get_string("directory"sv)), launch_text(rule.get_string("mediaType"sv)), index))
             dbgln("AluminOS: invalid desktop launch rule for {}", *app);
     }
+}
+
+Optional<String> native_window_title(u64 id)
+{
+    auto length = aluminos_shell_window_title_v1(id, nullptr, 0);
+    if (!length) return {};
+    auto bytes = MUST(ByteBuffer::create_uninitialized(length));
+    VERIFY(aluminos_shell_window_title_v1(id, bytes.data(), length) == length);
+    return MUST(String::from_utf8(StringView(bytes.bytes())));
 }
 
 Optional<String> workspace_text(u32 output, u8 slot, bool wallpaper)
@@ -464,14 +474,15 @@ void refresh_metadata(ShellSnapshot const& data) {
     signature.appendff("ime:{};", aluminos_shell_input_method_v1());
     auto power = aluminos_shell_power_v1();
     signature.appendff("power:{}:{}:{}:{}:{};", power.flags, power.percent, power.ac, power.minutes, power.profile);
-    signature.appendff("mixer:{}:{}:{};", mixer.available, mixer.level, mixer.muted);
+    signature.appendff("mixer:{}:{}:{};osd:{}:{};", mixer.available, mixer.level, mixer.muted, mixer.volume_gen, mixer.brightness_gen);
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
     StringBuilder documents;
 #endif
     for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);auto m=metadata(window.view);
+        auto title = window.application ? native_window_title(window.id).value_or(m.title) : m.title;
         signature.appendff("header:{}:{}:{}:{}:{}:{};", window.header_request, window.group,
             window.active, window.tab_index, window.workspace, window.hidden);
-        signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.id,window.view,window.output,window.width,window.height,window.application,window.closing,m.title.byte_count(),m.title,m.url.byte_count(),m.url,m.back,m.forward);
+        signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.id,window.view,window.output,window.width,window.height,window.application,window.closing,title.byte_count(),title,m.url.byte_count(),m.url,m.back,m.forward);
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
         if (!window.application) documents.appendff("{}:{}:{}:{}:{};",window.view,m.document,m.complete,m.url.byte_count(),m.url);
 #endif
@@ -536,7 +547,7 @@ bool schedule_browser(String url, bool private_window = false, Optional<LibraryD
             window = window_by_id(window.id);
             if (!window.id) return;
         }
-        auto title_height = static_cast<u32>(lround(36.0 * AluminOS::default_device_pixel_ratio()));
+        auto title_height = static_cast<u32>(lround(32.0 * AluminOS::default_device_pixel_ratio()));
         auto body_height = window.height > title_height ? window.height - title_height : 1u;
         auto* url_bytes = reinterpret_cast<u8 const*>(url.bytes_as_string_view().characters_without_null_termination());
         auto result = document.has_value()
@@ -656,6 +667,7 @@ u64 toast_view = 0;
 u64 audio_osd_view = 0;
 bool audio_osd_pending = false;
 Optional<ShellMixer> previous_mixer;
+bool osd_shows_brightness = false;
 u64 displayed_toast = 0;
 HashTable<u64> launcher_views;
 struct ResourceView {
@@ -740,14 +752,31 @@ bool open_applet(u64 parent, String menu, i32 x, i32 y, bool keyboard, u64 group
     }
     auto task = AluminOSBrowser::owned_task([parent, menu = move(menu), x, y, keyboard, output, group, context] {
         auto display = aluminos_shell_output_v1(output);
+        if (!display.width || !display.height) return;
         double scale = AluminOS::default_device_pixel_ratio();
         auto scaled_u32 = [scale](u32 v) { return static_cast<u32>(lround(v * scale)); };
-        auto width = min(display.width, scaled_u32(menu == "sound"sv ? 368u : 560u));
-        auto height = min(display.height, scaled_u32(menu == "sound"sv ? 210u : 420u));
         bool toast = menu == "toast"sv;
         bool osd = menu == "audio-osd"sv;
+        bool blackout = menu == "blackout"sv;
         ScopeGuard clear_pending = [&] { if (osd) audio_osd_pending = false; };
-        if (!display.width || !display.height) return;
+        u32 css_output_h = static_cast<u32>(max(1L, lround(display.height / scale)));
+        u32 inset = (toast || osd || blackout) ? 0u : scaled_u32(8u);
+        u32 panel_h = scaled_u32(32u);
+        u32 avail_w = display.width > 2 * inset ? display.width - 2 * inset : display.width;
+        u32 avail_h = display.height > panel_h + 2 * inset ? display.height - panel_h - 2 * inset : display.height;
+        u32 css_w = 312u;
+        u32 css_h = 160u;
+        if (menu == "task"sv && context) { css_w = 204u; css_h = 114u; }
+        else if (menu == "launcher"sv) { css_w = 368u; css_h = min(524u, css_output_h > 60u ? css_output_h - 60u : 524u); }
+        else if (menu == "clipboard"sv) { css_w = 360u; css_h = 160u; }
+        else if (menu == "keyboard"sv) { css_w = 312u; css_h = 82u; }
+        else if (menu == "clock"sv) { css_w = 264u; css_h = 146u; }
+        else if (menu == "calendar"sv) { css_w = 264u; css_h = 286u; }
+        else if (menu == "sound"sv) { css_w = 320u; css_h = 160u; }
+        else if (menu == "resources"sv) { css_w = 352u; css_h = 160u; }
+        else if (menu == "power"sv) { css_w = 312u; css_h = 180u; }
+        auto width = min(avail_w, scaled_u32(css_w));
+        auto height = min(avail_h, scaled_u32(css_h));
         if (toast) {
             width = min(display.width, scaled_u32(336u));
             height = min(display.height, scaled_u32(92u));
@@ -756,24 +785,30 @@ bool open_applet(u64 parent, String menu, i32 x, i32 y, bool keyboard, u64 group
             width = min(display.width, scaled_u32(240u));
             height = min(display.height, scaled_u32(96u));
         }
-        bool blackout = menu == "blackout"sv;
         if (blackout) {
             width = display.width;
             height = display.height;
         }
+        i32 min_x = display.x + static_cast<i32>(inset);
+        i32 max_x = max(min_x, display.x + static_cast<i32>(display.width) - static_cast<i32>(width) - static_cast<i32>(inset));
+        i32 anchor_x = clamp(x, min_x, max_x);
+        i32 panel_top = display.y + static_cast<i32>(display.height > panel_h ? display.height - panel_h : display.height);
+        i32 raw_y = y > 0 ? y : panel_top;
+        i32 anchor_y = raw_y >= display.y + static_cast<i32>(display.height / 2)
+            ? max(display.y + static_cast<i32>(inset), raw_y - static_cast<i32>(inset))
+            : clamp(raw_y, display.y, display.y + static_cast<i32>(display.height - 1));
         auto view = blackout ? aluminos_shell_blackout_v1(output) : osd ? aluminos_shell_overlay_v1(display.x + static_cast<i32>((display.width - width) / 2),
                               display.y + max(0, static_cast<i32>(display.height - height) - static_cast<i32>(scaled_u32(44u))), width, height, false)
                        : toast ? aluminos_shell_overlay_v1(display.x + static_cast<i32>(display.width - width), display.y, width, height, true)
-                          : aluminos_shell_popup_v1(parent, clamp(x, display.x, display.x + static_cast<i32>(display.width - 1)),
-                                                  clamp(y, display.y, display.y + static_cast<i32>(display.height - 1)), width, height);
+                          : aluminos_shell_popup_v1(parent, anchor_x, anchor_y, width, height);
         if (!view) return;
-        auto status = AluminOSShell::open_applet_surface(view, width, height, output + 1, menu, keyboard, group, context, install);
+        auto status = AluminOSShell::open_applet_surface(view, width, height, avail_h, display.height, output + 1, menu, keyboard, group, context, install);
         if (status) {
             aluminos_shell_popup_close_v1(view);
             return;
         }
         applet_views.set(view);
-        if (!blackout && !toast && !osd) menu_extents.set(view, AppletExtent { width, height });
+        if (!blackout && !toast && !osd) menu_extents.set(view, AppletExtent { width, avail_h });
         if (menu == "task"sv) task_groups.set(view, group);
         if (blackout) blackout_views.set(view);
         if (toast) toast_view = view;
@@ -928,14 +963,18 @@ String desktop_state(u64 view)
         state.set("power"sv, move(battery));
     }
     auto audio = aluminos_shell_mixer_v1();
-    if (audio.available) {
-        if (view == audio_osd_view) {
-            JsonObject reading;
+    if (view == audio_osd_view) {
+        JsonObject reading;
+        if (osd_shows_brightness) {
+            reading.set("brightness"sv, audio.brightness_percent);
+        } else {
             reading.set("microphone"sv, false);
             reading.set("volume"sv, audio.level);
             reading.set("muted"sv, audio.muted != 0);
-            state.set("audioOsd"sv, move(reading));
         }
+        state.set("audioOsd"sv, move(reading));
+    }
+    if (audio.available) {
         JsonObject mixer, output;
         output.set("id"sv, 1);
         output.set("label"sv, "System output"sv);
@@ -985,10 +1024,11 @@ String desktop_state(u64 view)
                 for (auto const& tab : members) {
                     tabs.must_append(tab.id);
                     auto key = String::number(tab.id);
-                    titles.set(key, metadata(tab.view).title);
+                    auto native_title = tab.application ? native_window_title(tab.id) : Optional<String> {};
+                    titles.set(key, native_title.value_or(metadata(tab.view).title));
                     for (auto entry : desktop_applications) {
                         if (entry.native_kind != tab.application) continue;
-                        if (entry.native_kind) titles.set(key, entry.name);
+                        if (entry.native_kind && !native_title.has_value()) titles.set(key, entry.name);
                         JsonObject app;
                         app.set("app"sv, entry.name);
                         app.set("desktopEntry"sv, entry.id);
@@ -1823,19 +1863,20 @@ static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)
         auto window=aluminos_shell_window_v1(index);
         if (!window.id) continue;
         auto view=aluminos_shell_decoration_v1(window.id);
-        VERIFY(view);
+        if (!view) continue;
         live.set(view);
         auto m=metadata(window.view);
+        auto window_title = window.application ? native_window_title(window.id).value_or(m.title) : m.title;
         StringBuilder signature;
         for (u32 tab_index = 0; tab_index < snapshot.count; ++tab_index) {
             auto tab = aluminos_shell_window_v1(tab_index);
             if (tab.group != window.group) continue;
-            auto title = metadata(tab.view).title;
+            auto title = tab.application ? native_window_title(tab.id).value_or(metadata(tab.view).title) : metadata(tab.view).title;
             signature.appendff("tab:{}:{}:{}:{};", tab.id, tab.tab_index, title.byte_count(), title);
         }
         signature.appendff("group:{}:{}:{}:{};",window.group,window.active,snapshot.revision,window.header_request);
         signature.appendff("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{};",window.header_width,window.header_height,
-            snapshot.focused==window.id,window.closing,m.title.byte_count(),m.title,m.url.byte_count(),m.url,m.back,m.forward,theme_palette,theme_mode);
+            snapshot.focused==window.id,window.closing,window_title.byte_count(),window_title,m.url.byte_count(),m.url,m.back,m.forward,theme_palette,theme_mode);
         auto next=signature.to_string_without_validation();
         if (auto previous=decoration_signatures.get(view);previous.has_value() && previous.value()==next) continue;
         if (!decoration_windows.contains(view)) {
@@ -1918,12 +1959,17 @@ static void poll_desktop_applets(uint64_t view)
             displayed_toast = notice.toast;
     }
     auto mixer = aluminos_shell_mixer_v1();
-    if (mixer.available && previous_mixer.has_value() && previous_mixer->available
-        && (mixer.level != previous_mixer->level || mixer.muted != previous_mixer->muted)
+    bool volume_changed = previous_mixer.has_value()
+        && (mixer.volume_gen != previous_mixer->volume_gen
+            || (mixer.available && previous_mixer->available
+                && (mixer.level != previous_mixer->level || mixer.muted != previous_mixer->muted)));
+    bool brightness_changed = previous_mixer.has_value() && mixer.brightness_gen != previous_mixer->brightness_gen;
+    if (brightness_changed) osd_shows_brightness = true;
+    else if (volume_changed) osd_shows_brightness = false;
+    if ((volume_changed || brightness_changed)
         && !audio_osd_pending && (!audio_osd_view || !aluminos_shell_popup_alive_v1(audio_osd_view)))
         audio_osd_pending = open_applet(view, "audio-osd"_string, 0, 0, false);
     previous_mixer = mixer;
-    if (!mixer.available && audio_osd_view) aluminos_shell_popup_close_v1(audio_osd_view);
     auto launcher = aluminos_shell_take_launcher_anchor_v1();
     if (launcher.pending) open_applet(view, "launcher"_string, launcher.x, launcher.y, true);
     auto clipboard = aluminos_shell_take_clipboard_anchor_v1();

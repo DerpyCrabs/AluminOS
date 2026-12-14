@@ -32,7 +32,7 @@ impl Renderer {
 
     pub(crate) unsafe fn import(&mut self, image:&crate::mesa_gpu::PublishedGpuImage)->Result<GpuImage,i32> {
         let format=match image.format {
-            37=>PixelFormat::Rgba8Premultiplied,44=>PixelFormat::Bgra8Premultiplied,_=>return Err(-11),
+            37|43=>PixelFormat::Rgba8Premultiplied,44|50=>PixelFormat::Bgra8Premultiplied,_=>return Err(-11),
         };
         let (published,retirement)=self.domain.publish(image.width,image.height,format).map_err(|_|-1)?;
         let mut native=core::ptr::null_mut();

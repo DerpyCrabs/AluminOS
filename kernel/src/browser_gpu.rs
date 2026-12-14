@@ -173,6 +173,52 @@ impl Backend {
     pub(crate) unsafe fn import_window_image(&mut self,image:&crate::mesa_gpu::PublishedGpuImage)->Result<aluminos_scene::GpuImage,i32>{
         unsafe {self.renderer.as_mut().ok_or(-13)?.import_gpu_image(image)}
     }
+    pub(crate) fn collect_gpu_images(&mut self)->Result<(),i32> {
+        let Some(renderer) = self.renderer.as_mut() else { return Ok(()); };
+        if renderer.render_ready()? {
+            renderer.collect_gpu_images()?;
+        }
+        Ok(())
+    }
+    /// Crop the already-presented primary scanout pixels for `rect` so a
+    /// swapchain retirement can drop its GPU lease immediately without flashing
+    /// the window's solid black fallback background.
+    pub(crate) fn snapshot_rect(&mut self, rect: aluminos_scene::Rect) -> Option<Image> {
+        if rect.width == 0 || rect.height == 0 || rect.width > 8192 || rect.height > 8192 {
+            return None;
+        }
+        let Renderer::Intel(renderer, _) = self.renderer.as_ref()? else {
+            return None;
+        };
+        let (out_w, out_h) = renderer.extent;
+        let pixels = renderer.pixels(0);
+        let row_bytes = (out_w as usize).checked_mul(4)?;
+        if pixels.len() < row_bytes.checked_mul(out_h as usize)? {
+            return None;
+        }
+        let dst_w = rect.width as usize;
+        let dst_h = rect.height as usize;
+        let dst_row = dst_w.checked_mul(4)?;
+        let total = dst_row.checked_mul(dst_h)?;
+        let mut buf = alloc::vec![0u8; total];
+        let x0 = rect.x.max(0) as usize;
+        let y0 = rect.y.max(0) as usize;
+        let x1 = (i64::from(rect.x) + i64::from(rect.width)).clamp(0, i64::from(out_w)) as usize;
+        let y1 = (i64::from(rect.y) + i64::from(rect.height)).clamp(0, i64::from(out_h)) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let copy_cols = (x1 - x0) * 4;
+        let dst_x_off = (x0 as i64 - i64::from(rect.x)) as usize * 4;
+        let dst_y_off = (y0 as i64 - i64::from(rect.y)) as usize;
+        for row in 0..(y1 - y0) {
+            let src_off = (y0 + row) * row_bytes + x0 * 4;
+            let dst_off = (dst_y_off + row) * dst_row + dst_x_off;
+            buf[dst_off..dst_off + copy_cols]
+                .copy_from_slice(&pixels[src_off..src_off + copy_cols]);
+        }
+        Frame::from_bgrx(rect.width, rect.height, buf).ok()
+    }
     pub(crate) fn can_record(&mut self)->Result<bool,i32> {
         if crate::desktop_window::scanout_requested(){return Ok(false);}
         // Per-view occlusion gating runs in aluminos_gpu_v1_live/enabled via

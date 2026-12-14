@@ -16,7 +16,7 @@ fn case(disable: bool, reject: bool) {
     let bounds=Rect{x:20,y:40,width:200,height:160};
     let w=d.add_window(bounds,Color::rgba(20,30,40,255)).unwrap();
     let mut pool=SurfacePool::new(1);
-    let id=pool.create(200,124,800,PixelFormat::Rgba8Premultiplied).unwrap();
+    let id=pool.create(200,128,800,PixelFormat::Rgba8Premultiplied).unwrap();
     let f=pool.begin_write(id).unwrap();let ptr=f.bytes().as_ptr();
     for p in f.bytes_mut().chunks_exact_mut(4) { p.copy_from_slice(&[10,200,30,255]); }
     pool.finish_write(id).unwrap();d.set_content(w,pool.image(id).unwrap()).unwrap();
@@ -49,9 +49,9 @@ fn case(disable: bool, reject: bool) {
     assert_eq!(d.bounds(w),Some(bounds));assert_eq!(d.pointer_capture(),None);
     d.render_pending(&mut frame).unwrap();
     for y in 0..240usize { for x in 0..320usize {
-        let pixel=if (20..220).contains(&x)&&(40..76).contains(&y) { [60,86,140,255] }
+        let pixel=if (20..220).contains(&x)&&(40..72).contains(&y) { [60,86,140,255] }
             else if !disable&&(210..218).contains(&x)&&(190..198).contains(&y) { [60,86,140,255] }
-            else if (20..220).contains(&x)&&(76..200).contains(&y) { [10,200,30,255] }
+            else if (20..220).contains(&x)&&(72..200).contains(&y) { [10,200,30,255] }
             else { [24,28,38,255] };
         assert_eq!(&frame.bytes()[y*1280+x*4..y*1280+x*4+4],&pixel,"pixel {x},{y}");
     }}

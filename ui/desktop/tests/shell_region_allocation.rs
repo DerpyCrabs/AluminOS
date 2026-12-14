@@ -51,7 +51,7 @@ fn surface(pool:&mut SurfacePool,width:u32,height:u32,color:[u8;4])->(aluminos_s
 fn update(reject:bool)->Counts {
     let mut desktop=Desktop::new(320,240).unwrap();let mut pool=SurfacePool::new(2);
     let window=desktop.add_window(Rect{x:0,y:40,width:320,height:200},Color::rgba(10,200,30,255)).unwrap();
-    let (body,body_pointer)=surface(&mut pool,320,164,[10,200,30,255]);
+    let (body,body_pointer)=surface(&mut pool,320,168,[10,200,30,255]);
     let (shell,shell_pointer)=surface(&mut pool,320,240,[80,40,120,255]);
     desktop.set_content(window,pool.image(body).unwrap()).unwrap();desktop.set_shell_content(pool.image(shell).unwrap()).unwrap();
     let old=Rect{x:20,y:100,width:40,height:40};let new=Rect{x:120,y:100,width:40,height:40};
@@ -68,7 +68,7 @@ fn update(reject:bool)->Counts {
     for y in 0..240 {for x in 0..320 {
         let hit=(120..160).contains(&x)&&(100..140).contains(&y);
         assert_eq!(desktop.shell_interactive_hit(Point{x:x as i32,y:y as i32}),hit,"hit {x},{y}");
-        let expected=if y<40 || hit {[80,40,120,255]} else if y<76 {[60,86,140,255]} else {[10,200,30,255]};
+        let expected=if y<40 || hit {[80,40,120,255]} else if y<72 {[60,86,140,255]} else {[10,200,30,255]};
         let offset=y*1280+x*4;assert_eq!(&frame.bytes()[offset..offset+4],&expected,"pixel {x},{y}");
     }}
     assert!(!desktop.shell_interactive_hit(Point{x:25,y:105}));assert!(desktop.shell_interactive_hit(Point{x:125,y:105}));

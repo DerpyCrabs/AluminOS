@@ -629,7 +629,7 @@ pub fn view_key_event(key:Key,state:KeyState,system:u32)->(u32,u32,u32,u32,u32) 
 /// Native browser views require a nonempty viewport below the shell title.
 #[allow(dead_code, reason = "Default 100%-scale shorthand exercised by host tests")]
 pub fn view_content_size(width:u32,outer_height:u32)->Option<(u32,u32)> {
- view_content_size_with_title(width, outer_height, 36)
+ view_content_size_with_title(width, outer_height, aluminos_desktop::shell::TITLE_HEIGHT)
 }
 pub fn view_content_size_with_title(width:u32,outer_height:u32,title_height:u32)->Option<(u32,u32)> {
  let height=outer_height.checked_sub(title_height)?;

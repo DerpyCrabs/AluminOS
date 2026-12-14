@@ -12,6 +12,32 @@ use aluminos_input::{
     Capabilities, Error, Event, InputSink, InputSource, Led,
     i2c_hid::{HidDescriptor, SENSEL_HID_DESC_REG, SENSEL_I2C_ADDR, TouchpadDecoder},
 };
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+static I2C_PROBED: AtomicBool = AtomicBool::new(false);
+static I2C_POLLS: AtomicU64 = AtomicU64::new(0);
+static I2C_READS_OK: AtomicU64 = AtomicU64::new(0);
+static I2C_READS_ERR: AtomicU64 = AtomicU64::new(0);
+static I2C_NONZERO: AtomicU64 = AtomicU64::new(0);
+static I2C_EVENTS: AtomicU64 = AtomicU64::new(0);
+static I2C_LAST_HEAD4: AtomicU32 = AtomicU32::new(0);
+static I2C_LAST_NZ_HEAD4: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn describe(out: &mut alloc::string::String) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        out,
+        "i2c-hid probed={} polls={} ok={} err={} nonzero={} events={} last={:#010x} nz={:#010x}",
+        I2C_PROBED.load(Ordering::Relaxed),
+        I2C_POLLS.load(Ordering::Relaxed),
+        I2C_READS_OK.load(Ordering::Relaxed),
+        I2C_READS_ERR.load(Ordering::Relaxed),
+        I2C_NONZERO.load(Ordering::Relaxed),
+        I2C_EVENTS.load(Ordering::Relaxed),
+        I2C_LAST_HEAD4.load(Ordering::Relaxed),
+        I2C_LAST_NZ_HEAD4.load(Ordering::Relaxed),
+    );
+}
 
 const IC_CON: usize = 0x00;
 const IC_TAR: usize = 0x04;
@@ -206,6 +232,7 @@ impl NativeI2cHid {
             }
         };
         let now = host.now_ns();
+        I2C_PROBED.store(true, Ordering::Release);
         Ok(Self {
             host,
             device,
@@ -252,6 +279,7 @@ impl InputSource for NativeI2cHid {
     }
 
     fn poll(&mut self, budget: usize, sink: &mut dyn InputSink) -> Result<usize, Error> {
+        I2C_POLLS.fetch_add(1, Ordering::Relaxed);
         if budget == 0 {
             return Ok(0);
         }
@@ -264,6 +292,7 @@ impl InputSource for NativeI2cHid {
         let read_len = usize::from(self.descriptor.max_input_length).clamp(4, 64);
         let mut frame = [0u8; 64];
         if let Err(err) = i2c_read(self.host, &mut bar, &mut frame[..read_len]) {
+            I2C_READS_ERR.fetch_add(1, Ordering::Relaxed);
             self.consecutive_errors = self.consecutive_errors.saturating_add(1);
             if self.recover_logs < 5 {
                 self.recover_logs += 1;
@@ -287,12 +316,20 @@ impl InputSource for NativeI2cHid {
             }
             return Ok(0);
         }
+        I2C_READS_OK.fetch_add(1, Ordering::Relaxed);
+        let head4 = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        I2C_LAST_HEAD4.store(head4, Ordering::Relaxed);
+        if frame[0] != 0 || frame[1] != 0 {
+            I2C_NONZERO.fetch_add(1, Ordering::Relaxed);
+            I2C_LAST_NZ_HEAD4.store(head4, Ordering::Relaxed);
+        }
         self.consecutive_errors = 0;
         let mut events = [Event::Resynchronize; 16];
         let emitted = self
             .decoder
             .decode_i2c_frame(&frame[..read_len], &mut events);
         if emitted > 0 {
+            I2C_EVENTS.fetch_add(emitted as u64, Ordering::Relaxed);
             self.last_event_ns = now;
             sink.batch_at(&events[..emitted], now);
         }

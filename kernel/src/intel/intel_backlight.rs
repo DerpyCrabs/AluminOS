@@ -8,7 +8,7 @@
 use aluminos_display::displayport::{
     self, BacklightProtocol, DEFAULT_OLED_NITS, EdpBacklightCaps, ReadError,
 };
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::intel_guc_upload::Bus;
 
@@ -40,15 +40,40 @@ pub const fn aux_ctl_for(pci_id: u16) -> u32 {
 
 static BACKLIGHT_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static CURRENT_NITS: AtomicU32 = AtomicU32::new(DEFAULT_OLED_NITS);
-static PENDING_STEP_DELTA: AtomicI32 = AtomicI32::new(0);
+static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+static BACKLIGHT_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+pub fn mark_available(nits: u32) {
+    CURRENT_NITS.store(
+        nits.clamp(displayport::OLED_MIN_NITS, displayport::OLED_MAX_NITS),
+        Ordering::Release,
+    );
+    BACKLIGHT_AVAILABLE.store(true, Ordering::Release);
+}
 
 pub fn request_step(up: bool) {
-    PENDING_STEP_DELTA.fetch_add(if up { 1 } else { -1 }, Ordering::AcqRel);
+    let _ = CURRENT_NITS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(displayport::step_oled_nits(cur, up))
+    });
+    PENDING_APPLY.store(true, Ordering::Release);
+    BACKLIGHT_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub fn generation() -> u32 {
+    BACKLIGHT_GENERATION.load(Ordering::Acquire)
+}
+
+pub fn percent() -> u8 {
+    let nits = current_nits();
+    let steps = displayport::OLED_STEPS_NITS;
+    let idx = steps.iter().position(|&s| s >= nits).unwrap_or(steps.len() - 1);
+    let max_idx = steps.len().saturating_sub(1).max(1);
+    ((idx * 100 + max_idx / 2) / max_idx).min(100) as u8
 }
 
 pub fn has_pending() -> bool {
     BACKLIGHT_AVAILABLE.load(Ordering::Acquire)
-        && PENDING_STEP_DELTA.load(Ordering::Acquire) != 0
+        && PENDING_APPLY.load(Ordering::Acquire)
 }
 
 pub fn observe_event(event: aluminos_input::Event) {
@@ -496,7 +521,9 @@ pub fn apply_default_on_device(
         >> 16) as u16;
     let aux_ctl = aux_ctl_for(pci_id);
     let mut bus = BacklightBus::new(device, host);
-    enforce_default_edp_backlight_at(&mut bus, aux_ctl)
+    super::intel_dmc::with_wakelock(&mut bus, pci_id == 0xb080, |bus| {
+        enforce_default_edp_backlight_at(bus, aux_ctl)
+    })
 }
 
 /// Drain any queued brightness adjustments on the GPU owner's home thread.
@@ -505,14 +532,10 @@ pub fn service_pending(
     device: &crate::pci_device::Device<'_>,
     host: &crate::acpi_host::BootstrapHost,
 ) {
-    let steps = PENDING_STEP_DELTA.swap(0, Ordering::AcqRel);
-    if steps == 0 {
+    if !PENDING_APPLY.swap(false, Ordering::AcqRel) {
         return;
     }
-    let mut target = current_nits();
-    for _ in 0..steps.unsigned_abs().min(16) {
-        target = displayport::step_oled_nits(target, steps > 0);
-    }
+    let target = current_nits();
     let Ok(id_word) = device.config_read(0, aluminos_acpi::host::Width::U32) else {
         return;
     };

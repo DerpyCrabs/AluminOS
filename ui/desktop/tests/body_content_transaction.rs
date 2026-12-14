@@ -28,7 +28,7 @@ fn check_new(d:&mut Desktop,frame:&mut Frame,small:bool,same:bool) {
     for y in 0..240usize {for x in 0..320usize {
         let popup=(120..160).contains(&x)&&(100..140).contains(&y);
         assert_eq!(d.shell_interactive_hit(Point{x:x as i32,y:y as i32}),popup);
-        let expected=if y<40||popup {[80,40,120,255]} else if y<76 {[60,86,140,255]} else if !small||(x<160&&y<156) {
+        let expected=if y<40||popup {[80,40,120,255]} else if y<72 {[60,86,140,255]} else if !small||(x<160&&y<152) {
             if same {[10,200,30,255]} else {[60,90,180,255]}
         } else {[20,30,40,255]};
         let i=y*1280+x*4;assert_eq!(&frame.bytes()[i..i+4],&expected,"pixel {x},{y}");
@@ -38,13 +38,13 @@ fn case(ordinal:usize,mode:&str)->usize {
     let mut d=Desktop::new(320,240).unwrap();let mut pool=SurfacePool::new(3);
     let window=d.add_window(Rect{x:0,y:40,width:320,height:200},Color::rgba(20,30,40,255)).unwrap();
     let outside=mode=="outside-only";let first=mode=="first";
-    let (old,old_pointer)=surface(&mut pool,if outside {400}else{320},if outside {220}else{164},[10,200,30,255]);let (shell,shell_pointer)=surface(&mut pool,320,240,[80,40,120,255]);
+    let (old,old_pointer)=surface(&mut pool,if outside {400}else{320},if outside {220}else{168},[10,200,30,255]);let (shell,shell_pointer)=surface(&mut pool,320,240,[80,40,120,255]);
     if !first {d.set_content(window,pool.image(old).unwrap()).unwrap();}d.set_shell_content(pool.image(shell).unwrap()).unwrap();
     d.set_shell_interactive_regions(vec![Rect{x:120,y:100,width:40,height:40}]).unwrap();
     let mut frame=Frame::new(320,240,1280).unwrap();d.render_pending(&mut frame).unwrap();let before=frame.bytes().to_vec();
     let damage=if mode=="pending" {let r=Rect{x:270,y:200,width:10,height:10};d.invalidate(r);vec![r]} else if mode=="full" {d.invalidate_all();vec![Rect{x:0,y:0,width:320,height:240}]} else {Vec::new()};
     let small=mode=="smaller";let same=mode=="identical"||outside;
-    let (candidate,pointer)=surface(&mut pool,if small {160}else if outside {400}else{320},if small {80}else if outside {220}else{164},if same {[10,200,30,255]}else{[60,90,180,255]});
+    let (candidate,pointer)=surface(&mut pool,if small {160}else if outside {400}else{320},if small {80}else if outside {220}else{168},if same {[10,200,30,255]}else{[60,90,180,255]});
     if outside {let f=pool.begin_write(candidate).unwrap();let i=200*f.stride()+380*4;f.bytes_mut()[i..i+4].copy_from_slice(&[60,90,180,255]);pool.finish_write(candidate).unwrap();}
     let incoming=pool.image(candidate).unwrap();FAIL_AT.with(|v|v.set(ordinal));CALLS.with(|v|v.set(0));ACTIVE.with(|v|v.set(true));
     let result=d.set_content(window,incoming);ACTIVE.with(|v|v.set(false));let calls=CALLS.with(Cell::get);

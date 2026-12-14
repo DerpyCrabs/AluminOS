@@ -54,9 +54,10 @@ aluminos_anv_release_instance_owner(struct aluminos_anv_owner *owner)
       aluminos_anv_owner_mark_lost(owner);
 }
 
-#define ANV_IMPORT_CACHE_SIZE 8
+#define ANV_IMPORT_CACHE_SIZE 64
 struct anv_import_cache {
    VkImage source_image;
+   const struct anv_bo *source_bo;
    uint32_t source_gem_handle;
    uint32_t width, height;
    VkFormat format;
@@ -337,7 +338,7 @@ aluminos_anv_session_create_compositor(struct aluminos_anv_session *session,
       return VK_ERROR_INITIALIZATION_FAILED;
    VkResult result = aluminos_nvk_compositor_create(session->device, &session->memory,
                                          width, height, VK_FORMAT_B8G8R8A8_UNORM,
-                                         64, &session->compositor);
+                                         4096, &session->compositor);
    if (result != VK_SUCCESS) return result;
    result = create_transfer_commands(session);
    if (result != VK_SUCCESS) return result;
@@ -426,8 +427,8 @@ static VkResult import_tiled_image(struct anv_device *dst, struct anv_image *sou
        !address.bo || address.offset)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    VkImageCreateInfo info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-      .format = source->vk.format, .extent = source->vk.extent,
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+      .imageType = VK_IMAGE_TYPE_2D, .format = source->vk.format, .extent = source->vk.extent,
       .samples = VK_SAMPLE_COUNT_1_BIT, .mipLevels = 1, .arrayLayers = 1,
       .usage = VK_IMAGE_USAGE_SAMPLED_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -522,7 +523,8 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
        source->vk.image_type != VK_IMAGE_TYPE_2D || source->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        source->vk.extent.width != image->width || source->vk.extent.height != image->height ||
        source->vk.format != image->format || !(source->vk.usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
-       (image->format != VK_FORMAT_R8G8B8A8_UNORM && image->format != VK_FORMAT_B8G8R8A8_UNORM))
+       (image->format != VK_FORMAT_R8G8B8A8_UNORM && image->format != VK_FORMAT_B8G8R8A8_UNORM &&
+        image->format != VK_FORMAT_R8G8B8A8_SRGB && image->format != VK_FORMAT_B8G8R8A8_SRGB))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    VkResult result = image->poll_ready(image->owner);
    if (result != VK_SUCCESS) return result;
@@ -536,6 +538,7 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
          for (unsigned i = 0; i < ANV_IMPORT_CACHE_SIZE; i++) {
             struct anv_import_cache *slot = &s->import_cache[i];
             if (!slot->in_use && slot->alias_bo && slot->source_image == image->image &&
+                slot->source_bo == src_bo &&
                 slot->source_gem_handle == gem_handle && slot->width == image->width &&
                 slot->height == image->height && slot->format == image->format && slot->opaque == opaque) {
                slot->in_use = true;
@@ -555,14 +558,23 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
    struct anv_device *dst = anv_device_from_handle(s->device);
    struct vk_device_dispatch_table *vk = &dst->vk.dispatch_table;
    if (foreign) result = import_tiled_image(dst, source, retain, p);
+   VkFormat view_format = image->format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM :
+      image->format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : image->format;
    VkImageViewCreateInfo info = {.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image=foreign ? p->alias_image : image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=image->format,
+      .image=foreign ? p->alias_image : image->image, .viewType=VK_IMAGE_VIEW_TYPE_2D, .format=view_format,
       .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
    if (opaque) info.components.a = VK_COMPONENT_SWIZZLE_ONE;
    if (result == VK_SUCCESS) result = vk->CreateImageView(s->device, &info, NULL, &p->view);
    if (result == VK_SUCCESS) {
       struct aluminos_nvk_texture texture = {.view=p->view, .layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       result = aluminos_nvk_compositor_bind(s->device, &s->compositor, &texture, &p->descriptor);
+      if (result == VK_ERROR_OUT_OF_POOL_MEMORY) {
+         for (unsigned i = 0; i < ANV_IMPORT_CACHE_SIZE; i++) {
+            if (!s->import_cache[i].in_use)
+               evict_import_slot(s, &s->import_cache[i]);
+         }
+         result = aluminos_nvk_compositor_bind(s->device, &s->compositor, &texture, &p->descriptor);
+      }
    }
    if (result != VK_SUCCESS) {
       destroy_publication_view(s, p);
@@ -585,6 +597,7 @@ aluminos_anv_session_import_read(struct aluminos_anv_session *s,
          if (victim) {
             evict_import_slot(s, victim);
             victim->source_image = image->image;
+            victim->source_bo = src_bo;
             victim->source_gem_handle = gem_handle;
             victim->width = image->width;
             victim->height = image->height;

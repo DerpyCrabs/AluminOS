@@ -184,7 +184,7 @@ mod tests {
             },
             image: surface(40, 30, color),
         };
-        let chrome = surface(120, 64, [0; 4]);
+        let chrome = surface(120, 68, [0; 4]);
         let panes = alloc::vec![pane(1, 10, [255, 0, 0, 255]), pane(2, 56, [0, 255, 0, 255])];
         assert!(
             desktop
@@ -204,7 +204,7 @@ mod tests {
         let mut output = Frame::new(240, 180, 960).unwrap();
         desktop.render(&mut output);
         let sample = |x: usize, y: usize| &output.bytes()[y * 960 + x * 4..y * 960 + x * 4 + 4];
-        assert_eq!(sample(21, 57), &[255, 0, 0, 255]);
-        assert_eq!(sample(67, 57), &[0, 255, 0, 255]);
+        assert_eq!(sample(21, 53), &[255, 0, 0, 255]);
+        assert_eq!(sample(67, 53), &[0, 255, 0, 255]);
     }
 }

@@ -67,7 +67,7 @@ u32 post_document_event(u64 view, Function<u32(u64, JS::VM&)>, Function<void(u32
 // embedded HTML resource, no network fetch. Never exposed to browser script.
 namespace AluminOSShell {
 u32 open_context_menu(u64 view, u32 width, u32 height, InstallBindings);
-u32 open_applet_surface(u64 view, u32 width, u32 height, u64 output, StringView menu, bool keyboard, u64 group, bool context, InstallBindings);
+u32 open_applet_surface(u64 view, u32 width, u32 height, u32 max_height, u32 output_height, u64 output, StringView menu, bool keyboard, u64 group, bool context, InstallBindings);
 u32 open_desktop_surface(u64 view, u32 width, u32 height, u64 output, Optional<u64> group, InstallBindings);
 AluminosShellOpenResult open_document(u64 view, u32 width, u32 height, URL::URL const&, StringView html,
     InstallBindings, ViewProfile const*);

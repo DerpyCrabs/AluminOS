@@ -84,6 +84,10 @@ impl Desktop {
         let overlay_count=self.popups.iter().take_while(|p|p.passive).count();
         let keep=match parent {PopupParent::Desktop|PopupParent::Window(_)=>overlay_count,PopupParent::Surface(id)=>self.popups.iter().position(|p|p.view==id).ok_or(Error::InvalidNode)?+1};
         let node=self.scene.insert(None,Node::group())?;
+        if !passive {
+            if let Err(error)=self.scene.set_clip_radius(node, GROUP_RADIUS) {self.scene.remove(node)?;return Err(error);}
+            if let Err(error)=self.scene.set_shadow(node, true) {self.scene.remove(node)?;return Err(error);}
+        }
         if !passive && let Err(error)=self.dismiss_popup_from(keep) {self.scene.remove(node)?;return Err(error);}
         let popup=Popup{view,parent,anchor,bounds,node,requested_height:bounds.height,presented_configure:configure,configure,visible:false,ready:false,passive,pointer_input,blackout_output:None};
         if passive {self.popups.insert(overlay_count,popup);} else {self.popups.push(popup);}
@@ -102,15 +106,20 @@ impl Desktop {
         let old=p.bounds;
         let was_visible=p.visible;
         let node=p.node;
+        let damage_rect = |r: Rect| if p.passive { r } else { shadow_bounds(r) };
         let damage = if was_visible && bounds == old && let Some(rects) = damage_rects {
             self.prepare_damage(rects.iter().filter_map(|&r| {
                 let c = super::clip_damage(bounds.width, bounds.height, r)?;
                 Some(Rect { x: bounds.x + c.x, y: bounds.y + c.y, ..c })
             }))?
         } else {
-            self.prepare_damage([old,bounds].into_iter())?
+            self.prepare_damage([damage_rect(old),damage_rect(bounds)].into_iter())?
         };
         self.scene.update(node,Node{position:Point{x:bounds.x,y:bounds.y},clip:None,content:image.content()})?;
+        if !p.passive {
+            self.scene.set_clip_radius(node, GROUP_RADIUS)?;
+            self.scene.set_shadow(node, true)?;
+        }
         self.popups[index].visible=true;
         self.popups[index].bounds=bounds;
         self.popups[index].presented_configure=configure;
@@ -131,11 +140,15 @@ impl Desktop {
     }
     pub fn dismiss_popups(&mut self)->Result<(),Error> {self.dismiss_popup_from(self.popups.iter().take_while(|p|p.passive).count())}
     fn dismiss_popup_from(&mut self,index:usize)->Result<(),Error> {
-        let covered=self.popups[index..].iter().filter(|p|p.visible).all(|p|self.damage.iter().any(|r|
-            r.x<=p.bounds.x && r.y<=p.bounds.y
-            && i64::from(r.x)+i64::from(r.width)>=i64::from(p.bounds.x)+i64::from(p.bounds.width)
-            && i64::from(r.y)+i64::from(r.height)>=i64::from(p.bounds.y)+i64::from(p.bounds.height)));
-        let damage=if covered {None}else{self.prepare_damage(self.popups[index..].iter().filter(|p|p.visible).map(|p|p.bounds))?};
+        let popup_damage = |p: &Popup| if p.passive { p.bounds } else { shadow_bounds(p.bounds) };
+        let covered=self.popups[index..].iter().filter(|p|p.visible).all(|p|{
+            let b = popup_damage(p);
+            self.damage.iter().any(|r|
+                r.x<=b.x && r.y<=b.y
+                && i64::from(r.x)+i64::from(r.width)>=i64::from(b.x)+i64::from(b.width)
+                && i64::from(r.y)+i64::from(r.height)>=i64::from(b.y)+i64::from(b.height))
+        });
+        let damage=if covered {None}else{self.prepare_damage(self.popups[index..].iter().filter(|p|p.visible).map(popup_damage))?};
         while self.popups.len()>index {let p=self.popups.pop().unwrap();self.scene.remove(p.node)?;}
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
@@ -163,10 +176,13 @@ impl Desktop {
                 return self.dismiss_popup_from(index);
             }
             if bounds==p.bounds {index+=1;continue;}
-            let (old,node,visible)=(p.bounds,p.node,p.visible);
+            let (old,node,visible,passive)=(p.bounds,p.node,p.visible,p.passive);
             let mut value=self.scene.get(node)?.clone();value.position=Point{x:bounds.x,y:bounds.y};
             self.scene.update(node,value)?;self.popups[index].bounds=bounds;
-            if visible {self.invalidate(old);self.invalidate(bounds);}
+            if visible {
+                let expand = |r: Rect| if passive { r } else { shadow_bounds(r) };
+                self.invalidate(expand(old));self.invalidate(expand(bounds));
+            }
             index+=1;
         }
         self.raise_popups()

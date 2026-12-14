@@ -170,7 +170,7 @@ fn native_usable_area_fits_cascades_without_frontend_bounds_repair() {
  assert_eq!(full,Rect{x:0,y:0,width:640,height:448});
  let requested=Rect{x:full.x+16,y:full.y+16,width:full.width-32,height:full.height-32};
  assert_eq!(fit_window(&d,requested),Ok(requested));assert_eq!(requested.y,16);
- assert!(fit_window(&d,Rect{height:36,..requested}).is_err());
+ assert!(fit_window(&d,Rect{height:32,..requested}).is_err());
  assert_eq!(fit_window(&d,Rect{y:72,..requested}).unwrap().y,32);
 }
 
@@ -183,7 +183,7 @@ fn unsupported_shell_output_rejects_without_partial_desktop_mutation() {
  let before=r.ordered_live(&d).map(|entry|(entry,d.bounds(entry.2))).collect::<Vec<_>>();
  let focus=d.focused();let mut frame=Frame::new(640,480,2560).unwrap();d.render_pending(&mut frame).unwrap();
  let pixels=frame.bytes().to_vec();
- for (width,height) in [(640,64),(640,68),(0,480),(640,u32::MAX)] {
+ for (width,height) in [(640,60),(640,64),(0,480),(640,u32::MAX)] {
   assert!(r.reflow_output(&mut d,width,height).is_err());
   assert_eq!(r.ordered_live(&d).map(|entry|(entry,d.bounds(entry.2))).collect::<Vec<_>>(),before);
   assert_eq!(d.focused(),focus);assert_eq!(r.view(b).unwrap().0,4);

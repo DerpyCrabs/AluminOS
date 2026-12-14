@@ -321,7 +321,7 @@ mod tests {
         let rect = SurfaceRect { x: 10, y: 10, width: 80, height: 60 };
         let layout = Arc::new(WindowLayout {
             panes: alloc::vec![Some(Pane { tab: TabId(7), rect })],
-            viewport: Default::default(), extent: (180, 124), documents: Vec::new(),
+            viewport: Default::default(), extent: (180, 128), documents: Vec::new(),
         });
         let mut frames = Frames::new(window, 2, layout);
         frames.views.insert(7, 11);
@@ -331,7 +331,7 @@ mod tests {
         };
         assert!(!frames.stage(false, 11, 2, surface(80, 60), None));
         assert!(!frames.stage(false, 11, 2, surface(79, 60), None));
-        assert!(frames.stage(true, 1, 2, surface(180, 124), None));
+        assert!(frames.stage(true, 1, 2, surface(180, 128), None));
         assert!(frames.publish(&mut desktop, 9).unwrap());
         assert_eq!(desktop.input_configure(window), Some(9));
     }
@@ -344,7 +344,7 @@ mod tests {
         let rect = SurfaceRect { x: 10, y: 12, width: 80, height: 60 };
         let layout = Arc::new(WindowLayout {
             panes: alloc::vec![Some(Pane { tab: TabId(7), rect })],
-            viewport: Default::default(), extent: (180, 124), documents: Vec::new(),
+            viewport: Default::default(), extent: (180, 128), documents: Vec::new(),
         });
         let mut frames = Frames::new(window, 2, layout);
         frames.views.insert(7, 11);
@@ -353,7 +353,7 @@ mod tests {
                 .unwrap().freeze().unwrap().into()
         };
         assert!(!frames.stage(false, 11, 2, surface(80, 60), Some((0, 1, Rect { x: 0, y: 0, width: 80, height: 60 }))));
-        assert!(frames.stage(true, 1, 2, surface(180, 124), Some((0, 10, Rect { x: 0, y: 0, width: 180, height: 124 }))));
+        assert!(frames.stage(true, 1, 2, surface(180, 128), Some((0, 10, Rect { x: 0, y: 0, width: 180, height: 128 }))));
         assert!(frames.publish(&mut desktop, 9).unwrap());
         let (_, initial_damage) = desktop.compose_pending::<_, aluminos_scene::Error>(|_, _| Ok(())).unwrap();
         assert!(!initial_damage.is_empty());
@@ -375,7 +375,7 @@ mod tests {
         let window = desktop.add_window(Rect { x: 0, y: 0, width: 180, height: 160 }, Color::rgba(0, 0, 0, 255)).unwrap();
         let layout = Arc::new(WindowLayout {
             panes: alloc::vec![Some(Pane { tab: TabId(7), rect: SurfaceRect { x: 10, y: 10, width: 80, height: 60 } })],
-            viewport: Default::default(), extent: (180,124), documents: Vec::new(),
+            viewport: Default::default(), extent: (180,128), documents: Vec::new(),
         });
         let mut frames = Frames::new(window, 1, layout.clone());
         frames.presented = Some(layout);

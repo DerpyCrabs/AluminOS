@@ -1256,6 +1256,16 @@ pub unsafe fn run(
             crate::browser_smp::detach_input();
             TERMINAL.store(true,Ordering::Release);
             with_console(|c| {writeln!(c,"AluminOS: BROWSER unexpected-owner-exit={} owners=quarantined",exit.0).ok();c.drain().ok();});
+            if let Some(device) = wifi.as_mut() {
+                loop {
+                    let _ = device.poll_association(host);
+                    let _ = host.dispatch();
+                    if crate::system_power::reboot_requested() {
+                        crate::system_power::reset_machine();
+                    }
+                    core::hint::spin_loop();
+                }
+            }
             arch::halt();
         }
         home_services.after_run();
