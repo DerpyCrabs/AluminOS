@@ -30,6 +30,13 @@ impl<T> LocalLock<T> {
             operation(&mut self.inner.lock())
         })
     }
+
+    pub(crate) fn try_with<R>(&self, operation: impl FnOnce(&mut T) -> R) -> Option<R> {
+        crate::arch::runtime::with_local_interrupts_masked(|| {
+            let mut guard = self.inner.try_lock()?;
+            Some(operation(&mut guard))
+        })
+    }
 }
 
 #[cfg(debug_assertions)]

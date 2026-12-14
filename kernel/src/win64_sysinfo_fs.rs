@@ -2,6 +2,8 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
+use crate::derpl_bridge;
+use crate::local_lock::LocalLock;
 use crate::win64_extended::{
     ansi, copy, cpu_count, cpu_mask, fail, get, kernel, put, ram_bytes, read_bytes, wide,
     write_ansi, write_text,
@@ -393,7 +395,7 @@ fn is_pipe_handle_range(handle: u64) -> bool {
 
 pub(crate) fn reset_process_state() {
     WATCHES.lock().clear();
-    DIRECTORY_APCS.lock().clear();
+    APC_MAILBOXES.with(retire_all_mailboxes);
     {
         let mut table = PIPES.lock();
         table.buffers.clear();
@@ -576,13 +578,96 @@ enum DirectoryCompletion {
     Routine(u64),
 }
 
-struct DirectoryApc {
+const APC_SLOTS: usize = 512;
+
+#[derive(Clone, Copy)]
+struct ApcSlot {
     tid: u32,
-    routine: u64,
-    args: [u64; 3],
+    owner: u64,
+    retiring: bool,
 }
 
-static DIRECTORY_APCS: Mutex<VecDeque<DirectoryApc>> = Mutex::new(VecDeque::new());
+struct ApcMailboxTable {
+    next_owner: u64,
+    slots: [Option<ApcSlot>; APC_SLOTS],
+}
+
+impl ApcMailboxTable {
+    const fn new() -> Self {
+        Self {
+            next_owner: 0,
+            slots: [None; APC_SLOTS],
+        }
+    }
+}
+
+static APC_MAILBOXES: LocalLock<ApcMailboxTable> = LocalLock::new(ApcMailboxTable::new());
+static APC_QUEUE_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn sweep_retiring_mailboxes(table: &mut ApcMailboxTable) {
+    for (idx, entry) in table.slots.iter_mut().enumerate() {
+        if let Some(slot) = *entry
+            && slot.retiring
+            && derpl_bridge::apc_retire(idx, slot.owner)
+        {
+            *entry = None;
+        }
+    }
+}
+
+fn retire_all_mailboxes(table: &mut ApcMailboxTable) {
+    for (idx, entry) in table.slots.iter_mut().enumerate() {
+        if let Some(slot) = entry.as_mut() {
+            if derpl_bridge::apc_retire(idx, slot.owner) {
+                *entry = None;
+            } else {
+                slot.retiring = true;
+                slot.tid = 0;
+            }
+        }
+    }
+}
+
+fn ensure_apc_mailbox(tid: u32) -> Option<(usize, u64)> {
+    APC_MAILBOXES.with(|table| {
+        for (idx, entry) in table.slots.iter().enumerate() {
+            if let Some(slot) = *entry
+                && !slot.retiring
+                && slot.tid == tid
+            {
+                return Some((idx, slot.owner));
+            }
+        }
+        sweep_retiring_mailboxes(table);
+        let free_idx = table.slots.iter().position(|e| e.is_none())?;
+        table.next_owner = table.next_owner.saturating_add(1).max(1);
+        let owner = table.next_owner;
+        if derpl_bridge::apc_attach(free_idx, owner) {
+            table.slots[free_idx] = Some(ApcSlot {
+                tid,
+                owner,
+                retiring: false,
+            });
+            Some((free_idx, owner))
+        } else {
+            None
+        }
+    })
+}
+
+fn lookup_apc_mailbox(tid: u32) -> Option<(usize, u64)> {
+    APC_MAILBOXES.with(|table| {
+        for (idx, entry) in table.slots.iter().enumerate() {
+            if let Some(slot) = *entry
+                && !slot.retiring
+                && slot.tid == tid
+            {
+                return Some((idx, slot.owner));
+            }
+        }
+        None
+    })
+}
 
 fn read_file_ex_completion_status(requested: u32, read: u32) -> (u32, u64) {
     if requested > 0 && read == 0 {
@@ -596,40 +681,47 @@ fn queue_io_apc(tid: u32, routine: u64, error: u32, bytes: u64, over: u64) {
     if routine == 0 {
         return;
     }
-    DIRECTORY_APCS.lock().push_back(DirectoryApc {
-        tid,
-        routine,
-        args: [u64::from(error), bytes, over],
-    });
-}
-
-fn take_ready_apcs(tid: u32) -> Vec<DirectoryApc> {
-    let mut queue = DIRECTORY_APCS.lock();
-    if queue.is_empty() {
-        return Vec::new();
-    }
-    let mut ready = Vec::new();
-    let mut remaining = VecDeque::with_capacity(queue.len());
-    while let Some(apc) = queue.pop_front() {
-        if apc.tid == tid {
-            ready.push(apc);
-        } else {
-            remaining.push_back(apc);
+    let Some((slot, owner)) = ensure_apc_mailbox(tid) else {
+        let count = APC_QUEUE_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 8 {
+            crate::boot_journal::record_reason(format_args!(
+                "win64: derpl apc mailbox full tid={tid} dropped={count}"
+            ));
+        }
+        return;
+    };
+    let ok = derpl_bridge::apc_queue(
+        slot,
+        owner,
+        derpl_bridge::Apc {
+            routine,
+            error,
+            bytes,
+            over,
+        },
+    );
+    if !ok {
+        let count = APC_QUEUE_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 8 {
+            crate::boot_journal::record_reason(format_args!(
+                "win64: derpl apc queue full tid={tid} slot={slot} dropped={count}"
+            ));
         }
     }
-    *queue = remaining;
-    ready
 }
 
 pub(crate) fn run_pending_apcs() -> bool {
-    let ready = kernel(|_| take_ready_apcs(rt::tid()));
-    if ready.is_empty() {
+    let Some((slot, owner)) = kernel(|_| lookup_apc_mailbox(rt::tid())) else {
         return false;
-    }
-    for apc in ready {
-        kernel(|teb| crate::win64_extended::callback(apc.routine, apc.args, teb));
-    }
-    true
+    };
+    let mut park = || 0u32;
+    let mut invoke = |routine, error, bytes, over| {
+        kernel(|teb| crate::win64_extended::callback(routine, [u64::from(error), bytes, over], teb));
+        0u32
+    };
+    let rc = derpl_bridge::alertable_wait(slot, owner, &mut park, &mut invoke);
+    kernel(|_| APC_MAILBOXES.with(sweep_retiring_mailboxes));
+    rc == 0xc0
 }
 
 impl DirectoryRead {
@@ -656,30 +748,43 @@ pub(crate) fn retire_directory_thread(tid: u32) {
             r.tid == tid && matches!(r.completion, DirectoryCompletion::Routine(_))
         })
     });
-    DIRECTORY_APCS.lock().retain(|a| a.tid != tid);
+    APC_MAILBOXES.with(|table| {
+        for (idx, entry) in table.slots.iter_mut().enumerate() {
+            if let Some(slot) = entry.as_mut()
+                && !slot.retiring
+                && slot.tid == tid
+            {
+                if derpl_bridge::apc_retire(idx, slot.owner) {
+                    *entry = None;
+                } else {
+                    slot.retiring = true;
+                    slot.tid = 0;
+                }
+            }
+        }
+        sweep_retiring_mailboxes(table);
+    });
 }
 
 // A completion routine runs on the issuing thread, only in an alertable wait.
 // Bound wait slices only while that thread actually has a pending directory APC.
 pub(crate) fn alertable_wait(ms: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
-    let (tid, start) = kernel(|_| (rt::tid(), rt::now_ns()));
+    let (tid, start, mailbox) = kernel(|_| {
+        let tid = rt::tid();
+        (tid, rt::now_ns(), ensure_apc_mailbox(tid))
+    });
+    let Some((slot, owner)) = mailbox else {
+        return wait(ms);
+    };
     loop {
-        let (ready, pending) = kernel(|_| {
+        let pending = kernel(|_| {
             let watches = WATCHES.lock();
-            let pending = watches.iter().any(|w| {
+            watches.iter().any(|w| {
                 w.request.as_ref().is_some_and(|r| {
                     r.tid == tid && matches!(r.completion, DirectoryCompletion::Routine(_))
                 })
-            });
-            drop(watches);
-            (take_ready_apcs(tid), pending)
+            })
         });
-        if !ready.is_empty() {
-            for apc in ready {
-                kernel(|teb| crate::win64_extended::callback(apc.routine, apc.args, teb));
-            }
-            return 0xc0; // WAIT_IO_COMPLETION
-        }
         let remaining = if ms == u32::MAX {
             ms
         } else {
@@ -691,7 +796,24 @@ pub(crate) fn alertable_wait(ms: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
         } else {
             remaining
         };
-        let result = wait(slice);
+        let mut parked = false;
+        let mut park = || {
+            parked = true;
+            wait(slice)
+        };
+        let mut invoke = |routine, error, bytes, over| {
+            kernel(|teb| crate::win64_extended::callback(routine, [u64::from(error), bytes, over], teb));
+            0u32
+        };
+        let result = derpl_bridge::alertable_wait(slot, owner, &mut park, &mut invoke);
+        kernel(|_| APC_MAILBOXES.with(sweep_retiring_mailboxes));
+        if result == 0xc0 {
+            return 0xc0; // WAIT_IO_COMPLETION
+        }
+        // Nested alertable wait while draining returns 258 immediately without parking.
+        if result == 258 && !parked {
+            return 258;
+        }
         if result != 258 || !pending || remaining == 0 {
             return result;
         }
@@ -2021,30 +2143,9 @@ mod tests {
     }
 
     #[test]
-    fn io_apc_queue_drains_per_thread_in_fifo_order_and_handles_eof() {
-        DIRECTORY_APCS.lock().clear();
+    fn read_file_ex_eof_status_mapping() {
         assert_eq!(read_file_ex_completion_status(4096, 4096), (0, 0));
         assert_eq!(read_file_ex_completion_status(0, 0), (0, 0));
         assert_eq!(read_file_ex_completion_status(4096, 0), (38, 0xc000_0011));
-
-        queue_io_apc(10, 0x1111, 0, 1024, 0xa000);
-        queue_io_apc(20, 0x2222, 0, 2048, 0xb000);
-        queue_io_apc(10, 0x1111, 38, 0, 0xa100);
-        queue_io_apc(10, 0, 0, 128, 0xa200); // null routine ignored
-
-        let t10 = take_ready_apcs(10);
-        assert_eq!(t10.len(), 2);
-        assert_eq!((t10[0].routine, t10[0].args), (0x1111, [0, 1024, 0xa000]));
-        assert_eq!((t10[1].routine, t10[1].args), (0x1111, [38, 0, 0xa100]));
-        assert!(take_ready_apcs(10).is_empty());
-
-        // Thread 20's APC remains untouched until drained or retired.
-        let t20 = take_ready_apcs(20);
-        assert_eq!(t20.len(), 1);
-        assert_eq!((t20[0].routine, t20[0].args), (0x2222, [0, 2048, 0xb000]));
-
-        queue_io_apc(30, 0x3333, 0, 64, 0xc000);
-        retire_directory_thread(30);
-        assert!(take_ready_apcs(30).is_empty());
     }
 }

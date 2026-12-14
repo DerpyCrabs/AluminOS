@@ -1,0 +1,288 @@
+import std.core.sync.{ OrderedMutex };
+import intervals.{ Span };
+import extents.{ File, OK, BUSY, FULL, MISS, INVALID, IO, RUNS };
+
+// Key 0 is vacant. The kernel interns normalized paths to stable, nonzero
+// identities. Rename relabels a slot without acquiring two same-rank locks.
+const SLOTS: usize = 512;
+const LIMIT: u64 = 48 * 1024 * 1024;
+const TARGET: u64 = 32 * 1024 * 1024;
+
+struct Slot {
+    key: u64,
+    tick: u64,
+    bytes: u64,
+    pinned: bool,
+    flushing: bool,
+}
+
+struct Index {
+    slots: [Slot; SLOTS],
+    clock: u64,
+}
+
+// The index serializes routing, reservations and flush transitions.
+// File extent ledgers serialize per-slot. A pinned key cannot be relocated.
+static INDEX: OrderedMutex[Index, 5] = OrderedMutex::[Index, 5].new(Index {
+        slots: [Slot { key: 0, tick: 0, bytes: 0, pinned: false, flushing: false }; SLOTS],
+        clock: 0,
+    });
+static DIRTY: [OrderedMutex[File, 4]; SLOTS] = [OrderedMutex::[File, 4].new(File {
+        spans: [Span { lo: 0, hi: 0 }; RUNS],
+        count: 0, dirty_bytes: 0, logical_size: 0, pending_truncate: None,
+    }); SLOTS];
+
+// Generation fences for the kernel's clean, stat and directory caches.
+// Initialized to 1 so 0 remains a distinct "unset" sentinel.
+static CLEAN: OrderedMutex[u64, 3] = OrderedMutex::[u64, 3].new(1u64);
+static STAT: OrderedMutex[u64, 2] = OrderedMutex::[u64, 2].new(1u64);
+static DIRECTORY: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+
+pub fn invalidate_layers(mask: u32) can(LockLevel <= 3) {
+    if (mask & 1u32) != 0u32 { CLEAN.with::[()](|inout g| { g = g +% 1u64; }); }
+    if (mask & 2u32) != 0u32 { STAT.with::[()](|inout g| { g = g +% 1u64; }); }
+    if (mask & 4u32) != 0u32 { DIRECTORY.with::[()](|inout g| { g = g +% 1u64; }); }
+}
+
+fn invalidate() can(LockLevel <= 3) {
+    invalidate_layers(7u32);
+}
+
+pub fn epoch(layer: u32) -> u64 can(LockLevel <= 3) {
+    if layer == 0u32 { return CLEAN.with::[u64](|inout g| g); }
+    if layer == 1u32 { return STAT.with::[u64](|inout g| g); }
+    return DIRECTORY.with::[u64](|inout g| g);
+}
+
+impl Index {
+    fn find(self, key: u64) -> Option[usize]
+    ensures(match result { Some(i) => i < SLOTS, None => true })
+    {
+        var i = 0usize;
+        let n = SLOTS;
+        while i < n invariant(i <= n) decreases(n - i) {
+            if self.slots[i].key == key { return Some(i); }
+            i += 1usize;
+        }
+        return None;
+    }
+
+    fn touch(inout self, i: usize) requires(i < SLOTS) {
+        self.clock = self.clock +% 1u64;
+        self.slots[i].tick = self.clock;
+    }
+
+    fn release(inout self, i: usize) requires(i < SLOTS) {
+        self.slots[i].key = 0u64;
+        self.slots[i].bytes = 0u64;
+        self.slots[i].flushing = false;
+        self.slots[i].pinned = false;
+    }
+
+    fn busy(self, key: u64) -> bool {
+        let i = self.find(key) ?? return false;
+        return self.slots[i].pinned || self.slots[i].flushing;
+    }
+}
+
+struct Pin { index: usize, fresh: bool }
+
+fn reserve(key: u64, mutate: bool) -> Result[Pin, i32] can(LockLevel <= 5) {
+    if key == 0u64 { return Err(INVALID); }
+    return INDEX.with::[Result[Pin, i32]](|inout table| {
+            let found = table.find(key);
+            let fresh = found == None;
+            if fresh && !mutate { return Err(MISS); }
+            let i = found ?? (table.find(0u64) ?? return Err(FULL));
+            if table.slots[i].pinned || table.slots[i].flushing { return Err(BUSY); }
+            table.slots[i].pinned = true;
+            table.slots[i].key = key;
+            return Ok(Pin { index: i, fresh: fresh });
+        });
+}
+
+fn access(key: u64, mutate: bool, base: u64, body: inout scoped fn(inout File) -> i32)
+-> i32 can(LockLevel <= 5)
+{
+    let pin = match reserve(key, mutate) { Ok(p) => p, Err(code) => return code };
+    let i = pin.index;
+    var bytes = 0u64;
+    let status = DIRTY[i].with::[i32](|inout file| {
+            if pin.fresh { file.reset(base); }
+            let code = body(inout file);
+            bytes = file.dirty_bytes;
+            return code;
+        });
+    INDEX.with::[()](|inout table| {
+            let i = table.find(key) ?? return;
+            table.slots[i].pinned = false;
+            if status == OK {
+                table.slots[i].bytes = bytes;
+                table.touch(i);
+                if mutate { invalidate(); }
+            } else if pin.fresh {
+                table.release(i);
+            }
+        });
+    return status;
+}
+
+pub fn write(key: u64, offset: u64, length: usize, base: u64) -> i32 can(LockLevel <= 5) {
+    if key == 0u64 { return INVALID; }
+    if length == 0usize { return OK; }
+    return access(key, true, base, |inout file| file.record_write(offset, length));
+}
+
+pub fn truncate(key: u64, eof: u64) -> i32 can(LockLevel <= 5) {
+    return access(key, true, eof, |inout file| file.truncate(eof));
+}
+
+pub fn covers(key: u64, offset: u64, length: usize) -> i32 can(LockLevel <= 5) {
+    return access(key, false, 0u64, |inout file| file.covers(offset, length));
+}
+
+pub fn is_pending(key: u64) -> bool can(LockLevel <= 5) {
+    if key == 0u64 { return false; }
+    return INDEX.with::[bool](|inout table| table.find(key) != None);
+}
+
+pub fn rename(src: u64, dst: u64) -> i32 can(LockLevel <= 5) {
+    if src == 0u64 || dst == 0u64 { return INVALID; }
+    if src == dst { return OK; }
+    return INDEX.with::[i32](|inout table| {
+            if table.busy(src) || table.busy(dst) { return BUSY; }
+            if let Some(i) = table.find(dst) { table.release(i); }
+            if let Some(i) = table.find(src) {
+                table.slots[i].key = dst;
+                table.touch(i);
+            }
+            invalidate();
+            return OK;
+        });
+}
+
+pub fn discard(key: u64) -> i32 can(LockLevel <= 5) {
+    if key == 0u64 { return INVALID; }
+    return INDEX.with::[i32](|inout table| {
+            if table.busy(key) { return BUSY; }
+            if let Some(i) = table.find(key) { table.release(i); }
+            invalidate();
+            return OK;
+        });
+}
+
+@repr(C)
+pub struct CacheStats {
+    pub files: usize,
+    pub dirty_bytes: u64,
+    pub flushing: usize,
+    pub victim: u64,
+    pub pressure: u32,
+    pub above_target: u32,
+}
+
+// Single-lock snapshot covering both dirty and in-flight files atomically.
+pub fn stats() -> CacheStats can(LockLevel <= 5) {
+    return INDEX.with::[CacheStats](|inout table| {
+            var s = CacheStats { files: 0, dirty_bytes: 0, flushing: 0, victim: 0, pressure: 0, above_target: 0 };
+            var oldest = 0u64;
+            let n = SLOTS;
+            var i = 0usize;
+            while i < n
+            invariant(i <= n && s.files <= i && s.flushing <= i)
+            decreases(n - i)
+            {
+                let item = table.slots[i];
+                i += 1usize;
+                if item.key == 0u64 { continue; }
+                s.files += 1usize;
+                s.dirty_bytes = saturating_add(s.dirty_bytes, item.bytes);
+                if item.flushing { s.flushing += 1usize; }
+                if item.pinned || item.flushing { continue; }
+                let age = table.clock -% item.tick;
+                if s.victim == 0u64 || age > oldest {
+                    s.victim = item.key;
+                    oldest = age;
+                }
+            }
+            s.pressure = (s.dirty_bytes >= LIMIT) as u32;
+            s.above_target = (s.dirty_bytes > TARGET) as u32;
+            return s;
+        });
+}
+
+@repr(C)
+pub struct Plan {
+    pub logical_size: u64,
+    pub pending_truncate: u64,
+    pub has_truncate: u32,
+    pub flushing: u32,
+    pub dirty_bytes: u64,
+    pub runs: usize,
+    pub offset: u64,
+    pub length: u64,
+}
+
+// Index zero also serves as the metadata query for a truncate-only plan.
+pub fn inspect(key: u64, run: usize, inout plan: Plan) -> i32 can(LockLevel <= 5) {
+    if key == 0u64 { return INVALID; }
+    return INDEX.with::[i32](|inout table| {
+            let i = table.find(key) ?? return MISS;
+            let slot = table.slots[i];
+            if slot.pinned { return BUSY; }
+            return DIRTY[i].with::[i32](|inout file| {
+                if file.count > RUNS { return INVALID; }
+                if run != 0usize && run >= file.count { return MISS; }
+                plan = Plan {
+                    logical_size: file.logical_size,
+                    pending_truncate: file.pending_truncate ?? 0u64,
+                    has_truncate: (file.pending_truncate != None) as u32,
+                    flushing: slot.flushing as u32,
+                    dirty_bytes: file.dirty_bytes, runs: file.count,
+                    offset: 0, length: 0,
+                };
+                if run < file.count {
+                    let s = file.spans[run];
+                    if s.hi < s.lo { return INVALID; }
+                    plan.offset = s.lo;
+                    plan.length = s.hi - s.lo;
+                }
+                return OK;
+            });
+        });
+}
+
+linear struct FlushTicket { key: u64 }
+
+fn begin_flushing(key: u64) -> Result[FlushTicket, i32] can(LockLevel <= 5) {
+    if key == 0u64 { return Err(INVALID); }
+    return INDEX.with::[Result[FlushTicket, i32]](|inout table| {
+            let i = table.find(key) ?? return Err(MISS);
+            if table.slots[i].flushing || table.slots[i].pinned { return Err(BUSY); }
+            table.slots[i].flushing = true;
+            invalidate();
+            return Ok(FlushTicket { key: key });
+        });
+}
+
+fn end_flushing(own ticket: FlushTicket, committed: bool) can(LockLevel <= 5) {
+    let FlushTicket { key } = move ticket;
+    INDEX.with::[()](|inout table| {
+            let index = table.find(key) ?? return;
+            if committed { table.release(index); }
+            else { table.slots[index].flushing = false; }
+            invalidate();
+        });
+}
+
+// No lock or IrqMasked proof crosses the backend call. Rollback preserves
+// the entire plan, including pre-truncate, even after a partial device write.
+pub fn flush(key: u64, ctx: usize, apply: fn(usize, u64) -> i32 can(Block, LockLevel <= 5))
+-> Result[(), i32] can(Block, LockLevel <= 5)
+{
+    let ticket = try begin_flushing(key);
+    errdefer end_flushing(move ticket, false);
+    if apply(ctx, key) != OK { return Err(IO); }
+    end_flushing(move ticket, true);
+    return Ok(());
+}

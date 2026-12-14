@@ -1,0 +1,164 @@
+import ranked.{ Ranked };
+import ring.{ Ring };
+
+// One stable slot per live key. The coordinator pins that association from
+// observe through finish, including the final notification. Zero is a valid slot.
+// Mode 0 is a notification (CV/address/object), 1 a reader, 2 a writer.
+pub const QUEUED: u32 = 0u32;
+pub const SIGNALED: u32 = 1u32;
+pub const CHANGED: u32 = 2u32;
+pub const FULL: u32 = 3u32;
+pub const INVALID: u32 = 4u32;
+pub const TIMEOUT: u32 = 5u32;
+pub const CANCELLED: u32 = 6u32;
+
+struct Entry { tid: u64, serial: u64, mode: u32 }
+struct Shard {
+    queue: Ring[Entry, 32],
+    epoch: u64,
+    serial: u64,
+    readers: u32,
+    writer: u64,
+}
+
+fn empty() -> Shard {
+    return Shard { queue: Ring::[Entry, 32].empty(Entry { tid: 0u64, serial: 0u64, mode: 0u32 }),
+        epoch: 0u64, serial: 0u64, readers: 0u32, writer: 0u64 };
+}
+
+static SHARDS: [Ranked[Shard, 2]; 1024] = [Ranked::[Shard, 2].new(empty()); 1024];
+
+@not_send
+pub linear struct WaitTicket { slot: usize, tid: u64, serial: u64 }
+
+@repr(C)
+pub struct WakeList {
+    pub tids: [u64; 32],
+    pub count: usize,
+    pub status: u32,
+}
+
+fn list(status: u32) -> WakeList {
+    return WakeList { tids: [0u64; 32], count: 0usize, status: status };
+}
+
+@max_stack(4096)
+pub fn observe(slot: usize) -> u64 can(IrqMasked, LockLevel <= 2) {
+    if slot >= 1024usize { return u64.MAX; }
+    return SHARDS[slot].with::[u64](|inout s| { return s.epoch; });
+}
+
+@max_stack(4096)
+fn find(s: Shard, tid: u64, serial: u64) -> usize {
+    let n = s.queue.len();
+    var i = 0usize;
+    while i < n invariant(n <= 32usize && i <= n) decreases(n - i) {
+        let e = s.queue.get(i);
+        if e.tid == tid && (serial == 0u64 || e.serial == serial) { return i; }
+        i += 1usize;
+    }
+    return n;
+}
+
+@max_stack(4096)
+fn advance(epoch: u64) -> u64
+ensures(result >= epoch)
+ensures(epoch == u64.MAX || result > epoch)
+{
+    if epoch == u64.MAX { return epoch; }
+    return epoch + 1u64;
+}
+
+@max_stack(4096)
+fn admit(inout s: Shard, tid: u64, mode: u32, seen: u64, try_only: bool) -> u32 {
+    let n = s.queue.len();
+    if find(s, tid, 0u64) < n || s.writer == tid { return INVALID; }
+    if n > 0usize && (s.queue.get(0usize).mode == 0u32) != (mode == 0u32) { return INVALID; }
+    if mode == 0u32 {
+        if s.writer != 0u64 || s.readers != 0u32 { return INVALID; }
+        if try_only || s.epoch != seen || seen == u64.MAX { return CHANGED; }
+    } else {
+        if n == 0usize && s.writer == 0u64 {
+            if mode == 1u32 && s.readers < u32.MAX {
+                s.readers += 1u32;
+                return SIGNALED;
+            }
+            if mode == 2u32 && s.readers == 0u32 {
+                s.writer = tid;
+                return SIGNALED;
+            }
+        }
+        if try_only { return CHANGED; }
+    }
+    if s.serial == u64.MAX { return FULL; }
+    let next = advance(s.serial);
+    if !s.queue.push(Entry { tid: tid, serial: next, mode: mode }) { return FULL; }
+    s.serial = next;
+    return QUEUED;
+}
+
+@max_stack(4096)
+pub fn register(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool)
+-> Result[WaitTicket, u32] can(IrqMasked, LockLevel <= 2) {
+    if slot >= 1024usize || tid == 0u64 || mode > 2u32 { return Err(INVALID); }
+    return SHARDS[slot].with::[Result[WaitTicket, u32]](|inout s| {
+            let status = admit(inout s, tid, mode, seen, try_only);
+            if status != QUEUED { return Err(status); }
+            return Ok(WaitTicket { slot: slot, tid: tid, serial: s.serial });
+        });
+}
+
+// Removing under the same lock decides a signal/timeout race. If the waker
+// already removed this ID, ownership (including SRW reservation) has transferred.
+@max_stack(4096)
+pub fn finish(own ticket: WaitTicket, reason: u32) -> u32 can(IrqMasked, LockLevel <= 2) {
+    let WaitTicket { slot, tid, serial } = move ticket;
+    if slot >= 1024usize { return INVALID; }
+    return SHARDS[slot].with::[u32](|inout s| {
+            let i = find(s, tid, serial);
+            if let Some(_) = s.queue.remove(i) {
+                if reason == TIMEOUT || reason == CANCELLED { return reason; }
+                return CHANGED;
+            }
+            return SIGNALED;
+        });
+}
+
+@max_stack(4096)
+fn release(inout s: Shard, tid: u64, mode: u32, all: bool) -> WakeList {
+    let n = s.queue.len();
+    if n > 0usize && (s.queue.get(0usize).mode == 0u32) != (mode == 0u32) { return list(INVALID); }
+    if mode == 0u32 {
+        if s.writer != 0u64 || s.readers != 0u32 { return list(INVALID); }
+        // Never reuse an epoch. An exhausted key rejects further sleeps.
+        s.epoch = advance(s.epoch);
+    } else if mode == 2u32 {
+        if tid == 0u64 || tid != s.writer { return list(INVALID); }
+        s.writer = 0u64;
+    } else {
+        if s.readers == 0u32 { return list(INVALID); }
+        s.readers -= 1u32;
+        if s.readers != 0u32 { return list(SIGNALED); }
+    }
+    var wakes = list(SIGNALED);
+    var i = 0usize;
+    while i < n invariant(i <= n && n <= 32usize) decreases(n - i) {
+        let front = s.queue.get(0usize);
+        if i != 0usize && front.mode == 2u32 { break; }
+        if let Some(e) = s.queue.remove(0usize) {
+            wakes.tids[i] = e.tid;
+            i += 1usize;
+            if e.mode == 2u32 { s.writer = e.tid; break; }
+            if e.mode == 1u32 { s.readers = i as u32; }
+            if e.mode == 0u32 && !all { break; }
+        } else { break; }
+    }
+    wakes.count = i;
+    return wakes;
+}
+
+@max_stack(4096)
+pub fn signal(slot: usize, tid: u64, mode: u32, all: bool) -> WakeList can(IrqMasked, LockLevel <= 2) {
+    if slot >= 1024usize || mode > 2u32 { return list(INVALID); }
+    return SHARDS[slot].with::[WakeList](|inout s| { return release(inout s, tid, mode, all); });
+}

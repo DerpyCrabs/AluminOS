@@ -1,0 +1,215 @@
+import bounds.{ may_release };
+import std.core.sync.{ LinearOrderedMutex };
+
+// Tokens name entries in the network owner's generational handle table.
+// This registry owns a slot from admission until the last successful ack.
+// Closing never needs to allocate or compete for a second slot.
+const LIMIT: usize = 1024usize;
+pub const CLOSE_TCP: u32 = 1u32;
+pub const POLL_TCP: u32 = 2u32;
+pub const RELEASE_TCP: u32 = 3u32;
+pub const CLOSE_UDP: u32 = 4u32;
+
+linear struct NativeTcpLease { token: u64 }
+linear struct NativeUdpLease { token: u64 }
+linear struct PendingClose { lease: NativeTcpLease, deadline: u64 }
+linear struct Drained { lease: NativeTcpLease }
+
+enum Transport {
+    Tcp(NativeTcpLease),
+    Udp(NativeUdpLease),
+    Close(NativeTcpLease),
+    Wait(PendingClose),
+    Release(Drained),
+    CloseUdp(NativeUdpLease),
+}
+
+struct Entry {
+    socket: u64,
+    token: u64,
+    flight: u64,
+    state: Transport,
+}
+
+// Zeroed static storage must denote vacancy on both backends.
+enum Cell { Empty, Live(Entry) }
+
+struct Registry {
+    next: u64,
+    cursor: usize,
+    entries: [Option[Cell]; LIMIT],
+}
+
+impl Registry {
+    // The SDK requires dispose on LinearOrderedMutex payloads. Static storage
+    // lives for the kernel lifetime and can only be destroyed when drained.
+    pub fn dispose(own self) can(Panic) {
+        let Registry { next: _, cursor: _, entries } = move self;
+        for slot in move entries {
+            match move slot { Some(Cell.Live(live)) => panic("live transport"), None | Some(Cell.Empty) => {} }
+        }
+    }
+}
+
+static RETIRE_QUEUE: LinearOrderedMutex[Registry, 1] =
+LinearOrderedMutex::[Registry, 1].new(Registry { next: 0u64, cursor: 0usize, entries: [None; LIMIT] });
+
+@repr(C)
+pub struct NetworkAction {
+    pub ticket: u64 = 0u64,
+    pub token: u64 = 0u64,
+    pub kind: u32 = 0u32,
+}
+
+// On failure ownership remains with the caller. A listener may own several
+// transports, including established connections waiting for AcceptEx.
+pub fn adopt(socket: u64, token: u64, udp: bool, listener: bool) -> u32 can(LockLevel <= 1) {
+    if token == 0u64 { return 87u32; }
+    return RETIRE_QUEUE.with::[u32](|inout r| {
+            var free = LIMIT;
+            for i in 0usize..LIMIT {
+                match r.entries[i] {
+                    Some(Cell.Live(e)) => {
+                        if e.token == token || (!listener && e.socket == socket) { return 10022u32; }
+                    },
+                    None | Some(Cell.Empty) => { free = i; },
+                }
+            }
+            if free >= LIMIT { return 10055u32; }
+            let slot = inout r.entries[free];
+            match move slot {
+                Some(Cell.Live(e)) => { slot = Some(Cell.Live(move e)); return 10055u32; },
+                None | Some(Cell.Empty) => {
+                    let state = if udp {
+                        Transport.Udp(NativeUdpLease { token: token })
+                    } else {
+                        Transport.Tcp(NativeTcpLease { token: token })
+                    };
+                    slot = Some(Cell.Live(Entry { socket: socket, token: token, flight: 0u64, state: move state }));
+                    return 0u32;
+                },
+            }
+        });
+}
+
+pub fn transfer(listener: u64, target: u64, token: u64) -> bool can(LockLevel <= 1) {
+    return RETIRE_QUEUE.with::[bool](|inout r| {
+            for i in 0usize..LIMIT {
+                if let Some(Cell.Live(e)) = inout r.entries[i] {
+                    if e.socket == listener && e.token == token {
+                        e.socket = target;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        });
+}
+
+fn close(own item: Transport) -> Transport {
+    return match move item {
+        Transport.Tcp(t) => Transport.Close(move t),
+        Transport.Udp(u) => Transport.CloseUdp(move u),
+        Transport.Close(t) => Transport.Close(move t),
+        Transport.Wait(w) => Transport.Wait(move w),
+        Transport.Release(d) => Transport.Release(move d),
+        Transport.CloseUdp(u) => Transport.CloseUdp(move u),
+    };
+}
+
+// token zero means close all, including listener backlog and queued accepts.
+pub fn retire(socket: u64, token: u64) -> bool can(LockLevel <= 1) {
+    return RETIRE_QUEUE.with::[bool](|inout r| {
+            var changed = false;
+            for i in 0usize..LIMIT {
+                if let Some(Cell.Live(e)) = inout r.entries[i] {
+                    if e.socket == socket && (token == 0u64 || e.token == token) {
+                        let Entry { socket: _, token: id, flight, state } = move e;
+                        e = Entry { socket: 0u64, token: id, flight: flight, state: close(move state) };
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        });
+}
+
+// One outstanding command per token. Rotation prevents one slow FIN from
+// starving later sockets. The network owner executes the command after return.
+pub fn poll_native_sockets() -> NetworkAction can(LockLevel <= 1) {
+    return RETIRE_QUEUE.with::[NetworkAction](|inout r| {
+            if r.next != u64.MAX && r.cursor < LIMIT {
+                for step in 0usize..LIMIT {
+                    let i = (r.cursor + step) % LIMIT;
+                    if let Some(Cell.Live(e)) = inout r.entries[i] {
+                        if e.socket == 0u64 && e.flight == 0u64 {
+                            let kind = match e.state {
+                                Transport.Tcp(_) => 0u32,
+                                Transport.Udp(_) => 0u32,
+                                Transport.Close(_) => CLOSE_TCP,
+                                Transport.Wait(_) => POLL_TCP,
+                                Transport.Release(_) => RELEASE_TCP,
+                                Transport.CloseUdp(_) => CLOSE_UDP,
+                            };
+                            r.next += 1u64;
+                            r.cursor = (i + 1usize) % LIMIT;
+                            e.flight = r.next;
+                            return NetworkAction { ticket: e.flight, token: e.token, kind: kind };
+                        }
+                    }
+                }
+            }
+            return NetworkAction { ..default };
+        });
+}
+
+fn release(own ready: Drained) {
+    let Drained { lease } = move ready;
+    let NativeTcpLease { token: _ } = move lease;
+}
+
+fn advance(own state: Transport, now: u64, drained: bool) -> Option[Transport] {
+    match move state {
+        Transport.Close(t) => {
+            return Some(Transport.Wait(PendingClose { lease: move t, deadline: saturating_add(now, 3000u64) }));
+        },
+        Transport.Wait(w) => {
+            if may_release(now, w.deadline, drained) {
+                let PendingClose { lease, deadline: _ } = move w;
+                return Some(Transport.Release(Drained { lease: move lease }));
+            }
+            return Some(Transport.Wait(move w));
+        },
+        Transport.Release(d) => { release(move d); return None; },
+        Transport.CloseUdp(u) => { let NativeUdpLease { token: _ } = move u; return None; },
+        Transport.Tcp(t) => return Some(Transport.Tcp(move t)),
+        Transport.Udp(u) => return Some(Transport.Udp(move u)),
+    }
+}
+
+// Report a terminal/already-closed TCP endpoint as a successful close.
+// A transient failure reissues the same obligation with a fresh ticket.
+pub fn acknowledge(ticket: u64, now: u64, success: bool, drained: bool) -> bool can(LockLevel <= 1) {
+    if ticket == 0u64 { return false; }
+    return RETIRE_QUEUE.with::[bool](|inout r| {
+            for i in 0usize..LIMIT {
+                if let Some(Cell.Live(e)) = r.entries[i] {
+                    if e.flight != ticket { continue; }
+                } else { continue; }
+                let slot = inout r.entries[i];
+                match move slot {
+                    None | Some(Cell.Empty) => { slot = None; return false; },
+                    Some(Cell.Live(old)) => {
+                        let Entry { socket, token, flight: _, state } = move old;
+                        let next = if success { advance(move state, now, drained) } else { Some(move state) };
+                        match move next {
+                            None => { slot = None; },
+                            Some(s) => { slot = Some(Cell.Live(Entry { socket: socket, token: token, flight: 0u64, state: move s })); },
+                        }
+                        return true;
+                    },
+                }
+            }
+            return false;
+        });
+}

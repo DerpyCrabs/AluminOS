@@ -1,0 +1,191 @@
+import std.core.sync.{ OrderedMutex };
+import bounds.{ transition, UNBOUND, BOUND, LISTENING, CONNECTING, CONNECTED, FAILED, CLOSED };
+import overlapped.{ Request, Progress, ACCEPT, CONNECT, SEND, RECEIVE, ADDRESS_CHANGE,
+    INVALID_ARG, MISSING, submit, attach, publish_ready, reserved, cancel };
+import ports.{ associate, forget_association, FULL, INVALID };
+import transport.{ adopt, retire };
+
+const LIMIT: usize = 1024usize;
+const NOT_SOCKET: u32 = 10038u32;
+
+struct Socket {
+    pid: u32 = 0u32,
+    handle: u64 = 0u64,
+    family: u32 = 0u32,
+    udp: bool = false,
+    state: u32 = UNBOUND,
+    modes: u32 = 0u32,
+    port: u64 = 0u64,
+    key: u64 = 0u64,
+}
+
+struct Table { entries: [Socket; LIMIT] }
+
+static SOCKETS: OrderedMutex[Table, 4] =
+OrderedMutex::[Table, 4].new(Table { entries: [Socket { ..default }; LIMIT] });
+
+fn find(t: Table, pid: u32, socket: u64) -> Option[usize]
+ensures(match result { Some(index) => index < LIMIT, None => true }) {
+    if socket == 0u64 { return None; }
+    for i in 0usize..LIMIT {
+        if t.entries[i].handle == socket && t.entries[i].pid == pid { return Some(i); }
+    }
+    return None;
+}
+
+// Like NEXT_SOCKET_HANDLE, socket identities are unique across all live pids.
+pub fn open_socket(pid: u32, socket: u64, family: u32, udp: bool) -> u32 can(LockLevel <= 4) {
+    if socket == 0u64 || (family != 2u32 && family != 23u32) { return INVALID_ARG; }
+    return SOCKETS.with::[u32](|inout t| {
+            var index = LIMIT;
+            for i in 0usize..LIMIT {
+                if t.entries[i].handle == socket { return INVALID_ARG; }
+                if index == LIMIT && t.entries[i].handle == 0u64 { index = i; }
+            }
+            if index >= LIMIT { return FULL; }
+            t.entries[index] = Socket { pid: pid, handle: socket, family: family, udp: udp, ..default };
+            return 0u32;
+        });
+}
+
+pub fn set_modes(pid: u32, socket: u64, modes: u32) -> u32 can(LockLevel <= 4) {
+    if modes > 3u32 { return 87u32; }
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            t.entries[i].modes |= modes;
+            return 0u32;
+        });
+}
+
+pub fn bind_port(pid: u32, socket: u64, port: u64, key: u64) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            if t.entries[i].port != 0u64 || !associate(port) { return INVALID; }
+            t.entries[i].port = port;
+            t.entries[i].key = key;
+            return 0u32;
+        });
+}
+
+pub fn change(pid: u32, socket: u64, next: u32) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            let s = inout t.entries[i];
+            if s.state < UNBOUND || s.state > CLOSED || reserved(pid, socket) || transition(s.state, next, s.udp, false) == 0u32 { return INVALID_ARG; }
+            s.state = next;
+            if next == CLOSED || next == FAILED { let _ = retire(socket, 0u64); }
+            return 0u32;
+        });
+}
+
+pub fn register_native(pid: u32, socket: u64, token: u64) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            let s = t.entries[i];
+            if s.state == UNBOUND || s.state == CLOSED || s.state == FAILED ||
+            (!s.udp && s.state == BOUND) || reserved(pid, socket) { return INVALID_ARG; }
+            return adopt(socket, token, s.udp, s.state == LISTENING);
+        });
+}
+
+pub fn abandon(pid: u32, socket: u64, token: u64) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            if token == 0u64 || t.entries[i].state != LISTENING { return INVALID_ARG; }
+            if retire(socket, token) { return 0u32; }
+            return MISSING;
+        });
+}
+
+pub fn begin(r: Request, inout ticket: u64) -> u32 can(LockLevel <= 4) {
+    ticket = 0u64;
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, r.pid, r.socket) else { return NOT_SOCKET; };
+            let s = t.entries[i];
+            if r.op == ACCEPT {
+                let Some(j) = find(t, r.pid, r.target) else { return NOT_SOCKET; };
+                let target = t.entries[j];
+                if s.state != LISTENING || target.udp || target.state != UNBOUND ||
+                target.family != s.family { return INVALID_ARG; }
+            }
+            if r.op == CONNECT && (s.udp || s.state != BOUND) { return INVALID_ARG; }
+            if r.op == SEND || r.op == RECEIVE {
+                if !s.udp && s.state != CONNECTED && s.state != CONNECTING { return 10057u32; }
+                if s.udp && s.state == UNBOUND && r.op == RECEIVE { return INVALID_ARG; }
+            }
+            if r.op == ADDRESS_CHANGE && r.length != 0u32 { return INVALID_ARG; }
+            match submit(r, s.port, s.key, s.modes) {
+                Err(code) => return code,
+                Ok(id) => {
+                    // Commit ConnectEx only after the request and its packet slot exist.
+                    if r.op == CONNECT { t.entries[i].state = transition(s.state, CONNECTING, false, false); }
+                    ticket = id;
+                    return 0u32;
+                },
+            }
+        });
+}
+
+pub fn attach_accept(pid: u32, listener: u64, target: u64, ticket: u64, token: u64) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, listener) else { return NOT_SOCKET; };
+            let Some(j) = find(t, pid, target) else { return NOT_SOCKET; };
+            if t.entries[i].state != LISTENING || t.entries[j].state != UNBOUND ||
+            !attach(pid, listener, target, ticket, token) { return INVALID_ARG; }
+            // Only the transport and connection state change. The target keeps
+            // its original handle, options, modes and IOCP association.
+            t.entries[j].state = transition(UNBOUND, CONNECTED, false, true);
+            return 0u32;
+        });
+}
+
+pub fn ready(pid: u32, socket: u64, g: Progress) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            let s = t.entries[i];
+            return publish_ready(pid, socket, g, s.state == CONNECTED || s.udp);
+        });
+}
+
+pub fn cancel_io(pid: u32, socket: u64, over: u64, tid: u32) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(_) = find(t, pid, socket) else { return INVALID; };
+            if cancel(pid, socket, over, tid, false, false) != 0u32 || tid != 0u32 { return 0u32; }
+            return MISSING;
+        });
+}
+
+pub fn retire_thread(pid: u32, tid: u32) -> u32 can(LockLevel <= 4) {
+    if tid == 0u32 { return 0u32; }
+    return SOCKETS.with::[u32](|inout t| {
+            return cancel(pid, 0u64, 0u64, tid, false, true);
+        });
+}
+
+pub fn close_socket(pid: u32, socket: u64) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let Some(i) = find(t, pid, socket) else { return NOT_SOCKET; };
+            let _ = cancel(pid, socket, 0u64, 0u32, true, false);
+            forget_association(t.entries[i].port);
+            let _ = retire(socket, 0u64);
+            t.entries[i] = Socket { ..default };
+            return 0u32;
+        });
+}
+
+// Called after the last submitting thread exits. Other processes and draining
+// connections remain live. TID zero here is the process-wide selector.
+pub fn retire_process(pid: u32) -> u32 can(LockLevel <= 4) {
+    return SOCKETS.with::[u32](|inout t| {
+            let n = cancel(pid, 0u64, 0u64, 0u32, false, true);
+            for i in 0usize..LIMIT {
+                let s = t.entries[i];
+                if s.handle != 0u64 && s.pid == pid {
+                    forget_association(s.port);
+                    let _ = retire(s.handle, 0u64);
+                    t.entries[i] = Socket { ..default };
+                }
+            }
+            return n;
+        });
+}

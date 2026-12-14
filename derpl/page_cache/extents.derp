@@ -1,0 +1,162 @@
+import intervals.{ Span, endpoint, merge, intersection, retained, replace_bytes };
+
+pub const OK: i32 = 0;
+pub const MISS: i32 = 1;
+pub const BUSY: i32 = 2;
+pub const FULL: i32 = 3;
+pub const INVALID: i32 = 4;
+pub const IO: i32 = 5;
+
+pub const RUNS: usize = 64;
+
+// Metadata-only extent ledger: payload bytes live in the kernel's heap/folio
+// pools so arbitrarily large files (tens of MiB to multi-GiB) are tracked with
+// minimal static BSS. The first `count` spans are nonempty, sorted, disjoint,
+// and nonadjacent. `dirty_bytes` is the exact u64 sum of their widths.
+pub struct File {
+    pub spans: [Span; RUNS],
+    pub count: usize,
+    pub dirty_bytes: u64,
+    pub logical_size: u64,
+    pub pending_truncate: Option[u64],
+}
+
+struct Edit {
+    first: usize,
+    after: usize,
+    removed: u64,
+    joined: Span,
+}
+
+// Plan before mutating. A full table can still accept overwrites or bridges.
+fn locate(spans: Slice[Span], incoming: Span) -> Option[Edit] {
+    var first = 0usize;
+    let n = spans.len();
+    while first < n invariant(first <= n) decreases(n - first) {
+        let s = spans[first];
+        if s.hi >= incoming.lo { break; }
+        first += 1usize;
+    }
+    var after = first;
+    var joined = incoming;
+    var removed = 0u64;
+    while after < n invariant(after <= n) decreases(n - after) {
+        let s = spans[after];
+        if s.lo > joined.hi { break; }
+        if s.lo >= s.hi || joined.lo > joined.hi || s.hi < joined.lo { return None; }
+        removed = try checked_add(removed, s.hi - s.lo);
+        joined = merge(joined, s);
+        after += 1usize;
+    }
+    return Some(Edit { first: first, after: after, removed: removed, joined: joined });
+}
+
+fn splice(spans: MutSlice[Span], n: usize, first: usize, after: usize, joined: Span) -> usize
+requires(first <= after && after <= n && n <= spans.len())
+requires(first < after || n < spans.len())
+ensures(result == n - (after - first) + 1usize && result <= spans.len())
+{
+    if first == after {
+        var i = n;
+        while i > first invariant(first <= i && i <= n) decreases(i - first) {
+            spans[i] = spans[i - 1usize];
+            i -= 1usize;
+        }
+    } else if after - first > 1usize {
+        var i = after;
+        let skip = after - first - 1usize;
+        while i < n invariant(after <= i && i <= n) decreases(n - i) {
+            spans[i - skip] = spans[i];
+            i += 1usize;
+        }
+    }
+    spans[first] = joined;
+    return n - (after - first) + 1usize;
+}
+
+impl File {
+    pub fn reset(inout self, base: u64)
+    ensures(self.count == 0usize && self.dirty_bytes == 0u64 && self.logical_size == base)
+    {
+        self.count = 0usize;
+        self.dirty_bytes = 0u64;
+        self.logical_size = base;
+        self.pending_truncate = None;
+    }
+
+    pub fn record_write(inout self, offset: u64, length: usize) -> i32
+    ensures(result != OK || length == 0usize || (self.count <= RUNS && self.logical_size >= offset))
+    {
+        if length == 0usize { return OK; }
+        let end = endpoint(offset, length) ?? return INVALID;
+        let n = self.count;
+        let used = self.dirty_bytes;
+        if end < offset || end - offset != (length as u64) || n > RUNS { return INVALID; }
+        let e = locate(self.spans[..n], Span { lo: offset, hi: end }) ?? return INVALID;
+        let s = e.joined;
+        if e.first > e.after || e.after > n || s.lo > offset || s.hi < end || e.removed > used {
+            return INVALID;
+        }
+        if e.first == e.after && n == RUNS { return FULL; }
+        let width = s.hi - s.lo;
+        if width < e.removed { return INVALID; }
+        if width > u64.MAX - (used - e.removed) { return INVALID; }
+        let next = replace_bytes(used, e.removed, width);
+        self.count = splice(self.spans.as_mut_slice(), n, e.first, e.after, s);
+        self.dirty_bytes = next;
+        if end > self.logical_size { self.logical_size = end; }
+        return OK;
+    }
+
+    pub fn truncate(inout self, eof: u64) -> i32
+    ensures(result != OK || (self.logical_size == eof && self.count <= RUNS))
+    {
+        let n = self.count;
+        let used = self.dirty_bytes;
+        if n > RUNS { return INVALID; }
+        var keep = 0usize;
+        var bytes = 0u64;
+        while keep < n invariant(keep <= n && bytes <= used) decreases(n - keep) {
+            let s = self.spans[keep];
+            if s.hi < s.lo { return INVALID; }
+            let length = retained(s, eof);
+            if length > used - bytes { return INVALID; }
+            if length == 0u64 { break; }
+            bytes += length;
+            if s.hi > eof {
+                self.spans[keep].hi = eof;
+                keep += 1usize;
+                break;
+            }
+            keep += 1usize;
+        }
+        self.count = keep;
+        self.dirty_bytes = replace_bytes(used, used - bytes, 0u64);
+        let prior = self.pending_truncate ?? eof;
+        self.pending_truncate = Some(if prior < eof { prior } else { eof });
+        self.logical_size = eof;
+        return OK;
+    }
+
+    // Returns OK iff [offset, offset + length) is completely covered by a single
+    // merged dirty span (spans are coalesced and nonadjacent).
+    pub fn covers(self, offset: u64, length: usize) -> i32 {
+        let end = endpoint(offset, length) ?? return INVALID;
+        if length == 0usize { return OK; }
+        let request = Span { lo: offset, hi: end };
+        let n = self.count;
+        if n > RUNS || end < offset { return INVALID; }
+        var i = 0usize;
+        while i < n invariant(i <= n) decreases(n - i) {
+            let s = self.spans[i];
+            if s.hi < s.lo { return INVALID; }
+            if s.lo >= end { break; }
+            if let Some(hit) = intersection(s, request) {
+                if hit.lo == offset && hit.hi == end { return OK; }
+                return MISS;
+            }
+            i += 1usize;
+        }
+        return MISS;
+    }
+}

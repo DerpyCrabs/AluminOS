@@ -1,0 +1,62 @@
+// Half-open file intervals. The exclusive endpoint must itself fit in u64.
+pub struct Span {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+pub fn endpoint(offset: u64, length: usize) -> Option[u64]
+ensures(match result {
+        Some(end) => end >= offset && end - offset == (length as u64),
+        None => offset > u64.MAX - (length as u64),
+    })
+{
+    if offset > u64.MAX - (length as u64) { return None; }
+    return Some(offset + (length as u64));
+}
+
+// Union of touching intervals. A separated pair must stay in distinct runs.
+pub fn merge(a: Span, b: Span) -> Span
+requires(a.lo <= a.hi && b.lo <= b.hi && a.lo <= b.hi && b.lo <= a.hi)
+ensures(result.lo <= a.lo && result.lo <= b.lo && (result.lo == a.lo || result.lo == b.lo))
+ensures(result.hi >= a.hi && result.hi >= b.hi && (result.hi == a.hi || result.hi == b.hi))
+{
+    let lo = if a.lo < b.lo { a.lo } else { b.lo };
+    let hi = if a.hi > b.hi { a.hi } else { b.hi };
+    return Span { lo: lo, hi: hi };
+}
+
+pub fn intersection(a: Span, b: Span) -> Option[Span]
+requires(a.lo <= a.hi && b.lo <= b.hi)
+ensures(match result {
+        Some(s) => s.lo < s.hi && s.lo >= a.lo && s.lo >= b.lo
+        && s.hi <= a.hi && s.hi <= b.hi
+        && (s.lo == a.lo || s.lo == b.lo) && (s.hi == a.hi || s.hi == b.hi),
+        None => a.hi <= b.lo || b.hi <= a.lo || a.lo == a.hi || b.lo == b.hi,
+    })
+{
+    let lo = if a.lo > b.lo { a.lo } else { b.lo };
+    let hi = if a.hi < b.hi { a.hi } else { b.hi };
+    if lo >= hi { return None; }
+    return Some(Span { lo: lo, hi: hi });
+}
+
+// Split at EOF. The prefix remains dirty and the suffix leaves the ledger.
+pub fn retained(s: Span, eof: u64) -> u64
+requires(s.lo <= s.hi)
+ensures(result <= s.hi - s.lo)
+ensures(eof > s.lo || result == 0u64)
+ensures(eof < s.hi || result == s.hi - s.lo)
+ensures(eof <= s.lo || eof >= s.hi || result == eof - s.lo)
+{
+    if eof <= s.lo { return 0u64; }
+    let end = if eof < s.hi { eof } else { s.hi };
+    return end - s.lo;
+}
+
+// Exact u64 byte-total replacement without underflow or overflow.
+pub fn replace_bytes(total: u64, removed: u64, added: u64) -> u64
+requires(removed <= total && added <= u64.MAX - (total - removed))
+ensures(result == (total - removed) + added)
+{
+    return (total - removed) + added;
+}

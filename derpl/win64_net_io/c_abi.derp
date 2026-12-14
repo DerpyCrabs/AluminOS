@@ -1,0 +1,151 @@
+// C ABI takes only values and synchronous typed borrows. No guest addresses
+// are dereferenced and no foreign code runs while an ordered lock is held.
+import overlapped.{ Request, Progress, StatusWrite, WakeList };
+import transport.{ NetworkAction };
+import ports.{ Packet };
+import bounds.{ Spans, MAX_IO, scatter, send_stream };
+import sockets.{ open_socket, set_modes, bind_port, change, register_native, abandon, begin, attach_accept, ready, cancel_io, retire_thread, retire_process, close_socket };
+import overlapped.{ claim, flush_notifications };
+import ports.{ create, destroy, post, dequeue };
+import transport.{ poll_native_sockets, acknowledge };
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_open_socket(pid: u32, socket: u64, family: u32, udp: bool) -> u32 can(LockLevel <= 4) {
+    return open_socket(pid, socket, family, udp);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_set_modes(pid: u32, socket: u64, modes: u32) -> u32 can(LockLevel <= 4) {
+    return set_modes(pid, socket, modes);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_bind_port(pid: u32, socket: u64, port: u64, key: u64) -> u32 can(LockLevel <= 4) {
+    return bind_port(pid, socket, port, key);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_change(pid: u32, socket: u64, next: u32) -> u32 can(LockLevel <= 4) {
+    return change(pid, socket, next);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_register_native(pid: u32, socket: u64, token: u64) -> u32 can(LockLevel <= 4) {
+    return register_native(pid, socket, token);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_abandon(pid: u32, socket: u64, token: u64) -> u32 can(LockLevel <= 4) {
+    return abandon(pid, socket, token);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_begin(r: Request, inout ticket: u64) -> u32 can(LockLevel <= 4) {
+    return begin(r, inout ticket);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_attach_accept(pid: u32, listener: u64, target: u64, ticket: u64, token: u64) -> u32 can(LockLevel <= 4) {
+    return attach_accept(pid, listener, target, ticket, token);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_ready(pid: u32, socket: u64, g: Progress) -> u32 can(LockLevel <= 4) {
+    return ready(pid, socket, g);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_cancel_io(pid: u32, socket: u64, over: u64, tid: u32) -> u32 can(LockLevel <= 4) {
+    return cancel_io(pid, socket, over, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_retire_thread(pid: u32, tid: u32) -> u32 can(LockLevel <= 4) {
+    return retire_thread(pid, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_close_socket(pid: u32, socket: u64) -> u32 can(LockLevel <= 4) {
+    return close_socket(pid, socket);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_claim(ticket: u64) -> StatusWrite can(LockLevel <= 3) {
+    return claim(ticket);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_flush_notifications(ticket: u64, inout wake: WakeList) -> u32 can(LockLevel <= 3) {
+    return flush_notifications(ticket, inout wake);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_create(id: u64, wake: u64) -> u32 can(LockLevel <= 2) {
+    return create(id, wake);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_destroy(id: u64) -> u32 can(LockLevel <= 2) {
+    return destroy(id);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_post(id: u64, packet: Packet, inout wake: u64) -> u32 can(LockLevel <= 2) {
+    return post(id, packet, inout wake);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_dequeue(id: u64, inout packet: Packet, inout wake: u64) -> u32 can(LockLevel <= 2) {
+    return dequeue(id, inout packet, inout wake);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_poll_native_sockets() -> NetworkAction can(LockLevel <= 1) {
+    return poll_native_sockets();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_acknowledge(ticket: u64, now: u64, success: bool, drained: bool) -> bool can(LockLevel <= 1) {
+    return acknowledge(ticket, now, success, drained);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_spans(first: u32, second: u32, offset: u32, want: u32, inout result: Spans) -> u32 {
+    if first > MAX_IO || second > MAX_IO || offset > MAX_IO || offset > first + second { return 10022u32; }
+    result = scatter(first, second, offset, want);
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_send_cursor(sent: u32, total: u32, queued: u32, window: u32) -> u32 {
+    if sent > total || total > MAX_IO { return u32.MAX; }
+    return send_stream(sent, total, queued, window);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wnio_retire_process(pid: u32) -> u32 can(LockLevel <= 4) {
+    return retire_process(pid);
+}

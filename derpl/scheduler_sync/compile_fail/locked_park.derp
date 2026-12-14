@@ -1,0 +1,7 @@
+import ranked.{ Ranked };
+static RUN: Ranked[u64, 3] = Ranked::[u64, 3].new(0u64);
+
+// The locked callback cannot accept Block, even if its caller declares it.
+fn sleep(park: fn() -> u64 can(Block)) -> u64 can(IrqMasked, Block, LockLevel <= 3) {
+    return RUN.with::[u64](|inout n| { return park(); });
+}

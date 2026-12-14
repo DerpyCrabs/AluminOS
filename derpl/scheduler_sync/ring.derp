@@ -1,0 +1,91 @@
+// Empty and full have equal head/tail. len distinguishes them. Physical tail
+// is derived, so a cancellation cannot leave an independent stale cursor.
+@max_stack(4096)
+pub fn position(head: usize, offset: usize, cap: usize) -> usize
+requires(cap > 0usize && cap <= 256usize && head < cap && offset <= cap)
+ensures(result < cap)
+ensures(result == (if head + offset >= cap { head + offset - cap } else { head + offset }))
+{
+    let sum = head + offset;
+    if sum >= cap { return sum - cap; }
+    return sum;
+}
+
+@max_stack(4096)
+pub fn grow(len: usize, cap: usize) -> usize
+requires(len < cap)
+ensures(result == len + 1usize && result <= cap)
+{
+    return len + 1usize;
+}
+
+@max_stack(4096)
+pub fn shrink(len: usize) -> usize
+requires(len > 0usize)
+ensures(result < len && result + 1usize == len)
+{
+    return len - 1usize;
+}
+
+pub struct Ring[T, const N: usize] {
+    data: [T; N],
+    head: usize,
+    count: usize,
+}
+
+impl[T, const N: usize] Ring[T, N] {
+    pub fn empty(blank: T) -> Ring[T, N] {
+        static_assert(N > 0usize && N <= 256usize);
+        return Ring { data: [blank; N], head: 0usize, count: 0usize };
+    }
+
+    pub fn len(self) -> usize ensures(result <= N) {
+        return if self.count > N { N } else { self.count };
+    }
+
+    pub fn get(self, i: usize) -> T
+    requires(i < N)
+    {
+        let start = if self.head < N { self.head } else { 0usize };
+        return self.data[position(start, i, N)];
+    }
+
+    pub fn push(inout self, value: T) -> bool
+    ensures(!result || (self.head < N && self.count > 0usize && self.count <= N))
+    {
+        let n = self.count;
+        let h = self.head;
+        if n >= N || h >= N { return false; }
+        let tail = position(h, n, N);
+        self.data[tail] = value;
+        self.count = grow(n, N);
+        return true;
+    }
+
+    pub fn remove(inout self, offset: usize) -> Option[T]
+    ensures(match result {
+            Some(_) => self.head < N && self.count < N,
+            None => true,
+        })
+    {
+        let n = self.count;
+        let h = self.head;
+        if n > N || h >= N || offset >= n { return None; }
+        let slot = position(h, offset, N);
+        let item = self.data[slot];
+        let last = shrink(n);
+        if offset == 0usize {
+            self.head = position(h, 1usize, N);
+        } else {
+            var i = offset;
+            while i < last invariant(i <= last && last < N && h < N) decreases(last - i) {
+                let dst = position(h, i, N);
+                let src = position(h, i + 1usize, N);
+                self.data[dst] = self.data[src];
+                i += 1usize;
+            }
+        }
+        self.count = last;
+        return Some(item);
+    }
+}

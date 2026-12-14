@@ -1,0 +1,408 @@
+import c_abi.{ wnio_open_socket, wnio_set_modes, wnio_bind_port, wnio_change, wnio_register_native,
+    wnio_abandon, wnio_begin, wnio_attach_accept, wnio_ready, wnio_cancel_io, wnio_retire_thread, wnio_retire_process,
+    wnio_close_socket, wnio_claim, wnio_flush_notifications, wnio_create, wnio_destroy, wnio_post,
+    wnio_dequeue, wnio_poll_native_sockets, wnio_acknowledge, wnio_spans, wnio_send_cursor };
+import bounds.{ Spans, MAX_IO, BOUND, LISTENING, CONNECTING, CONNECTED, CLOSED, CAP, gather_capacity };
+import overlapped.{ Request, Progress, WakeList, StatusWrite, ACCEPT, CONNECT, SEND, RECEIVE, ADDRESS_CHANGE,
+    INVALID_ARG, PENDING, MISSING };
+import ports.{ Packet, FULL, EMPTY };
+import transport.{ CLOSE_TCP, POLL_TCP, RELEASE_TCP, CLOSE_UDP };
+import std.linux.thread.{ ThreadGroup };
+
+const PID: u32 = 12u32;
+const TID: u32 = 4u32;
+const SOCKET: u64 = 20u64;
+const PORT: u64 = 30u64;
+const OVER: u64 = 0x30000u64;
+
+fn open(handle: u64, state: u32) can(LockLevel <= 4, Panic) {
+    assert_eq(wnio_open_socket(PID, handle, 2u32, false), 0u32);
+    if state == CONNECTED {
+        assert_eq(wnio_change(PID, handle, CONNECTING), 0u32);
+        assert_eq(wnio_change(PID, handle, CONNECTED), 0u32);
+    } else if state != 0u32 {
+        assert_eq(wnio_change(PID, handle, BOUND), 0u32);
+        if state == LISTENING { assert_eq(wnio_change(PID, handle, LISTENING), 0u32); }
+    }
+}
+
+fn setup(state: u32) can(LockLevel <= 4, Panic) {
+    open(SOCKET, state);
+    assert_eq(wnio_create(PORT, 88u64), 0u32);
+    assert_eq(wnio_bind_port(PID, SOCKET, PORT, 99u64), 0u32);
+}
+
+fn request(op: u32) -> Request {
+    return Request { pid: PID, tid: TID, socket: SOCKET, over: OVER, op: op, event: 10u64, ..default };
+}
+
+fn start(r: Request) -> u64 can(LockLevel <= 4, Panic) {
+    var ticket = 0u64;
+    assert_eq(wnio_begin(r, inout ticket), 0u32);
+    assert(ticket != 0u64);
+    return ticket;
+}
+
+fn finish(ticket: u64, error: u32, event: u64, signal: u64) -> StatusWrite can(LockLevel <= 3, Panic) {
+    let a = wnio_claim(ticket);
+    assert_eq(a.ticket, ticket);
+    assert_eq(wnio_claim(ticket).ticket, 0u64);
+    assert_eq(a.error, error);
+    var wake = WakeList { ..default };
+    assert_eq(wnio_flush_notifications(ticket, inout wake), 0u32);
+    assert_eq(wake.event, event);
+    assert_eq(wake.signal, signal);
+    assert_eq(wnio_flush_notifications(ticket, inout wake), MISSING);
+    return a;
+}
+
+fn packet(error: u32, key: u64) -> Packet can(LockLevel <= 2, Panic) {
+    var pkt = Packet { ..default };
+    var wake = 0u64;
+    assert_eq(wnio_dequeue(PORT, inout pkt, inout wake), 0u32);
+    assert_eq(pkt.key, key);
+    assert_eq(pkt.error, error);
+    return pkt;
+}
+
+fn end() can(LockLevel <= 4, Panic) {
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    assert_eq(wnio_destroy(PORT), 0u32);
+}
+
+@test
+fn spans_and_windows() can(Panic) {
+    var s = Spans { first_offset: 0u32, first_len: 0u32, second_offset: 0u32, second_len: 0u32 };
+    assert_eq(wnio_spans(5u32, 7u32, 3u32, 6u32, inout s), 0u32);
+    assert_eq(s.first_offset, 3u32);
+    assert_eq(s.first_len, 2u32);
+    assert_eq(s.second_len, 4u32);
+    assert_eq(wnio_spans(5u32, 7u32, 10u32, u32.MAX, inout s), 0u32);
+    assert_eq(s.second_offset, 5u32);
+    assert_eq(s.second_len, 2u32);
+    assert_eq(wnio_spans(MAX_IO, 2u32, MAX_IO, 1u32, inout s), 0u32);
+    assert_eq(s.second_len, 0u32);
+    assert_eq(wnio_spans(2u32, 0u32, 3u32, 1u32, inout s), INVALID_ARG);
+    let lens = [0u32, 1u32, u32.MAX];
+    assert_eq(gather_capacity(lens[..], MAX_IO), MAX_IO);
+    assert_eq(wnio_send_cursor(2u32, 8u32, 11u32, 10u32), 2u32);
+    assert_eq(wnio_send_cursor(2u32, 8u32, 7u32, 10u32), 5u32);
+}
+
+fn ack(kind: u32, token: u64, now: u64, drained: bool) can(LockLevel <= 1, Panic) {
+    let command = wnio_poll_native_sockets();
+    assert_eq(command.kind, kind);
+    assert_eq(command.token, token);
+    assert(wnio_acknowledge(command.ticket, now, true, drained));
+    assert(!wnio_acknowledge(command.ticket, now, true, drained));
+}
+
+@test
+fn close_drain_deadline_retry_and_udp() can(LockLevel <= 4, Panic) {
+    open(SOCKET, CONNECTED);
+    assert_eq(wnio_register_native(PID, SOCKET, 101u64), 0u32);
+    assert_eq(wnio_register_native(PID, SOCKET, 102u64), INVALID_ARG);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    ack(CLOSE_TCP, 101u64, 10u64, false);
+    ack(POLL_TCP, 101u64, 3009u64, false);
+    ack(POLL_TCP, 101u64, 3010u64, false);
+    let first = wnio_poll_native_sockets();
+    assert_eq(first.kind, RELEASE_TCP);
+    assert_eq(wnio_poll_native_sockets().ticket, 0u64);
+    assert(wnio_acknowledge(first.ticket, 3010u64, false, false));
+    ack(RELEASE_TCP, 101u64, 3011u64, true);
+    assert_eq(wnio_open_socket(PID, SOCKET, 23u32, true), 0u32);
+    assert_eq(wnio_change(PID, SOCKET, BOUND), 0u32);
+    assert_eq(wnio_change(PID, SOCKET, LISTENING), INVALID_ARG);
+    assert_eq(wnio_register_native(PID, SOCKET, 101u64), 0u32);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    ack(CLOSE_UDP, 101u64, 0u64, false);
+    assert_eq(wnio_poll_native_sockets().ticket, 0u64);
+}
+
+@test
+fn duplicate_cancel_thread_and_reuse() can(LockLevel <= 4, Panic) {
+    setup(CONNECTED);
+    let r = request(RECEIVE);
+    let t = start(r);
+    var other = 0u64;
+    assert_eq(wnio_begin(r, inout other), INVALID_ARG);
+    assert_eq(wnio_cancel_io(PID, SOCKET, OVER, 55u32), 0u32);
+    assert_eq(wnio_claim(t).ticket, 0u64);
+    assert_eq(wnio_cancel_io(PID, SOCKET, OVER, 0u32), 0u32);
+    assert_eq(wnio_begin(r, inout other), INVALID_ARG);
+    assert_eq(wnio_cancel_io(PID, SOCKET, OVER, 0u32), MISSING);
+    assert_eq(finish(t, 995u32, 10u64, 88u64).status, 0xc0000120u64);
+    assert_eq(packet(995u32, 99u64).over, OVER);
+    let next = start(r);
+    assert(next != t);
+    assert_eq(wnio_ready(PID, SOCKET, Progress { ticket: t, readable: true, ..default }), MISSING);
+    assert_eq(wnio_retire_thread(9u32, TID), 0u32);
+    assert_eq(wnio_retire_thread(PID, TID), 1u32);
+    assert(finish(next, 995u32, 10u64, 88u64).retired);
+    let _ = packet(995u32, 99u64);
+    end();
+}
+
+@test
+fn modes_event_bit_and_immediate_errors() can(LockLevel <= 4, Panic) {
+    setup(CONNECTED);
+    var r = request(RECEIVE);
+    r.event = 11u64;
+    var g = Progress { ticket: start(r), readable: true, ..default };
+    assert_eq(wnio_ready(PID, SOCKET, g), 0u32);
+    let _ = finish(g.ticket, 0u32, 10u64, 0u64);
+    assert_eq(wnio_set_modes(PID, SOCKET, 1u32), 0u32);
+    r.event = 10u64;
+    g.ticket = start(r);
+    g.immediate = true;
+    assert_eq(wnio_ready(PID, SOCKET, g), 0u32);
+    let _ = finish(g.ticket, 0u32, 10u64, 0u64);
+    g.ticket = start(r);
+    g.error = 10040u32;
+    assert_eq(wnio_ready(PID, SOCKET, g), 0u32);
+    assert_eq(finish(g.ticket, 10040u32, 0u64, 0u64).status, 0x80000005u64);
+    g.ticket = start(r);
+    g.immediate = false;
+    g.error = 0u32;
+    assert_eq(wnio_ready(PID, SOCKET, g), 0u32);
+    let _ = finish(g.ticket, 0u32, 10u64, 88u64);
+    let _ = packet(0u32, 99u64);
+    end();
+}
+
+@test
+fn accept_attachment_preserves_target_and_owns_native_backlog() can(LockLevel <= 4, Panic) {
+    setup(LISTENING);
+    open(21u64, 0u32);
+    assert_eq(wnio_bind_port(PID, 21u64, PORT, 44u64), 0u32);
+    assert_eq(wnio_register_native(PID, SOCKET, 501u64), 0u32);
+    assert_eq(wnio_register_native(PID, SOCKET, 502u64), 0u32);
+    assert_eq(wnio_abandon(PID, SOCKET, 502u64), 0u32);
+    ack(CLOSE_TCP, 502u64, 0u64, false);
+    ack(POLL_TCP, 502u64, 1u64, true);
+    ack(RELEASE_TCP, 502u64, 1u64, true);
+    var r = request(ACCEPT);
+    r.target = 21u64;
+    r.length = 5u32;
+    let t = start(r);
+    var g = Progress { ticket: t, ..default };
+    assert_eq(wnio_change(PID, 21u64, BOUND), INVALID_ARG);
+    assert_eq(wnio_ready(PID, SOCKET, g), PENDING);
+    assert_eq(wnio_attach_accept(PID, SOCKET, 21u64, t, 502u64), INVALID_ARG);
+    assert_eq(wnio_attach_accept(PID, SOCKET, 21u64, t, 501u64), 0u32);
+    assert_eq(wnio_attach_accept(PID, SOCKET, 21u64, t, 501u64), INVALID_ARG);
+    assert_eq(wnio_ready(PID, SOCKET, g), PENDING);
+    g.readable = true;
+    g.bytes = 3u32;
+    assert_eq(wnio_ready(PID, SOCKET, g), 0u32);
+    assert_eq(finish(t, 0u32, 10u64, 88u64).bytes, 3u32);
+    assert_eq(packet(0u32, 99u64).bytes, 3u32);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    assert_eq(wnio_poll_native_sockets().ticket, 0u64);
+    var read = request(RECEIVE);
+    read.socket = 21u64;
+    let t2 = start(read);
+    assert_eq(wnio_close_socket(PID, 21u64), 0u32);
+    assert_eq(wnio_destroy(PORT), 170u32);
+    let _ = finish(t2, 995u32, 10u64, 88u64);
+    let _ = packet(995u32, 44u64);
+    assert_eq(wnio_destroy(PORT), 0u32);
+    ack(CLOSE_TCP, 501u64, u64.MAX, false);
+    ack(POLL_TCP, 501u64, u64.MAX, false);
+    ack(RELEASE_TCP, 501u64, u64.MAX, false);
+}
+
+@test
+fn target_closed_before_accept() can(LockLevel <= 4, Panic) {
+    setup(LISTENING);
+    open(21u64, 0u32);
+    var r = request(ACCEPT);
+    r.target = 21u64;
+    let t = start(r);
+    assert_eq(wnio_close_socket(PID, 21u64), 0u32);
+    assert_eq(wnio_attach_accept(PID, SOCKET, 21u64, t, 0u64), 10038u32);
+    let _ = finish(t, 995u32, 10u64, 88u64);
+    let _ = packet(995u32, 99u64);
+    end();
+}
+
+@test
+fn connect_send_fifo_partial_and_address_change() can(LockLevel <= 4, Panic) {
+    setup(BOUND);
+    var connect = request(CONNECT);
+    connect.length = 6u32;
+    let t = start(connect);
+    var g = Progress { ticket: t, bytes: 4u32, window: 4u32, ..default };
+    assert_eq(wnio_ready(PID, SOCKET, g), PENDING);
+    assert_eq(wnio_change(PID, SOCKET, CONNECTED), 0u32);
+    assert_eq(wnio_ready(PID, SOCKET, g), PENDING);
+    assert_eq(wnio_ready(PID, SOCKET, g), INVALID_ARG);
+    var send = request(SEND);
+    send.over += 32u64;
+    send.length = 1u32;
+    let t2 = start(send);
+    let later = Progress { ticket: t2, bytes: 1u32, window: 1u32, ..default };
+    assert_eq(wnio_ready(PID, SOCKET, later), PENDING);
+    g.offset = 4u32;
+    g.bytes = 2u32;
+    assert_eq(wnio_ready(PID, SOCKET, g), 0u32);
+    assert_eq(wnio_ready(PID, SOCKET, later), 0u32);
+    let _ = finish(t, 0u32, 10u64, 88u64);
+    let _ = finish(t2, 0u32, 10u64, 88u64);
+    assert_eq(packet(0u32, 99u64).bytes, 6u32);
+    assert_eq(packet(0u32, 99u64).bytes, 1u32);
+    let id = start(request(ADDRESS_CHANGE));
+    assert_eq(wnio_ready(PID, SOCKET, Progress { ticket: id, ..default }), PENDING);
+    assert_eq(wnio_ready(PID, SOCKET, Progress { ticket: id, generation: 1u64, ..default }), 0u32);
+    let _ = finish(id, 0u32, 10u64, 88u64);
+    let _ = packet(0u32, 99u64);
+    assert_eq(wnio_change(PID, SOCKET, CLOSED), 0u32);
+    assert_eq(wnio_change(PID, SOCKET, CONNECTED), INVALID_ARG);
+    end();
+}
+
+@test
+fn wrap_reserved_capacity_and_baton() can(LockLevel <= 4, Panic) {
+    setup(CONNECTED);
+    var wake = 0u64;
+    var pkt = Packet { ..default };
+    assert_eq(wnio_dequeue(PORT, inout pkt, inout wake), EMPTY);
+    let ticket = start(request(RECEIVE));
+    for i in 1usize..CAP {
+        pkt.key = i as u64;
+        assert_eq(wnio_post(PORT, pkt, inout wake), 0u32);
+        assert_eq(wake, 88u64);
+    }
+    assert_eq(wnio_post(PORT, pkt, inout wake), FULL);
+    assert_eq(wnio_close_socket(PID, SOCKET), 0u32);
+    let _ = finish(ticket, 995u32, 10u64, 88u64);
+    assert_eq(wnio_dequeue(PORT, inout pkt, inout wake), 0u32);
+    assert_eq(wake, 88u64);
+    assert_eq(pkt.key, 1u64);
+    pkt.key = 200u64;
+    assert_eq(wnio_post(PORT, pkt, inout wake), 0u32);
+    for i in 2usize..CAP { let _ = packet(0u32, i as u64); }
+    let _ = packet(995u32, 99u64);
+    let _ = packet(0u32, 200u64);
+    assert_eq(wnio_dequeue(PORT, inout pkt, inout wake), EMPTY);
+    assert_eq(wnio_destroy(PORT), 0u32);
+}
+
+// All four actors operate on one live request. Completion, cancellation and
+// close race to linearize. A concurrent consumer may observe the winning packet
+// immediately or after join. Exactly one packet and one status write must exist.
+static START: AtomicBool = AtomicBool.new(false);
+static WRITES: AtomicU32 = AtomicU32.new(0u32);
+static PACKETS: AtomicU32 = AtomicU32.new(0u32);
+static BAD: AtomicBool = AtomicBool.new(false);
+
+struct Job { id: u32, ticket: u64 }
+
+fn consume() can(LockLevel <= 3) {
+    let a = wnio_claim(0u64);
+    if a.ticket != 0u64 {
+        let _ = WRITES.fetch_add(1u32, Ordering.AcqRel);
+        var w = WakeList { ..default };
+        if wnio_flush_notifications(a.ticket, inout w) != 0u32 || w.signal != 88u64 ||
+        w.event != 10u64 || a.over != OVER || (a.error != 0u32 && a.error != 995u32) {
+            BAD.store(true, Ordering.Release);
+        }
+    }
+    var pkt = Packet { ..default };
+    var wake = 0u64;
+    if wnio_dequeue(PORT, inout pkt, inout wake) == 0u32 {
+        if pkt.over != OVER || pkt.key != 99u64 || (pkt.error != 0u32 && pkt.error != 995u32) {
+            BAD.store(true, Ordering.Release);
+        }
+        let _ = PACKETS.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+fn actor(own job: Job) can(LockLevel <= 4) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    if job.id == 0u32 {
+        let _ = wnio_ready(PID, SOCKET, Progress { ticket: job.ticket, readable: true, ..default });
+    } else if job.id == 1u32 {
+        let _ = wnio_cancel_io(PID, SOCKET, OVER, 0u32);
+    } else if job.id == 2u32 {
+        let _ = wnio_close_socket(PID, SOCKET);
+    }
+    consume();
+}
+
+@test
+fn concurrent_producer_consumer_cancel_close() can(LockLevel <= 4, Panic, Alloc, Block) {
+    setup(CONNECTED);
+    let ticket = start(request(RECEIVE));
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        match group.start::[Job](Job { id: i, ticket: ticket }, actor) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    consume();
+    assert(!BAD.load(Ordering.Acquire));
+    assert_eq(WRITES.load(Ordering.Acquire), 1u32);
+    assert_eq(PACKETS.load(Ordering.Acquire), 1u32);
+    assert_eq(wnio_destroy(PORT), 0u32);
+}
+
+@test
+fn process_exit_reclaims_114_transports_once() can(LockLevel <= 4, Panic) {
+    setup(LISTENING);
+    open(21u64, 0u32);
+    var accept = request(ACCEPT);
+    accept.target = 21u64;
+    let pending = start(accept);
+    assert_eq(wnio_open_socket(8u32, 500u64, 2u32, false), 0u32);
+    for i in 1u64..115u64 {
+        assert_eq(wnio_register_native(PID, SOCKET, i), 0u32);
+    }
+    assert_eq(wnio_retire_process(PID), 1u32);
+    assert_eq(wnio_close_socket(8u32, 500u64), 0u32);
+    assert(finish(pending, 995u32, 10u64, 88u64).retired);
+    let _ = packet(995u32, 99u64);
+    assert_eq(wnio_destroy(PORT), 0u32);
+    var stages = [0u32; 115];
+    for i in 0usize..342usize {
+        let cmd = wnio_poll_native_sockets();
+        assert(cmd.token > 0u64 && cmd.token <= 114u64);
+        let index = cmd.token as usize;
+        assert_eq(cmd.kind, stages[index] + 1u32);
+        stages[index] = cmd.kind;
+        assert(wnio_acknowledge(cmd.ticket, 10u64, true, true));
+    }
+    for i in 1usize..115usize { assert_eq(stages[i], RELEASE_TCP); }
+    assert_eq(wnio_poll_native_sockets().ticket, 0u64);
+}
+
+@test
+fn queue_exhaustion_rolls_back_reserved_port() can(LockLevel <= 4, Panic) {
+    setup(CONNECTED);
+    var r = request(RECEIVE);
+    r.event = 1u64;
+    for i in 0u64..1024u64 {
+        r.over = OVER + 32u64 * i;
+        let _ = start(r);
+    }
+    var id = 0u64;
+    r.over += 32u64;
+    r.event = 0u64;
+    assert_eq(wnio_begin(r, inout id), FULL);
+    assert_eq(id, 0u64);
+    assert_eq(wnio_retire_process(PID), 1024u32);
+    // Capacity was tentatively charged for the rejected 1025th operation.
+    assert_eq(wnio_destroy(PORT), 0u32);
+    for i in 0usize..1024usize {
+        let a = wnio_claim(0u64);
+        assert(a.retired && a.error == 995u32);
+        var wake = WakeList { ..default };
+        assert_eq(wnio_flush_notifications(a.ticket, inout wake), 0u32);
+        assert_eq(wake, WakeList { ..default });
+    }
+    assert_eq(wnio_claim(0u64).ticket, 0u64);
+}

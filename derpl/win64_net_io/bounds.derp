@@ -1,0 +1,125 @@
+// The bridge owns the bytes. A plan describes one WSABUF intersected with
+// the two readable (scatter) or writable (gather) spans of a circular buffer.
+pub const MAX_IO: u32 = 4194304u32;
+pub const CAP: usize = 512usize;
+
+@repr(C)
+pub struct Spans {
+    pub first_offset: u32,
+    pub first_len: u32,
+    pub second_offset: u32,
+    pub second_len: u32,
+}
+
+fn smaller(x: u32, y: u32) -> u32
+ensures(result <= x && result <= y && (result == x || result == y)) {
+    if x < y { return x; }
+    return y;
+}
+
+pub fn scatter(first: u32, second: u32, offset: u32, want: u32) -> Spans
+requires(first <= MAX_IO && second <= MAX_IO && offset <= first + second && offset <= MAX_IO)
+ensures(result.first_offset + result.first_len <= first)
+ensures(result.second_offset + result.second_len <= second)
+ensures(result.first_offset + result.second_offset == offset)
+ensures(result.first_len + result.second_len <= want)
+ensures(offset + result.first_len + result.second_len <= MAX_IO)
+ensures(result.first_len + result.second_len == want ||
+    offset + result.first_len + result.second_len == first + second ||
+    offset + result.first_len + result.second_len == MAX_IO) {
+    let a = smaller(first, offset);
+    let b = offset - a;
+    let n = smaller(want, MAX_IO - offset);
+    let x = smaller(n, first - a);
+    let y = smaller(n - x, second - b);
+    return Spans { first_offset: a, first_len: x, second_offset: b, second_len: y };
+}
+
+// Advance one descriptor at a time. A zero-length descriptor still advances i.
+pub fn gather_capacity(lengths: Slice[u32], limit: u32) -> u32
+requires(limit <= MAX_IO)
+ensures(result <= limit) {
+    var used = 0u32;
+    var i = 0usize;
+    let count = lengths.len();
+    while i < count && used < limit
+    invariant(i <= count && used <= limit)
+    decreases(count - i) {
+        used += smaller(lengths[i], limit - used);
+        i += 1usize;
+    }
+    return used;
+}
+
+// Returns the new cursor. A shrunk SO_SNDBUF can be smaller than the backlog.
+pub fn send_stream(sent: u32, total: u32, queued: u32, window: u32) -> u32
+requires(sent <= total)
+ensures(result >= sent && result <= total)
+ensures(queued < window || result == sent)
+ensures(queued >= window || (result - sent) <= window - queued)
+ensures(queued >= window || result == total || (result - sent) == window - queued) {
+    if queued >= window { return sent; }
+    return sent + smaller(total - sent, window - queued);
+}
+
+pub fn ring_index(head: usize, distance: usize) -> usize
+requires(head < CAP && distance < CAP)
+ensures(result < CAP)
+ensures((head + distance < CAP && result == head + distance) ||
+    (head + distance >= CAP && result + CAP == head + distance)) {
+    let pos = head + distance;
+    if pos >= CAP { return pos - CAP; }
+    return pos;
+}
+
+pub const UNBOUND: u32 = 1u32;
+pub const BOUND: u32 = 2u32;
+pub const LISTENING: u32 = 3u32;
+pub const CONNECTING: u32 = 4u32;
+pub const CONNECTED: u32 = 5u32;
+pub const FAILED: u32 = 6u32;
+pub const CLOSED: u32 = 7u32;
+
+// Zero means rejected. Only attach may connect an unbound stream directly.
+pub fn transition(old: u32, next: u32, udp: bool, attach: bool) -> u32
+requires(old >= UNBOUND && old <= CLOSED)
+ensures(result == 0u32 || (result == next && next >= UNBOUND && next <= CLOSED))
+ensures(old != CLOSED || result == 0u32)
+ensures(result != LISTENING || (!udp && (old == BOUND || old == LISTENING)))
+ensures(result != CONNECTED || udp || old == CONNECTING || (attach && old == UNBOUND))
+ensures(result != CONNECTING || (!udp && (old == UNBOUND || old == BOUND))) {
+    if old == CLOSED { return 0u32; }
+    if next == CLOSED { return CLOSED; }
+    if next == FAILED && old != FAILED { return FAILED; }
+    if old == UNBOUND && next == BOUND { return BOUND; }
+    if !udp && (old == BOUND || old == LISTENING) && next == LISTENING { return LISTENING; }
+    if !udp && (old == UNBOUND || old == BOUND) && next == CONNECTING { return CONNECTING; }
+    if next == CONNECTED {
+        if udp && (old == UNBOUND || old == BOUND || old == CONNECTED) { return CONNECTED; }
+        if !udp && (old == CONNECTING || (attach && old == UNBOUND)) { return CONNECTED; }
+    }
+    return 0u32;
+}
+
+// Charge reservations and posted packets against the same finite budget.
+pub fn room(count: usize, reserved: usize) -> bool
+ensures(!result || (count < CAP && reserved < CAP && count + reserved + 1usize <= CAP))
+ensures(result || count >= CAP || reserved >= CAP - count) {
+    if count >= CAP { return false; }
+    return reserved < CAP - count;
+}
+
+pub fn may_release(now: u64, deadline: u64, drained: bool) -> bool
+ensures(result == (drained || now >= deadline)) {
+    if drained { return true; }
+    return now >= deadline;
+}
+
+pub fn post_completion(event: u64, immediate: bool, error: u32, skip: bool) -> bool
+ensures((event & 1u64) == 0u64 || !result)
+ensures(!immediate || (result == ((event & 1u64) == 0u64 && error == 0u32 && !skip)))
+ensures(immediate || result == ((event & 1u64) == 0u64)) {
+    if (event & 1u64) != 0u64 { return false; }
+    if immediate { return error == 0u32 && !skip; }
+    return true;
+}

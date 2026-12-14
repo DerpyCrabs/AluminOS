@@ -1,0 +1,120 @@
+import ring.{ Ring };
+import std.core.sync.{ LinearIrqLock };
+
+// Each slot is assigned to one live thread incarnation. The monotonic owner
+// cookie is captured at I/O issue, never looked up from a recycled TID.
+@repr(C)
+pub struct Apc {
+    pub routine: u64,
+    pub error: u32,
+    pub bytes: u64,
+    pub over: u64,
+}
+
+fn blank() -> Apc {
+    return Apc { routine: 0u64, error: 0u32, bytes: 0u64, over: 0u64 };
+}
+
+struct Mailbox {
+    owner: u64,
+    live: bool,
+    draining: bool,
+    pending: Ring[Apc, 32],
+}
+
+fn empty() -> Mailbox {
+    return Mailbox { owner: 0u64, live: false, draining: false, pending: Ring::[Apc, 32].empty(blank()) };
+}
+
+static BOXES: [LinearIrqLock[Mailbox]; 512] = [LinearIrqLock::[Mailbox].new(empty()); 512];
+
+// Terminal acquisition. Even a level-one call is forbidden in this callback.
+@max_stack(4096)
+fn locked[linear R](slot: usize, body: inout scoped fn(inout Mailbox) -> R can(IrqMasked))
+-> R can(IrqMasked, LockLevel <= 1)
+requires(slot < 512usize)
+{
+    return BOXES[slot].with::[R](body);
+}
+
+@max_stack(4096)
+pub fn attach(slot: usize, owner: u64) -> bool can(IrqMasked, LockLevel <= 1) {
+    if slot >= 512usize { return false; }
+    return locked::[bool](slot, |inout b| {
+            if b.live || b.draining || owner <= b.owner { return false; }
+            b.owner = owner;
+            b.live = true;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn queue_io_apc(slot: usize, owner: u64, item: Apc) -> bool can(IrqMasked, LockLevel <= 1) {
+    if slot >= 512usize || item.routine == 0u64 { return false; }
+    return locked::[bool](slot, |inout b| {
+            if !b.live || b.owner != owner { return false; }
+            return b.pending.push(item);
+        });
+}
+
+// A busy retirement closes admission immediately. Guest state remains pinned
+// until the outstanding delivery has returned and retirement reports success.
+@max_stack(4096)
+pub fn retire_thread(slot: usize, owner: u64) -> bool can(IrqMasked, LockLevel <= 1) {
+    if slot >= 512usize || owner == 0u64 { return false; }
+    return locked::[bool](slot, |inout b| {
+            if b.owner != owner { return false; }
+            b.live = false;
+            b.pending = Ring::[Apc, 32].empty(blank());
+            return !b.draining;
+        });
+}
+
+@not_send
+pub linear struct ApcBatch {
+    slot: usize,
+    items: Ring[Apc, 32],
+}
+
+@not_send
+pub linear struct Delivery { slot: usize, count: u32 }
+
+@max_stack(4096)
+pub fn take(slot: usize, owner: u64) -> Result[ApcBatch, u32] can(IrqMasked, LockLevel <= 1) {
+    if slot >= 512usize { return Err(u32.MAX); }
+    return locked::[Result[ApcBatch, u32]](slot, |inout b| {
+            if !b.live || b.owner != owner { return Err(u32.MAX); }
+            // Never block a nested alertable wait on its own active delivery.
+            if b.draining { return Err(258u32); }
+            if b.pending.len() == 0usize { return Err(0u32); }
+            b.draining = true;
+            let batch = ApcBatch { slot: slot, items: b.pending };
+            b.pending = Ring::[Apc, 32].empty(blank());
+            return Ok(move batch);
+        });
+}
+
+// A callback may enqueue, retire or enter a nested alertable wait. Only the
+// detached FIFO is visited here. The next batch stays sealed until complete.
+@max_stack(4096)
+pub fn deliver[cap E](own batch: ApcBatch, invoke: inout scoped fn(Apc) can(Block, E, LockLevel <= 3))
+-> Delivery can(Block, E, LockLevel <= 3) {
+    let ApcBatch { slot, items } = move batch;
+    let n = items.len();
+    var i = 0usize;
+    while i < n invariant(n <= 32usize && i <= n) decreases(n - i) {
+        invoke(items.get(i));
+        i += 1usize;
+    }
+    return Delivery { slot: slot, count: n as u32 };
+}
+
+@max_stack(4096)
+pub fn complete(own done: Delivery) -> u32 can(IrqMasked, LockLevel <= 1) {
+    let Delivery { slot, count } = move done;
+    if slot >= 512usize { return 0u32; }
+    return locked::[u32](slot, |inout b| {
+            b.draining = false;
+            return count;
+        });
+}

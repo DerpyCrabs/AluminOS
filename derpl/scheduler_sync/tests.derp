@@ -1,0 +1,426 @@
+import std.linux.thread.{ spawn, JoinHandle };
+import std.core.sync.{ IrqGuard };
+import c_abi.{ alum_cv_sleep, host_guard, alum_rq_enqueue, alum_rq_pick, alum_rq_finish,
+    alum_wait_epoch, alum_wake, alum_wait, alum_apc_attach, alum_apc_queue, alum_apc_retire, alum_alertable_wait };
+import runqueue.{ Entity };
+import fair.{ delta, deadline, lag, place };
+import waits.{ WaitTicket, register, finish, signal, SIGNALED, CHANGED, INVALID, CANCELLED, FULL, TIMEOUT };
+import ring.{ Ring };
+import apc.{ Apc, queue_io_apc, retire_thread };
+
+fn guard() -> IrqGuard can(Panic) {
+    return match host_guard() { Some(g) => move g, None => panic("host model required") };
+}
+
+fn entity(id: u64, v: u64, due: u64, weight: u32) -> Entity {
+    return Entity { tid: id, runtime: v, due: due, credit: 0i64, weight: weight,
+        inverse: if weight == 1024u32 { 4194304u32 } else { 33554432u32 },
+        slice_ns: 3000000u32, class_id: 1u32 };
+}
+
+@test
+fn arithmetic_extremes() can(Panic) {
+    assert_eq(delta(u64.MAX, 4194304u32), u64.MAX);
+    assert_eq(delta(u64.MAX, 286331153u32), u64.MAX);
+    assert_eq(delta(3000000u64, 286331153u32), 204799999u64);
+    assert_eq(delta(u64.MAX, 1u32), 4398046511103u64);
+    assert_eq(deadline(u64.MAX - 1u64, 2u64), u64.MAX);
+    assert_eq(place(0u64, i64.MIN), 9223372036854775808u64);
+    assert_eq(place(7u64, 8i64), 0u64);
+    assert_eq(lag(0u64, u64.MAX, 3000000u64, false), -6000000i64);
+    assert_eq(lag(0u64, u64.MAX, 3000000u64, true), 0i64);
+    assert_eq(lag(u64.MAX, 0u64, 3000000u64, true), 3000000i64);
+}
+
+@test
+fn weighted_eligibility_deadline_and_slots() can(Asm, IrqUnsafe, Panic, LockLevel <= 3) {
+    // At equal weights, runtime 60 would be ineligible. The heaviest
+    // participant (runtime 100) moves the threshold above 60.
+    let a = entity(1u64, 0u64, 500u64, 128u32);
+    let b = entity(2u64, 60u64, 200u64, 128u32);
+    let c = entity(3u64, 100u64, 101u64, 1024u32);
+    assert(alum_rq_enqueue(0usize, a, false));
+    assert(alum_rq_enqueue(0usize, b, false));
+    assert(alum_rq_enqueue(0usize, c, false));
+    assert_eq(alum_rq_pick(0usize, false), 2u64);
+    assert(!alum_rq_enqueue(0usize, b, false));
+    assert_eq(alum_rq_pick(0usize, false), 0u64);
+    let done = alum_rq_finish(0usize, 20u64, true);
+    assert_eq(done.runtime, 220u64);
+    assert_eq(done.credit, 0i64);
+    assert_eq(done.due, 24000220u64);
+    assert_eq(alum_rq_pick(0usize, false), 1u64);
+    let _ = alum_rq_finish(0usize, 0u64, false);
+    assert_eq(alum_rq_pick(0usize, false), 3u64);
+    let _ = alum_rq_finish(0usize, u64.MAX, false);
+    assert_eq(alum_rq_pick(0usize, false), 0u64);
+    assert(!alum_rq_enqueue(64usize, a, false));
+}
+
+@test
+fn critical_budget_and_idle() can(Asm, IrqUnsafe, Panic, LockLevel <= 3) {
+    var a = entity(1u64, 0u64, 1u64, 1024u32);
+    a.class_id = 0u32;
+    var b = a;
+    b.tid = 2u64;
+    b.class_id = 2u32;
+    assert(alum_rq_enqueue(1usize, a, false));
+    assert(alum_rq_enqueue(1usize, b, false));
+    assert_eq(alum_rq_pick(1usize, false), 2u64);
+    let _ = alum_rq_finish(1usize, 0u64, false);
+    assert_eq(alum_rq_pick(1usize, true), 1u64);
+    let _ = alum_rq_finish(1usize, 0u64, false);
+}
+
+@test
+fn ring_cancellation_across_wrap() can(Panic) {
+    var q = Ring::[u64, 4].empty(0u64);
+    for i in 1u64..5u64 { assert(q.push(i)); }
+    assert(!q.push(5u64));
+    assert_eq(q.remove(0usize), Some(1u64));
+    assert_eq(q.remove(0usize), Some(2u64));
+    assert(q.push(5u64));
+    assert(q.push(6u64));
+    assert_eq(q.remove(1usize), Some(4u64));
+    assert_eq(q.remove(0usize), Some(3u64));
+    assert_eq(q.remove(0usize), Some(5u64));
+    assert_eq(q.remove(0usize), Some(6u64));
+    assert_eq(q.remove(0usize), None);
+}
+
+fn timeout(ctx: u64) -> u32 can(Block) { return 5u32; }
+fn cancel(ctx: u64) -> u32 can(Block) { return 6u32; }
+fn wake_in_gap(ctx: u64) -> u32 can(Block, LockLevel <= 2) {
+    if let Some(g) = host_guard() {
+        defer (move g).release();
+        let _ = signal(ctx as usize, 0u64, 0u32, false);
+    }
+    return TIMEOUT;
+}
+
+@test
+fn cv_publication_timeout_and_cancel() can(Asm, IrqUnsafe, Block, Panic, LockLevel <= 3) {
+    let old = alum_wait_epoch(1usize);
+    let _ = alum_wake(1usize, 0u64, 0u32, false);
+    assert_eq(alum_wait(1usize, 9u64, 0u32, old, false, 1u64, timeout), CHANGED);
+    let seen = alum_wait_epoch(1usize);
+    assert_eq(alum_wait(1usize, 9u64, 0u32, seen, false, 1u64, timeout), TIMEOUT);
+    assert_eq(alum_wait(1usize, 9u64, 0u32, seen, false, 1u64, cancel), CANCELLED);
+    assert_eq(alum_wake(1usize, 0u64, 0u32, true).count, 0usize);
+    let next = alum_wait_epoch(1usize);
+    assert_eq(alum_wait(1usize, 9u64, 0u32, next, false, 1u64, wake_in_gap), SIGNALED);
+}
+
+fn queued(slot: usize, tid: u64, mode: u32) -> WaitTicket can(IrqMasked, Panic, LockLevel <= 2) {
+    return match register(slot, tid, mode, 0u64, false) {
+        Ok(t) => move t,
+        Err(_) => panic("unexpected admission"),
+    };
+}
+
+@test
+fn srw_fifo_reader_cohort_and_exclusive_handoff() can(Asm, IrqUnsafe, Block, Panic, LockLevel <= 3) {
+    assert_eq(alum_wait(2usize, 10u64, 2u32, 0u64, false, 0u64, timeout), SIGNALED);
+    assert_eq(alum_wait(2usize, 9u64, 1u32, 0u64, true, 0u64, timeout), CHANGED);
+    let g = guard();
+    defer (move g).release();
+    let a = queued(2usize, 11u64, 1u32);
+    let b = queued(2usize, 12u64, 1u32);
+    let c = queued(2usize, 13u64, 2u32);
+    let d = queued(2usize, 14u64, 1u32);
+    assert_eq(signal(2usize, 9u64, 2u32, false).status, INVALID);
+    let r = signal(2usize, 10u64, 2u32, false);
+    assert_eq(r.count, 2usize);
+    assert_eq(r.tids[0usize], 11u64);
+    assert_eq(r.tids[1usize], 12u64);
+    assert_eq(finish(move a, TIMEOUT), SIGNALED);
+    assert_eq(finish(move b, CANCELLED), SIGNALED);
+    assert_eq(signal(2usize, 11u64, 1u32, false).count, 0usize);
+    assert_eq(signal(2usize, 12u64, 1u32, false).tids[0usize], 13u64);
+    assert_eq(finish(move c, CHANGED), SIGNALED);
+    assert_eq(signal(2usize, 13u64, 2u32, false).tids[0usize], 14u64);
+    assert_eq(finish(move d, CHANGED), SIGNALED);
+    assert_eq(signal(2usize, 14u64, 1u32, false).count, 0usize);
+}
+
+fn apc(id: u64) -> Apc {
+    return Apc { routine: id, error: 38u32, bytes: 42u64, over: 4096u64 };
+}
+
+static FIFO: AtomicU64 = AtomicU64.new(0u64);
+static NESTED: AtomicU32 = AtomicU32.new(0u32);
+static RETIRED: AtomicBool = AtomicBool.new(false);
+static CALLS: AtomicU64 = AtomicU64.new(0u64);
+
+fn poll(ctx: u64) -> u32 can(Block) { return 258u32; }
+fn fail_park(ctx: u64) -> u32 can(Block) { return u32.MAX; }
+fn record(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32 can(Block) {
+    if error != 38u32 || bytes != 42u64 || over != 4096u64 { return 0u32; }
+    let old = FIFO.load(Ordering.Acquire);
+    FIFO.store(old * 10u64 + routine, Ordering.Release);
+    return 1u32;
+}
+
+fn reenter(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32
+can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    if routine == 1u64 && alum_apc_queue(0usize, 1u64, apc(3u64)) {
+        let nested = alum_alertable_wait(0usize, 1u64, ctx, fail_park, record);
+        NESTED.store(nested, Ordering.Release);
+    }
+    return record(ctx, routine, error, bytes, over);
+}
+
+@test
+fn apc_fifo_thread_isolation_and_nested_wait() can(Asm, IrqUnsafe, Block, Panic, LockLevel <= 3) {
+    assert(alum_apc_attach(0usize, 1u64));
+    assert(alum_apc_attach(1usize, 2u64));
+    assert(!alum_apc_queue(0usize, 1u64, apc(0u64)));
+    assert(alum_apc_queue(0usize, 1u64, apc(1u64)));
+    assert(alum_apc_queue(1usize, 2u64, apc(4u64)));
+    assert(alum_apc_queue(0usize, 1u64, apc(2u64)));
+    assert_eq(alum_alertable_wait(0usize, 1u64, 0u64, fail_park, reenter), 192u32);
+    assert_eq(FIFO.load(Ordering.Acquire), 12u64);
+    assert_eq(NESTED.load(Ordering.Acquire), 258u32);
+    assert_eq(alum_alertable_wait(0usize, 1u64, 0u64, poll, record), 192u32);
+    assert_eq(alum_alertable_wait(1usize, 2u64, 0u64, poll, record), 192u32);
+    assert_eq(FIFO.load(Ordering.Acquire), 1234u64);
+    assert_eq(alum_alertable_wait(0usize, 1u64, 0u64, poll, record), 258u32);
+    assert(alum_apc_retire(0usize, 1u64));
+    assert(alum_apc_retire(1usize, 2u64));
+}
+
+fn count(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32 can(Block) {
+    let _ = CALLS.fetch_add(1u64, Ordering.AcqRel);
+    return 0u32;
+}
+
+@test
+fn bounded_mailbox_and_incarnation() can(Asm, IrqUnsafe, Block, Panic, LockLevel <= 3) {
+    assert(alum_apc_attach(2usize, 3u64));
+    for i in 1u64..33u64 { assert(alum_apc_queue(2usize, 3u64, apc(i))); }
+    assert(!alum_apc_queue(2usize, 3u64, apc(33u64)));
+    assert_eq(alum_alertable_wait(2usize, 3u64, 0u64, poll, count), 192u32);
+    assert_eq(CALLS.load(Ordering.Acquire), 32u64);
+    assert(alum_apc_queue(2usize, 3u64, apc(33u64)));
+    assert(alum_apc_retire(2usize, 3u64));
+    assert(!alum_apc_attach(2usize, 3u64));
+    assert(alum_apc_attach(2usize, 4u64));
+    assert(!alum_apc_queue(2usize, 3u64, apc(1u64)));
+    assert_eq(alum_alertable_wait(2usize, 3u64, 0u64, poll, count), u32.MAX);
+    assert_eq(alum_alertable_wait(2usize, 4u64, 0u64, poll, count), 258u32);
+    assert(alum_apc_retire(2usize, 4u64));
+}
+
+static ENTERED: AtomicBool = AtomicBool.new(false);
+static ADMITTED: AtomicBool = AtomicBool.new(false);
+static FINISHED: AtomicBool = AtomicBool.new(false);
+
+fn rendezvous(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32 can(Block) {
+    ENTERED.store(true, Ordering.Release);
+    while !FINISHED.load(Ordering.Acquire) { spin_loop_hint(); }
+    return 0u32;
+}
+
+fn retire_during_delivery(own arg: u64) can(LockLevel <= 3) {
+    while !ENTERED.load(Ordering.Acquire) { spin_loop_hint(); }
+    if let Some(g) = host_guard() {
+        ADMITTED.store(queue_io_apc(3usize, 8u64, apc(2u64)), Ordering.Release);
+        RETIRED.store(retire_thread(3usize, 8u64), Ordering.Release);
+        (move g).release();
+    }
+    FINISHED.store(true, Ordering.Release);
+}
+
+@test
+fn concurrent_enqueue_retire_while_callback_runs() can(Asm, IrqUnsafe, Alloc, Block, Panic, LockLevel <= 3) {
+    assert(alum_apc_attach(3usize, 8u64));
+    assert(alum_apc_queue(3usize, 8u64, apc(1u64)));
+    let child = start(retire_during_delivery);
+    assert_eq(alum_alertable_wait(3usize, 8u64, 0u64, fail_park, rendezvous), 192u32);
+    assert_eq((move child).join(), 0i32);
+    assert(ADMITTED.load(Ordering.Acquire));
+    assert(!RETIRED.load(Ordering.Acquire));
+    assert(!alum_apc_queue(3usize, 8u64, apc(3u64)));
+    assert(alum_apc_retire(3usize, 8u64));
+}
+
+static WAKE_DONE: AtomicBool = AtomicBool.new(false);
+
+fn wait_until_woken(ctx: u64) -> u32 can(Block) {
+    while !WAKE_DONE.load(Ordering.Acquire) { spin_loop_hint(); }
+    return TIMEOUT;
+}
+
+fn publish_cv(own arg: u64) can(LockLevel <= 3) {
+    if let Some(g) = host_guard() {
+        let _ = signal(3usize, 0u64, 0u32, true);
+        (move g).release();
+    }
+    WAKE_DONE.store(true, Ordering.Release);
+}
+
+@test
+fn concurrent_cv_signal_before_or_after_registration() can(Asm, IrqUnsafe, Alloc, Block, Panic, LockLevel <= 3) {
+    let seen = alum_wait_epoch(3usize);
+    let child = start(publish_cv);
+    let rc = alum_wait(3usize, 1u64, 0u32, seen, false, 0u64, wait_until_woken);
+    assert(rc == CHANGED || rc == SIGNALED);
+    assert_eq((move child).join(), 0i32);
+    assert_eq(alum_wake(3usize, 0u64, 0u32, true).count, 0usize);
+}
+
+static POSTED: AtomicBool = AtomicBool.new(false);
+static SEEN: AtomicU64 = AtomicU64.new(0u64);
+
+fn post_wait(ctx: u64) -> u32 can(Block) {
+    while !POSTED.load(Ordering.Acquire) { spin_loop_hint(); }
+    return 258u32;
+}
+
+fn seen_once(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32 can(Block) {
+    let _ = SEEN.fetch_add(routine, Ordering.AcqRel);
+    return 0u32;
+}
+
+fn post_apc(own arg: u64) can(LockLevel <= 3) {
+    if let Some(g) = host_guard() {
+        let _ = queue_io_apc(4usize, 9u64, apc(7u64));
+        (move g).release();
+    }
+    POSTED.store(true, Ordering.Release);
+}
+
+@test
+fn concurrent_apc_at_alertable_boundary() can(Asm, IrqUnsafe, Alloc, Block, Panic, LockLevel <= 3) {
+    assert(alum_apc_attach(4usize, 9u64));
+    let child = start(post_apc);
+    assert_eq(alum_alertable_wait(4usize, 9u64, 0u64, post_wait, seen_once), 192u32);
+    assert_eq((move child).join(), 0i32);
+    assert_eq(SEEN.load(Ordering.Acquire), 7u64);
+    assert(alum_apc_retire(4usize, 9u64));
+}
+
+fn start(entry: fn(own u64) can(Block, Alloc, Ffi, LockLevel <= 65535)) -> JoinHandle can(Alloc, Panic) {
+    return match spawn::[u64](0u64, entry) {
+        Ok(handle) => move handle,
+        Err(_) => panic("thread creation failed"),
+    };
+}
+
+static DEPTH: AtomicU32 = AtomicU32.new(3u32);
+
+fn unlock_cs(ctx: u64) -> u32 can(Block) {
+    return DEPTH.swap(0u32, Ordering.AcqRel);
+}
+
+fn relock_cs(ctx: u64, depth: u32) -> u32 can(Block) {
+    if DEPTH.swap(depth, Ordering.AcqRel) != 0u32 { return 0u32; }
+    return 1u32;
+}
+
+fn park_cs(ctx: u64) -> u32 can(Block, LockLevel <= 2) {
+    if DEPTH.load(Ordering.Acquire) != 0u32 { return CANCELLED; }
+    return wake_in_gap(ctx);
+}
+
+@test
+fn sleep_cs_restores_depth_on_every_exit() can(Asm, IrqUnsafe, Block, Panic, LockLevel <= 3) {
+    let epoch = alum_wait_epoch(4usize);
+    assert_eq(alum_cv_sleep(4usize, 7u64, epoch, 4u64, unlock_cs, timeout, relock_cs), TIMEOUT);
+    assert_eq(DEPTH.load(Ordering.Acquire), 3u32);
+    assert_eq(alum_cv_sleep(4usize, 7u64, epoch, 4u64, unlock_cs, cancel, relock_cs), CANCELLED);
+    assert_eq(DEPTH.load(Ordering.Acquire), 3u32);
+    assert_eq(alum_cv_sleep(4usize, 7u64, epoch, 4u64, unlock_cs, park_cs, relock_cs), SIGNALED);
+    assert_eq(DEPTH.load(Ordering.Acquire), 3u32);
+    assert_eq(alum_cv_sleep(4usize, 7u64, epoch, 4u64, unlock_cs, timeout, relock_cs), CHANGED);
+    assert_eq(DEPTH.load(Ordering.Acquire), 3u32);
+    DEPTH.store(0u32, Ordering.Release);
+    let next = alum_wait_epoch(4usize);
+    assert_eq(alum_cv_sleep(4usize, 7u64, next, 4u64, unlock_cs, timeout, relock_cs), INVALID);
+    assert_eq(alum_wake(4usize, 0u64, 0u32, true).count, 0usize);
+}
+
+@test
+fn queue_capacity_includes_running_task() can(Asm, IrqUnsafe, Panic, LockLevel <= 3) {
+    for id in 1u64..257u64 {
+        assert(alum_rq_enqueue(2usize, entity(id, 0u64, id, 1024u32), false));
+    }
+    assert_eq(alum_rq_pick(2usize, false), 1u64);
+    let extra = entity(257u64, 0u64, 257u64, 1024u32);
+    assert(!alum_rq_enqueue(2usize, extra, false));
+    let _ = alum_rq_finish(2usize, 1u64, true);
+    assert(alum_rq_enqueue(2usize, extra, false));
+    assert(!alum_rq_enqueue(2usize, extra, false));
+}
+
+@test
+fn timeout_removes_only_its_waiter() can(Panic, LockLevel <= 2) {
+    let g = guard();
+    defer (move g).release();
+    let a = queued(5usize, 1u64, 0u32);
+    let b = queued(5usize, 2u64, 0u32);
+    let c = queued(5usize, 3u64, 0u32);
+    assert_eq(finish(move b, TIMEOUT), TIMEOUT);
+    let w = signal(5usize, 0u64, 0u32, true);
+    assert_eq(w.count, 2usize);
+    assert_eq(w.tids[0usize], 1u64);
+    assert_eq(w.tids[1usize], 3u64);
+    assert_eq(finish(move a, CANCELLED), SIGNALED);
+    assert_eq(finish(move c, TIMEOUT), SIGNALED);
+}
+
+@test
+fn stale_cleanup_cannot_cancel_reused_id() can(Panic, LockLevel <= 2) {
+    let g = guard();
+    defer (move g).release();
+    let first = queued(6usize, 1u64, 0u32);
+    let _ = signal(6usize, 0u64, 0u32, false);
+    let second = match register(6usize, 1u64, 0u32, 1u64, false) {
+        Ok(t) => move t,
+        Err(_) => panic("second admission"),
+    };
+    assert_eq(finish(move first, TIMEOUT), SIGNALED);
+    assert_eq(finish(move second, CANCELLED), CANCELLED);
+}
+
+// Keep all tickets live on the call stack until the final admission fails.
+fn fill_waits(id: u64) can(IrqMasked, Panic, LockLevel <= 2) {
+    match register(7usize, id, 0u32, 0u64, false) {
+        Ok(t) => {
+            assert(id <= 32u64);
+            fill_waits(id + 1u64);
+            assert_eq(finish(move t, CANCELLED), CANCELLED);
+        }
+        Err(code) => {
+            assert_eq(code, FULL);
+            assert_eq(id, 33u64);
+        }
+    }
+}
+
+@test
+fn full_wait_shard_returns_capacity_without_leaks() can(Panic, LockLevel <= 2) {
+    let g = guard();
+    defer (move g).release();
+    fill_waits(1u64);
+    assert_eq(signal(7usize, 0u64, 0u32, true).count, 0usize);
+}
+
+@test
+fn weighted_mean_carries_high_limb_and_wake_clamps_credit() can(Asm, IrqUnsafe, Panic, LockLevel <= 3) {
+    let lo = entity(1u64, u64.MAX - 100u64, u64.MAX, 1024u32);
+    let hi = entity(2u64, u64.MAX - 1u64, u64.MAX, 1024u32);
+    assert(alum_rq_enqueue(3usize, hi, false));
+    assert(alum_rq_enqueue(3usize, lo, false));
+    assert_eq(alum_rq_pick(3usize, false), 1u64);
+    let e = alum_rq_finish(3usize, 0u64, false);
+    assert_eq(e.credit, 49i64);
+    var w = e;
+    w.credit = i64.MAX;
+    assert(alum_rq_enqueue(3usize, w, true));
+    assert_eq(alum_rq_pick(3usize, false), 1u64);
+    let placed = alum_rq_finish(3usize, 0u64, false);
+    assert_eq(placed.runtime, u64.MAX - 6000001u64);
+    assert_eq(alum_rq_pick(3usize, false), 2u64);
+    let _ = alum_rq_finish(3usize, 0u64, false);
+}

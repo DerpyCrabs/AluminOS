@@ -8822,9 +8822,9 @@ fn clear_open_read_files() {
 fn apply_page_cache_plan(
     backend: &Backend,
     path: &str,
-    plan: crate::win64_page_cache::FlushPlan,
+    plan: &crate::win64_page_cache::FlushPlan,
     sync_durable: bool,
-) -> bool {
+) -> Option<(u64, u32)> {
     evict_open_read_files_for_path(path);
     let options = OpenOptions {
         access: FileAccess::ReadWrite,
@@ -8840,7 +8840,7 @@ fn apply_page_cache_plan(
         }),
     };
     let Ok(owned) = backend.open(path.as_bytes(), options) else {
-        return false;
+        return None;
     };
     let opened_inode = owned.opened_inode().unwrap_or(0);
     let mut disk_size = owned
@@ -8849,7 +8849,7 @@ fn apply_page_cache_plan(
     if let Some(trunc_sz) = plan.pre_truncate {
         if trunc_sz != disk_size {
             if backend.truncate_file(&owned, trunc_sz).is_err() {
-                return false;
+                return None;
             }
             disk_size = trunc_sz;
         }
@@ -8864,7 +8864,7 @@ fn apply_page_cache_plan(
             );
             match backend.write(&owned, pos, &slice[done..done + chunk]) {
                 Ok(res) if res.bytes > 0 => done += res.bytes,
-                _ => return false,
+                _ => return None,
             }
         }
         max_end = max_end.max(base_offset.saturating_add(slice.len() as u64));
@@ -8873,18 +8873,17 @@ fn apply_page_cache_plan(
     if let Some(final_sz) = plan.final_size {
         if final_sz > max_end {
             if backend.truncate_file(&owned, final_sz).is_err() {
-                return false;
+                return None;
             }
             final_disk_size = final_sz;
         }
     }
     if sync_durable && crate::file_cache::has_any_pending() {
         if backend.sync_file(&owned, false).is_err() {
-            return false;
+            return None;
         }
     }
-    crate::win64_page_cache::on_file_flushed_with_plan(path, plan, final_disk_size, opened_inode);
-    true
+    Some((final_disk_size, opened_inode))
 }
 
 fn write_large_direct(path: &str, target_offset: u64, slice: &[u8]) -> bool {
@@ -8931,14 +8930,12 @@ fn flush_page_cache_path(path: &str, sync_durable: bool) -> bool {
         return true;
     };
     let Ok(backend) = get_backend() else {
-        crate::win64_page_cache::on_file_flushed(path);
+        crate::win64_page_cache::restore_failed_flush(path, plan);
         return false;
     };
-    let ok = apply_page_cache_plan(backend, path, plan, sync_durable);
-    if !ok {
-        crate::win64_page_cache::on_file_flushed(path);
-    }
-    ok
+    crate::win64_page_cache::execute_flush(path, plan, |p| {
+        apply_page_cache_plan(backend, path, p, sync_durable)
+    })
 }
 
 fn flush_page_cache_lru() {
@@ -8947,15 +8944,15 @@ fn flush_page_cache_lru() {
         return;
     }
     let Ok(backend) = get_backend() else {
-        for (path, _) in victims {
-            crate::win64_page_cache::on_file_flushed(&path);
+        for (path, plan) in victims {
+            crate::win64_page_cache::restore_failed_flush(&path, plan);
         }
         return;
     };
     for (path, plan) in victims {
-        if !apply_page_cache_plan(backend, &path, plan, false) {
-            crate::win64_page_cache::on_file_flushed(&path);
-        }
+        let _ = crate::win64_page_cache::execute_flush(&path, plan, |p| {
+            apply_page_cache_plan(backend, &path, p, false)
+        });
     }
 }
 
@@ -8965,15 +8962,15 @@ fn flush_all_page_cache() {
         return;
     }
     let Ok(backend) = get_backend() else {
-        for (path, _) in entries {
-            crate::win64_page_cache::on_file_flushed(&path);
+        for (path, plan) in entries {
+            crate::win64_page_cache::restore_failed_flush(&path, plan);
         }
         return;
     };
     for (path, plan) in entries {
-        if !apply_page_cache_plan(backend, &path, plan, false) {
-            crate::win64_page_cache::on_file_flushed(&path);
-        }
+        let _ = crate::win64_page_cache::execute_flush(&path, plan, |p| {
+            apply_page_cache_plan(backend, &path, p, false)
+        });
     }
 }
 
@@ -9284,7 +9281,6 @@ fn win32_write_file(
             if !overlapped.is_null() && (*overlapped).event != 0 {
                 win32_set_event((*overlapped).event);
             }
-            crate::win64_sysinfo_fs::notify_file_write(handle);
             1
         })
     }
@@ -11891,7 +11887,6 @@ fn win32_read_file(
             if !overlapped.is_null() && (*overlapped).event != 0 {
                 win32_set_event((*overlapped).event);
             }
-            crate::win64_sysinfo_fs::notify_file_write(handle);
             1
         })
     }
@@ -18495,7 +18490,10 @@ pub(crate) mod cp2077 {
             offset_high: (offset.unwrap_or(0) >> 32) as u32,
             event: 0,
         };
-        let ov_ptr = if offset.is_some() {
+        // Only pass a stack-local OVERLAPPED to synchronous fast disk files that
+        // consume explicit file offsets. Passing a stack pointer to a named pipe
+        // could be retained asynchronously across return and corrupt the stack.
+        let ov_ptr = if offset.is_some() && is_fast_file_handle(handle) {
             &mut ov as *mut Overlapped
         } else {
             core::ptr::null_mut()
@@ -18520,7 +18518,8 @@ pub(crate) mod cp2077 {
             offset_high: (offset.unwrap_or(0) >> 32) as u32,
             event: 0,
         };
-        let ov_ptr = if offset.is_some() {
+        // Only pass a stack-local OVERLAPPED to synchronous fast disk files.
+        let ov_ptr = if offset.is_some() && is_fast_file_handle(handle) {
             &mut ov as *mut Overlapped
         } else {
             core::ptr::null_mut()

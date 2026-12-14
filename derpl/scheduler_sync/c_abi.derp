@@ -1,0 +1,193 @@
+import std.kernel.arch.{ irq_save, irq_restore, irqs_enabled };
+import std.core.sync.{ IrqGuard };
+import runqueue.{ Entity, enqueue, select, account };
+import waits.{ WakeList, observe, register, finish, signal, INVALID };
+import apc.{ Apc, attach, queue_io_apc, retire_thread, take, deliver, complete };
+
+// This is the only platform boundary. Save the actual IF/DAIF before issuing
+// the proof. Nested acquisitions restore the caller's original interrupt state.
+@proof_cap(IrqMasked)
+@not_send
+@not_sync
+linear struct LocalMask { flags: u64 }
+
+@max_stack(4096)
+fn mask() -> LocalMask can(Asm, IrqUnsafe) {
+    var flags = 0u64;
+    comptime if is_freestanding() { flags = irq_save(); }
+    return trust(Assume) { LocalMask { flags: flags } };
+}
+
+@max_stack(4096)
+fn restore(own token: LocalMask) can(Asm, IrqUnsafe) {
+    let LocalMask { flags } = move token;
+    comptime if is_freestanding() { irq_restore(flags); }
+}
+
+@max_stack(4096)
+fn can_park() -> bool can(Asm) {
+    comptime if is_freestanding() { return irqs_enabled(); }
+    else { return true; }
+}
+
+// The Linux scoped-thread entry does not admit Asm. There are no hardware
+// interrupts in the host model. Never manufacture a host proof in the kernel.
+pub fn host_guard() -> Option[IrqGuard] {
+    comptime if is_freestanding() { return None; }
+    else { return Some(trust(Assume) { IrqGuard.assume_masked() }); }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_rq_enqueue(cpu: usize, e: Entity, waking: bool) -> bool can(Asm, IrqUnsafe, LockLevel <= 3) {
+    let g = mask();
+    defer restore(move g);
+    return enqueue(cpu, e, waking);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_rq_pick(cpu: usize, critical_budget: bool) -> u64 can(Asm, IrqUnsafe, LockLevel <= 3) {
+    let g = mask();
+    defer restore(move g);
+    return select(cpu, critical_budget);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_rq_finish(cpu: usize, elapsed_ns: u64, sleep: bool) -> Entity can(Asm, IrqUnsafe, LockLevel <= 3) {
+    let g = mask();
+    defer restore(move g);
+    return account(cpu, elapsed_ns, sleep);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_wait_epoch(slot: usize) -> u64 can(Asm, IrqUnsafe, LockLevel <= 2) {
+    let g = mask();
+    defer restore(move g);
+    return observe(slot);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_wake(slot: usize, tid: u64, mode: u32, all: bool) -> WakeList can(Asm, IrqUnsafe, LockLevel <= 2) {
+    let g = mask();
+    defer restore(move g);
+    return signal(slot, tid, mode, all);
+}
+
+// Capture the per-thread scheduler epoch before registration. park(ctx) must
+// recheck the predicate and use that
+// saved epoch for home.wait. Use alum_cv_sleep for guest lock transitions.
+// A direct SRW grant, changed epoch or registration failure skips park.
+@export("C")
+@max_stack(4096)
+pub fn alum_wait(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool,
+    ctx: u64, park: fn(u64) -> u32 can(Block, LockLevel <= 3)) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    if !can_park() { return INVALID; }
+    let guard = mask();
+    let admission = register(slot, tid, mode, seen, try_only);
+    restore(move guard);
+    match move admission {
+        Err(code) => return code,
+        Ok(ticket) => {
+            let reason = park(ctx);
+            let final_guard = mask();
+            defer restore(move final_guard);
+            return finish(move ticket, reason);
+        }
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_apc_attach(slot: usize, owner: u64) -> bool can(Asm, IrqUnsafe, LockLevel <= 1) {
+    let g = mask();
+    defer restore(move g);
+    return attach(slot, owner);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_apc_queue(slot: usize, owner: u64, item: Apc) -> bool can(Asm, IrqUnsafe, LockLevel <= 1) {
+    let g = mask();
+    defer restore(move g);
+    return queue_io_apc(slot, owner, item);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_apc_retire(slot: usize, owner: u64) -> bool can(Asm, IrqUnsafe, LockLevel <= 1) {
+    let g = mask();
+    defer restore(move g);
+    return retire_thread(slot, owner);
+}
+
+@max_stack(4096)
+fn dispatch(slot: usize, owner: u64, ctx: u64,
+    invoke: fn(u64, u64, u32, u64, u64) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3)) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    let g = mask();
+    let snapshot = take(slot, owner);
+    restore(move g);
+    match move snapshot {
+        Err(status) => return status,
+        Ok(batch) => {
+            let done = deliver(move batch, |item| {
+                    let _ = invoke(ctx, item.routine, item.error, item.bytes, item.over);
+                });
+            let last = mask();
+            defer restore(move last);
+            let _ = complete(move done);
+            return 0xc0u32;
+        }
+    }
+}
+
+// Save the target TID epoch in ctx BEFORE entry. Every accepted APC must
+// publish wake_tids after unlocking. The object wait must also observe that
+// epoch. A successful object acquisition is final (e.g. auto-reset event).
+@export("C")
+@max_stack(4096)
+pub fn alum_alertable_wait(slot: usize, owner: u64, ctx: u64,
+    park: fn(u64) -> u32 can(Block, LockLevel <= 3), invoke: fn(u64, u64, u32, u64, u64) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3))
+-> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    if !can_park() || slot >= 512usize { return u32.MAX; }
+    let first = dispatch(slot, owner, ctx, invoke);
+    if first != 0u32 { return first; }
+    let rc = park(ctx);
+    if rc == 258u32 {
+        let last = dispatch(slot, owner, ctx, invoke);
+        if last != 0u32 { return last; }
+    }
+    return rc;
+}
+
+// For SleepConditionVariableCS/SRW, unlock returns the saved recursion depth
+// or the SRW acquisition mode encoded as a nonzero cookie. Zero means the
+// caller did not own the lock and nothing was released. Reacquire on every
+// successful release, including a timeout, cancellation, or spurious wake.
+@export("C")
+@max_stack(4096)
+pub fn alum_cv_sleep(slot: usize, tid: u64, seen: u64, ctx: u64,
+    unlock: fn(u64) -> u32 can(Block, LockLevel <= 3),
+    park: fn(u64) -> u32 can(Block, LockLevel <= 3),
+    relock: fn(u64, u32) -> u32 can(Block, LockLevel <= 3))
+-> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    if !can_park() { return INVALID; }
+    let g = mask();
+    let admission = register(slot, tid, 0u32, seen, false);
+    restore(move g);
+    match move admission {
+        Err(code) => return code,
+        Ok(ticket) => {
+            let cookie = unlock(ctx);
+            let reason = if cookie != 0u32 { park(ctx) } else { INVALID };
+            let last = mask();
+            let status = finish(move ticket, reason);
+            restore(move last);
+            if cookie == 0u32 || relock(ctx, cookie) == 0u32 { return INVALID; }
+            return status;
+        }
+    }
+}

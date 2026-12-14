@@ -1,0 +1,9 @@
+import c_abi.{ alum_alertable_wait };
+import std.core.sync.{ IrqGuard };
+
+// DL4003. Even indirect guest calls go through a Block-capable operation.
+fn blocked(own irq: IrqGuard, park: fn(u64) -> u32, cb: fn(u64, u64, u32, u64, u64) -> u32)
+can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    let _ = alum_alertable_wait(0usize, 1u64, 0u64, park, cb);
+    (move irq).release();
+}

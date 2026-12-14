@@ -1,0 +1,10 @@
+import ranked.{ Ranked };
+static WAIT: Ranked[u64, 2] = Ranked::[u64, 2].new(0u64);
+static RUN: Ranked[u64, 3] = Ranked::[u64, 3].new(0u64);
+
+// DL4005. A wait shard has budget for the APC queue only.
+fn invert() -> u64 can(IrqMasked, LockLevel <= 3) {
+    return WAIT.with::[u64](|inout w| {
+            return RUN.with::[u64](|inout r| { return r; });
+        });
+}

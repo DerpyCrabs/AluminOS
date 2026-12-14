@@ -1,0 +1,156 @@
+import ring.{ Ring };
+import fair.{ deadline, delta, lag, place };
+import ranked.{ Ranked };
+
+// Only scheduler IDs cross the ABI. Rust retains ownership of stacks, contexts,
+// PELT, migration affinity, class changes and the critical budget clock.
+@repr(C)
+pub struct Entity {
+    pub tid: u64,
+    pub runtime: u64,
+    pub due: u64,
+    pub credit: i64,
+    pub weight: u32,
+    pub inverse: u32,
+    pub slice_ns: u32,
+    pub class_id: u32,
+}
+
+pub fn blank() -> Entity {
+    return Entity { tid: 0u64, runtime: 0u64, due: 0u64, credit: 0i64,
+        weight: 0u32, inverse: 0u32, slice_ns: 0u32, class_id: 0u32 };
+}
+
+struct Queue {
+    ready: Ring[Entity, 256],
+    current: Entity,
+    base: u64,
+}
+
+fn empty() -> Queue {
+    return Queue { ready: Ring::[Entity, 256].empty(blank()), current: blank(), base: 0u64 };
+}
+
+static HOMES: [Ranked[Queue, 3]; 64] = [Ranked::[Queue, 3].new(empty()); 64];
+
+// Two 32-bit limbs of sum(weight * runtime), each at most
+// 256 * 88761 * (2^32-1). Combine the high remainder before dividing.
+struct Sum { high: u64, low: u64, weight: u64, least: u64 }
+
+@max_stack(4096)
+fn add(inout s: Sum, e: Entity) {
+    if e.class_id != 1u32 || e.weight > 88761u32 || e.weight == 0u32 { return; }
+    let w = e.weight as u64;
+    s.high = deadline(s.high, (e.runtime >> 32u32) * w);
+    s.low = deadline(s.low, (e.runtime & 0xffffffffu64) * w);
+    s.weight = deadline(s.weight, w);
+    if e.runtime < s.least { s.least = e.runtime; }
+}
+
+@max_stack(4096)
+fn average(inout q: Queue) -> u64 {
+    var s = Sum { high: 0u64, low: 0u64, weight: 0u64, least: u64.MAX };
+    add(inout s, q.current);
+    let n = q.ready.len();
+    var i = 0usize;
+    while i < n invariant(i <= n && n <= 256usize) decreases(n - i) {
+        add(inout s, q.ready.get(i));
+        i += 1usize;
+    }
+    let w = s.weight;
+    if w == 0u64 { return q.base; }
+    if s.least > q.base { q.base = s.least; }
+    let rem = (s.high % w) << 32u32;
+    return deadline((s.high / w) << 32u32, deadline(rem, s.low) / w);
+}
+
+@max_stack(4096)
+fn insert(inout q: Queue, entity: Entity, waking: bool) -> bool {
+    let n = q.ready.len();
+    if entity.tid == 0u64 || q.current.tid == entity.tid || entity.class_id > 2u32
+    || n >= 256usize || (n == 255usize && q.current.tid != 0u64) { return false; }
+    var i = 0usize;
+    while i < n invariant(i <= n && n <= 256usize) decreases(n - i) {
+        if q.ready.get(i).tid == entity.tid { return false; }
+        i += 1usize;
+    }
+    var e = entity;
+    if e.class_id == 1u32 {
+        if e.weight < 15u32 || e.weight > 88761u32 || e.inverse == 0u32 || e.slice_ns == 0u32 { return false; }
+        let slice = delta(e.slice_ns as u64, e.inverse);
+        if slice == 0u64 { return false; }
+        if waking {
+            let avg = average(inout q);
+            let limit = lag(u64.MAX, 0u64, slice, false);
+            let clamped = if e.credit > limit { limit } else { if e.credit < -limit { -limit } else { e.credit } };
+            e.runtime = place(avg, clamped);
+        }
+        if waking || e.due <= e.runtime { e.due = deadline(e.runtime, slice); }
+    }
+    if !q.ready.push(e) { return false; }
+    // Preserve the minimum across an otherwise empty home.
+    if n == 0usize && q.current.tid == 0u64 && e.class_id == 1u32 && e.runtime > q.base {
+        q.base = e.runtime;
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn pick(inout q: Queue, critical: bool) -> u64 {
+    if q.current.tid != 0u64 { return 0u64; }
+    let avg = average(inout q);
+    let n = q.ready.len();
+    var i = 0usize;
+    var best = 0usize;
+    var rank = 4u32;
+    var due = u64.MAX;
+    while i < n invariant(i <= n && n <= 256usize) decreases(n - i) {
+        let e = q.ready.get(i);
+        if e.class_id == 0u32 && critical { best = i; break; }
+        if e.class_id == 1u32 && e.runtime <= avg && (rank > 1u32 || e.due < due) {
+            best = i;
+            rank = 1u32;
+            due = e.due;
+        }
+        if e.class_id == 2u32 && rank > 2u32 { best = i; rank = 2u32; }
+        i += 1usize;
+    }
+    if let Some(chosen) = q.ready.remove(best) {
+        q.current = chosen;
+        return chosen.tid;
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+fn finish(inout q: Queue, elapsed: u64, sleep: bool) -> Entity {
+    if q.current.class_id == 1u32 {
+        let slice = delta(q.current.slice_ns as u64, q.current.inverse);
+        let v = deadline(q.current.runtime, delta(elapsed, q.current.inverse));
+        q.current.runtime = v;
+        if v >= q.current.due { q.current.due = deadline(v, slice); }
+        let avg = average(inout q);
+        q.current.credit = lag(avg, v, slice, sleep);
+    }
+    let e = q.current;
+    q.current = blank();
+    return e;
+}
+
+@max_stack(4096)
+pub fn enqueue(cpu: usize, e: Entity, waking: bool) -> bool can(IrqMasked, LockLevel <= 3) {
+    if cpu >= 64usize { return false; }
+    return HOMES[cpu].with::[bool](|inout q| { return insert(inout q, e, waking); });
+}
+
+@max_stack(4096)
+pub fn select(cpu: usize, critical: bool) -> u64 can(IrqMasked, LockLevel <= 3) {
+    if cpu >= 64usize { return 0u64; }
+    return HOMES[cpu].with::[u64](|inout q| { return pick(inout q, critical); });
+}
+
+@max_stack(4096)
+pub fn account(cpu: usize, elapsed: u64, sleep: bool) -> Entity can(IrqMasked, LockLevel <= 3) {
+    if cpu >= 64usize { return blank(); }
+    return HOMES[cpu].with::[Entity](|inout q| { return finish(inout q, elapsed, sleep); });
+}

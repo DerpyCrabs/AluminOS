@@ -113,35 +113,36 @@ fn attach(table: &mut Table, listener: u64, target: u64) -> Result<bool, i32> {
 }
 
 fn scatter_slices(s1: &[u8], s2: &[u8], buffers: &[WsaBuf]) -> Result<usize, i32> {
-    let available = s1.len().saturating_add(s2.len()).min(MAX_IO_CHUNK_BYTES);
-    let mut total = 0usize;
+    let first = s1.len().min(MAX_IO_CHUNK_BYTES) as u32;
+    let second = s2.len().min(MAX_IO_CHUNK_BYTES) as u32;
+    let available = first.saturating_add(second).min(MAX_IO_CHUNK_BYTES as u32);
+    let mut total = 0u32;
     for buf in buffers {
-        let mut want = (buf.len as usize).min(available - total);
-        let mut dst = buf.buf;
-        while want > 0 {
-            let chunk = if total < s1.len() {
-                let n = want.min(s1.len() - total);
-                &s1[total..total + n]
-            } else {
-                let off = total - s1.len();
-                let n = want.min(s2.len() - off);
-                &s2[off..off + n]
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            if !copy(dst, chunk) {
-                return Err(WSAEFAULT);
-            }
-            dst = dst.wrapping_add(chunk.len() as u64);
-            total += chunk.len();
-            want -= chunk.len();
-        }
-        if total == available {
+        if total >= available {
             break;
         }
+        let Some(spans) = crate::derpl_bridge::wnio_spans(first, second, total, buf.len) else {
+            return Err(WSAEINVAL);
+        };
+        let mut dst = buf.buf;
+        if spans.first_len > 0 {
+            let start = spans.first_offset as usize;
+            let len = spans.first_len as usize;
+            if !copy(dst, &s1[start..start + len]) {
+                return Err(WSAEFAULT);
+            }
+            dst = dst.wrapping_add(len as u64);
+        }
+        if spans.second_len > 0 {
+            let start = spans.second_offset as usize;
+            let len = spans.second_len as usize;
+            if !copy(dst, &s2[start..start + len]) {
+                return Err(WSAEFAULT);
+            }
+        }
+        total = total.saturating_add(spans.first_len).saturating_add(spans.second_len);
     }
-    Ok(total)
+    Ok(total as usize)
 }
 
 fn scatter(bytes: &[u8], buffers: &[WsaBuf]) -> Result<usize, i32> {

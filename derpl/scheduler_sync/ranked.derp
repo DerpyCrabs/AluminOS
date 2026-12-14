@@ -1,0 +1,18 @@
+import std.core.sync.{ OrderedMutex };
+
+// DerpL uses remaining acquisition budget, so RUNQUEUE -> WAIT_SHARD -> APC_QUEUE
+// consumes levels 3, 2, 1 respectively. The ordered primitive stays private.
+pub struct Ranked[T, const LEVEL: u16] {
+    inner: OrderedMutex[T, LEVEL],
+}
+
+impl[T, const LEVEL: u16] Ranked[T, LEVEL] {
+    pub fn new(value: T) -> Ranked[T, LEVEL] {
+        return Ranked { inner: OrderedMutex::[T, LEVEL].new(value) };
+    }
+
+    pub fn with[linear R](self, body: inout scoped fn(inout T) -> R can(IrqMasked, LockLevel < LEVEL))
+    -> R can(IrqMasked, LockLevel <= LEVEL) {
+        return self.inner.with::[R](body);
+    }
+}

@@ -1,0 +1,58 @@
+// Same Q32 inverse-weight scaling as entity.rs. Split the product at
+// bit 22 (32 - log2(1024)) so no intermediate needs 128-bit arithmetic.
+@max_stack(4096)
+pub fn delta(ns: u64, inv: u32) -> u64
+ensures(inv != 4194304u32 || result == ns)
+{
+    if inv == 4194304u32 { return ns; }
+    let factor = inv as u64;
+    if factor == 0u64 { return 0u64; }
+    let high = ns >> 22u32;
+    let low = ((ns & 4194303u64) * factor) >> 22u32;
+    let upper = (high >> 32u32) * factor;
+    if upper > 0xffffffffu64 { return u64.MAX; }
+    let lower = (high & 0xffffffffu64) * factor;
+    return deadline(upper << 32u32, deadline(lower, low));
+}
+
+@max_stack(4096)
+pub fn deadline(v: u64, slice: u64) -> u64
+ensures(result >= v)
+ensures(if slice > u64.MAX - v { result == u64.MAX } else { result - v == slice })
+{
+    if slice > u64.MAX - v { return u64.MAX; }
+    return v + slice;
+}
+
+// Positive lag means credit. Clamp the magnitude before converting to
+// signed time. Neither input nor the difference has to fit in i64.
+@max_stack(4096)
+pub fn lag(avg: u64, v: u64, slice: u64, sleep: bool) -> i64
+ensures(!sleep || result >= 0i64)
+ensures(result >= -9223372036854775807i64)
+ensures(avg < v || result >= 0i64)
+ensures(avg >= v || result <= 0i64)
+{
+    let bound = if sleep { slice } else { deadline(slice, slice) };
+    let floor = if bound < 3000000u64 { 3000000u64 } else { bound };
+    let limit = if floor > 9223372036854775807u64 { 9223372036854775807u64 } else { floor };
+    if avg >= v {
+        let d = avg - v;
+        return (if d > limit { limit } else { d }) as i64;
+    }
+    if sleep { return 0i64; }
+    let d = v - avg;
+    return -((if d > limit { limit } else { d }) as i64);
+}
+
+@max_stack(4096)
+pub fn place(avg: u64, credit: i64) -> u64
+ensures(if credit < 0i64 { result >= avg } else { result <= avg })
+{
+    if credit < 0i64 {
+        let magnitude = (-(credit + 1i64)) as u64 + 1u64;
+        return deadline(avg, magnitude);
+    }
+    if credit as u64 > avg { return 0u64; }
+    return avg - (credit as u64);
+}

@@ -1,0 +1,340 @@
+import transport.{ transfer };
+import std.core.sync.{ LinearOrderedMutex };
+import ports.{ PendingIo, Packet, reserve, rollback, publish, FULL };
+import bounds.{ MAX_IO, send_stream, post_completion };
+
+pub const ACCEPT: u32 = 1u32;
+pub const CONNECT: u32 = 2u32;
+pub const SEND: u32 = 3u32;
+pub const RECEIVE: u32 = 4u32;
+pub const ADDRESS_CHANGE: u32 = 5u32;
+pub const INVALID_ARG: u32 = 10022u32;
+pub const PENDING: u32 = 997u32;
+pub const MISSING: u32 = 1168u32;
+const CANCELLED: u32 = 995u32;
+const LIMIT: usize = 1024usize;
+
+@repr(C)
+pub struct Request {
+    pub pid: u32,
+    pub tid: u32,
+    pub socket: u64,
+    pub over: u64,
+    pub event: u64 = 0u64,
+    pub target: u64 = 0u64,
+    pub generation: u64 = 0u64,
+    pub op: u32,
+    pub length: u32 = 0u32,
+}
+
+// Memory, event references and WSABUF snapshots stay pinned in the adapter.
+// ticket is unique for the process lifetime, even after reusing an address.
+linear struct PendingOverlapped {
+    request: Request,
+    ticket: u64,
+    io: PendingIo,
+    key: u64,
+    skip: bool,
+    sent: u32,
+    attached: bool,
+}
+
+@repr(C)
+pub struct StatusWrite {
+    pub ticket: u64 = 0u64,
+    pub over: u64 = 0u64,
+    pub pid: u32 = 0u32,
+    pub tid: u32 = 0u32,
+    pub status: u64 = 0u64,
+    pub bytes: u32 = 0u32,
+    pub error: u32 = 0u32,
+    pub retired: bool = false,
+}
+
+@repr(C)
+pub struct WakeList {
+    pub event: u64 = 0u64,
+    pub signal: u64 = 0u64,
+}
+
+linear struct CompletionAction {
+    write: StatusWrite,
+    event: u64,
+    io: PendingIo,
+    packet: Option[Packet],
+    claimed: bool,
+}
+
+// The native backend zero-initializes static mutex storage (Some, tag 0).
+// An all-zero entry must be as vacant as the interpreter's explicit None.
+enum Slot { Empty, Waiting(PendingOverlapped), Ready(CompletionAction) }
+
+struct Queue {
+    sequence: u64,
+    slots: [Option[Slot]; LIMIT],
+}
+
+impl Queue {
+    pub fn dispose(own self) can(Panic) {
+        let Queue { sequence: _, slots } = move self;
+        for slot in move slots {
+            match move slot {
+                None | Some(Slot.Empty) => {},
+                Some(Slot.Waiting(p)) => panic("pending OVERLAPPED"),
+                Some(Slot.Ready(a)) => panic("unpublished completion"),
+            }
+        }
+    }
+}
+
+static OVERLAPPED_QUEUE: LinearOrderedMutex[Queue, 3] =
+LinearOrderedMutex::[Queue, 3].new(Queue { sequence: 0u64, slots: [None; LIMIT] });
+
+fn conflicts(r: Request, old: Request) -> bool {
+    if r.pid != old.pid { return false; }
+    return r.over == old.over || old.target == r.socket ||
+    (r.target != 0u64 && (old.socket == r.target || old.target == r.target));
+}
+
+pub fn reserved(pid: u32, socket: u64) -> bool can(LockLevel <= 3) {
+    return OVERLAPPED_QUEUE.with::[bool](|inout q| {
+            for i in 0usize..LIMIT {
+                if let Some(Slot.Waiting(p)) = q.slots[i] {
+                    if p.request.pid == pid && p.request.target == socket { return true; }
+                }
+            }
+            return false;
+        });
+}
+
+fn insert(inout q: Queue, r: Request, port: u64, key: u64, modes: u32) -> Result[u64, u32] can(LockLevel <= 2) {
+    var free = LIMIT;
+    for i in 0usize..LIMIT {
+        match q.slots[i] {
+            None | Some(Slot.Empty) => { if free == LIMIT { free = i; } },
+            Some(Slot.Waiting(p)) => { if conflicts(r, p.request) { return Err(INVALID_ARG); } },
+            Some(Slot.Ready(a)) => {
+                if a.write.pid == r.pid && a.write.over == r.over { return Err(INVALID_ARG); }
+            },
+        }
+    }
+    let io = try reserve(if (r.event & 1u64) == 0u64 { port } else { 0u64 });
+    errdefer rollback(move io);
+    ensure(free < LIMIT && q.sequence != u64.MAX, FULL);
+    let slot = inout q.slots[free];
+    match move slot {
+        None | Some(Slot.Empty) => {
+            q.sequence += 1u64;
+            slot = Some(Slot.Waiting(PendingOverlapped {
+                    request: r, ticket: q.sequence, io: move io, key: key,
+                    skip: (modes & 1u32) != 0u32, sent: 0u32, attached: false,
+                }));
+            return Ok(q.sequence);
+        },
+        Some(Slot.Waiting(p)) => { slot = Some(Slot.Waiting(move p)); return Err(FULL); },
+        Some(Slot.Ready(a)) => { slot = Some(Slot.Ready(move a)); return Err(FULL); },
+    }
+}
+
+pub fn submit(r: Request, port: u64, key: u64, modes: u32) -> Result[u64, u32] can(LockLevel <= 3) {
+    if r.over < 0x10000u64 || r.over > u64.MAX - 32u64 || r.length > MAX_IO ||
+    r.op < ACCEPT || r.op > ADDRESS_CHANGE || (r.op == ACCEPT) != (r.target != 0u64) {
+        return Err(INVALID_ARG);
+    }
+    return OVERLAPPED_QUEUE.with::[Result[u64, u32]](|inout q| {
+            return insert(inout q, r, port, key, modes);
+        });
+}
+
+fn nt_status(error: u32) -> u64 {
+    return match error {
+        0 => 0u64,
+        995 => 0xc0000120u64,
+        6 => 0xc0000008u64,
+        233 => 0xc00000b0u64,
+        10040 => 0x80000005u64,
+        10054 => 0xc000020du64,
+        10053 => 0xc0000241u64,
+        _ => 0xc000014bu64,
+    };
+}
+
+// The only eliminator for PendingOverlapped. Ready keeps the address and
+// capacity reserved until status has been written outside the critical section.
+fn complete(own p: PendingOverlapped, bytes: u32, error: u32, immediate: bool, retired: bool) -> Option[Slot] {
+    let PendingOverlapped { request, ticket, io, key, skip, sent: _, attached: _ } = move p;
+    let notify = !immediate || error == 0u32;
+    let count = if error == 0u32 { bytes } else { 0u32 };
+    let packet: Option[Packet] = if post_completion(request.event, immediate, error, skip) {
+        Some(Packet { key: key, over: request.over, bytes: count, error: error })
+    } else { None };
+    return Some(Slot.Ready(CompletionAction {
+            write: StatusWrite {
+                ticket: ticket, over: request.over, pid: request.pid, tid: request.tid,
+                status: nt_status(error), bytes: count, error: error, retired: retired,
+            },
+            event: if notify { request.event & ~1u64 } else { 0u64 },
+            io: move io, packet: packet, claimed: false,
+        }));
+}
+
+@repr(C)
+pub struct Progress {
+    pub ticket: u64,
+    pub generation: u64 = 0u64,
+    pub error: u32 = 0u32,
+    pub bytes: u32 = 0u32,
+    pub offset: u32 = 0u32,
+    pub queued: u32 = 0u32,
+    pub window: u32 = 0u32,
+    pub immediate: bool = false,
+    pub readable: bool = false,
+}
+
+// The host supplies the exact amount staged, including zero on EOF. Reject
+// stale progress and overtaking an earlier write on the same stream.
+fn progress(inout q: Queue, i: usize, g: Progress, connected: bool) -> u32
+requires(i < LIMIT) {
+    if let Some(Slot.Waiting(p)) = q.slots[i] {
+        let r = p.request;
+        if g.error == 0u32 {
+            if r.op == ADDRESS_CHANGE && r.generation == g.generation { return PENDING; }
+            if r.op == ACCEPT && !p.attached { return PENDING; }
+            if (r.op == RECEIVE || (r.op == ACCEPT && r.length > 0u32)) && !g.readable { return PENDING; }
+            if g.bytes > r.length { return INVALID_ARG; }
+            if r.op == SEND || r.op == CONNECT {
+                if !connected { return PENDING; }
+                for j in 0usize..LIMIT {
+                    if let Some(Slot.Waiting(other)) = q.slots[j] {
+                        if other.ticket < p.ticket && other.request.socket == r.socket &&
+                        (other.request.op == CONNECT || other.request.op == SEND) { return PENDING; }
+                    }
+                }
+                if g.offset != p.sent { return INVALID_ARG; }
+                let next = send_stream(p.sent, r.length, g.queued, g.window);
+                if g.bytes != next - p.sent { return INVALID_ARG; }
+                if next != r.length {
+                    if let Some(Slot.Waiting(w)) = inout q.slots[i] { w.sent = next; }
+                    return PENDING;
+                }
+            }
+        }
+    }
+    let slot = inout q.slots[i];
+    match move slot {
+        Some(Slot.Waiting(p)) => {
+            let count = if p.request.op == SEND || p.request.op == CONNECT { p.request.length } else { g.bytes };
+            slot = complete(move p, count, g.error, g.immediate, false);
+            return 0u32;
+        },
+        None | Some(Slot.Empty) => { slot = None; return MISSING; },
+        Some(Slot.Ready(a)) => { slot = Some(Slot.Ready(move a)); return MISSING; },
+    }
+}
+
+pub fn publish_ready(pid: u32, socket: u64, g: Progress, connected: bool) -> u32 can(LockLevel <= 3) {
+    return OVERLAPPED_QUEUE.with::[u32](|inout q| {
+            for i in 0usize..LIMIT {
+                if let Some(Slot.Waiting(p)) = q.slots[i] {
+                    if p.ticket == g.ticket && p.request.pid == pid && p.request.socket == socket {
+                        return progress(inout q, i, g, connected);
+                    }
+                }
+            }
+            return MISSING;
+        });
+}
+
+pub fn attach(pid: u32, socket: u64, target: u64, ticket: u64, token: u64) -> bool can(LockLevel <= 3) {
+    return OVERLAPPED_QUEUE.with::[bool](|inout q| {
+            for i in 0usize..LIMIT {
+                if let Some(Slot.Waiting(p)) = inout q.slots[i] {
+                    if p.ticket == ticket && p.request.pid == pid && p.request.socket == socket &&
+                    p.request.op == ACCEPT && p.request.target == target && !p.attached {
+                        if token != 0u64 && !transfer(socket, target, token) { return false; }
+                        p.attached = true;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        });
+}
+
+pub fn cancel(pid: u32, socket: u64, over: u64, tid: u32, closing: bool, retiring: bool) -> u32 can(LockLevel <= 3) {
+    return OVERLAPPED_QUEUE.with::[u32](|inout q| {
+            var count = 0u32;
+            for i in 0usize..LIMIT {
+                let slot = inout q.slots[i];
+                match move slot {
+                    Some(Slot.Waiting(p)) => {
+                        let r = p.request;
+                        if r.pid == pid && (retiring || r.socket == socket || (closing && r.target == socket)) &&
+                        (over == 0u64 || r.over == over) && (tid == 0u32 || tid == r.tid) {
+                            slot = complete(move p, 0u32, CANCELLED, false, retiring);
+                            count = saturating_add(count, 1u32);
+                        } else { slot = Some(Slot.Waiting(move p)); }
+                    },
+                    Some(Slot.Ready(a)) => {
+                        var action = move a;
+                        if retiring && action.write.pid == pid && (tid == 0u32 || action.write.tid == tid) {
+                            action.write.retired = true;
+                        }
+                        slot = Some(Slot.Ready(move action));
+                    },
+                    None | Some(Slot.Empty) => { slot = None; },
+                }
+            }
+            return count;
+        });
+}
+
+// One-element action batches keep the stack bound independent of queue depth.
+// A nonzero selector lets synchronous operations claim their own result.
+pub fn claim(ticket: u64) -> StatusWrite can(LockLevel <= 3) {
+    return OVERLAPPED_QUEUE.with::[StatusWrite](|inout q| {
+            for i in 0usize..LIMIT {
+                if let Some(Slot.Ready(a)) = inout q.slots[i] {
+                    if !a.claimed && (ticket == 0u64 || ticket == a.write.ticket) {
+                        a.claimed = true;
+                        return a.write;
+                    }
+                }
+            }
+            return StatusWrite { ..default };
+        });
+}
+
+pub fn flush_notifications(ticket: u64, inout wake: WakeList) -> u32 can(LockLevel <= 3) {
+    wake = WakeList { ..default };
+    return OVERLAPPED_QUEUE.with::[u32](|inout q| {
+            for i in 0usize..LIMIT {
+                if let Some(Slot.Ready(a)) = q.slots[i] {
+                    if a.write.ticket != ticket || !a.claimed { continue; }
+                } else { continue; }
+                let slot = inout q.slots[i];
+                match move slot {
+                    Some(Slot.Ready(a)) => {
+                        let CompletionAction { write, event, io, packet, claimed } = move a;
+                        match publish(move io, packet) {
+                            Ok(signal) => {
+                                slot = None;
+                                wake.event = event;
+                                wake.signal = signal;
+                                return 0u32;
+                            },
+                            Err(retry) => {
+                                slot = Some(Slot.Ready(CompletionAction {
+                                    write: write, event: event, io: move retry, packet: packet, claimed: claimed,
+                                }));
+                                return FULL;
+                            },
+                        }
+                    },
+                    Some(Slot.Waiting(p)) => { slot = Some(Slot.Waiting(move p)); return MISSING; },
+                    None | Some(Slot.Empty) => { slot = None; return MISSING; },
+                }
+            }
+            return MISSING;
+        });
+}

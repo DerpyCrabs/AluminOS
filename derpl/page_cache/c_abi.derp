@@ -1,0 +1,78 @@
+// Zero-trust metadata, extent-ledger, generation-epoch and linear FlushTicket
+// C ABI. The kernel owns payload buffers (unlimited size) and masks local
+// interrupts around nonblocking calls. For pc_flush, enter unmasked because
+// apply performs blocking ext4 I/O outside all DerpL locks.
+// Status: 0 OK, 1 MISS, 2 BUSY, 3 FULL, 4 INVALID, 5 IO (rolled back).
+import cache.{ CacheStats, Plan, write, truncate, covers, is_pending, rename, discard, inspect, stats, epoch, invalidate_layers, flush };
+import extents.{ INVALID, OK };
+
+@max_stack(4096)
+@export("C")
+pub fn pc_write(key: u64, offset: u64, len: usize, base: u64) -> i32 can(LockLevel <= 5) {
+    return write(key, offset, len, base);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_truncate(key: u64, eof: u64) -> i32 can(LockLevel <= 5) {
+    return truncate(key, eof);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_covers(key: u64, offset: u64, len: usize) -> i32 can(LockLevel <= 5) {
+    return covers(key, offset, len);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_is_pending(key: u64) -> bool can(LockLevel <= 5) {
+    return is_pending(key);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_rename(src: u64, dst: u64) -> i32 can(LockLevel <= 5) {
+    return rename(src, dst);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_discard(key: u64) -> i32 can(LockLevel <= 5) {
+    return discard(key);
+}
+
+@max_stack(4096)
+@export("C")
+@ffi_out(0)
+pub fn pc_plan(key: u64, run: usize, inout plan: Plan) -> i32 can(LockLevel <= 5) {
+    return inspect(key, run, inout plan);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_stats() -> CacheStats can(LockLevel <= 5) {
+    return stats();
+}
+
+// Cache generation layers: clean = 0, stat = 1, directory = 2.
+@max_stack(4096)
+@export("C")
+pub fn pc_epoch(layer: u32) -> u64 can(LockLevel <= 3) {
+    return epoch(layer);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_invalidate(mask: u32) can(LockLevel <= 3) {
+    invalidate_layers(mask);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn pc_flush(key: u64, ctx: usize, apply: fn(usize, u64) -> i32 can(Block, LockLevel <= 5))
+-> i32 can(Block, LockLevel <= 5)
+{
+    if fn_addr(apply) == 0usize { return INVALID; }
+    return match flush(key, ctx, apply) { Ok(_) => OK, Err(code) => code };
+}

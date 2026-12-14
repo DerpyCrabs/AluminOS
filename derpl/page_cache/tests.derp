@@ -1,0 +1,255 @@
+import cache.{ Plan, write, truncate, covers, is_pending, rename, discard, inspect, stats, epoch, invalidate_layers, flush };
+import extents.{ OK, MISS, BUSY, FULL, INVALID, IO, RUNS };
+import std.linux.thread.{ ThreadGroup };
+
+fn blank() -> Plan {
+    return Plan { logical_size: 0, pending_truncate: 0, has_truncate: 0, flushing: 0,
+        dirty_bytes: 0, runs: 0, offset: 0, length: 0 };
+}
+
+@test
+fn merge_bridge_overwrite_and_large_multigig_file() can(LockLevel <= 5, Panic) {
+    // Track spans well beyond the old 1 MiB cap (multi-GiB offsets & 32 MiB writes).
+    let gib = 1024u64 * 1024u64 * 1024u64;
+    let mib32 = 32usize * 1024usize * 1024usize;
+    assert_eq(write(1, 2u64 * gib, mib32, 0), OK);
+    assert_eq(write(1, 2u64 * gib + (mib32 as u64), mib32, 0), OK);
+    assert_eq(covers(1, 2u64 * gib, 64usize * 1024usize * 1024usize), OK);
+    assert_eq(covers(1, 2u64 * gib, 64usize * 1024usize * 1024usize + 1usize), MISS);
+    var p = blank();
+    assert_eq(inspect(1, 0, inout p), OK);
+    assert_eq(p.runs, 1usize);
+    assert_eq(p.offset, 2u64 * gib);
+    assert_eq(p.length, 64u64 * 1024u64 * 1024u64);
+    assert_eq(p.dirty_bytes, 64u64 * 1024u64 * 1024u64);
+    assert_eq(p.logical_size, 2u64 * gib + 64u64 * 1024u64 * 1024u64);
+    assert_eq(stats().pressure, 1u32);
+    assert_eq(discard(1), OK);
+}
+
+@test
+fn offset_limit_and_empty_writes_are_atomic() can(LockLevel <= 5, Panic) {
+    var p = blank();
+    assert_eq(write(0, 0, 1, 0), INVALID);
+    assert_eq(write(3, u64.MAX, 0, 42), OK);
+    assert_eq(write(3, u64.MAX, 1, 0), INVALID);
+    assert(!is_pending(3));
+    assert_eq(inspect(3, 0, inout p), MISS);
+    let at = u64.MAX - 2u64;
+    assert_eq(write(3, at, 2, 0), OK);
+    assert_eq(write(3, at, 3, 0), INVALID);
+    assert(is_pending(3));
+    assert_eq(covers(3, u64.MAX, 2), INVALID);
+    assert_eq(covers(3, at, 2), OK);
+    assert_eq(inspect(3, 0, inout p), OK);
+    assert_eq(p.logical_size, u64.MAX);
+    assert_eq(p.dirty_bytes, 2u64);
+    assert_eq(discard(3), OK);
+    assert(!is_pending(3));
+}
+
+@test
+fn shrink_extend_rewrite_and_truncate_only() can(LockLevel <= 5, Panic) {
+    assert_eq(write(4, 0, 10, 32), OK);
+    assert_eq(write(4, 20, 4, 32), OK);
+    assert_eq(truncate(4, 5), OK);
+    assert_eq(truncate(4, 12), OK);
+    assert_eq(write(4, 5, 2, 32), OK);
+    var p = blank();
+    assert_eq(inspect(4, 0, inout p), OK);
+    assert_eq(p.logical_size, 12u64);
+    assert_eq(p.pending_truncate, 5u64);
+    assert_eq(p.has_truncate, 1u32);
+    assert_eq(p.dirty_bytes, 7u64);
+    assert_eq(covers(4, 0, 7), OK);
+    assert_eq(covers(4, 0, 8), MISS);
+    assert_eq(truncate(4, 0), OK);
+    assert_eq(inspect(4, 0, inout p), OK);
+    assert_eq(p.pending_truncate, 0u64);
+    assert_eq(p.has_truncate, 1u32);
+    assert_eq(p.runs, 0usize);
+    assert_eq(p.dirty_bytes, 0u64);
+    assert_eq(discard(4), OK);
+}
+
+@test
+fn rename_epochs_and_lru_victim() can(LockLevel <= 5, Panic) {
+    let a = epoch(0);
+    let b = epoch(1);
+    let c = epoch(2);
+    assert(a >= 1u64 && b >= 1u64 && c >= 1u64);
+    assert_eq(write(5, 0, 3, 0), OK);
+    assert_eq(write(6, 0, 5, 0), OK);
+    assert_eq(stats().dirty_bytes, 8u64);
+    assert_eq(stats().victim, 5u64);
+    assert_eq(covers(5, 0, 3), OK);
+    assert_eq(stats().victim, 6u64);
+    assert_eq(rename(5, 6), OK);
+    assert(!is_pending(5));
+    assert(is_pending(6));
+    assert_eq(stats().dirty_bytes, 3u64);
+    assert_eq(rename(6, 6), OK);
+    assert_eq(rename(5, 6), OK);
+    assert_eq(stats().files, 0usize);
+    assert(epoch(0) != a && epoch(1) != b && epoch(2) != c);
+    let prev_clean = epoch(0);
+    let prev_stat = epoch(1);
+    invalidate_layers(2u32);
+    assert_eq(epoch(0), prev_clean);
+    assert(epoch(1) != prev_stat);
+}
+
+fn reject(ctx: usize, key: u64) -> i32 can(Block, LockLevel <= 5) {
+    return IO;
+}
+
+fn backend(ctx: usize, key: u64) -> i32 can(Block, LockLevel <= 5) {
+    var p = blank();
+    if inspect(key, 0, inout p) != OK || p.flushing != 1u32 || p.runs != 2usize
+    || p.pending_truncate != 2u64 || p.logical_size != 10u64 || p.dirty_bytes != 5u64
+    || p.offset != 0u64 || p.length != 3u64 { return IO; }
+    if stats().flushing != 1usize || stats().victim == key || !is_pending(key) { return IO; }
+    if write(key, 0, 1, 0) != BUSY || discard(key) != BUSY || truncate(key, 0) != BUSY
+    || rename(key, 8) != BUSY || rename(8, key) != BUSY { return IO; }
+    if flush(key, ctx, reject) != Err(BUSY) { return IO; }
+    if ctx == 0usize { return IO; }
+    if inspect(key, 1, inout p) != OK || p.offset != 8u64 || p.length != 2u64 { return IO; }
+    return OK;
+}
+
+@test
+fn failed_flush_is_retryable_then_commits_once() can(Block, LockLevel <= 5, Panic) {
+    assert_eq(truncate(7, 2), OK);
+    assert_eq(write(7, 0, 3, 100), OK);
+    assert_eq(write(7, 8, 2, 100), OK);
+    assert(flush(7, 0, backend) == Err(IO));
+    assert_eq(stats().dirty_bytes, 5u64);
+    assert_eq(stats().flushing, 0usize);
+    assert_eq(stats().victim, 7u64);
+    assert(is_pending(7));
+    assert(flush(7, 1, backend) == Ok(()));
+    assert_eq(stats().files, 0usize);
+    assert_eq(stats().dirty_bytes, 0u64);
+    assert(!is_pending(7));
+    assert(flush(7, 1, backend) == Err(MISS));
+}
+
+fn accept(ctx: usize, key: u64) -> i32 can(Block, LockLevel <= 5) {
+    return OK;
+}
+
+@test
+fn bounded_512_slots_and_eviction() can(Block, LockLevel <= 5, Panic) {
+    for k in 1u64..513u64 { assert_eq(truncate(k, 0), OK); }
+    assert_eq(write(513, 0, 3, 0), FULL);
+    assert_eq(stats().files, 512usize);
+    for k in 1u64..513u64 {
+        assert_eq(stats().victim, k);
+        assert(flush(k, 0, accept) == Ok(()));
+    }
+    assert_eq(stats().files, 0usize);
+}
+
+@test
+fn differential_dirty_span_model() can(LockLevel <= 5, Panic) {
+    var dirty = [false; 64];
+    var state = 17u32;
+    var logical = 0usize;
+    for step in 0usize..96usize {
+        state = state *% 1664525u32 +% 1013904223u32;
+        let pos = ((state >> 8u32) as usize) % 57usize;
+        if step % 9usize == 0usize {
+            assert_eq(truncate(9, pos as u64), OK);
+            logical = pos;
+            for j in pos..64usize { dirty[j] = false; }
+        } else {
+            let count = (state as usize) % 8usize + 1usize;
+            for j in 0usize..count { dirty[pos + j] = true; }
+            if pos + count > logical { logical = pos + count; }
+            assert_eq(write(9, pos as u64, count, 0), OK);
+        }
+        var bytes = 0u64;
+        var runs = 0usize;
+        for j in 0usize..64usize {
+            if dirty[j] {
+                bytes += 1u64;
+                if j == 0usize || !dirty[j - 1usize] { runs += 1usize; }
+            }
+        }
+        var p = blank();
+        assert_eq(inspect(9, 0, inout p), OK);
+        assert_eq(p.dirty_bytes, bytes);
+        assert_eq(p.logical_size, logical as u64);
+        assert_eq(p.runs, runs);
+    }
+    assert_eq(discard(9), OK);
+}
+
+static ERRORS: AtomicU32 = AtomicU32.new(0u32);
+static ACCEPTED: AtomicU32 = AtomicU32.new(0u32);
+static COMMITTED: AtomicU32 = AtomicU32.new(0u32);
+
+fn record_error() { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); }
+
+fn sink(ctx: usize, key: u64) -> i32 can(Block, LockLevel <= 5) {
+    var p = blank();
+    if inspect(key, 0, inout p) != OK || p.flushing != 1u32 || p.dirty_bytes != 3u64 {
+        record_error();
+        return IO;
+    }
+    let _ = COMMITTED.fetch_add(1u32, Ordering.Relaxed);
+    return OK;
+}
+
+fn evict_one() can(Block, LockLevel <= 5) {
+    let candidate = stats().victim;
+    if candidate == 0u64 { return; }
+    match flush(candidate, 0usize, sink) {
+        Ok(_) => {},
+        Err(code) => { if code != BUSY && code != MISS { record_error(); } },
+    }
+}
+
+fn worker(own id: u64) can(Block, Alloc, Ffi, LockLevel <= 5) {
+    for step in 0u64..16u64 {
+        let key = 100u64 + ((step + id) % 8u64);
+        let rc = write(key, key, 3, 0);
+        if rc == OK { let _ = ACCEPTED.fetch_add(1u32, Ordering.Relaxed); }
+        else if rc != BUSY { record_error(); }
+        evict_one();
+    }
+}
+
+@test
+fn concurrent_shards_and_eviction() can(Block, Alloc, Ffi, Panic, LockLevel <= 5) {
+    ERRORS.store(0u32, Ordering.Relaxed);
+    ACCEPTED.store(0u32, Ordering.Relaxed);
+    COMMITTED.store(0u32, Ordering.Relaxed);
+    var group = ThreadGroup.new();
+    for id in 0u64..4u64 {
+        match group.start::[u64](id, worker) { Ok(_) => {}, Err(_) => record_error() }
+    }
+    assert((move group).join_all() == Ok(()));
+    for i in 0usize..8usize { evict_one(); }
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    assert(COMMITTED.load(Ordering.Relaxed) > 0u32);
+    assert(COMMITTED.load(Ordering.Relaxed) <= ACCEPTED.load(Ordering.Relaxed));
+    assert_eq(stats().files, 0usize);
+    assert_eq(stats().dirty_bytes, 0u64);
+    assert_eq(stats().flushing, 0usize);
+}
+
+@test
+fn full_descriptor_table_still_accepts_overwrites_and_bridges() can(LockLevel <= 5, Panic) {
+    for i in 0usize..RUNS {
+        assert_eq(write(11, (i * 2usize) as u64, 1, 0), OK);
+    }
+    assert_eq(write(11, (RUNS * 2usize) as u64, 1, 0), FULL);
+    assert_eq(stats().dirty_bytes, RUNS as u64);
+    assert_eq(write(11, 0, 1, 0), OK);
+    assert_eq(write(11, 1, 1, 0), OK);
+    assert_eq(write(11, (RUNS * 2usize) as u64, 1, 0), OK);
+    assert_eq(covers(11, 0, 3), OK);
+    assert_eq(stats().dirty_bytes, (RUNS + 2usize) as u64);
+    assert_eq(discard(11), OK);
+}

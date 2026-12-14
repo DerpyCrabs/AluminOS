@@ -1,0 +1,4 @@
+import apc.{ ApcBatch };
+
+// DL3101. A detached batch cannot be abandoned without delivery.
+fn abandon(own batch: ApcBatch) {}

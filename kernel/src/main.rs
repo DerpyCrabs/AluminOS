@@ -110,6 +110,7 @@ mod native_surfaces;
 mod personality_threads;
 mod thread_affinity;
 mod local_lock;
+mod derpl_bridge;
 mod browser_smp;
 mod smp_runtime;
 mod smp_runtime_probe;

@@ -143,6 +143,7 @@ fn main() {
         .unwrap()
         .to_owned();
     println!("cargo:rustc-env=ALUMINOS_ARCH_DIR={}",root.join("arch").join(arch).display());
+    derpl_libs(&root, &target);
     let arch_file = root.join(format!("arch/{arch}/mod.rs"));
     let board_file = root.join(format!("board/{board}/mod.rs"));
     fs::write(PathBuf::from(env::var("OUT_DIR").unwrap()).join("platform.rs"), format!(
@@ -199,4 +200,102 @@ fn nvidia_firmware() {
     let license=format!("{}/../target/nvidia/firmware/615.78.08/LICENSE",env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rerun-if-changed={license}");
     fs::copy(license,directory.join("LICENCE.nvidia")).expect("NVIDIA firmware license");
+}
+
+fn find_derp_compiler() -> PathBuf {
+    println!("cargo:rerun-if-env-changed=ALUMINOS_DERPL_BIN");
+    if let Some(explicit) = env::var_os("ALUMINOS_DERPL_BIN") {
+        let path = PathBuf::from(explicit);
+        assert!(path.is_file(), "ALUMINOS_DERPL_BIN does not exist: {}", path.display());
+        return path;
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join("Projects/DerpL/bin/derp");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("DerpL compiler not found: set ALUMINOS_DERPL_BIN or install ~/Projects/DerpL/bin/derp");
+}
+
+fn watch_derpl_tree(dir: &std::path::Path) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read DerpL dir {}: {e}", dir.display()))
+        .map(|entry| entry.expect("dir entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == "compile_fail") {
+                continue;
+            }
+            watch_derpl_tree(&path);
+        } else if path.file_name().is_some_and(|n| n == "derp.toml")
+            || path.extension().is_some_and(|ext| ext == "derp")
+        {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+fn build_derpl_crate(
+    derp: &std::path::Path,
+    root: &std::path::Path,
+    out_dir: &std::path::Path,
+    derp_target: &str,
+    no_sse: bool,
+    name: &str,
+) {
+    let pkg_dir = root.join("derpl").join(name);
+    watch_derpl_tree(&pkg_dir);
+
+    let cache_dir = out_dir.join(format!("derpl-{name}"));
+    let archive = out_dir.join(format!("lib{name}.a"));
+    let mut build = std::process::Command::new(derp);
+    build
+        .current_dir(&pkg_dir)
+        .args(["build", ".", "--freestanding", "--no-alloc", "--lib", "--release", "--target", derp_target]);
+    if no_sse {
+        build.arg("--no-sse");
+    }
+    build.arg("--target-dir").arg(&cache_dir).arg("-o").arg(&archive);
+    let status = build.status().unwrap_or_else(|e| panic!("invoke DerpL compiler for {name}: {e}"));
+    assert!(status.success(), "DerpL freestanding build failed for {name}");
+
+    let raw_ffi = out_dir.join(format!("{name}_ffi.raw.rs"));
+    let ffi_status = std::process::Command::new(derp)
+        .current_dir(&pkg_dir)
+        .args(["emit-rust-ffi", ".", "--freestanding", "--no-alloc", "--target-dir"])
+        .arg(&cache_dir)
+        .arg("-o")
+        .arg(&raw_ffi)
+        .status()
+        .unwrap_or_else(|e| panic!("invoke DerpL emit-rust-ffi for {name}: {e}"));
+    assert!(ffi_status.success(), "DerpL emit-rust-ffi failed for {name}");
+    let raw_text = fs::read_to_string(&raw_ffi)
+        .unwrap_or_else(|e| panic!("read generated {name} FFI: {e}"));
+    let cleaned: String = raw_text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("#!["))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    fs::write(out_dir.join(format!("{name}_ffi.rs")), cleaned)
+        .unwrap_or_else(|e| panic!("write cleaned {name} FFI: {e}"));
+
+    println!("cargo:rustc-link-lib=static={name}");
+}
+
+fn derpl_libs(root: &std::path::Path, target: &str) {
+    let derp = find_derp_compiler();
+    println!("cargo:rerun-if-changed={}", derp.display());
+    let (derp_target, no_sse) = match target {
+        "x86_64-unknown-none" => ("x86_64-unknown-none-elf", true),
+        "aarch64-unknown-none" => ("aarch64-unknown-none-elf", false),
+        _ => panic!("unsupported target for DerpL freestanding build: {target}"),
+    };
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "scheduler_sync");
+    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "win64_net_io");
+    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "page_cache");
 }

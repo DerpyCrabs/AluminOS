@@ -1,0 +1,4 @@
+import waits.{ WaitTicket };
+
+// DL3101. Every path out of a successful admission must consume its ticket.
+fn leak(own ticket: WaitTicket) {}

@@ -720,6 +720,71 @@ static DIRTY_TOTAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 static DIRTY_EVICT_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static FLUSHING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(not(test))]
+struct PathKeyInterner {
+    next_key: u64,
+    keys: BTreeMap<String, u64>,
+}
+
+#[cfg(not(test))]
+impl PathKeyInterner {
+    const fn new() -> Self {
+        Self {
+            next_key: 1,
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static DERPL_PATH_KEYS: AlignedMutex<PathKeyInterner> =
+    AlignedMutex::new(PathKeyInterner::new());
+
+#[cfg(not(test))]
+fn intern_derpl_key(path: &str) -> u64 {
+    let mut table = DERPL_PATH_KEYS.lock();
+    if let Some(&key) = table.keys.get(path) {
+        return key;
+    }
+    let key = table.next_key;
+    table.next_key = table.next_key.saturating_add(1).max(1);
+    table.keys.insert(String::from(path), key);
+    key
+}
+
+#[cfg(not(test))]
+fn lookup_derpl_key(path: &str) -> Option<u64> {
+    DERPL_PATH_KEYS.lock().keys.get(path).copied()
+}
+
+fn bump_epochs(mask: u32) {
+    #[cfg(not(test))]
+    {
+        crate::derpl_bridge::pc_invalidate(mask);
+        if (mask & 1) != 0 {
+            CLEAN_GEN.store(crate::derpl_bridge::pc_epoch(0), Ordering::Release);
+        }
+        if (mask & 2) != 0 {
+            STAT_NEG_GEN.store(crate::derpl_bridge::pc_epoch(1), Ordering::Release);
+        }
+        if (mask & 4) != 0 {
+            FS_META_GEN.store(crate::derpl_bridge::pc_epoch(2), Ordering::Release);
+        }
+    }
+    #[cfg(test)]
+    {
+        if (mask & 1) != 0 {
+            CLEAN_GEN.fetch_add(1, Ordering::Release);
+        }
+        if (mask & 2) != 0 {
+            STAT_NEG_GEN.fetch_add(1, Ordering::Release);
+        }
+        if (mask & 4) != 0 {
+            FS_META_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 fn end_flushing_path(path: &str) {
     if FLUSHING_COUNT.load(Ordering::Acquire) == 0 {
         return;
@@ -1465,6 +1530,19 @@ pub fn stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> bool
 }
 
 pub fn try_stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> Option<bool> {
+    // Reject u64::MAX offset+len overflow atomically before mutating cache state.
+    offset.checked_add(data.len() as u64)?;
+    #[cfg(not(test))]
+    let derpl_pressure = {
+        let key = intern_derpl_key(path);
+        let rc = crate::derpl_bridge::pc_write(key, offset, data.len(), base_size);
+        if rc == crate::derpl_bridge::PC_INVALID {
+            return None;
+        }
+        rc == crate::derpl_bridge::PC_FULL
+    };
+    #[cfg(test)]
+    let derpl_pressure = false;
     let over_limit = {
         let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
         let bf = shard.inner.files.len();
@@ -1472,11 +1550,9 @@ pub fn try_stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> 
         let res = shard.inner.try_stage_write(path, offset, data, base_size)?;
         apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
         apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
-        res || DIRTY_TOTAL_BYTES.load(Ordering::Relaxed) >= PAGE_CACHE_DIRTY_LIMIT
+        res || derpl_pressure || DIRTY_TOTAL_BYTES.load(Ordering::Relaxed) >= PAGE_CACHE_DIRTY_LIMIT
     };
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(7);
     // Keep any clean base in CLEAN_SHARDS for coherent dirty-overlay reads and
     // in-RAM patching on flush; `try_get_clean` refuses paths present in
     // `DIRTY_SHARDS`, so clean readers can never see stale data.
@@ -1547,9 +1623,7 @@ pub fn on_file_flushed_with_plan(
     };
     let raced = plan.start_clean_gen != 0
         && CLEAN_GEN.load(Ordering::Acquire) != plan.start_clean_gen;
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(7);
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
     end_flushing_path(path);
@@ -1651,6 +1725,11 @@ pub fn overlay_read(path: &str, offset: u64, dst: &mut [u8]) {
 }
 
 pub fn truncate(path: &str, new_size: u64) {
+    #[cfg(not(test))]
+    {
+        let key = intern_derpl_key(path);
+        let _ = crate::derpl_bridge::pc_truncate(key, new_size);
+    }
     {
         let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
         let bf = shard.inner.files.len();
@@ -1659,9 +1738,7 @@ pub fn truncate(path: &str, new_size: u64) {
         apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
         apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
     }
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(7);
     remove_clean_path(path);
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
@@ -1688,6 +1765,10 @@ pub fn effective_size_child(dir: &str, name: &str, fallback: u64) -> u64 {
 /// Invalidates dirty, clean, stat, and parent directory state for an unlinked or
 /// directly overwritten file.
 pub fn discard(path: &str) {
+    #[cfg(not(test))]
+    if let Some(key) = lookup_derpl_key(path) {
+        let _ = crate::derpl_bridge::pc_discard(key);
+    }
     if has_dirty_files() {
         let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
         let bf = shard.inner.files.len();
@@ -1696,9 +1777,7 @@ pub fn discard(path: &str) {
         apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
         apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
     }
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(7);
     remove_clean_path(path);
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
@@ -1706,9 +1785,7 @@ pub fn discard(path: &str) {
 
 /// Invalidates cached metadata and parent directory listing when a file is created.
 pub fn on_file_created(path: &str) {
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(7);
     remove_clean_path(path);
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
@@ -1717,9 +1794,7 @@ pub fn on_file_created(path: &str) {
 /// Invalidates cached metadata and parent directory listing after a dirty flush
 /// commits (or aborts) new file bytes/size to ext4, releasing its in-flight flush guard.
 pub fn on_file_flushed(path: &str) {
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(7);
     remove_clean_path(path);
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
@@ -1728,16 +1803,14 @@ pub fn on_file_flushed(path: &str) {
 
 /// Invalidates negative stats and parent directory listing after creating a directory.
 pub fn on_dir_created(path: &str) {
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(6);
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
 }
 
 /// Invalidates stats and directory listings after removing a directory.
 pub fn on_rmdir(path: &str) {
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    bump_epochs(6);
     remove_stat_path(path);
     remove_dir_path(path);
     remove_dir_path(parent_dir(path));
@@ -1861,9 +1934,16 @@ pub fn rename_entry(src: &str, dst: &str, is_dir: bool) {
             }
         }
     }
-    CLEAN_GEN.fetch_add(1, Ordering::Release);
-    STAT_NEG_GEN.fetch_add(1, Ordering::Release);
-    FS_META_GEN.fetch_add(1, Ordering::Release);
+    #[cfg(not(test))]
+    if src != dst && !is_dir {
+        if let Some(src_key) = lookup_derpl_key(src) {
+            let dst_key = intern_derpl_key(dst);
+            let _ = crate::derpl_bridge::pc_rename(src_key, dst_key);
+        } else if let Some(dst_key) = lookup_derpl_key(dst) {
+            let _ = crate::derpl_bridge::pc_discard(dst_key);
+        }
+    }
+    bump_epochs(7);
     if is_dir {
         CLEAN_ALL_GEN.fetch_add(1, Ordering::Release);
         STAT_ALL_GEN.fetch_add(1, Ordering::Release);
@@ -1963,6 +2043,105 @@ pub fn take_all_dirty() -> Vec<(String, FlushPlan)> {
         }
     }
     entries
+}
+
+/// Restores a failed `FlushPlan` back into `DIRTY_SHARDS` without overwriting
+/// any newer concurrent writes staged while the failed flush was in flight.
+pub fn restore_failed_flush(path: &str, plan: FlushPlan) {
+    {
+        let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
+        let bf = shard.inner.files.len();
+        let bb = shard.inner.total_dirty_bytes;
+        let tick = shard.inner.next_tick();
+        if let Some(newer) = shard.inner.files.remove(path) {
+            shard.inner.total_dirty_bytes = shard
+                .inner
+                .total_dirty_bytes
+                .saturating_sub(newer.dirty_bytes);
+            let mut restored = CachedFile {
+                dirty_extents: BTreeMap::new(),
+                dirty_bytes: 0,
+                logical_size: plan.final_size,
+                pending_truncate: plan.pre_truncate,
+                lru_tick: tick,
+            };
+            for (off, data) in plan.runs {
+                let _ = restored.try_stage_write(off, &data);
+            }
+            if let Some(trunc) = newer.pending_truncate {
+                let _ = restored.truncate(trunc);
+            }
+            for (off, data) in newer.dirty_extents {
+                let _ = restored.try_stage_write(off, &data);
+            }
+            if let Some(sz) = newer.logical_size {
+                restored.logical_size = Some(restored.logical_size.map_or(sz, |cur| cur.max(sz)));
+            }
+            shard.inner.total_dirty_bytes = shard
+                .inner
+                .total_dirty_bytes
+                .saturating_add(restored.dirty_bytes);
+            shard.inner.files.insert(String::from(path), restored);
+        } else {
+            let mut restored = CachedFile {
+                dirty_extents: BTreeMap::new(),
+                dirty_bytes: 0,
+                logical_size: plan.final_size,
+                pending_truncate: plan.pre_truncate,
+                lru_tick: tick,
+            };
+            for (off, data) in plan.runs {
+                let _ = restored.try_stage_write(off, &data);
+            }
+            shard.inner.total_dirty_bytes = shard
+                .inner
+                .total_dirty_bytes
+                .saturating_add(restored.dirty_bytes);
+            shard.inner.files.insert(String::from(path), restored);
+        }
+        apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
+        apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
+        shard.end_flushing(path);
+    }
+    bump_epochs(7);
+}
+
+/// Executes a `FlushPlan` under DerpL's linear `FlushTicket`, committing on
+/// `Some((final_disk_size, inode))` or rolling back both DerpL's ticket and
+/// Rust's dirty extents on `None`.
+pub fn execute_flush(
+    path: &str,
+    plan: FlushPlan,
+    mut apply: impl FnMut(&FlushPlan) -> Option<(u64, u32)>,
+) -> bool {
+    let mut result: Option<(u64, u32)> = None;
+    #[cfg(not(test))]
+    let ran_via_derpl = if let Some(key) = lookup_derpl_key(path) {
+        let mut invoked = false;
+        let mut cb = || {
+            invoked = true;
+            result = apply(&plan);
+            result.is_some()
+        };
+        let rc = crate::derpl_bridge::pc_flush(key, &mut cb);
+        invoked || rc == crate::derpl_bridge::PC_OK || rc == crate::derpl_bridge::PC_IO
+    } else {
+        false
+    };
+    #[cfg(test)]
+    let ran_via_derpl = false;
+
+    if !ran_via_derpl {
+        result = apply(&plan);
+    }
+
+    if let Some((final_disk_size, inode)) = result {
+        on_file_flushed_with_plan(path, plan, final_disk_size, inode);
+        true
+    } else {
+        restore_failed_flush(path, plan);
+        false
+    }
 }
 
 #[cfg(test)]

@@ -45,7 +45,8 @@ Fast desktop checks (no SSH/rsync, full local CPU concurrency):
   test [cargo-args...]   Run host unit tests locally (defaults to core OS crates)
   bare-check [args...]   Check bare-metal x86_64-unknown-none release codegen
   pipeline               Run Python build-pipeline unit tests locally
-  all                    Run arch + pipeline + default host tests + bare-check
+  derpl                  Run DerpL fmt, check, Z3 verify, and sanitizer tests
+  all                    Run arch + pipeline + derpl + default host tests + bare-check
 
 Examples:
   scripts/local-check.sh arch
@@ -67,6 +68,38 @@ run_arch() {
 
 run_pipeline() {
     python3 -B -m unittest discover -s "$root/tests/build-pipeline"
+}
+
+run_derpl() {
+    local derp="${ALUMINOS_DERPL_BIN:-$HOME/Projects/DerpL/bin/derp}"
+    if [[ ! -x "$derp" ]]; then
+        echo "DerpL compiler not found at $derp (set ALUMINOS_DERPL_BIN)" >&2
+        return 1
+    fi
+    local mod
+    for mod in scheduler_sync win64_net_io page_cache; do
+        local dir="$root/derpl/$mod"
+        local out="$root/target/derpl-verify/$mod"
+        mkdir -p "$out"
+        echo "==> derpl/$mod"
+        (
+            cd "$dir"
+            "$derp" fmt --check *.derp
+            "$derp" check . --target-dir "$out"
+            "$derp" verify . --target-dir "$out" --freestanding --no-alloc
+            "$derp" test . --sanitize --target-dir "$out" -o "$out/suite"
+            if [[ -d compile_fail ]]; then
+                "$derp" fmt --check compile_fail/*.derp
+                local f
+                for f in compile_fail/*.derp; do
+                    if "$derp" check "$f" -I . --target-dir "$out" > "$out/$(basename "$f").log" 2>&1; then
+                        echo "expected compile failure did not fail: $f" >&2
+                        exit 1
+                    fi
+                done
+            fi
+        )
+    done
 }
 
 run_test() {
@@ -112,6 +145,9 @@ case "$action" in
     pipeline)
         run_pipeline
         ;;
+    derpl)
+        run_derpl
+        ;;
     test|host-test)
         run_test "$@"
         ;;
@@ -121,6 +157,7 @@ case "$action" in
     all)
         run_arch
         run_pipeline
+        run_derpl
         run_test
         run_bare_check
         ;;

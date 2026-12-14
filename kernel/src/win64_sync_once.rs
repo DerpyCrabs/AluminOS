@@ -2,9 +2,11 @@
 #![allow(non_snake_case)]
 
 use crate::arch::win64::win64_fn;
+use crate::derpl_bridge::{self, IocpPacket};
+use crate::local_lock::LocalLock;
 use crate::win64_extended::{ansi, callback, fail, get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -45,7 +47,14 @@ pub(crate) fn reset_process_state() {
     NAMED_EVENTS.lock().clear();
     TIMERS.lock().clear();
     ARMED_TIMERS.store(0, Ordering::Release);
-    PORTS.lock().clear();
+    let ids: Vec<u64> = PORTS.with(|ports| {
+        let keys: Vec<u64> = ports.keys().copied().collect();
+        ports.clear();
+        keys
+    });
+    for id in ids {
+        drain_and_destroy_derpl_port(id);
+    }
     WORK.lock().clear();
     POOL_TIMERS.lock().clear();
     WAITS.lock().clear();
@@ -114,14 +123,24 @@ struct Port {
     io_ok: u64,
     io_zero: u64,
     io_err: u64,
+    queued: usize,
     last: (u32, u64, u64, u32),
     wake: u64,
-    queue: VecDeque<(u32, u64, u64, u32)>,
     keys: BTreeMap<(u32,u64), u64>,
 }
 
 static NEXT_PORT: AtomicU64 = AtomicU64::new(0x4100_0000);
-static PORTS: Mutex<BTreeMap<u64, Port>> = Mutex::new(BTreeMap::new());
+static PORTS: LocalLock<BTreeMap<u64, Port>> = LocalLock::new(BTreeMap::new());
+static IOCP_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn drain_and_destroy_derpl_port(id: u64) {
+    for _ in 0..512 {
+        if derpl_bridge::iocp_dequeue(id).is_err() {
+            break;
+        }
+    }
+    let _ = derpl_bridge::iocp_destroy(id);
+}
 
 // Host unit tests have no active guest process to own the runtime event handles.
 #[cfg(test)]
@@ -169,44 +188,70 @@ mod port_events {
 }
 
 pub(crate) fn describe_ports(out: &mut impl core::fmt::Write) {
-    let Some(ports) = PORTS.try_lock() else { return };
-    for (id, port) in ports.iter().rev().filter(|(_, port)| !port.keys.is_empty()).take(32) {
-        let (lb, lk, lo, le) = port.last;
-        let _ = write!(
-            out,
-            "win64-port h={id:#x} wake={:#x} delivered={} posted={} io_ok={} io_zero={} io_err={} last=({lb},{lk:#x},{lo:#x},{le}) queued={} consumer={} files=",
-            port.wake, port.delivered, port.posted, port.io_ok, port.io_zero, port.io_err, port.queue.len(), port.consumer
-        );
-        for (pid, handle) in port.keys.keys().take(12) {
-            let _ = write!(out, "{pid}/{handle:#x},");
+    let _ = PORTS.try_with(|ports| {
+        for (id, port) in ports.iter().rev().filter(|(_, port)| !port.keys.is_empty()).take(32) {
+            let (lb, lk, lo, le) = port.last;
+            let _ = write!(
+                out,
+                "win64-port h={id:#x} wake={:#x} delivered={} posted={} io_ok={} io_zero={} io_err={} last=({lb},{lk:#x},{lo:#x},{le}) queued={} consumer={} files=",
+                port.wake, port.delivered, port.posted, port.io_ok, port.io_zero, port.io_err, port.queued, port.consumer
+            );
+            for (pid, handle) in port.keys.keys().take(12) {
+                let _ = write!(out, "{pid}/{handle:#x},");
+            }
+            let _ = writeln!(out);
         }
-        let _ = writeln!(out);
-    }
+    });
 }
 
 pub(crate) fn association(pid:u32,handle: u64) -> Option<(u64,u64)> {
-    PORTS.lock().iter().find_map(|(&id,port)|port.keys.get(&(pid,handle)).map(|&key|(id,key)))
+    PORTS.with(|ports| ports.iter().find_map(|(&id,port)|port.keys.get(&(pid,handle)).map(|&key|(id,key))))
 }
 
 pub(crate) fn forget_association(pid:u32,handle: u64) {
-    for port in PORTS.lock().values_mut() {port.keys.remove(&(pid,handle));}
+    PORTS.with(|ports| {
+        for port in ports.values_mut() {port.keys.remove(&(pid,handle));}
+    });
 }
 
-fn enqueue_kind(port: u64, bytes: u32, key: u64, over: u64, error: u32, posted: bool) -> Option<u64> {
-    let mut ports = PORTS.lock();
-    let port = ports.get_mut(&port)?;
-    if posted {
-        port.posted = port.posted.wrapping_add(1);
-    } else if error != 0 {
-        port.io_err = port.io_err.wrapping_add(1);
-    } else if bytes == 0 {
-        port.io_zero = port.io_zero.wrapping_add(1);
-    } else {
-        port.io_ok = port.io_ok.wrapping_add(1);
-    }
-    port.last = (bytes, key, over, error);
-    port.queue.push_back((bytes,key,over,error));
-    Some(port.wake)
+fn enqueue_kind(port_id: u64, bytes: u32, key: u64, over: u64, error: u32, posted: bool) -> Option<u64> {
+    let wake = match derpl_bridge::iocp_post(
+        port_id,
+        IocpPacket {
+            key,
+            over,
+            bytes,
+            error,
+        },
+    ) {
+        Ok(w) => w,
+        Err(10055) => {
+            let count = IOCP_DROPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 8 {
+                crate::boot_journal::record_reason(format_args!(
+                    "win64: derpl iocp queue full port={port_id:#x} dropped={count}"
+                ));
+            }
+            return None;
+        }
+        Err(_) => return None,
+    };
+    PORTS.with(|ports| {
+        if let Some(port) = ports.get_mut(&port_id) {
+            if posted {
+                port.posted = port.posted.wrapping_add(1);
+            } else if error != 0 {
+                port.io_err = port.io_err.wrapping_add(1);
+            } else if bytes == 0 {
+                port.io_zero = port.io_zero.wrapping_add(1);
+            } else {
+                port.io_ok = port.io_ok.wrapping_add(1);
+            }
+            port.last = (bytes, key, over, error);
+            port.queued = port.queued.saturating_add(1);
+        }
+    });
+    Some(wake)
 }
 
 pub(crate) fn enqueue(port: u64, bytes: u32, key: u64, over: u64, error: u32) -> Option<u64> {
@@ -214,12 +259,13 @@ pub(crate) fn enqueue(port: u64, bytes: u32, key: u64, over: u64, error: u32) ->
 }
 
 pub(crate) fn is_iocp_handle(handle: u64) -> bool {
-    PORTS.lock().contains_key(&handle)
+    PORTS.with(|ports| ports.contains_key(&handle))
 }
 
 pub(crate) fn close_iocp_handle(handle: u64) -> bool {
-    let removed = PORTS.lock().remove(&handle);
+    let removed = PORTS.with(|ports| ports.remove(&handle));
     if let Some(port) = removed {
+        drain_and_destroy_derpl_port(handle);
         port_events::signal(port.wake);
         port_events::close(port.wake);
         true
@@ -703,28 +749,39 @@ win64_fn! {
             if wake == 0 {
                 return fail(8) as u64;
             }
-            kernel(|_| {
+            let created = kernel(|_| {
                 let id = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-                PORTS.lock().insert(id, Port {
-                    consumer: 0, delivered: 0, posted: 0, io_ok: 0, io_zero: 0, io_err: 0,
-                    last: (0, 0, 0, 0), wake, queue: VecDeque::new(), keys: BTreeMap::new(),
+                if derpl_bridge::iocp_create(id, wake) != 0 {
+                    return None;
+                }
+                PORTS.with(|ports| {
+                    ports.insert(id, Port {
+                        consumer: 0, delivered: 0, posted: 0, io_ok: 0, io_zero: 0, io_err: 0,
+                        queued: 0, last: (0, 0, 0, 0), wake, keys: BTreeMap::new(),
+                    });
                 });
-                id
-            })
+                Some(id)
+            });
+            let Some(id) = created else {
+                port_events::close(wake);
+                return fail(1450) as u64; // ERROR_NO_SYSTEM_RESOURCES
+            };
+            id
         } else {
             existing_port
         };
         let found = kernel(|_| {
-            let mut ports = PORTS.lock();
-            let pid=rt::pid();
-            if file_handle != u64::MAX && ports.values().any(|port|port.keys.contains_key(&(pid,file_handle))) {
-                return false;
-            }
-            let Some(port) = ports.get_mut(&id) else { return false };
-            if file_handle != u64::MAX {
-                port.keys.insert((pid,file_handle), completion_key);
-            }
-            true
+            PORTS.with(|ports| {
+                let pid=rt::pid();
+                if file_handle != u64::MAX && ports.values().any(|port|port.keys.contains_key(&(pid,file_handle))) {
+                    return false;
+                }
+                let Some(port) = ports.get_mut(&id) else { return false };
+                if file_handle != u64::MAX {
+                    port.keys.insert((pid,file_handle), completion_key);
+                }
+                true
+            })
         });
         if found { return id; }
         if existing_port == 0 {kernel(|_| close_iocp_handle(id));}
@@ -747,16 +804,30 @@ win64_fn! {
         loop {
             let _ = poll_due_timers();
             let next = kernel(|_| {
-                let mut ports = PORTS.lock();
-                let port = ports.get_mut(&port)?;
-                let packet = port.queue.pop_front();
-                if packet.is_some() { port.consumer = tid; port.delivered = port.delivered.wrapping_add(1); }
-                Some((packet, port.wake))
+                let wake = PORTS.with(|ports| ports.get(&port).map(|p| p.wake))?;
+                match derpl_bridge::iocp_dequeue(port) {
+                    Ok((pkt, baton_wake)) => {
+                        PORTS.with(|ports| {
+                            if let Some(entry) = ports.get_mut(&port) {
+                                entry.consumer = tid;
+                                entry.delivered = entry.delivered.wrapping_add(1);
+                                entry.queued = entry.queued.saturating_sub(1);
+                            }
+                        });
+                        Some((Some((pkt.bytes, pkt.key, pkt.over, pkt.error)), wake, baton_wake))
+                    }
+                    Err(258) => Some((None, wake, 0)),
+                    Err(_) => None,
+                }
             });
-            let Some((item, wake)) = next else {
+            let Some((item, wake, baton_wake)) = next else {
                 put(overlapped_out, 0u64);
                 return fail(ERROR_INVALID_HANDLE);
             };
+            if baton_wake != 0 {
+                // Pass the baton on auto-reset wake so other waiting consumers wake immediately.
+                port_events::signal(baton_wake);
+            }
             if let Some((bytes, key, overlapped, error)) = item {
                 put(bytes_out, bytes);
                 put(key_out, key);
