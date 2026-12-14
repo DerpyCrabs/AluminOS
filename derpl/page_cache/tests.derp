@@ -9,6 +9,9 @@ fn blank() -> Plan {
 
 @test
 fn merge_bridge_overwrite_and_large_multigig_file() can(LockLevel <= 5, Panic) {
+    assert(epoch(0) >= 1u64);
+    assert(epoch(1) >= 1u64);
+    assert(epoch(2) >= 1u64);
     // Track spans well beyond the old 1 MiB cap (multi-GiB offsets & 32 MiB writes).
     let gib = 1024u64 * 1024u64 * 1024u64;
     let mib32 = 32usize * 1024usize * 1024usize;

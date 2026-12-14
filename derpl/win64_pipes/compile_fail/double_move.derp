@@ -1,0 +1,8 @@
+import pipes.{ PendingPipeIo };
+
+// DL3102. The same ticket cannot be passed to two consumers.
+@max_stack(4096)
+fn twice(own ticket: PendingPipeIo, consume: fn(own PendingPipeIo)) {
+    consume(move ticket);
+    consume(move ticket);
+}

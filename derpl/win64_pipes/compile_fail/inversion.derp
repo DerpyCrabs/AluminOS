@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wpipe_thread_cancelled };
+static LOW: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. No terminal lock may call back into the lifecycle lock.
+@max_stack(4096)
+fn invert() -> bool can(LockLevel <= 2) {
+    return LOW.with::[bool](|inout tid| { return wpipe_thread_cancelled(tid); });
+}

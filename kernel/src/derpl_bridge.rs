@@ -18,10 +18,28 @@ mod page_cache_ffi {
     include!(concat!(env!("OUT_DIR"), "/page_cache_ffi.rs"));
 }
 
+#[allow(dead_code, non_camel_case_types)]
+mod va_folio_ffi {
+    include!(concat!(env!("OUT_DIR"), "/va_folio_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_pipes_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_pipes_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod dma_rings_ffi {
+    include!(concat!(env!("OUT_DIR"), "/dma_rings_ffi.rs"));
+}
+
 pub(crate) use scheduler_sync_ffi::Apc;
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
 pub(crate) use page_cache_ffi::CacheStats as PageCacheStats;
+pub(crate) use va_folio_ffi::{Budget as VfBudget, Va as VfVa};
+pub(crate) use win64_pipes_ffi::{Exit as WpipeExit, Target as WpipeTarget};
+pub(crate) use dma_rings_ffi::{RxFrame as DmaRxFrame, RxState as DmaRxState};
 
 /// Non-returning trap entry required by freestanding DerpL libraries.
 /// Terminates via the kernel's non-allocating, non-unwinding fatal path.
@@ -39,18 +57,15 @@ pub extern "C" fn derp_trap(msg: *const u8, len: usize) -> ! {
 }
 
 pub(crate) fn apc_attach(slot: usize, owner: u64) -> bool {
-    // SAFETY: `alum_apc_attach` is a freestanding DerpL C export taking scalars.
-    unsafe { scheduler_sync_ffi::alum_apc_attach(slot, owner) }
+    scheduler_sync_ffi::alum_apc_attach(slot, owner)
 }
 
 pub(crate) fn apc_queue(slot: usize, owner: u64, item: Apc) -> bool {
-    // SAFETY: `alum_apc_queue` is a freestanding DerpL C export taking scalars and repr(C) Apc.
-    unsafe { scheduler_sync_ffi::alum_apc_queue(slot, owner, item) }
+    scheduler_sync_ffi::alum_apc_queue(slot, owner, item)
 }
 
 pub(crate) fn apc_retire(slot: usize, owner: u64) -> bool {
-    // SAFETY: `alum_apc_retire` is a freestanding DerpL C export taking scalars.
-    unsafe { scheduler_sync_ffi::alum_apc_retire(slot, owner) }
+    scheduler_sync_ffi::alum_apc_retire(slot, owner)
 }
 
 pub(crate) fn alertable_wait<P, I>(
@@ -100,41 +115,33 @@ where
 }
 
 // ============================================================================
-// win64_net_io: IRQ-masked wrappers around verified IOCP & scatter/stream math
+// win64_net_io: IRQ-safe DerpL IOCP & scatter/stream math (IrqOrderedMutex)
 // ============================================================================
 
 pub(crate) fn iocp_create(id: u64, wake: u64) -> u32 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        win64_net_io_ffi::wnio_create(id, wake)
-    })
+    win64_net_io_ffi::wnio_create(id, wake)
 }
 
 pub(crate) fn iocp_destroy(id: u64) -> u32 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        win64_net_io_ffi::wnio_destroy(id)
-    })
+    win64_net_io_ffi::wnio_destroy(id)
 }
 
 pub(crate) fn iocp_post(id: u64, packet: IocpPacket) -> Result<u64, u32> {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        let mut wake = 0u64;
-        let rc = win64_net_io_ffi::wnio_post(id, packet, &mut wake);
-        if rc == 0 { Ok(wake) } else { Err(rc) }
-    })
+    let mut wake = 0u64;
+    let rc = win64_net_io_ffi::wnio_post(id, packet, &mut wake);
+    if rc == 0 { Ok(wake) } else { Err(rc) }
 }
 
 pub(crate) fn iocp_dequeue(id: u64) -> Result<(IocpPacket, u64), u32> {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        let mut packet = IocpPacket {
-            key: 0,
-            over: 0,
-            bytes: 0,
-            error: 0,
-        };
-        let mut wake = 0u64;
-        let rc = win64_net_io_ffi::wnio_dequeue(id, &mut packet, &mut wake);
-        if rc == 0 { Ok((packet, wake)) } else { Err(rc) }
-    })
+    let mut packet = IocpPacket {
+        key: 0,
+        over: 0,
+        bytes: 0,
+        error: 0,
+    };
+    let mut wake = 0u64;
+    let rc = win64_net_io_ffi::wnio_dequeue(id, &mut packet, &mut wake);
+    if rc == 0 { Ok((packet, wake)) } else { Err(rc) }
 }
 
 pub(crate) fn wnio_spans(first: u32, second: u32, offset: u32, want: u32) -> Option<WnioSpans> {
@@ -155,7 +162,7 @@ pub(crate) fn wnio_send_cursor(sent: u32, total: u32, queued: u32, window: u32) 
 }
 
 // ============================================================================
-// page_cache: IRQ-masked wrappers around verified extent/epoch/FlushTicket core
+// page_cache: IRQ-safe DerpL extent/epoch/FlushTicket core (IrqOrderedMutex)
 // ============================================================================
 
 pub(crate) const PC_OK: i32 = 0;
@@ -164,44 +171,32 @@ pub(crate) const PC_INVALID: i32 = 4;
 pub(crate) const PC_IO: i32 = 5;
 
 pub(crate) fn pc_write(key: u64, offset: u64, len: usize, base: u64) -> i32 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        page_cache_ffi::pc_write(key, offset, len, base)
-    })
+    page_cache_ffi::pc_write(key, offset, len, base)
 }
 
 pub(crate) fn pc_truncate(key: u64, eof: u64) -> i32 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        page_cache_ffi::pc_truncate(key, eof)
-    })
+    page_cache_ffi::pc_truncate(key, eof)
 }
 
 pub(crate) fn pc_rename(src: u64, dst: u64) -> i32 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        page_cache_ffi::pc_rename(src, dst)
-    })
+    page_cache_ffi::pc_rename(src, dst)
 }
 
 pub(crate) fn pc_discard(key: u64) -> i32 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        page_cache_ffi::pc_discard(key)
-    })
+    page_cache_ffi::pc_discard(key)
 }
 
 pub(crate) fn pc_epoch(layer: u32) -> u64 {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        page_cache_ffi::pc_epoch(layer)
-    })
+    page_cache_ffi::pc_epoch(layer)
 }
 
 pub(crate) fn pc_invalidate(mask: u32) {
-    crate::arch::runtime::with_local_interrupts_masked(|| {
-        page_cache_ffi::pc_invalidate(mask)
-    });
+    page_cache_ffi::pc_invalidate(mask);
 }
 
 #[allow(dead_code)]
 pub(crate) fn pc_stats() -> PageCacheStats {
-    crate::arch::runtime::with_local_interrupts_masked(|| page_cache_ffi::pc_stats())
+    page_cache_ffi::pc_stats()
 }
 
 /// Runs `apply` under DerpL's linear `FlushTicket` (exclusive per-file flush,
@@ -217,4 +212,186 @@ pub(crate) fn pc_flush<F: FnMut() -> bool>(key: u64, apply: &mut F) -> i32 {
     let ctx = (apply as *mut F) as usize;
     // SAFETY: `trampoline` and `ctx` remain valid for the synchronous `pc_flush` call.
     unsafe { page_cache_ffi::pc_flush(key, ctx, Some(trampoline::<F>)) }
+}
+
+// ============================================================================
+// va_folio: IRQ-safe DerpL VA slab & folio budget core (0 unsafe FFI)
+// ============================================================================
+
+pub(crate) fn vf_size_class(bytes: u64) -> usize {
+    va_folio_ffi::vf_size_class(bytes)
+}
+
+pub(crate) fn vf_generation() -> u64 {
+    va_folio_ffi::vf_generation()
+}
+
+pub(crate) fn vf_alloc_fast(epoch: u64, cpu: usize, bytes: u64) -> VfVa {
+    va_folio_ffi::vf_alloc_fast(epoch, cpu, bytes)
+}
+
+pub(crate) fn vf_alloc_refill(epoch: u64, cpu: usize, bytes: u64) -> VfVa {
+    va_folio_ffi::vf_alloc_refill(epoch, cpu, bytes)
+}
+
+pub(crate) fn vf_register_chunk(epoch: u64, cpu: usize, bytes: u64, base: u64) -> VfVa {
+    va_folio_ffi::vf_register_chunk(epoch, cpu, bytes, base)
+}
+
+pub(crate) fn vf_heap_alloc(epoch: u64, cpu: usize, bytes: u64, base: u64) -> VfVa {
+    va_folio_ffi::vf_heap_alloc(epoch, cpu, bytes, base)
+}
+
+pub(crate) fn vf_heap_release(epoch: u64, addr: u64) -> u32 {
+    va_folio_ffi::vf_heap_release(epoch, addr)
+}
+
+pub(crate) fn vf_finish(ticket: u64, success: bool) -> bool {
+    va_folio_ffi::vf_finish(ticket, success)
+}
+
+pub(crate) fn vf_try_free_release(epoch: u64, addr: u64, size: u64) -> u32 {
+    va_folio_ffi::vf_try_free_release(epoch, addr, size)
+}
+
+pub(crate) fn vf_try_decommit(epoch: u64, addr: u64, size: u64) -> u32 {
+    va_folio_ffi::vf_try_decommit(epoch, addr, size)
+}
+
+pub(crate) fn vf_try_recommit(epoch: u64, addr: u64, size: u64) -> VfVa {
+    va_folio_ffi::vf_try_recommit(epoch, addr, size)
+}
+
+pub(crate) fn vf_try_query(epoch: u64, addr: u64) -> VfVa {
+    va_folio_ffi::vf_try_query(epoch, addr)
+}
+
+pub(crate) fn vf_reset_process(epoch: u64) -> u32 {
+    va_folio_ffi::vf_reset_process(epoch)
+}
+
+pub(crate) fn vf_budget(total: u64, free: u64, clean: u64, extra: u64) -> VfBudget {
+    va_folio_ffi::vf_budget(total, free, clean, extra)
+}
+
+// ============================================================================
+// win64_pipes: IRQ-safe DerpL process-handle & lifecycle core (0 unsafe FFI)
+// ============================================================================
+
+pub(crate) fn wpipe_init_primary(pid: u32, event: u64) -> u32 {
+    win64_pipes_ffi::wpipe_init_primary(pid, event)
+}
+
+pub(crate) fn wpipe_register_child(owner: u32, pid: u32, event: u64) -> Result<u64, u32> {
+    let mut handle = 0u64;
+    let err = win64_pipes_ffi::wpipe_register_child(owner, pid, event, &mut handle);
+    if err == 0 { Ok(handle) } else { Err(err) }
+}
+
+pub(crate) fn wpipe_open_process(owner: u32, pid: u32, rights: u32) -> Result<u64, u32> {
+    let mut handle = 0u64;
+    let err = win64_pipes_ffi::wpipe_open_process(owner, pid, rights, &mut handle);
+    if err == 0 { Ok(handle) } else { Err(err) }
+}
+
+pub(crate) fn wpipe_duplicate_process_handle(
+    owner: u32,
+    src: u64,
+    handle: u64,
+    dst: u64,
+    rights: u32,
+    options: u32,
+) -> Result<u64, u32> {
+    let mut out = 0u64;
+    let err = win64_pipes_ffi::wpipe_duplicate_process_handle(
+        owner, src, handle, dst, rights, options, &mut out,
+    );
+    if err == 0 { Ok(out) } else { Err(err) }
+}
+
+pub(crate) fn wpipe_process_target(owner: u32, handle: u64, access: u32) -> WpipeTarget {
+    win64_pipes_ffi::wpipe_process_target(owner, handle, access)
+}
+
+pub(crate) fn wpipe_close_process_handle(owner: u32, handle: u64) -> bool {
+    win64_pipes_ffi::wpipe_close_process_handle(owner, handle)
+}
+
+pub(crate) fn wpipe_get_exit_code(owner: u32, handle: u64) -> Result<u32, u32> {
+    let mut code = 0u32;
+    let err = win64_pipes_ffi::wpipe_get_exit_code(owner, handle, &mut code);
+    if err == 0 { Ok(code) } else { Err(err) }
+}
+
+pub(crate) fn wpipe_process_wait_event(owner: u32, handle: u64) -> u64 {
+    win64_pipes_ffi::wpipe_process_wait_event(owner, handle)
+}
+
+pub(crate) fn wpipe_register_thread(pid: u32, tid: u64) -> u32 {
+    win64_pipes_ffi::wpipe_register_thread(pid, tid)
+}
+
+pub(crate) fn wpipe_thread_cancelled(tid: u64) -> bool {
+    win64_pipes_ffi::wpipe_thread_cancelled(tid)
+}
+
+pub(crate) fn wpipe_next_cancelled(pid: u32, after: u64) -> u64 {
+    win64_pipes_ffi::wpipe_next_cancelled(pid, after)
+}
+
+pub(crate) fn wpipe_mark_child_exited(pid: u32, code: u32) -> WpipeExit {
+    win64_pipes_ffi::wpipe_mark_child_exited(pid, code)
+}
+
+pub(crate) fn wpipe_terminate_process_handle(owner: u32, handle: u64, code: u32) -> WpipeExit {
+    win64_pipes_ffi::wpipe_terminate_process_handle(owner, handle, code)
+}
+
+pub(crate) fn wpipe_retire_thread(tid: u64) -> WpipeExit {
+    win64_pipes_ffi::wpipe_retire_thread(tid)
+}
+
+// ============================================================================
+// dma_rings: IRQ-safe DerpL 802.11 BA RX reorder window (0 unsafe FFI)
+// ============================================================================
+
+pub(crate) fn dma_rx_open(
+    id: usize,
+    epoch: u64,
+    tid: usize,
+    head: usize,
+    size: usize,
+    last_pn: u64,
+) -> bool {
+    dma_rings_ffi::dma_rx_open(id, epoch, tid, head, size, last_pn)
+}
+
+pub(crate) fn dma_rx_state(id: usize, epoch: u64) -> DmaRxState {
+    dma_rings_ffi::dma_rx_state(id, epoch)
+}
+
+pub(crate) fn dma_rx_insert(
+    id: usize,
+    epoch: u64,
+    tid: usize,
+    frame: DmaRxFrame,
+    nssn: usize,
+) -> u32 {
+    dma_rings_ffi::dma_rx_insert(id, epoch, tid, frame, nssn)
+}
+
+pub(crate) fn dma_rx_release_to(id: usize, epoch: u64, nssn: usize) -> bool {
+    dma_rings_ffi::dma_rx_release_to(id, epoch, nssn)
+}
+
+pub(crate) fn dma_rx_expire(id: usize, epoch: u64, now: u64, timeout: u64) -> bool {
+    dma_rings_ffi::dma_rx_expire(id, epoch, now, timeout)
+}
+
+pub(crate) fn dma_rx_close(id: usize, epoch: u64, discard: bool) -> bool {
+    dma_rings_ffi::dma_rx_close(id, epoch, discard)
+}
+
+pub(crate) fn dma_rx_pop(id: usize, epoch: u64) -> DmaRxFrame {
+    dma_rings_ffi::dma_rx_pop(id, epoch)
 }

@@ -113,8 +113,8 @@ pub fn physical_memory_bytes() -> Option<u64> {
 pub fn memory_budget() -> Option<(u64, u64)> {
     let (total, free) = FRAMES.get()?.memory_budget();
     let reclaimable = crate::file_cache::stats().clean_bytes as u64;
-    let available = free.saturating_add(reclaimable).min(total);
-    Some((total, available))
+    let b = crate::derpl_bridge::vf_budget(total, free, reclaimable, 0);
+    Some((total, b.available))
 }
 
 #[inline]

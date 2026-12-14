@@ -813,6 +813,26 @@ impl WindowManager {
         self.messages.retain(|(target, _)| *target != tid);
     }
 
+    pub fn thread_windows(&self, tid: u64) -> Vec<u64> {
+        self.windows
+            .values()
+            .filter(|w| tid != 0 && w.owner_tid == tid)
+            .map(|w| w.hwnd)
+            .collect()
+    }
+
+    pub fn process_windows(&self, pid: u32) -> Vec<u64> {
+        self.windows
+            .values()
+            .filter(|w| pid != 0 && w.owner_pid == pid)
+            .map(|w| w.hwnd)
+            .collect()
+    }
+
+    pub fn retire_process_classes(&mut self, pid: u32) {
+        self.classes.retain(|c| c.pid != pid);
+    }
+
     pub fn post_thread(&mut self, tid: u64, message: u32, wparam: u64, lparam: u64) -> Result<(), u32> {
         if tid == 0 || !self.queues.contains(&tid) {
             return Err(1444); // ERROR_INVALID_THREAD_ID
@@ -1592,4 +1612,38 @@ fn z_order_top_to_bottom_tracks_creation_raise_and_set_window_pos() {
     assert_eq!(wm.top_level().collect::<Vec<_>>(), [survey, friends, main_w]);
     wm.destroy_window(friends);
     assert_eq!(wm.top_level().collect::<Vec<_>>(), [survey, main_w]);
+}
+
+#[test]
+fn retiring_child_thread_and_process_clears_singleton_message_windows() {
+    let mut wm = WindowManager::new();
+    let atom = wm.register_class(106, "Chrome_MessageWindow", 0x1000, 0, 0);
+    let singleton = wm
+        .create_window(106, ClassId::Atom(atom), "C:\\Steam\\htmlcache", 0, 0, 0, 0, 0, 0, 0)
+        .unwrap();
+    let hwnd_message = (-3i64) as u64;
+    wm.get_mut(singleton).unwrap().parent = hwnd_message;
+    wm.set_owner_tid(singleton, 1113);
+    let orphan = wm
+        .create_window(106, ClassId::Atom(atom), "orphan", 0, 0, 10, 10, 0, 0, 0)
+        .unwrap();
+    assert_eq!(
+        wm.find(hwnd_message, 0, None, Some("Chrome_MessageWindow"), Some("C:\\Steam\\htmlcache")),
+        Some(singleton)
+    );
+    for hwnd in wm.thread_windows(1113) {
+        wm.destroy_window(hwnd);
+    }
+    wm.retire_queue(1113);
+    assert_eq!(
+        wm.find(hwnd_message, 0, None, Some("Chrome_MessageWindow"), Some("C:\\Steam\\htmlcache")),
+        None
+    );
+    assert_eq!(wm.process_windows(106), [orphan]);
+    for hwnd in wm.process_windows(106) {
+        wm.destroy_window(hwnd);
+    }
+    wm.retire_process_classes(106);
+    assert!(wm.process_windows(106).is_empty());
+    assert!(wm.class_by_name(106, "Chrome_MessageWindow").is_none());
 }

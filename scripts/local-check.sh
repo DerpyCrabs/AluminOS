@@ -77,7 +77,7 @@ run_derpl() {
         return 1
     fi
     local mod
-    for mod in scheduler_sync win64_net_io page_cache; do
+    for mod in scheduler_sync win64_net_io page_cache va_folio win64_pipes dma_rings; do
         local dir="$root/derpl/$mod"
         local out="$root/target/derpl-verify/$mod"
         mkdir -p "$out"

@@ -1,0 +1,228 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import arithmetic.{ distance, sn_diff };
+
+// The scheduler advances a 16-bit sequence. Only address computation
+// truncates it to the 1024 TFD and 512 packet pools.
+const PACKETS: usize = 512usize;
+const MANAGEMENT: usize = 1usize;
+const TOTAL: usize = 513usize;
+
+@repr(C)
+pub struct TxReceipt {
+    pub tag: u64 = 0u64,
+    pub cursor: u16 = 0u16,
+    pub tfd: u16 = 0u16,
+    pub packet: u16 = 0u16,
+    pub sn: u16 = 0u16,
+    pub frames: u8 = 0u8,
+    pub ack: u8 = 0u8,
+    pub cancelled: bool = false,
+}
+
+pub linear struct TxDescLease { receipt: TxReceipt }
+enum Cell { Empty, Live(TxDescLease) }
+
+struct Lane {
+    epoch: u64,
+    queue: u16,
+    tail: u16,
+    write: u16,
+    count: usize,
+    published: usize,
+    ready: usize,
+    mode: u32,
+}
+
+struct Pool { lanes: [Lane; 2], slots: [Cell; TOTAL] }
+
+// The SDK requires a disposer even for permanent kernel statics.
+// Never silently abandon a table, including its outstanding DMA pins.
+@max_stack(4096)
+impl Pool {
+    pub fn dispose(own self) can(Panic) {
+        panic("permanent DMA table");
+    }
+}
+
+static TX: IrqLinearOrderedMutex[Pool, 2] =
+IrqLinearOrderedMutex::[Pool, 2].new(Pool {
+        lanes: [Lane { epoch: 0, queue: 0, tail: 0, write: 0, count: 0, published: 0, ready: 0, mode: 0 }; 2],
+        slots: [Cell.Empty; TOTAL],
+    });
+
+@max_stack(4096)
+fn index(lane: usize, cursor: u16) -> usize
+ensures(result < TOTAL)
+ensures((result == PACKETS) == (lane == MANAGEMENT))
+{
+    if lane == MANAGEMENT { return PACKETS; }
+    return (cursor as usize) % PACKETS;
+}
+
+@max_stack(4096)
+pub fn tx_open(lane: usize, epoch: u64, queue: u16, cursor: u16) -> bool can(LockLevel <= 2) {
+    if queue == 0u16 || queue >= 512u16 { return false; }
+    return TX.with::[bool](|inout pool| {
+            if lane > MANAGEMENT { return false; }
+            let old = pool.lanes[lane];
+            let other = pool.lanes[1usize - lane];
+            if epoch <= old.epoch || old.count != 0usize || (old.mode != 0u32 && old.mode != 3u32) ||
+            (other.queue == queue && other.mode != 3u32) { return false; }
+            pool.lanes[lane] = Lane { epoch: epoch, queue: queue, tail: cursor, write: cursor,
+                count: 0usize, published: 0usize, ready: 0usize, mode: 1u32 };
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn owns(pool: Pool, tag: u64) -> bool {
+    for lane in 0usize..2usize {
+        let q = pool.lanes[lane];
+        for i in 0usize..PACKETS {
+            if i >= q.count { break; }
+            if let Cell.Live(l) = pool.slots[index(lane, q.tail +% (i as u16))] {
+                if l.receipt.tag == tag { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+@max_stack(4096)
+pub fn tx_submit(lane: usize, epoch: u64, tag: u64, sn: u16, frames: u8) -> TxReceipt can(LockLevel <= 2) {
+    if tag == 0u64 || sn >= 4096u16 || frames == 0u8 { return TxReceipt { ..default }; }
+    return TX.with::[TxReceipt](|inout pool| {
+            if lane > MANAGEMENT { return TxReceipt { ..default }; }
+            let q = pool.lanes[lane];
+            if q.mode != 1u32 || q.epoch != epoch || q.count >= PACKETS ||
+            (lane == MANAGEMENT && (q.count != 0usize || frames != 1u8)) || owns(pool, tag) {
+                return TxReceipt { ..default };
+            }
+            let i = index(lane, q.write);
+            let mgmt = lane == MANAGEMENT;
+            let receipt = TxReceipt { tag: tag, cursor: q.write, sn: sn, frames: frames,
+                tfd: q.write % (if mgmt { 128u16 } else { 1024u16 }),
+                packet: if mgmt { 0u16 } else { i as u16 }, ..default };
+            let slot = inout pool.slots[i];
+            match move slot {
+                Cell.Live(l) => { slot = Cell.Live(move l); return TxReceipt { ..default }; },
+                Cell.Empty => {
+                    slot = Cell.Live(TxDescLease { receipt: receipt });
+                    pool.lanes[lane].write = q.write +% 1u16;
+                    pool.lanes[lane].count = q.count + 1usize;
+                    return receipt;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn tx_publish(lane: usize, epoch: u64, next: u16) -> bool can(LockLevel <= 2) {
+    return TX.with::[bool](|inout pool| {
+            if lane > MANAGEMENT { return false; }
+            let q = pool.lanes[lane];
+            if q.mode != 1u32 || q.epoch != epoch || q.write != next { return false; }
+            pool.lanes[lane].published = q.count;
+            return true;
+        });
+}
+
+// Acknowledgement is telemetry only. A clear bit can still correspond
+// to a retired descriptor. No bitmap can release a DMA lease on its own.
+@max_stack(4096)
+fn ack_status(sn: u16, base: u16, bitmap: u64) -> u8
+ensures(result <= 2u8)
+{
+    if base >= 4096u16 || sn >= 4096u16 { return 0u8; }
+    let bit = sn_diff(sn as usize, base as usize);
+    if bit >= 64usize { return 0u8; }
+    if ((bitmap >> (bit as u64)) & 1u64) == 1u64 { return 1u8; }
+    return 2u8;
+}
+
+@max_stack(4096)
+fn newly_ready(ready: usize, published: usize, delta: usize) -> usize
+ensures(result == 0usize || (ready < delta && delta <= published && published <= PACKETS && ready + result == delta))
+ensures(result <= PACKETS)
+{
+    if published > PACKETS || delta > published || delta <= ready { return 0usize; }
+    return delta - ready;
+}
+
+@max_stack(4096)
+pub fn tx_report(lane: usize, epoch: u64, queue: u16, next: u16, base: u16, bitmap: u64) -> usize can(LockLevel <= 2) {
+    return TX.with::[usize](|inout pool| {
+            if lane > MANAGEMENT { return 0usize; }
+            let q = pool.lanes[lane];
+            if q.mode != 1u32 || q.epoch != epoch || q.queue != queue || q.published > q.count { return 0usize; }
+            let delta = distance(q.tail as usize, next as usize, 65536usize);
+            let n = newly_ready(q.ready, q.published, delta);
+            if n == 0usize { return 0usize; }
+            if base < 4096u16 {
+                for i in 0usize..PACKETS {
+                    if i >= delta { break; }
+                    if i >= q.ready {
+                        let pos = index(lane, q.tail +% (i as u16));
+                        if let Cell.Live(l) = inout pool.slots[pos] {
+                            l.receipt.ack = ack_status(l.receipt.sn, base, bitmap);
+                        }
+                    }
+                }
+            }
+            pool.lanes[lane].ready = delta;
+            return n;
+        });
+}
+
+@max_stack(4096)
+pub fn tx_stop(lane: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 2) {
+    return TX.with::[bool](|inout pool| {
+            if lane > MANAGEMENT { return false; }
+            let q = pool.lanes[lane];
+            if q.epoch != epoch || (q.mode != 1u32 && q.mode != 2u32) { return false; }
+            pool.lanes[lane].mode = if fenced { 3u32 } else { 2u32 };
+            return true;
+        });
+}
+
+// A cumulative report can race a consumer. Removing one element
+// preserves both prefix boundaries, including an unpublished reset drain.
+@max_stack(4096)
+fn after_pop(q: Lane) -> Lane
+requires(q.count > 0usize && q.count <= PACKETS && q.ready <= q.published && q.published <= q.count)
+ensures(result.count + 1usize == q.count && result.ready <= result.published && result.published <= result.count)
+ensures((q.ready == 0usize && result.ready == 0usize) || result.ready + 1usize == q.ready)
+ensures((q.published == 0usize && result.published == 0usize) || result.published + 1usize == q.published)
+{
+    var out = q;
+    out.tail = q.tail +% 1u16;
+    out.count = q.count - 1usize;
+    if q.published > 0usize { out.published = q.published - 1usize; }
+    if q.ready > 0usize { out.ready = q.ready - 1usize; }
+    return out;
+}
+
+@max_stack(4096)
+pub fn tx_pop(lane: usize, epoch: u64) -> TxReceipt can(LockLevel <= 2) {
+    return TX.with::[TxReceipt](|inout pool| {
+            if lane > MANAGEMENT { return TxReceipt { ..default }; }
+            let q = pool.lanes[lane];
+            if q.epoch != epoch || q.count == 0usize || q.count > PACKETS ||
+            q.ready > q.published || q.published > q.count || (q.ready == 0usize && q.mode != 3u32) {
+                return TxReceipt { ..default };
+            }
+            let i = index(lane, q.tail);
+            let slot = inout pool.slots[i];
+            match move slot {
+                Cell.Empty => { slot = Cell.Empty; return TxReceipt { ..default }; },
+                Cell.Live(l) => {
+                    let TxDescLease { receipt } = move l;
+                    slot = Cell.Empty;
+                    pool.lanes[lane] = after_pop(q);
+                    var item = receipt;
+                    item.cancelled = q.ready == 0usize;
+                    return item;
+                },
+            }
+        });
+}

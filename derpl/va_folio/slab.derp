@@ -1,0 +1,335 @@
+import bounds.{ CPUS, LIMIT, PAGE, CHUNK, size_class, stride, bit, word, contains, within };
+import std.kernel.sync.{ IrqOrderedMutex };
+
+const FLIGHTS: usize = 128usize;
+struct Bits { words: [u64; 8] }
+struct Chunk {
+    base: u64,
+    cls: usize,
+    owner: usize,
+    live: Bits,
+    busy: Bits,
+    heap: Bits,
+    committed: Bits,
+    // Length in pages, excluding class padding. The decommitted set is
+    // exactly the complement of committed within this reservation.
+    lengths: [u8; 512],
+}
+struct Pending {
+    id: u64,
+    chunk: usize,
+    slot: usize,
+    start: usize,
+    end: usize,
+    fresh: bool,
+}
+struct Table {
+    epoch: u64,
+    serial: u64,
+    used: usize,
+    chunks: [Chunk; LIMIT],
+    flights: [Pending; FLIGHTS],
+}
+
+@max_stack(4096)
+impl Chunk {
+    fn empty() -> Chunk {
+        return Chunk { base: 0u64, cls: 0usize, owner: 0usize,
+            live: Bits { words: [0u64; 8] }, busy: Bits { words: [0u64; 8] },
+            heap: Bits { words: [0u64; 8] }, committed: Bits { words: [0u64; 8] }, lengths: [0u8; 512] };
+    }
+}
+
+static TABLE: IrqOrderedMutex[Table, 1] = IrqOrderedMutex::[Table, 1].new(Table {
+        epoch: 0u64, serial: 0u64, used: 0usize, chunks: [Chunk.empty(); LIMIT],
+        flights: [Pending { id: 0u64, chunk: 0usize, slot: 0usize, start: 0usize, end: 0usize, fresh: false }; FLIGHTS]
+    });
+// Hints never authorize access. Validate epoch, owner, class and occupancy
+// under TABLE. Reset therefore invalidates all caches in constant time.
+struct Cache { hints: [usize; 8] }
+static CACHE: [IrqOrderedMutex[Cache, 2]; CPUS] = [IrqOrderedMutex::[Cache, 2].new(Cache { hints: [0usize; 8] }); CPUS];
+
+@repr(C)
+pub struct Va {
+    pub status: u32 = 0u32,
+    pub committed: u32 = 0u32,
+    pub base: u64 = 0u64,
+    pub region: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+    pub ticket: u64 = 0u64,
+    pub zero_lo: u64 = 0u64,
+    pub zero_hi: u64 = 0u64,
+}
+
+@max_stack(4096)
+fn error(code: u32) -> Va {
+    return Va { status: code, ..default };
+}
+
+@max_stack(4096)
+fn read(bits: Bits, page: usize) -> bool requires(page < 512usize) {
+    return (bits.words[word(page)] & bit(page)) != 0u64;
+}
+
+@max_stack(4096)
+fn set(inout bits: Bits, page: usize, value: bool) requires(page < 512usize) {
+    let i = word(page);
+    if value { bits.words[i] |= bit(page); }
+    else { bits.words[i] &= ~bit(page); }
+}
+
+@max_stack(4096)
+fn mark(inout bits: Bits, start: usize, end: usize, value: bool)
+requires(start <= end && end <= 512usize) {
+    var p = start;
+    while p < end invariant(p <= end) decreases(end - p) {
+        set(inout bits, p, value);
+        p += 1usize;
+    }
+}
+
+@max_stack(4096)
+fn find(t: Table, base: u64) -> usize
+ensures(result <= LIMIT) {
+    let n = t.used;
+    if n > LIMIT { return LIMIT; }
+    var i = 0usize;
+    while i < n invariant(i <= n) decreases(n - i) {
+        if t.chunks[i].base == base { return i; }
+        i += 1usize;
+    }
+    return LIMIT;
+}
+
+@max_stack(4096)
+fn vacant(c: Chunk) -> usize
+ensures(result <= 512usize) {
+    if c.cls >= 8usize { return 512usize; }
+    let count = 512usize / stride(c.cls);
+    for w in 0usize..8usize {
+        if w * 64usize >= count { break; }
+        let free = ~c.live.words[w];
+        if free != 0u64 {
+            let pos = trailing_zeros(free) as usize;
+            if pos < 64usize && w * 64usize + pos < count { return w * 64usize + pos; }
+        }
+    }
+    return 512usize;
+}
+
+@max_stack(4096)
+fn successor(previous: u64) -> u64
+requires(previous < u64.MAX)
+ensures(result == previous + 1u64 && result > previous && result != 0u64) {
+    return previous + 1u64;
+}
+
+// Reserve before exposing a zero plan. Commit changes only on finish.
+// Busy excludes concurrent release, decommit and another zero writer.
+@max_stack(4096)
+fn begin(inout t: Table, idx: usize, slot: usize, start: usize, end: usize, fresh: bool, heap: bool) -> Va {
+    if idx >= LIMIT || slot >= 512usize || end > 512usize || start >= end || end - start > 128usize { return error(4u32); }
+    let cls = t.chunks[idx].cls;
+    let base = t.chunks[idx].base;
+    if cls >= 8usize || !contains(base, base, CHUNK) { return error(4u32); }
+    let first = slot * stride(cls);
+    if first > start || end > first + stride(cls) { return error(4u32); }
+    if read(t.chunks[idx].busy, slot) || read(t.chunks[idx].live, slot) == fresh { return error(2u32); }
+    let serial = t.serial;
+    if serial == u64.MAX { return error(3u32); }
+    for i in 0usize..FLIGHTS {
+        if t.flights[i].id != 0u64 { continue; }
+        let id = successor(serial);
+        var lo = 0u64;
+        var hi = 0u64;
+        var p = start;
+        while p < end invariant(start <= p && p <= end) decreases(end - p) {
+            if fresh || !read(t.chunks[idx].committed, p) {
+                if p - start < 64usize { lo |= bit(p - start); }
+                else { hi |= bit(p - start); }
+            }
+            p += 1usize;
+        }
+        t.serial = id;
+        t.flights[i] = Pending { id: id, chunk: idx, slot: slot, start: start, end: end, fresh: fresh };
+        set(inout t.chunks[idx].busy, slot, true);
+        if fresh {
+            set(inout t.chunks[idx].live, slot, true);
+            set(inout t.chunks[idx].heap, slot, heap);
+            t.chunks[idx].lengths[slot] = (end - start) as u8;
+        }
+        return Va { base: base + (first as u64) * PAGE, region: base + (start as u64) * PAGE,
+            bytes: ((end - start) as u64) * PAGE, ticket: id, zero_lo: lo, zero_hi: hi, ..default };
+    }
+    return error(2u32);
+}
+
+@max_stack(4096)
+pub fn finish(ticket: u64, success: bool) -> bool can(LockLevel <= 1) {
+    return TABLE.with::[bool](|inout t| {
+            if ticket == 0u64 { return false; }
+            for i in 0usize..FLIGHTS {
+                let f = t.flights[i];
+                if f.id != ticket { continue; }
+                if f.chunk >= LIMIT || f.slot >= 512usize || f.start >= f.end || f.end > 512usize { return false; }
+                if success { mark(inout t.chunks[f.chunk].committed, f.start, f.end, true); }
+                else if f.fresh {
+                    set(inout t.chunks[f.chunk].live, f.slot, false);
+                    set(inout t.chunks[f.chunk].heap, f.slot, false);
+                    t.chunks[f.chunk].lengths[f.slot] = 0u8;
+                }
+                set(inout t.chunks[f.chunk].busy, f.slot, false);
+                t.flights[i].id = 0u64;
+                return true;
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+fn reuse(inout t: Table, idx: usize, cpu: usize, cls: usize, pages: usize, steal: bool, heap: bool) -> Va {
+    if idx >= t.used || idx >= LIMIT || cls >= 8usize || pages > 128usize { return error(1u32); }
+    if t.chunks[idx].cls != cls || (!steal && t.chunks[idx].owner != cpu) { return error(1u32); }
+    let slot = vacant(t.chunks[idx]);
+    if slot >= 512usize { return error(1u32); }
+    let first = slot * stride(cls);
+    return begin(inout t, idx, slot, first, first + pages, true, heap);
+}
+
+@max_stack(4096)
+fn allocate(inout t: Table, inout cache: Cache, epoch: u64, cpu: usize, bytes: u64, base: u64, slow: bool, heap: bool) -> Va {
+    let cls = size_class(bytes);
+    if epoch != t.epoch || cls >= 8usize || bytes % PAGE != 0u64 || cpu >= CPUS { return error(4u32); }
+    let pages = (bytes / PAGE) as usize;
+    if base != 0u64 {
+        if !contains(base, base, CHUNK) || find(t, base) != LIMIT || pages > 128usize { return error(4u32); }
+        let idx = t.used;
+        if idx >= LIMIT { return error(3u32); }
+        t.chunks[idx] = Chunk.empty();
+        t.chunks[idx].base = base;
+        t.chunks[idx].cls = cls;
+        t.chunks[idx].owner = cpu;
+        t.chunks[idx].lengths[0] = pages as u8;
+        set(inout t.chunks[idx].live, 0usize, true);
+        set(inout t.chunks[idx].heap, 0usize, heap);
+        mark(inout t.chunks[idx].committed, 0usize, pages, true);
+        t.used = idx + 1usize;
+        cache.hints[cls] = idx;
+        return Va { base: base, region: base, bytes: bytes, committed: 1u32, ..default };
+    }
+    let hint = cache.hints[cls];
+    let hit = reuse(inout t, hint, cpu, cls, pages, false, heap);
+    if !slow || hit.status != 1u32 { return hit; }
+    let n = t.used;
+    if n > LIMIT { return error(4u32); }
+    var i = 0usize;
+    while i < n invariant(i <= n) decreases(n - i) {
+        let v = reuse(inout t, i, cpu, cls, pages, true, heap);
+        if v.status != 1u32 {
+            if v.status == 0u32 && t.chunks[i].owner == cpu { cache.hints[cls] = i; }
+            return v;
+        }
+        i += 1usize;
+    }
+    return error(1u32);
+}
+
+@max_stack(4096)
+pub fn alloc(epoch: u64, cpu: usize, bytes: u64, base: u64, slow: bool, heap: bool) -> Va can(LockLevel <= 2) {
+    if cpu >= CPUS { return error(4u32); }
+    return CACHE[cpu].with::[Va](|inout cache| {
+            return TABLE.with::[Va](|inout t| allocate(inout t, inout cache, epoch, cpu, bytes, base, slow, heap));
+        });
+}
+
+pub const QUERY: u32 = 0u32;
+pub const RELEASE: u32 = 1u32;
+pub const DECOMMIT: u32 = 2u32;
+pub const RECOMMIT: u32 = 3u32;
+pub const HEAP_RELEASE: u32 = 4u32;
+
+@max_stack(4096)
+fn inspect(c: Chunk, first: usize, page: usize, end: usize) -> Va {
+    let base = c.base;
+    if first > page || page >= end || end > 512usize || base > u64.MAX - CHUNK { return error(4u32); }
+    let live = read(c.committed, page);
+    var p = page + 1usize;
+    while p < end invariant(p > page && p <= end) decreases(end - p) {
+        if read(c.committed, p) != live { break; }
+        p += 1usize;
+    }
+    return Va { base: base + (first as u64) * PAGE, region: base + (page as u64) * PAGE,
+        bytes: ((p - page) as u64) * PAGE, committed: if live { 1u32 } else { 0u32 }, ..default };
+}
+
+@max_stack(4096)
+fn access(inout t: Table, epoch: u64, addr: u64, len: u64, op: u32) -> Va {
+    if epoch != t.epoch { return error(4u32); }
+    let base = addr & ~(CHUNK - 1u64);
+    let idx = find(t, base);
+    if idx >= LIMIT { return error(1u32); }
+    let cls = t.chunks[idx].cls;
+    if cls >= 8usize || addr < base || addr - base >= CHUNK { return error(4u32); }
+    let off = addr - base;
+    let page = (off / PAGE) as usize;
+    let width = stride(cls);
+    let slot = page / width;
+    if slot >= 512usize { return error(4u32); }
+    let first = slot * width;
+    let pages = t.chunks[idx].lengths[slot] as usize;
+    if read(t.chunks[idx].busy, slot) { return error(2u32); }
+    if !read(t.chunks[idx].live, slot) || pages == 0usize || pages > width || first + pages > 512usize {
+        return error(4u32);
+    }
+    let end = first + pages;
+    if page < first || page >= end { return error(4u32); }
+    if op == QUERY { return inspect(t.chunks[idx], first, page, end); }
+    let start = (first as u64) * PAGE;
+    // A mapped HeapBlock and an ordinary VirtualAlloc may share a chunk.
+    // Only the owning allocator can release or mutate its reservation.
+    if read(t.chunks[idx].heap, slot) != (op == HEAP_RELEASE) { return error(4u32); }
+    if op == RELEASE || op == HEAP_RELEASE {
+        if off != start || len != 0u64 { return error(4u32); }
+        mark(inout t.chunks[idx].committed, first, end, false);
+        set(inout t.chunks[idx].live, slot, false);
+        set(inout t.chunks[idx].heap, slot, false);
+        t.chunks[idx].lengths[slot] = 0u8;
+        return Va { ..default };
+    }
+    if len == 0u64 || len > CHUNK - off || !within(start, off, len, pages) { return error(4u32); }
+    let last = ((off + len - 1u64) / PAGE) as usize;
+    if last < page || last >= end { return error(4u32); }
+    if op == DECOMMIT {
+        mark(inout t.chunks[idx].committed, page, last + 1usize, false);
+        return Va { ..default };
+    }
+    if op != RECOMMIT || off % PAGE != 0u64 || len % PAGE != 0u64 { return error(4u32); }
+    return begin(inout t, idx, slot, page, last + 1usize, false, false);
+}
+
+@max_stack(4096)
+pub fn operate(epoch: u64, addr: u64, len: u64, op: u32) -> Va can(LockLevel <= 1) {
+    return TABLE.with::[Va](|inout t| access(inout t, epoch, addr, len, op));
+}
+
+@max_stack(4096)
+pub fn generation() -> u64 can(LockLevel <= 1) {
+    return TABLE.with::[u64](|inout t| t.epoch);
+}
+
+@max_stack(4096)
+fn advance(inout t: Table, epoch: u64) -> u32
+ensures(result == 0u32 || result == 2u32 || result == 4u32) {
+    if epoch == u64.MAX || epoch != t.epoch { return 4u32; }
+    for i in 0usize..FLIGHTS {
+        if t.flights[i].id != 0u64 { return 2u32; }
+    }
+    t.used = 0usize;
+    t.epoch = successor(epoch);
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn reset(epoch: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| advance(inout t, epoch));
+}

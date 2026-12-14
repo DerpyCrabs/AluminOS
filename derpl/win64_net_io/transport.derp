@@ -1,5 +1,5 @@
 import bounds.{ may_release };
-import std.core.sync.{ LinearOrderedMutex };
+import std.kernel.sync.{ IrqLinearOrderedMutex };
 
 // Tokens name entries in the network owner's generational handle table.
 // This registry owns a slot from admission until the last successful ack.
@@ -31,28 +31,28 @@ struct Entry {
     state: Transport,
 }
 
-// Zeroed static storage must denote vacancy on both backends.
+// Tag 0 (`Empty`) keeps the static table zero-initialized in `.bss`.
 enum Cell { Empty, Live(Entry) }
 
 struct Registry {
     next: u64,
     cursor: usize,
-    entries: [Option[Cell]; LIMIT],
+    entries: [Cell; LIMIT],
 }
 
 impl Registry {
-    // The SDK requires dispose on LinearOrderedMutex payloads. Static storage
+    // The SDK requires dispose on IrqLinearOrderedMutex payloads. Static storage
     // lives for the kernel lifetime and can only be destroyed when drained.
     pub fn dispose(own self) can(Panic) {
         let Registry { next: _, cursor: _, entries } = move self;
         for slot in move entries {
-            match move slot { Some(Cell.Live(live)) => panic("live transport"), None | Some(Cell.Empty) => {} }
+            match move slot { Cell.Live(live) => panic("live transport"), Cell.Empty => {} }
         }
     }
 }
 
-static RETIRE_QUEUE: LinearOrderedMutex[Registry, 1] =
-LinearOrderedMutex::[Registry, 1].new(Registry { next: 0u64, cursor: 0usize, entries: [None; LIMIT] });
+static RETIRE_QUEUE: IrqLinearOrderedMutex[Registry, 1] =
+IrqLinearOrderedMutex::[Registry, 1].new(Registry { next: 0u64, cursor: 0usize, entries: [Cell.Empty; LIMIT] });
 
 @repr(C)
 pub struct NetworkAction {
@@ -69,23 +69,23 @@ pub fn adopt(socket: u64, token: u64, udp: bool, listener: bool) -> u32 can(Lock
             var free = LIMIT;
             for i in 0usize..LIMIT {
                 match r.entries[i] {
-                    Some(Cell.Live(e)) => {
+                    Cell.Live(e) => {
                         if e.token == token || (!listener && e.socket == socket) { return 10022u32; }
                     },
-                    None | Some(Cell.Empty) => { free = i; },
+                    Cell.Empty => { free = i; },
                 }
             }
             if free >= LIMIT { return 10055u32; }
             let slot = inout r.entries[free];
             match move slot {
-                Some(Cell.Live(e)) => { slot = Some(Cell.Live(move e)); return 10055u32; },
-                None | Some(Cell.Empty) => {
+                Cell.Live(e) => { slot = Cell.Live(move e); return 10055u32; },
+                Cell.Empty => {
                     let state = if udp {
                         Transport.Udp(NativeUdpLease { token: token })
                     } else {
                         Transport.Tcp(NativeTcpLease { token: token })
                     };
-                    slot = Some(Cell.Live(Entry { socket: socket, token: token, flight: 0u64, state: move state }));
+                    slot = Cell.Live(Entry { socket: socket, token: token, flight: 0u64, state: move state });
                     return 0u32;
                 },
             }
@@ -95,7 +95,7 @@ pub fn adopt(socket: u64, token: u64, udp: bool, listener: bool) -> u32 can(Lock
 pub fn transfer(listener: u64, target: u64, token: u64) -> bool can(LockLevel <= 1) {
     return RETIRE_QUEUE.with::[bool](|inout r| {
             for i in 0usize..LIMIT {
-                if let Some(Cell.Live(e)) = inout r.entries[i] {
+                if let Cell.Live(e) = inout r.entries[i] {
                     if e.socket == listener && e.token == token {
                         e.socket = target;
                         return true;
@@ -122,7 +122,7 @@ pub fn retire(socket: u64, token: u64) -> bool can(LockLevel <= 1) {
     return RETIRE_QUEUE.with::[bool](|inout r| {
             var changed = false;
             for i in 0usize..LIMIT {
-                if let Some(Cell.Live(e)) = inout r.entries[i] {
+                if let Cell.Live(e) = inout r.entries[i] {
                     if e.socket == socket && (token == 0u64 || e.token == token) {
                         let Entry { socket: _, token: id, flight, state } = move e;
                         e = Entry { socket: 0u64, token: id, flight: flight, state: close(move state) };
@@ -141,7 +141,7 @@ pub fn poll_native_sockets() -> NetworkAction can(LockLevel <= 1) {
             if r.next != u64.MAX && r.cursor < LIMIT {
                 for step in 0usize..LIMIT {
                     let i = (r.cursor + step) % LIMIT;
-                    if let Some(Cell.Live(e)) = inout r.entries[i] {
+                    if let Cell.Live(e) = inout r.entries[i] {
                         if e.socket == 0u64 && e.flight == 0u64 {
                             let kind = match e.state {
                                 Transport.Tcp(_) => 0u32,
@@ -193,18 +193,18 @@ pub fn acknowledge(ticket: u64, now: u64, success: bool, drained: bool) -> bool 
     if ticket == 0u64 { return false; }
     return RETIRE_QUEUE.with::[bool](|inout r| {
             for i in 0usize..LIMIT {
-                if let Some(Cell.Live(e)) = r.entries[i] {
+                if let Cell.Live(e) = r.entries[i] {
                     if e.flight != ticket { continue; }
                 } else { continue; }
                 let slot = inout r.entries[i];
                 match move slot {
-                    None | Some(Cell.Empty) => { slot = None; return false; },
-                    Some(Cell.Live(old)) => {
+                    Cell.Empty => { slot = Cell.Empty; return false; },
+                    Cell.Live(old) => {
                         let Entry { socket, token, flight: _, state } = move old;
                         let next = if success { advance(move state, now, drained) } else { Some(move state) };
                         match move next {
-                            None => { slot = None; },
-                            Some(s) => { slot = Some(Cell.Live(Entry { socket: socket, token: token, flight: 0u64, state: move s })); },
+                            None => { slot = Cell.Empty; },
+                            Some(s) => { slot = Cell.Live(Entry { socket: socket, token: token, flight: 0u64, state: move s }); },
                         }
                         return true;
                     },

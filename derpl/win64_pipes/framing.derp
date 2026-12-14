@@ -1,0 +1,90 @@
+import bounds.{ FRAMES, position, portion, writable, PENDING, ARG };
+
+pub struct Channel {
+    pub capacity: u32,
+    pub used: u32,
+    pub head: usize,
+    pub count: usize,
+    pub lengths: [u32; FRAMES],
+}
+
+@repr(C)
+pub struct Step {
+    pub error: u32 = 0u32,
+    pub offset: u32 = 0u32,
+    pub bytes: u32 = 0u32,
+}
+
+// Payload is a Rust-owned FIFO. A Step is the exact prefix to append or pop.
+// No guest addresses or pointers cross this interface.
+@max_stack(4096)
+pub fn reset(inout c: Channel, capacity: u32) {
+    c.capacity = capacity;
+    c.used = 0u32;
+    c.head = 0usize;
+    c.count = 0usize;
+}
+
+@max_stack(4096)
+pub fn available(c: Channel) -> u32 { return c.used; }
+
+@max_stack(4096)
+pub fn first(c: Channel) -> u32 {
+    if c.count == 0usize || c.head >= FRAMES { return 0u32; }
+    return c.lengths[c.head];
+}
+
+@max_stack(4096)
+pub fn send(inout c: Channel, framed: bool, length: u32, sent: u32) -> Step
+requires(sent <= length && c.used <= c.capacity && c.count <= FRAMES && c.head < FRAMES)
+ensures(result.bytes <= length - sent)
+ensures(!framed || result.bytes == 0u32 || result.bytes == length - sent) {
+    if length == sent { return Step { ..default }; }
+    if framed && length > c.capacity { return Step { error: ARG, ..default }; }
+    if framed && c.count == FRAMES { return Step { error: PENDING, ..default }; }
+    let n = writable(c.capacity, c.used, length - sent, framed);
+    if framed && n > 0u32 {
+        c.lengths[position(c.head, c.count)] = n;
+        c.count += 1usize;
+    }
+    c.used += n;
+    return Step { offset: sent, bytes: n, error: if n == length - sent { 0u32 } else { PENDING } };
+}
+
+@max_stack(4096)
+pub fn receive(inout c: Channel, framed: bool, message: bool, length: u32, eof: bool) -> Step
+requires(c.head < FRAMES && c.count <= FRAMES)
+ensures(result.bytes <= length)
+ensures(result.error != 234u32 || (framed && message && result.bytes == length)) {
+    if length == 0u32 { return Step { ..default }; }
+    if c.used == 0u32 { return Step { error: if eof { 109u32 } else { PENDING }, ..default }; }
+    var n = portion(length, c.used);
+    var error = 0u32;
+    if framed {
+        if message {
+            let frame = first(c);
+            if length < frame && length <= c.used { error = 234u32; }
+            n = portion(n, frame);
+        }
+        // Byte-mode reads may span messages. Preserve the unread tail for
+        // another alias that uses message-mode reads.
+        var left = n;
+        var frames = c.count;
+        while left > 0u32 && frames > 0usize
+        invariant(c.head < FRAMES && frames <= FRAMES && left <= n)
+        decreases(frames) {
+            let size = c.lengths[c.head];
+            if size > left {
+                c.lengths[c.head] = size - left;
+                break;
+            }
+            left -= size;
+            c.head = position(c.head, 1usize);
+            frames -= 1usize;
+        }
+        c.count = frames;
+    }
+
+    c.used -= n;
+    return Step { error: error, bytes: n, ..default };
+}

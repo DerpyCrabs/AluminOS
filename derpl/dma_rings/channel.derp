@@ -1,0 +1,168 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import arithmetic.{ endpoint, overlap };
+
+const DEPTH: usize = 64usize;
+const CHANNELS: usize = 16usize;
+const QUEUED: u32 = 1u32;
+const RUNNING: u32 = 2u32;
+const DONE: u32 = 3u32;
+const FLUSH: u32 = 2u32;
+
+@repr(C)
+pub struct Ticket {
+    pub sequence: u64 = 0u64,
+    pub slot: usize = 0usize,
+    pub channel: usize = 0usize,
+}
+
+struct Request {
+    sequence: u64,
+    start: u64,
+    end: u64,
+    op: u32,
+    phase: u32,
+}
+
+struct State {
+    epoch: u64,
+    sequence: u64,
+    depth: usize,
+    capacity: u64,
+    limit: u32,
+    slots: [Request; DEPTH],
+}
+
+static BLOCK: [IrqOrderedMutex[State, 3]; CHANNELS] =
+[IrqOrderedMutex::[State, 3].new(State {
+        epoch: 0, sequence: 0, depth: 0, capacity: 0, limit: 0,
+        slots: [Request { sequence: 0, start: 0, end: 0, op: 0, phase: 0 }; DEPTH],
+    }); CHANNELS];
+
+@max_stack(4096)
+pub fn block_open(ch: usize, epoch: u64, depth: usize, capacity: u64, limit: u32) -> bool can(LockLevel <= 3) {
+    if ch >= CHANNELS || depth == 0usize || depth > DEPTH || capacity == 0u64 || limit == 0u32 { return false; }
+    return BLOCK[ch].with::[bool](|inout s| {
+            if epoch <= s.epoch { return false; }
+            for i in 0usize..DEPTH { if s.slots[i].phase != 0u32 { return false; } }
+            s.epoch = epoch;
+            s.depth = depth;
+            s.capacity = capacity;
+            s.limit = limit;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn block_submit(ch: usize, epoch: u64, op: u32, sector: u64, sectors: u32) -> Ticket can(LockLevel <= 3) {
+    if ch >= CHANNELS || epoch == 0u64 || op > FLUSH || ((op == FLUSH) != (sectors == 0u32)) ||
+    (op == FLUSH && sector != 0u64) { return Ticket { ..default }; }
+    let end = endpoint(sector, sectors as u64) ?? return Ticket { ..default };
+    return BLOCK[ch].with::[Ticket](|inout s| {
+            if epoch != s.epoch || sectors > s.limit || end > s.capacity || s.sequence == u64.MAX {
+                return Ticket { ..default };
+            }
+            for i in 0usize..DEPTH {
+                if i >= s.depth { break; }
+                if s.slots[i].phase == 0u32 {
+                    s.sequence += 1u64;
+                    s.slots[i] = Request { sequence: s.sequence, start: sector, end: end, op: op, phase: QUEUED };
+                    return Ticket { sequence: s.sequence, slot: i, channel: ch };
+                }
+            }
+            return Ticket { ..default };
+        });
+}
+
+// A waiting predecessor still blocks younger conflicts, including a flush
+// waiting behind a write. Never let a free slot's index imply FIFO order.
+@max_stack(4096)
+fn blocks(older: Request, candidate: Request) -> bool
+ensures(result == (older.sequence < candidate.sequence &&
+    (older.phase == QUEUED || older.phase == RUNNING) &&
+    (older.op == FLUSH || candidate.op == FLUSH ||
+    overlap(older.start, older.end, candidate.start, candidate.end))))
+{
+    if older.sequence >= candidate.sequence || (older.phase != QUEUED && older.phase != RUNNING) { return false; }
+    return older.op == FLUSH || candidate.op == FLUSH ||
+    overlap(older.start, older.end, candidate.start, candidate.end);
+}
+
+@max_stack(4096)
+fn eligible(s: State, req: Request) -> bool {
+    for j in 0usize..DEPTH {
+        if j >= s.depth { break; }
+        if blocks(s.slots[j], req) { return false; }
+    }
+    return true;
+}
+
+// Done requests hold a receipt slot until poll. The oldest done request is
+// returned first even if a newer request reused a lower slot.
+@max_stack(4096)
+fn choose(s: State, phase: u32) -> usize
+ensures(result <= DEPTH)
+{
+    var best = DEPTH;
+    var seq = u64.MAX;
+    var i = 0usize;
+    let n = DEPTH;
+    while i < n invariant(n == DEPTH && i <= n && best <= DEPTH) decreases(n - i) {
+        if i >= s.depth { break; }
+        let r = s.slots[i];
+        if r.phase == phase && (best == DEPTH || r.sequence < seq) &&
+        (phase != QUEUED || eligible(s, r)) {
+            best = i;
+            seq = r.sequence;
+        }
+        i += 1usize;
+    }
+    return best;
+}
+
+@max_stack(4096)
+pub fn block_take(ch: usize, epoch: u64, peek: bool) -> Ticket can(LockLevel <= 3) {
+    if ch >= CHANNELS || epoch == 0u64 { return Ticket { ..default }; }
+    return BLOCK[ch].with::[Ticket](|inout s| {
+            if s.epoch != epoch { return Ticket { ..default }; }
+            let i = choose(s, QUEUED);
+            if i >= DEPTH { return Ticket { ..default }; }
+            if !peek { s.slots[i].phase = RUNNING; }
+            return Ticket { channel: ch, slot: i, sequence: s.slots[i].sequence };
+        });
+}
+
+@max_stack(4096)
+pub fn block_finish(ch: usize, epoch: u64, t: Ticket) -> bool can(LockLevel <= 3) {
+    if ch >= CHANNELS || t.channel != ch || epoch == 0u64 { return false; }
+    return BLOCK[ch].with::[bool](|inout s| {
+            if t.slot >= DEPTH || epoch != s.epoch || s.slots[t.slot].sequence != t.sequence || s.slots[t.slot].phase != RUNNING {
+                return false;
+            }
+            s.slots[t.slot].phase = DONE;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn block_poll(ch: usize, epoch: u64, peek: bool) -> Ticket can(LockLevel <= 3) {
+    if ch >= CHANNELS || epoch == 0u64 { return Ticket { ..default }; }
+    return BLOCK[ch].with::[Ticket](|inout s| {
+            if epoch != s.epoch { return Ticket { ..default }; }
+            let i = choose(s, DONE);
+            if i >= DEPTH { return Ticket { ..default }; }
+            if !peek { s.slots[i].phase = 0u32; }
+            return Ticket { channel: ch, slot: i, sequence: s.slots[i].sequence };
+        });
+}
+
+// CPU-side channel teardown. Hardware ownership lives in NVMe leases.
+@max_stack(4096)
+pub fn block_close(ch: usize, epoch: u64) -> bool can(LockLevel <= 3) {
+    if ch >= CHANNELS || epoch == 0u64 { return false; }
+    return BLOCK[ch].with::[bool](|inout s| {
+            if epoch != s.epoch || s.depth == 0usize { return false; }
+            for i in 0usize..DEPTH { s.slots[i].phase = 0u32; }
+            s.depth = 0usize;
+            return true;
+        });
+}

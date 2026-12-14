@@ -1,0 +1,689 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import bounds.{ PIPE, INVALID, ARG, FULL, BUSY, MISSING, DENIED, PENDING, CANCELLED,
+    FRAMES, claimable, publishable, issue, permits, post, transition, LISTEN, CONNECTED, BROKEN, DETACHED };
+import framing.{ Channel, Step, reset, send, receive, available, first };
+
+const INSTANCES: usize = 512usize;
+const HANDLES: usize = 2048usize;
+const REQUESTS: usize = 512usize;
+pub const CONNECT: u32 = 1u32;
+pub const READ: u32 = 2u32;
+pub const WRITE: u32 = 3u32;
+
+struct Instance {
+    name: u64,
+    server: u32,
+    client: u32,
+    epoch: u64,
+    state: u32,
+    limit: u32,
+    framed: bool,
+    outgoing: Channel,
+    incoming: Channel,
+}
+
+struct Endpoint {
+    pid: u32,
+    handle: u64,
+    index: usize,
+    server: bool,
+    epoch: u64,
+    access: u32,
+    mode: u32,
+    flags: u32,
+    modes: u32,
+}
+pub linear struct PipeLease { entry: Endpoint }
+enum HandleSlot { Empty, Open(PipeLease) }
+
+@repr(C)
+pub struct Create {
+    pub pid: u32,
+    pub name: u64,
+    pub access: u32,
+    pub mode: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub limit: u32 = 255u32,
+    pub outgoing: u32 = 65536u32,
+    pub incoming: u32 = 65536u32,
+}
+
+@repr(C)
+pub struct Info {
+    pub error: u32 = 0u32,
+    pub instance: u64 = 0u64,
+    pub state: u32 = 0u32,
+    pub server: u32 = 0u32,
+    pub client: u32 = 0u32,
+    pub queued: u32 = 0u32,
+    pub first_message: u32 = 0u32,
+    pub mode: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub modes: u32 = 0u32,
+    pub is_server: bool = false,
+}
+
+@repr(C)
+pub struct Request {
+    pub pid: u32,
+    pub tid: u64,
+    pub handle: u64,
+    pub over: u64,
+    pub op: u32,
+    pub length: u32 = 0u32,
+    pub event: u64 = 0u64,
+}
+
+@repr(C)
+pub struct Completion {
+    pub ticket: u64 = 0u64,
+    pub bytes: u32 = 0u32,
+    pub error: u32 = 0u32,
+    pub event: u64 = 0u64,
+    pub post_port: bool = false,
+}
+
+pub linear struct PendingPipeIo {
+    request: Request,
+    ticket: u64,
+    index: usize,
+    server: bool,
+    modes: u32,
+    sent: u32,
+    result: Completion,
+    claimed: bool,
+}
+// A zero result ticket denotes waiting. The same linear obligation survives
+// completion until publication or retirement.
+enum IoSlot { Empty, Live(PendingPipeIo) }
+
+struct Published {
+    pid: u32 = 0u32,
+    tid: u64 = 0u64,
+    handle: u64 = 0u64,
+    over: u64 = 0u64,
+    bytes: u32 = 0u32,
+    error: u32 = 0u32,
+}
+
+struct Registry {
+    published: [Published; REQUESTS],
+    cursor: usize,
+    handles: [HandleSlot; HANDLES],
+    instances: [Instance; INSTANCES],
+    queue: [IoSlot; REQUESTS],
+    serial: u64,
+    sequence: u64,
+}
+
+@max_stack(4096)
+fn abandon(own slot: IoSlot) {
+    if let IoSlot.Live(p) = move slot {
+        let PendingPipeIo { request: _, ticket: _, index: _, server: _, modes: _, sent: _, result: _, claimed: _ } = move p;
+    }
+}
+
+@max_stack(4096)
+impl Registry {
+    pub fn dispose(own self) {
+        let Registry { handles, instances: _, queue, serial: _, sequence: _, published: _, cursor: _ } = move self;
+        for slot in move queue {
+            if let IoSlot.Live(p) = move slot {
+                let PendingPipeIo { request: _, ticket: _, index: _, server: _, modes: _, sent: _, result: _, claimed: _ } = move p;
+            }
+        }
+        for item in move handles {
+            if let HandleSlot.Open(h) = move item {
+                let PipeLease { entry: _ } = move h;
+            }
+        }
+    }
+}
+
+static PIPES: IrqLinearOrderedMutex[Registry, 1] =
+IrqLinearOrderedMutex::[Registry, 1].new(Registry {
+        published: [Published { ..default }; REQUESTS], cursor: 0usize,
+        handles: [HandleSlot.Empty; HANDLES],
+        queue: [IoSlot.Empty; REQUESTS],
+        instances: [Instance {
+            name: 0u64, server: 0u32, client: 0u32, epoch: 0u64, state: 0u32, limit: 0u32, framed: false,
+            outgoing: Channel { capacity: 0u32, used: 0u32, head: 0usize, count: 0usize, lengths: [0u32; FRAMES] },
+            incoming: Channel { capacity: 0u32, used: 0u32, head: 0usize, count: 0usize, lengths: [0u32; FRAMES] },
+        }; INSTANCES],
+        serial: 0u64, sequence: 0u64,
+    });
+
+@max_stack(4096)
+fn find(r: Registry, pid: u32, h: u64) -> usize
+ensures(result <= HANDLES) {
+    for i in 0usize..HANDLES {
+        if let HandleSlot.Open(lease) = r.handles[i] {
+            if lease.entry.pid == pid && lease.entry.handle == h { return i; }
+        }
+    }
+    return HANDLES;
+}
+
+@max_stack(4096)
+fn endpoint(r: Registry, pid: u32, h: u64) -> Option[Endpoint] {
+    let i = find(r, pid, h);
+    if i < HANDLES {
+        if let HandleSlot.Open(lease) = r.handles[i] {
+            let e = lease.entry;
+            if e.index < INSTANCES && (e.server || r.instances[e.index].epoch == e.epoch) { return Some(e); }
+        }
+    }
+    return None;
+}
+
+@max_stack(4096)
+fn install(inout r: Registry, entry: Endpoint, inherited: bool, inout out: u64) -> u32 {
+    var e = entry;
+    if !inherited { e.handle = issue(PIPE, r.serial); }
+    if e.handle == 0u64 { return FULL; }
+    for i in 0usize..HANDLES {
+        let s = inout r.handles[i];
+        match move s {
+            HandleSlot.Empty => {
+                s = HandleSlot.Open(PipeLease { entry: e });
+                if !inherited { r.serial += 1u64; }
+                out = e.handle;
+                return 0u32;
+            },
+            HandleSlot.Open(h) => { s = HandleSlot.Open(move h); },
+        }
+    }
+    return FULL;
+}
+
+@max_stack(4096)
+pub fn create(c: Create, inout out: u64) -> u32 can(LockLevel <= 1) {
+    if c.pid == 0u32 || c.name == 0u64 || c.outgoing == 0u32 || c.incoming == 0u32 ||
+    c.limit == 0u32 || c.limit > 255u32 || c.flags > 3u32 || (c.mode & 6u32) == 2u32 { return ARG; }
+    return PIPES.with::[u32](|inout r| {
+            var free = INSTANCES;
+            var count = 0u32;
+            for i in 0usize..INSTANCES {
+                if r.instances[i].name == c.name {
+                    if count >= 255u32 { return 231u32; }
+                    count += 1u32;
+                    if count >= r.instances[i].limit { return 231u32; }
+                    if r.instances[i].limit != c.limit || r.instances[i].framed != ((c.mode & 4u32) != 0u32) { return ARG; }
+                }
+                if r.instances[i].name == 0u64 && free == INSTANCES { free = i; }
+            }
+            if free >= INSTANCES { return FULL; }
+            let error = install(inout r, Endpoint { pid: c.pid, handle: 0u64, index: free, server: true,
+                epoch: 0u64, access: c.access, mode: c.mode, flags: c.flags, modes: 0u32 }, false, inout out);
+            if error != 0u32 { return error; }
+            let p = inout r.instances[free];
+            p.name = c.name;
+            p.server = c.pid;
+            p.client = 0u32;
+            p.epoch = 0u64;
+            p.state = LISTEN;
+            p.limit = c.limit;
+            p.framed = (c.mode & 4u32) != 0u32;
+            reset(inout p.outgoing, c.outgoing);
+            reset(inout p.incoming, c.incoming);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+fn finish(own token: PendingPipeIo, bytes: u32, error: u32, immediate: bool) -> IoSlot {
+    let PendingPipeIo { request, ticket, index, server, modes, sent, result: _, claimed: _ } = move token;
+    let event = if immediate && error != 0u32 { 0u64 } else { request.event & ~1u64 };
+    let result = Completion { ticket: ticket, bytes: bytes, error: error, event: event,
+        post_port: post(request.event, immediate, error, modes) };
+    return IoSlot.Live(PendingPipeIo { request: request, result: result, claimed: false,
+            ticket: ticket, index: index, server: server, modes: modes, sent: sent });
+}
+
+// Settle the old connection before its FIFO storage can be reused.
+@max_stack(4096)
+fn settle(inout r: Registry, index: usize, connects: bool) {
+    for i in 0usize..REQUESTS {
+        let s = inout r.queue[i];
+        match move s {
+            IoSlot.Live(p) => {
+                if p.result.ticket == 0u64 && p.index == index && (!connects || p.request.op == CONNECT) {
+                    s = finish(move p, 0u32, if connects { 0u32 } else { 233u32 }, false);
+                } else { s = IoSlot.Live(move p); }
+            },
+            IoSlot.Empty => { s = IoSlot.Empty; },
+        }
+    }
+}
+
+@max_stack(4096)
+pub fn connect(pid: u32, name: u64, access: u32, flags: u32, inout out: u64) -> u32 can(LockLevel <= 1) {
+    if name == 0u64 || pid == 0u32 || flags > 3u32 { return ARG; }
+    return PIPES.with::[u32](|inout r| {
+            var error = 2u32;
+            for i in 0usize..INSTANCES {
+                if r.instances[i].name == name {
+                    error = 231u32;
+                    if transition(r.instances[i].state, CONNECTED) {
+                        let epoch = issue(PIPE, r.serial);
+                        let status = install(inout r, Endpoint { pid: pid, handle: 0u64, index: i,
+                            server: false, epoch: epoch, access: access, mode: 0u32, flags: flags, modes: 0u32 }, false, inout out);
+                        if status != 0u32 { return status; }
+                        r.instances[i].client = pid;
+                        r.instances[i].epoch = epoch;
+                        r.instances[i].state = CONNECTED;
+                        settle(inout r, i, true);
+                        return 0u32;
+                    }
+                }
+            }
+            return error;
+        });
+}
+
+@max_stack(4096)
+fn clear_channels(inout p: Instance) {
+    let outgoing = p.outgoing.capacity;
+    let incoming = p.incoming.capacity;
+    reset(inout p.outgoing, outgoing);
+    reset(inout p.incoming, incoming);
+    p.client = 0u32;
+    p.epoch = 0u64;
+}
+
+@max_stack(4096)
+pub fn disconnect(pid: u32, h: u64) -> u32 can(LockLevel <= 1) {
+    return PIPES.with::[u32](|inout r| {
+            let Some(e) = endpoint(r, pid, h) else { return INVALID; };
+            if !e.server { return INVALID; }
+            if !transition(r.instances[e.index].state, DETACHED) { return 233u32; }
+            settle(inout r, e.index, false);
+            clear_channels(inout r.instances[e.index]);
+            r.instances[e.index].state = DETACHED;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn info(pid: u32, h: u64) -> Info can(LockLevel <= 1) {
+    return PIPES.with::[Info](|inout r| {
+            let Some(e) = endpoint(r, pid, h) else { return Info { error: INVALID, ..default }; };
+            let p = r.instances[e.index];
+            return Info { instance: (e.index as u64) + 1u64, server: p.server, client: p.client, state: p.state,
+                queued: if e.server { available(p.incoming) } else { available(p.outgoing) },
+                first_message: if e.server { first(p.incoming) } else { first(p.outgoing) },
+                mode: e.mode, modes: e.modes, flags: e.flags, is_server: e.server, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn configure(pid: u32, h: u64, modes: u32, mask: u32, flags: u32, mode: u32) -> u32 can(LockLevel <= 1) {
+    if modes > 3u32 || mask > 3u32 || (mode != u32.MAX && mode > 3u32) { return ARG; }
+    return PIPES.with::[u32](|inout r| {
+            let Some(e) = endpoint(r, pid, h) else { return INVALID; };
+            if mode != u32.MAX && (mode & 2u32) != 0u32 && !r.instances[e.index].framed { return ARG; }
+            let i = find(r, pid, h);
+            if i < HANDLES {
+                if let HandleSlot.Open(lease) = inout r.handles[i] {
+                    lease.entry.modes |= modes;
+                    lease.entry.flags = (e.flags & ~mask) | (flags & mask);
+                    if mode != u32.MAX { lease.entry.mode = (e.mode & ~3u32) | mode; }
+                    return 0u32;
+                }
+            }
+            return INVALID;
+        });
+}
+
+@max_stack(4096)
+fn cancel(inout r: Registry, pid: u32, h: u64, over: u64, tid: u64) -> bool {
+    var found = false;
+    for i in 0usize..REQUESTS {
+        if let IoSlot.Live(p) = r.queue[i] {
+            let req = p.request;
+            if p.result.ticket == 0u64 && req.pid == pid && req.handle == h && (over == 0u64 || req.over == over) &&
+            (tid == 0u64 || req.tid == tid) {
+                let s = inout r.queue[i];
+                match move s {
+                    IoSlot.Live(token) => { s = finish(move token, 0u32, CANCELLED, false); found = true; },
+                    IoSlot.Empty => { s = IoSlot.Empty; },
+                }
+            }
+        }
+    }
+    return found;
+}
+
+@max_stack(4096)
+pub fn cancel_io(pid: u32, h: u64, over: u64, tid: u64) -> u32 can(LockLevel <= 1) {
+    return PIPES.with::[u32](|inout r| {
+            if find(r, pid, h) == HANDLES { return INVALID; }
+            if !cancel(inout r, pid, h, over, tid) && tid == 0u64 { return MISSING; }
+            return 0u32;
+        });
+}
+
+// Last live lease on this side determines EOF. Tombstones from a disconnect
+// stay closable and cannot affect a later session, even after instance reuse.
+@max_stack(4096)
+fn remove(inout r: Registry, i: usize, force: bool) -> u32
+requires(i < HANDLES) {
+    var e: Endpoint;
+    {
+        let slot = inout r.handles[i];
+        e = match move slot {
+            HandleSlot.Empty => { slot = HandleSlot.Empty; return INVALID; },
+            HandleSlot.Open(lease) => {
+                if !force && (lease.entry.flags & 2u32) != 0u32 {
+                    slot = HandleSlot.Open(move lease);
+                    return DENIED;
+                }
+                let PipeLease { entry } = move lease;
+                slot = HandleSlot.Empty;
+                entry
+            },
+        };
+    }
+    if e.index >= INSTANCES { return INVALID; }
+    if !force { let _ = cancel(inout r, e.pid, e.handle, 0u64, 0u64); }
+    if !e.server && r.instances[e.index].epoch != e.epoch { return 0u32; }
+    var peer = false;
+    for j in 0usize..HANDLES {
+        if let HandleSlot.Open(other) = r.handles[j] {
+            let x = other.entry;
+            if x.index == e.index && (x.server || x.epoch == r.instances[e.index].epoch) {
+                if x.server == e.server { return 0u32; }
+                peer = true;
+            }
+        }
+    }
+    let p = inout r.instances[e.index];
+    if !peer {
+        p.name = 0u64;
+        p.state = 0u32;
+        clear_channels(inout p);
+    } else if transition(p.state, BROKEN) {
+        p.state = BROKEN;
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn close_pipe(pid: u32, h: u64) -> u32 can(LockLevel <= 1) {
+    return PIPES.with::[u32](|inout r| {
+            let i = find(r, pid, h);
+            if i >= HANDLES { return INVALID; }
+            return remove(inout r, i, false);
+        });
+}
+
+@max_stack(4096)
+pub fn alias(src: u32, h: u64, dst: u32, rights: u32, inherit: bool, options: u32,
+    inherited: bool, inout out: u64) -> u32 can(LockLevel <= 1) {
+    if options > 3u32 { return ARG; }
+    return PIPES.with::[u32](|inout r| {
+            let Some(e) = endpoint(r, src, h) else { return INVALID; };
+            var copy = e;
+            copy.pid = dst;
+            var error = 0u32;
+            if dst == 0u32 { error = INVALID; }
+            else if inherited {
+                if (e.flags & 1u32) == 0u32 || find(r, dst, h) != HANDLES { return DENIED; }
+            } else {
+                if (options & 2u32) == 0u32 { copy.access = rights; }
+                if !permits(e.access, copy.access) { error = DENIED; }
+                copy.flags = if inherit { 1u32 } else { 0u32 };
+            }
+            if error == 0u32 { error = install(inout r, copy, inherited, inout out); }
+            if !inherited && (options & 1u32) != 0u32 {
+                let i = find(r, src, h);
+                if i < HANDLES { let _ = remove(inout r, i, false); }
+            }
+            return error;
+        });
+}
+
+@max_stack(4096)
+pub fn submit_io(req: Request, inout ticket: u64) -> u32 can(LockLevel <= 1) {
+    if req.over < 0x10000u64 || req.over > u64.MAX - 32u64 || req.op < CONNECT || req.op > WRITE ||
+    (req.op == CONNECT && req.length != 0u32) { return ARG; }
+    return PIPES.with::[u32](|inout r| {
+            let Some(e) = endpoint(r, req.pid, req.handle) else { return INVALID; };
+            let state = r.instances[e.index].state;
+            if req.op == CONNECT {
+                if !e.server { return INVALID; }
+                if state == CONNECTED { return 535u32; }
+            } else {
+                if (req.op == READ && (e.access & 1u32) == 0u32) ||
+                (req.op == WRITE && (e.access & 2u32) == 0u32) { return DENIED; }
+                if state != CONNECTED && state != BROKEN { return 233u32; }
+            }
+            var free = REQUESTS;
+            for i in 0usize..REQUESTS {
+                match r.queue[i] {
+                    IoSlot.Empty => { if free == REQUESTS { free = i; } },
+                    IoSlot.Live(p) => {
+                        if p.request.pid == req.pid && p.request.over == req.over { return ARG; }
+                        if p.result.ticket == 0u64 && req.op == CONNECT && p.index == e.index && p.request.op == CONNECT { return BUSY; }
+                    },
+                }
+            }
+            if free >= REQUESTS || r.sequence == u64.MAX { return FULL; }
+            if req.op == CONNECT && transition(state, LISTEN) {
+                settle(inout r, e.index, false);
+                clear_channels(inout r.instances[e.index]);
+                r.instances[e.index].state = LISTEN;
+            }
+            for j in 0usize..REQUESTS {
+                if r.published[j].pid == req.pid && r.published[j].over == req.over {
+                    r.published[j] = Published { ..default };
+                }
+            }
+            let s = inout r.queue[free];
+            match move s {
+                IoSlot.Empty => {
+                    r.sequence += 1u64;
+                    ticket = r.sequence;
+                    s = IoSlot.Live(PendingPipeIo { request: req, ticket: r.sequence, server: e.server,
+                        index: e.index, modes: e.modes, sent: 0u32, result: Completion { ..default }, claimed: false });
+                    return 0u32;
+                },
+                IoSlot.Live(p) => { s = IoSlot.Live(move p); return FULL; },
+            }
+        });
+}
+
+@max_stack(4096)
+fn transfer(inout inst: Instance, server: bool, op: u32, length: u32, sent: u32, message: bool) -> Step {
+    if sent > length || inst.outgoing.head >= FRAMES || inst.outgoing.count > FRAMES ||
+    inst.incoming.head >= FRAMES || inst.incoming.count > FRAMES ||
+    inst.outgoing.used > inst.outgoing.capacity || inst.incoming.used > inst.incoming.capacity {
+        return Step { error: ARG, ..default };
+    }
+    let eof = inst.state == BROKEN;
+    let framed = inst.framed;
+    if op == WRITE {
+        if eof { return Step { error: 109u32, ..default }; }
+        if server { return send(inout inst.outgoing, framed, length, sent); }
+        return send(inout inst.incoming, framed, length, sent);
+    }
+    if server { return receive(inout inst.incoming, framed, message, length, eof); }
+    return receive(inout inst.outgoing, framed, message, length, eof);
+}
+
+@max_stack(4096)
+fn ordered(r: Registry, index: usize, server: bool, op: u32, ticket: u64) -> bool {
+    for i in 0usize..REQUESTS {
+        if let IoSlot.Live(p) = r.queue[i] {
+            if p.result.ticket == 0u64 && (ticket == 0u64 || p.ticket < ticket) && p.server == server && p.index == index && p.request.op == op { return false; }
+        }
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn progress(ticket: u64, immediate: bool) -> Step can(LockLevel <= 1) {
+    return PIPES.with::[Step](|inout r| {
+            for i in 0usize..REQUESTS {
+                if let IoSlot.Live(p) = r.queue[i] {
+                    if p.result.ticket != 0u64 || p.ticket != ticket { continue; }
+                    let req = p.request;
+                    let index = p.index;
+                    let server = p.server;
+                    let sent = p.sent;
+                    if req.op == CONNECT || !ordered(r, index, server, req.op, ticket) {
+                        return Step { error: PENDING, ..default };
+                    }
+                    let Some(e) = endpoint(r, req.pid, req.handle) else { return Step { error: INVALID, ..default }; };
+                    let step = transfer(inout r.instances[index], server, req.op, req.length, sent, (e.mode & 2u32) != 0u32);
+                    if step.error == PENDING {
+                        if let IoSlot.Live(w) = inout r.queue[i] { w.sent = sent + step.bytes; }
+                    } else {
+                        let s = inout r.queue[i];
+                        match move s {
+                            IoSlot.Live(token) => {
+                                let n = if req.op == WRITE && step.error == 0u32 { req.length } else { step.bytes };
+                                s = finish(move token, n, step.error, immediate);
+                            },
+                            IoSlot.Empty => { s = IoSlot.Empty; },
+                        }
+                    }
+                    return step;
+                }
+            }
+            return Step { error: MISSING, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn io_status(pid: u32, h: u64, over: u64) -> Completion can(LockLevel <= 1) {
+    return PIPES.with::[Completion](|inout r| {
+            if pid == 0u32 || over < 0x10000u64 || over > u64.MAX - 32u64 {
+                return Completion { error: ARG, ..default };
+            }
+            for i in 0usize..REQUESTS {
+                if let IoSlot.Live(p) = r.queue[i] {
+                    if p.request.pid == pid && p.request.handle == h && p.request.over == over {
+                        return Completion { error: 996u32, ..default };
+                    }
+                }
+                let a = r.published[i];
+                if a.pid == pid && a.handle == h && a.over == over {
+                    return Completion { bytes: a.bytes, error: a.error, ..default };
+                }
+            }
+            return Completion { error: MISSING, ..default };
+        });
+}
+
+// A claim pins the issuer's retirement. No address is returned. The bridge
+// resolves the ticket against its own pinned buffers, publishes, then acks.
+@max_stack(4096)
+pub fn claim(ticket: u64) -> Completion can(LockLevel <= 1) {
+    return PIPES.with::[Completion](|inout r| {
+            for i in 0usize..REQUESTS {
+                if let IoSlot.Live(a) = inout r.queue[i] {
+                    if claimable(a.result.ticket, ticket, a.claimed) {
+                        a.claimed = true;
+                        return a.result;
+                    }
+                }
+            }
+            return Completion { error: MISSING, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn ack(ticket: u64) -> bool can(LockLevel <= 1) {
+    return PIPES.with::[bool](|inout r| {
+            for i in 0usize..REQUESTS {
+                if let IoSlot.Live(a) = r.queue[i] {
+                    if publishable(a.result.ticket, ticket, a.claimed) {
+                        let j = r.cursor;
+                        r.published[j] = Published { pid: a.request.pid, tid: a.request.tid, handle: a.request.handle,
+                            over: a.request.over, bytes: a.result.bytes, error: a.result.error };
+                        r.cursor = if j + 1usize == REQUESTS { 0usize } else { j + 1usize };
+                        let s = inout r.queue[i];
+                        abandon(move s);
+                        s = IoSlot.Empty;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+fn matches(req: Request, pid: u32, tid: u64) -> bool {
+    return (pid == 0u32 || req.pid == pid) && (tid == 0u64 || req.tid == tid);
+}
+
+// All-or-nothing. BUSY means a bridge worker still owns a publication.
+// pid == 0 is reserved for session reset. tid == 0 retires the whole owner.
+@max_stack(4096)
+pub fn retire_pipe_io(pid: u32, tid: u64) -> u32 can(LockLevel <= 1) {
+    return PIPES.with::[u32](|inout r| {
+            for i in 0usize..REQUESTS {
+                if let IoSlot.Live(a) = r.queue[i] {
+                    if a.claimed && matches(a.request, pid, tid) { return BUSY; }
+                }
+            }
+            for i in 0usize..REQUESTS {
+                let old = r.published[i];
+                if (pid == 0u32 || old.pid == pid) && (tid == 0u64 || old.tid == tid) {
+                    r.published[i] = Published { ..default };
+                }
+                let drop = match r.queue[i] {
+                    IoSlot.Empty => false,
+                    IoSlot.Live(p) => matches(p.request, pid, tid),
+                };
+                if drop {
+                    let s = inout r.queue[i];
+                    abandon(move s);
+                    s = IoSlot.Empty;
+                }
+            }
+            if tid == 0u64 {
+                for i in 0usize..HANDLES {
+                    if let HandleSlot.Open(h) = r.handles[i] {
+                        if pid == 0u32 || h.entry.pid == pid { let _ = remove(inout r, i, true); }
+                    }
+                }
+            }
+            return 0u32;
+        });
+}
+
+// Synchronous calls share both lanes with queued work. Rust handles sleep,
+// shutdown, and retry after a nonzero prefix or an empty blocking poll.
+@max_stack(4096)
+pub fn sync_step(pid: u32, h: u64, op: u32, length: u32, waiting: bool) -> Step can(LockLevel <= 1) {
+    return PIPES.with::[Step](|inout r| {
+            let Some(e) = endpoint(r, pid, h) else { return Step { error: INVALID, ..default }; };
+            let state = r.instances[e.index].state;
+            let nowait = (e.mode & 1u32) != 0u32;
+            if op == CONNECT {
+                if !e.server { return Step { error: INVALID, ..default }; }
+                if state == CONNECTED { return Step { error: if waiting { 0u32 } else { 535u32 }, ..default }; }
+                if transition(state, LISTEN) {
+                    settle(inout r, e.index, false);
+                    clear_channels(inout r.instances[e.index]);
+                    r.instances[e.index].state = LISTEN;
+                }
+                return Step { error: if nowait { 536u32 } else { PENDING }, ..default };
+            }
+            if op != READ && op != WRITE { return Step { error: ARG, ..default }; }
+            if (op == READ && (e.access & 1u32) == 0u32) || (op == WRITE && (e.access & 2u32) == 0u32) {
+                return Step { error: DENIED, ..default };
+            }
+            if state != CONNECTED && state != BROKEN { return Step { error: 233u32, ..default }; }
+            var step = Step { error: PENDING, ..default };
+            if ordered(r, e.index, e.server, op, 0u64) {
+                step = transfer(inout r.instances[e.index], e.server, op, length, 0u32, (e.mode & 2u32) != 0u32);
+            }
+            if step.error == PENDING && step.bytes > 0u32 { step.error = 0u32; }
+            if step.error == PENDING && nowait { step.error = 232u32; }
+            return step;
+        });
+}

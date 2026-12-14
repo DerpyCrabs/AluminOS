@@ -1,5 +1,5 @@
 import transport.{ transfer };
-import std.core.sync.{ LinearOrderedMutex };
+import std.kernel.sync.{ IrqLinearOrderedMutex };
 import ports.{ PendingIo, Packet, reserve, rollback, publish, FULL };
 import bounds.{ MAX_IO, send_stream, post_completion };
 
@@ -65,13 +65,12 @@ linear struct CompletionAction {
     claimed: bool,
 }
 
-// The native backend zero-initializes static mutex storage (Some, tag 0).
-// An all-zero entry must be as vacant as the interpreter's explicit None.
+// Tag 0 (`Empty`) keeps the static table zero-initialized in `.bss`.
 enum Slot { Empty, Waiting(PendingOverlapped), Ready(CompletionAction) }
 
 struct Queue {
     sequence: u64,
-    slots: [Option[Slot]; LIMIT],
+    slots: [Slot; LIMIT],
 }
 
 impl Queue {
@@ -79,16 +78,16 @@ impl Queue {
         let Queue { sequence: _, slots } = move self;
         for slot in move slots {
             match move slot {
-                None | Some(Slot.Empty) => {},
-                Some(Slot.Waiting(p)) => panic("pending OVERLAPPED"),
-                Some(Slot.Ready(a)) => panic("unpublished completion"),
+                Slot.Empty => {},
+                Slot.Waiting(p) => panic("pending OVERLAPPED"),
+                Slot.Ready(a) => panic("unpublished completion"),
             }
         }
     }
 }
 
-static OVERLAPPED_QUEUE: LinearOrderedMutex[Queue, 3] =
-LinearOrderedMutex::[Queue, 3].new(Queue { sequence: 0u64, slots: [None; LIMIT] });
+static OVERLAPPED_QUEUE: IrqLinearOrderedMutex[Queue, 3] =
+IrqLinearOrderedMutex::[Queue, 3].new(Queue { sequence: 0u64, slots: [Slot.Empty; LIMIT] });
 
 fn conflicts(r: Request, old: Request) -> bool {
     if r.pid != old.pid { return false; }
@@ -99,7 +98,7 @@ fn conflicts(r: Request, old: Request) -> bool {
 pub fn reserved(pid: u32, socket: u64) -> bool can(LockLevel <= 3) {
     return OVERLAPPED_QUEUE.with::[bool](|inout q| {
             for i in 0usize..LIMIT {
-                if let Some(Slot.Waiting(p)) = q.slots[i] {
+                if let Slot.Waiting(p) = q.slots[i] {
                     if p.request.pid == pid && p.request.target == socket { return true; }
                 }
             }
@@ -111,9 +110,9 @@ fn insert(inout q: Queue, r: Request, port: u64, key: u64, modes: u32) -> Result
     var free = LIMIT;
     for i in 0usize..LIMIT {
         match q.slots[i] {
-            None | Some(Slot.Empty) => { if free == LIMIT { free = i; } },
-            Some(Slot.Waiting(p)) => { if conflicts(r, p.request) { return Err(INVALID_ARG); } },
-            Some(Slot.Ready(a)) => {
+            Slot.Empty => { if free == LIMIT { free = i; } },
+            Slot.Waiting(p) => { if conflicts(r, p.request) { return Err(INVALID_ARG); } },
+            Slot.Ready(a) => {
                 if a.write.pid == r.pid && a.write.over == r.over { return Err(INVALID_ARG); }
             },
         }
@@ -123,16 +122,16 @@ fn insert(inout q: Queue, r: Request, port: u64, key: u64, modes: u32) -> Result
     ensure(free < LIMIT && q.sequence != u64.MAX, FULL);
     let slot = inout q.slots[free];
     match move slot {
-        None | Some(Slot.Empty) => {
+        Slot.Empty => {
             q.sequence += 1u64;
-            slot = Some(Slot.Waiting(PendingOverlapped {
+            slot = Slot.Waiting(PendingOverlapped {
                     request: r, ticket: q.sequence, io: move io, key: key,
                     skip: (modes & 1u32) != 0u32, sent: 0u32, attached: false,
-                }));
+                });
             return Ok(q.sequence);
         },
-        Some(Slot.Waiting(p)) => { slot = Some(Slot.Waiting(move p)); return Err(FULL); },
-        Some(Slot.Ready(a)) => { slot = Some(Slot.Ready(move a)); return Err(FULL); },
+        Slot.Waiting(p) => { slot = Slot.Waiting(move p); return Err(FULL); },
+        Slot.Ready(a) => { slot = Slot.Ready(move a); return Err(FULL); },
     }
 }
 
@@ -161,21 +160,21 @@ fn nt_status(error: u32) -> u64 {
 
 // The only eliminator for PendingOverlapped. Ready keeps the address and
 // capacity reserved until status has been written outside the critical section.
-fn complete(own p: PendingOverlapped, bytes: u32, error: u32, immediate: bool, retired: bool) -> Option[Slot] {
+fn complete(own p: PendingOverlapped, bytes: u32, error: u32, immediate: bool, retired: bool) -> Slot {
     let PendingOverlapped { request, ticket, io, key, skip, sent: _, attached: _ } = move p;
     let notify = !immediate || error == 0u32;
     let count = if error == 0u32 { bytes } else { 0u32 };
     let packet: Option[Packet] = if post_completion(request.event, immediate, error, skip) {
         Some(Packet { key: key, over: request.over, bytes: count, error: error })
     } else { None };
-    return Some(Slot.Ready(CompletionAction {
+    return Slot.Ready(CompletionAction {
             write: StatusWrite {
                 ticket: ticket, over: request.over, pid: request.pid, tid: request.tid,
                 status: nt_status(error), bytes: count, error: error, retired: retired,
             },
             event: if notify { request.event & ~1u64 } else { 0u64 },
             io: move io, packet: packet, claimed: false,
-        }));
+        });
 }
 
 @repr(C)
@@ -195,7 +194,7 @@ pub struct Progress {
 // stale progress and overtaking an earlier write on the same stream.
 fn progress(inout q: Queue, i: usize, g: Progress, connected: bool) -> u32
 requires(i < LIMIT) {
-    if let Some(Slot.Waiting(p)) = q.slots[i] {
+    if let Slot.Waiting(p) = q.slots[i] {
         let r = p.request;
         if g.error == 0u32 {
             if r.op == ADDRESS_CHANGE && r.generation == g.generation { return PENDING; }
@@ -205,7 +204,7 @@ requires(i < LIMIT) {
             if r.op == SEND || r.op == CONNECT {
                 if !connected { return PENDING; }
                 for j in 0usize..LIMIT {
-                    if let Some(Slot.Waiting(other)) = q.slots[j] {
+                    if let Slot.Waiting(other) = q.slots[j] {
                         if other.ticket < p.ticket && other.request.socket == r.socket &&
                         (other.request.op == CONNECT || other.request.op == SEND) { return PENDING; }
                     }
@@ -214,7 +213,7 @@ requires(i < LIMIT) {
                 let next = send_stream(p.sent, r.length, g.queued, g.window);
                 if g.bytes != next - p.sent { return INVALID_ARG; }
                 if next != r.length {
-                    if let Some(Slot.Waiting(w)) = inout q.slots[i] { w.sent = next; }
+                    if let Slot.Waiting(w) = inout q.slots[i] { w.sent = next; }
                     return PENDING;
                 }
             }
@@ -222,20 +221,20 @@ requires(i < LIMIT) {
     }
     let slot = inout q.slots[i];
     match move slot {
-        Some(Slot.Waiting(p)) => {
+        Slot.Waiting(p) => {
             let count = if p.request.op == SEND || p.request.op == CONNECT { p.request.length } else { g.bytes };
             slot = complete(move p, count, g.error, g.immediate, false);
             return 0u32;
         },
-        None | Some(Slot.Empty) => { slot = None; return MISSING; },
-        Some(Slot.Ready(a)) => { slot = Some(Slot.Ready(move a)); return MISSING; },
+        Slot.Empty => { slot = Slot.Empty; return MISSING; },
+        Slot.Ready(a) => { slot = Slot.Ready(move a); return MISSING; },
     }
 }
 
 pub fn publish_ready(pid: u32, socket: u64, g: Progress, connected: bool) -> u32 can(LockLevel <= 3) {
     return OVERLAPPED_QUEUE.with::[u32](|inout q| {
             for i in 0usize..LIMIT {
-                if let Some(Slot.Waiting(p)) = q.slots[i] {
+                if let Slot.Waiting(p) = q.slots[i] {
                     if p.ticket == g.ticket && p.request.pid == pid && p.request.socket == socket {
                         return progress(inout q, i, g, connected);
                     }
@@ -248,7 +247,7 @@ pub fn publish_ready(pid: u32, socket: u64, g: Progress, connected: bool) -> u32
 pub fn attach(pid: u32, socket: u64, target: u64, ticket: u64, token: u64) -> bool can(LockLevel <= 3) {
     return OVERLAPPED_QUEUE.with::[bool](|inout q| {
             for i in 0usize..LIMIT {
-                if let Some(Slot.Waiting(p)) = inout q.slots[i] {
+                if let Slot.Waiting(p) = inout q.slots[i] {
                     if p.ticket == ticket && p.request.pid == pid && p.request.socket == socket &&
                     p.request.op == ACCEPT && p.request.target == target && !p.attached {
                         if token != 0u64 && !transfer(socket, target, token) { return false; }
@@ -267,22 +266,22 @@ pub fn cancel(pid: u32, socket: u64, over: u64, tid: u32, closing: bool, retirin
             for i in 0usize..LIMIT {
                 let slot = inout q.slots[i];
                 match move slot {
-                    Some(Slot.Waiting(p)) => {
+                    Slot.Waiting(p) => {
                         let r = p.request;
                         if r.pid == pid && (retiring || r.socket == socket || (closing && r.target == socket)) &&
                         (over == 0u64 || r.over == over) && (tid == 0u32 || tid == r.tid) {
                             slot = complete(move p, 0u32, CANCELLED, false, retiring);
                             count = saturating_add(count, 1u32);
-                        } else { slot = Some(Slot.Waiting(move p)); }
+                        } else { slot = Slot.Waiting(move p); }
                     },
-                    Some(Slot.Ready(a)) => {
+                    Slot.Ready(a) => {
                         var action = move a;
                         if retiring && action.write.pid == pid && (tid == 0u32 || action.write.tid == tid) {
                             action.write.retired = true;
                         }
-                        slot = Some(Slot.Ready(move action));
+                        slot = Slot.Ready(move action);
                     },
-                    None | Some(Slot.Empty) => { slot = None; },
+                    Slot.Empty => { slot = Slot.Empty; },
                 }
             }
             return count;
@@ -294,7 +293,7 @@ pub fn cancel(pid: u32, socket: u64, over: u64, tid: u32, closing: bool, retirin
 pub fn claim(ticket: u64) -> StatusWrite can(LockLevel <= 3) {
     return OVERLAPPED_QUEUE.with::[StatusWrite](|inout q| {
             for i in 0usize..LIMIT {
-                if let Some(Slot.Ready(a)) = inout q.slots[i] {
+                if let Slot.Ready(a) = inout q.slots[i] {
                     if !a.claimed && (ticket == 0u64 || ticket == a.write.ticket) {
                         a.claimed = true;
                         return a.write;
@@ -309,30 +308,30 @@ pub fn flush_notifications(ticket: u64, inout wake: WakeList) -> u32 can(LockLev
     wake = WakeList { ..default };
     return OVERLAPPED_QUEUE.with::[u32](|inout q| {
             for i in 0usize..LIMIT {
-                if let Some(Slot.Ready(a)) = q.slots[i] {
+                if let Slot.Ready(a) = q.slots[i] {
                     if a.write.ticket != ticket || !a.claimed { continue; }
                 } else { continue; }
                 let slot = inout q.slots[i];
                 match move slot {
-                    Some(Slot.Ready(a)) => {
+                    Slot.Ready(a) => {
                         let CompletionAction { write, event, io, packet, claimed } = move a;
                         match publish(move io, packet) {
                             Ok(signal) => {
-                                slot = None;
+                                slot = Slot.Empty;
                                 wake.event = event;
                                 wake.signal = signal;
                                 return 0u32;
                             },
                             Err(retry) => {
-                                slot = Some(Slot.Ready(CompletionAction {
+                                slot = Slot.Ready(CompletionAction {
                                     write: write, event: event, io: move retry, packet: packet, claimed: claimed,
-                                }));
+                                });
                                 return FULL;
                             },
                         }
                     },
-                    Some(Slot.Waiting(p)) => { slot = Some(Slot.Waiting(move p)); return MISSING; },
-                    None | Some(Slot.Empty) => { slot = None; return MISSING; },
+                    Slot.Waiting(p) => { slot = Slot.Waiting(move p); return MISSING; },
+                    Slot.Empty => { slot = Slot.Empty; return MISSING; },
                 }
             }
             return MISSING;

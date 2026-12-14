@@ -1,0 +1,263 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex, IrqOrderedMutex };
+import arithmetic.{ endpoint, next_index, next_phase, distance };
+
+const OWNERS: usize = 64usize;
+const PAIRS: usize = 17usize;
+
+// A tag is a generational handle. Reserve its low 16-bit pool index
+// across all queues, including while a failed reset is quarantined.
+static PINS: IrqOrderedMutex[[u64; 1024], 3] =
+IrqOrderedMutex::[[u64; 1024], 3].new([0u64; 1024]);
+
+@max_stack(4096)
+fn pin(tag: u64, claim: bool) -> bool can(LockLevel <= 3) {
+    return PINS.with::[bool](|inout words| {
+            let i = ((tag >> 6u64) & 1023u64) as usize;
+            let bit = 1u64 << (tag & 63u64);
+            if ((words[i] & bit) != 0u64) == claim { return false; }
+            words[i] = words[i] ^ bit;
+            return true;
+        });
+}
+
+@repr(C)
+pub struct NvmeReceipt {
+    pub tag: u64 = 0u64,
+    pub sector: u64 = 0u64,
+    pub sectors: u32 = 0u32,
+    pub cid: u16 = 0u16,
+    pub sq_index: u16 = 0u16,
+    pub tail: u16 = 0u16,
+    pub cq_head: u16 = 0u16,
+    pub phase: bool = false,
+    pub fault: bool = false,
+}
+
+pub linear struct NvmeCmdLease {
+    cmd: NvmeReceipt,
+    position: u64,
+}
+
+enum Slot { Empty, Live(NvmeCmdLease) }
+
+struct Pair {
+    epoch: u64,
+    mode: u32,
+    depth: usize,
+    tail: usize,
+    sq_head: usize,
+    reserved: u64,
+    published: u64,
+    consumed: u64,
+    cq_head: usize,
+    phase: bool,
+    next_cid: u16,
+    pending: usize,
+    slots: [Slot; OWNERS],
+}
+
+// The SDK requires a disposer even for permanent kernel statics.
+// Never silently abandon a table, including its outstanding DMA pins.
+@max_stack(4096)
+impl Pair {
+    pub fn dispose(own self) can(Panic) {
+        panic("permanent DMA table");
+    }
+}
+
+// Each linear mutex is constructed independently. Only the empty
+// unit variant may be repeated in the static slot initializer.
+struct Queue { lock: IrqLinearOrderedMutex[Pair, 4] }
+
+@max_stack(4096)
+impl Queue {
+    fn new() -> Queue {
+        return Queue { lock: IrqLinearOrderedMutex::[Pair, 4].new(Pair {
+                    epoch: 0, mode: 0, depth: 0, tail: 0, sq_head: 0, reserved: 0, published: 0,
+                    consumed: 0, cq_head: 0, phase: false, next_cid: 0, pending: 0, slots: [Slot.Empty; OWNERS],
+                }) };
+    }
+}
+
+static QUEUES: [Queue; PAIRS] = [
+    Queue.new(),
+    Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(),
+    Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(), Queue.new(),
+];
+
+@max_stack(4096)
+pub fn nv_open(q: usize, epoch: u64, depth: usize) -> bool can(LockLevel <= 4) {
+    if q >= PAIRS || depth < 2usize || depth > 65536usize { return false; }
+    return QUEUES[q].lock.with::[bool](|inout p| {
+            if epoch <= p.epoch || p.pending != 0usize || (p.mode != 0u32 && p.mode != 3u32) { return false; }
+            p.epoch = epoch;
+            p.mode = 1u32;
+            p.depth = depth;
+            p.tail = 0usize;
+            p.sq_head = 0usize;
+            p.reserved = 0u64;
+            p.published = 0u64;
+            p.consumed = 0u64;
+            p.cq_head = 0usize;
+            p.phase = true;
+            return true;
+        });
+}
+
+// The low six CID bits address the request/PRP owner, never the SQ slot.
+// Search at most one revolution. An old out-of-order command keeps its
+// owner even when the device has consumed many later SQ entries.
+@max_stack(4096)
+fn reserve(inout p: Pair, q: usize, tag: u64, sector: u64, sectors: u32) -> NvmeReceipt can(LockLevel <= 3)
+ensures(result.tag == 0u64 || (result.tag == tag && result.sector == sector && result.sectors == sectors &&
+    p.pending <= OWNERS && p.tail < p.depth))
+{
+    let n = p.depth;
+    if n < 2usize || p.tail >= n || p.reserved == u64.MAX || p.consumed > p.reserved ||
+    p.reserved - p.consumed >= ((n - 1usize) as u64) || p.pending >= n - 1usize ||
+    p.pending >= OWNERS || (q == 0usize && p.pending != 0usize) { return NvmeReceipt { ..default }; }
+    var cid = p.next_cid;
+    var found = false;
+    for step in 0usize..OWNERS {
+        let candidate = p.next_cid +% (step as u16);
+        match p.slots[(candidate as usize) % OWNERS] {
+            Slot.Empty => { found = true; cid = candidate; break; },
+            Slot.Live(_) => {},
+        }
+    }
+    if !found { return NvmeReceipt { ..default }; }
+    let tail = next_index(p.tail, n);
+    let cmd = NvmeReceipt { tag: tag, sector: sector, sectors: sectors, cid: cid, sq_index: p.tail as u16,
+        tail: tail as u16, cq_head: p.cq_head as u16, phase: p.phase, ..default };
+    let slot = inout p.slots[(cid as usize) % OWNERS];
+    match move slot {
+        Slot.Live(l) => { slot = Slot.Live(move l); return NvmeReceipt { ..default }; },
+        Slot.Empty => {
+            if !pin(tag, true) { slot = Slot.Empty; return NvmeReceipt { ..default }; }
+            slot = Slot.Live(NvmeCmdLease { cmd: cmd, position: p.reserved });
+            p.tail = tail;
+            p.reserved += 1u64;
+            p.pending += 1usize;
+            p.next_cid = cid +% 1u16;
+            return cmd;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn nv_submit(q: usize, epoch: u64, tag: u64, sector: u64, sectors: u32) -> NvmeReceipt can(LockLevel <= 4) {
+    if q >= PAIRS || tag == 0u64 || (sectors == 0u32 && sector != 0u64) ||
+    endpoint(sector, sectors as u64) == None { return NvmeReceipt { ..default }; }
+    return QUEUES[q].lock.with::[NvmeReceipt](|inout p| {
+            if epoch != p.epoch || p.mode != 1u32 { return NvmeReceipt { ..default }; }
+            return reserve(inout p, q, tag, sector, sectors);
+        });
+}
+
+// Called after the corresponding SQ doorbell has succeeded.
+@max_stack(4096)
+pub fn nv_publish(q: usize, epoch: u64, tail: usize) -> bool can(LockLevel <= 4) {
+    if q >= PAIRS { return false; }
+    return QUEUES[q].lock.with::[bool](|inout p| {
+            if epoch != p.epoch || p.mode != 1u32 || tail != p.tail { return false; }
+            p.published = p.reserved;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn fault(inout p: Pair) -> NvmeReceipt
+ensures(result.fault && result.tag == 0u64 && p.mode == 2u32)
+{
+    p.mode = 2u32;
+    return NvmeReceipt { fault: true, ..default };
+}
+
+@max_stack(4096)
+fn retire(own lease: NvmeCmdLease, head: usize, phase: bool) -> NvmeReceipt can(LockLevel <= 3)
+ensures(result.phase == phase && result.cq_head == (head as u16))
+{
+    let NvmeCmdLease { cmd, position: _ } = move lease;
+    let _ = pin(cmd.tag, false);
+    var receipt = cmd;
+    receipt.cq_head = head as u16;
+    receipt.phase = phase;
+    return receipt;
+}
+
+@max_stack(4096)
+fn complete(inout p: Pair, cid: u16, sq_head: usize) -> NvmeReceipt can(LockLevel <= 3)
+ensures(result.fault || (p.consumed <= p.published && p.cq_head < p.depth && p.sq_head < p.depth))
+{
+    let n = p.depth;
+    let h = p.cq_head;
+    let prev = p.sq_head;
+    if n < 2usize || n > 65536usize || h >= n || prev >= n || sq_head >= n ||
+    p.pending == 0usize || p.consumed > p.published { return fault(inout p); }
+    let delta = distance(prev, sq_head, n) as u64;
+    if delta > p.published - p.consumed { return fault(inout p); }
+    let upto = p.consumed + delta;
+    let i = (cid as usize) % OWNERS;
+    match p.slots[i] {
+        Slot.Empty => return fault(inout p),
+        Slot.Live(l) => {
+            if l.cmd.cid != cid || l.position >= upto { return fault(inout p); }
+        },
+    }
+    let slot = inout p.slots[i];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; p.mode = 2u32; return NvmeReceipt { fault: true, ..default }; },
+        Slot.Live(l) => {
+            slot = Slot.Empty;
+            p.consumed = upto;
+            p.sq_head = sq_head;
+            p.pending -= 1usize;
+            p.phase = next_phase(h, n, p.phase);
+            p.cq_head = next_index(h, n);
+            return retire(move l, p.cq_head, p.phase);
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn nv_complete(q: usize, epoch: u64, index: usize, phase: bool, sqid: usize, sq_head: usize, cid: u16)
+-> NvmeReceipt can(LockLevel <= 4) {
+    if q >= PAIRS { return NvmeReceipt { ..default }; }
+    return QUEUES[q].lock.with::[NvmeReceipt](|inout p| {
+            if p.epoch != epoch || p.mode != 1u32 || index != p.cq_head || phase != p.phase {
+                return NvmeReceipt { ..default };
+            }
+            if sqid != q { return fault(inout p); }
+            return complete(inout p, cid, sq_head);
+        });
+}
+
+@max_stack(4096)
+pub fn nv_stop(q: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 4) {
+    if q >= PAIRS { return false; }
+    return QUEUES[q].lock.with::[bool](|inout p| {
+            if epoch != p.epoch || (p.mode != 1u32 && p.mode != 2u32) { return false; }
+            p.mode = if fenced { 3u32 } else { 2u32 };
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn nv_drain(q: usize, epoch: u64) -> NvmeReceipt can(LockLevel <= 4) {
+    if q >= PAIRS { return NvmeReceipt { ..default }; }
+    return QUEUES[q].lock.with::[NvmeReceipt](|inout p| {
+            if epoch != p.epoch || p.mode != 3u32 || p.pending == 0usize { return NvmeReceipt { ..default }; }
+            for i in 0usize..OWNERS {
+                let slot = inout p.slots[i];
+                match move slot {
+                    Slot.Empty => { slot = Slot.Empty; },
+                    Slot.Live(l) => {
+                        slot = Slot.Empty;
+                        p.pending -= 1usize;
+                        return retire(move l, p.cq_head, p.phase);
+                    },
+                }
+            }
+            return NvmeReceipt { ..default };
+        });
+}

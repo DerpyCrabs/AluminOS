@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+static LOW: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4003. Never wait for a device under an IRQ-masked lock.
+@max_stack(4096)
+@irq_handler
+fn wait(park: fn() -> u32 can(Block)) -> u32 can(Block, LockLevel <= 2) {
+    return LOW.with::[u32](|inout n| { return park(); });
+}

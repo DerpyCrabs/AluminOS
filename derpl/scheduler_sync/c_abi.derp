@@ -1,28 +1,9 @@
-import std.kernel.arch.{ irq_save, irq_restore, irqs_enabled };
+import std.kernel.arch.{ irqs_enabled };
+import std.kernel.sync.{ SavedIrqMask };
 import std.core.sync.{ IrqGuard };
 import runqueue.{ Entity, enqueue, select, account };
 import waits.{ WakeList, observe, register, finish, signal, INVALID };
 import apc.{ Apc, attach, queue_io_apc, retire_thread, take, deliver, complete };
-
-// This is the only platform boundary. Save the actual IF/DAIF before issuing
-// the proof. Nested acquisitions restore the caller's original interrupt state.
-@proof_cap(IrqMasked)
-@not_send
-@not_sync
-linear struct LocalMask { flags: u64 }
-
-@max_stack(4096)
-fn mask() -> LocalMask can(Asm, IrqUnsafe) {
-    var flags = 0u64;
-    comptime if is_freestanding() { flags = irq_save(); }
-    return trust(Assume) { LocalMask { flags: flags } };
-}
-
-@max_stack(4096)
-fn restore(own token: LocalMask) can(Asm, IrqUnsafe) {
-    let LocalMask { flags } = move token;
-    comptime if is_freestanding() { irq_restore(flags); }
-}
 
 @max_stack(4096)
 fn can_park() -> bool can(Asm) {
@@ -39,41 +20,41 @@ pub fn host_guard() -> Option[IrqGuard] {
 
 @export("C")
 @max_stack(4096)
-pub fn alum_rq_enqueue(cpu: usize, e: Entity, waking: bool) -> bool can(Asm, IrqUnsafe, LockLevel <= 3) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_rq_enqueue(cpu: usize, e: Entity, waking: bool) -> bool can(LockLevel <= 3) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return enqueue(cpu, e, waking);
 }
 
 @export("C")
 @max_stack(4096)
-pub fn alum_rq_pick(cpu: usize, critical_budget: bool) -> u64 can(Asm, IrqUnsafe, LockLevel <= 3) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_rq_pick(cpu: usize, critical_budget: bool) -> u64 can(LockLevel <= 3) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return select(cpu, critical_budget);
 }
 
 @export("C")
 @max_stack(4096)
-pub fn alum_rq_finish(cpu: usize, elapsed_ns: u64, sleep: bool) -> Entity can(Asm, IrqUnsafe, LockLevel <= 3) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_rq_finish(cpu: usize, elapsed_ns: u64, sleep: bool) -> Entity can(LockLevel <= 3) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return account(cpu, elapsed_ns, sleep);
 }
 
 @export("C")
 @max_stack(4096)
-pub fn alum_wait_epoch(slot: usize) -> u64 can(Asm, IrqUnsafe, LockLevel <= 2) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_wait_epoch(slot: usize) -> u64 can(LockLevel <= 2) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return observe(slot);
 }
 
 @export("C")
 @max_stack(4096)
-pub fn alum_wake(slot: usize, tid: u64, mode: u32, all: bool) -> WakeList can(Asm, IrqUnsafe, LockLevel <= 2) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_wake(slot: usize, tid: u64, mode: u32, all: bool) -> WakeList can(LockLevel <= 2) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return signal(slot, tid, mode, all);
 }
 
@@ -84,17 +65,17 @@ pub fn alum_wake(slot: usize, tid: u64, mode: u32, all: bool) -> WakeList can(As
 @export("C")
 @max_stack(4096)
 pub fn alum_wait(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool,
-    ctx: u64, park: fn(u64) -> u32 can(Block, LockLevel <= 3)) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    ctx: u64, park: fn(u64) -> u32 can(Block, LockLevel <= 3)) -> u32 can(Asm, Block, LockLevel <= 3) {
     if !can_park() { return INVALID; }
-    let guard = mask();
+    let guard = SavedIrqMask.mask();
     let admission = register(slot, tid, mode, seen, try_only);
-    restore(move guard);
+    (move guard).restore();
     match move admission {
         Err(code) => return code,
         Ok(ticket) => {
             let reason = park(ctx);
-            let final_guard = mask();
-            defer restore(move final_guard);
+            let final_guard = SavedIrqMask.mask();
+            defer (move final_guard).restore();
             return finish(move ticket, reason);
         }
     }
@@ -102,42 +83,42 @@ pub fn alum_wait(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool,
 
 @export("C")
 @max_stack(4096)
-pub fn alum_apc_attach(slot: usize, owner: u64) -> bool can(Asm, IrqUnsafe, LockLevel <= 1) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_apc_attach(slot: usize, owner: u64) -> bool can(LockLevel <= 1) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return attach(slot, owner);
 }
 
 @export("C")
 @max_stack(4096)
-pub fn alum_apc_queue(slot: usize, owner: u64, item: Apc) -> bool can(Asm, IrqUnsafe, LockLevel <= 1) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_apc_queue(slot: usize, owner: u64, item: Apc) -> bool can(LockLevel <= 1) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return queue_io_apc(slot, owner, item);
 }
 
 @export("C")
 @max_stack(4096)
-pub fn alum_apc_retire(slot: usize, owner: u64) -> bool can(Asm, IrqUnsafe, LockLevel <= 1) {
-    let g = mask();
-    defer restore(move g);
+pub fn alum_apc_retire(slot: usize, owner: u64) -> bool can(LockLevel <= 1) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
     return retire_thread(slot, owner);
 }
 
 @max_stack(4096)
 fn dispatch(slot: usize, owner: u64, ctx: u64,
-    invoke: fn(u64, u64, u32, u64, u64) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3)) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
-    let g = mask();
+    invoke: fn(u64, u64, u32, u64, u64) -> u32 can(Asm, Block, LockLevel <= 3)) -> u32 can(Asm, Block, LockLevel <= 3) {
+    let g = SavedIrqMask.mask();
     let snapshot = take(slot, owner);
-    restore(move g);
+    (move g).restore();
     match move snapshot {
         Err(status) => return status,
         Ok(batch) => {
             let done = deliver(move batch, |item| {
                     let _ = invoke(ctx, item.routine, item.error, item.bytes, item.over);
                 });
-            let last = mask();
-            defer restore(move last);
+            let last = SavedIrqMask.mask();
+            defer (move last).restore();
             let _ = complete(move done);
             return 0xc0u32;
         }
@@ -150,8 +131,8 @@ fn dispatch(slot: usize, owner: u64, ctx: u64,
 @export("C")
 @max_stack(4096)
 pub fn alum_alertable_wait(slot: usize, owner: u64, ctx: u64,
-    park: fn(u64) -> u32 can(Block, LockLevel <= 3), invoke: fn(u64, u64, u32, u64, u64) -> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3))
--> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+    park: fn(u64) -> u32 can(Block, LockLevel <= 3), invoke: fn(u64, u64, u32, u64, u64) -> u32 can(Asm, Block, LockLevel <= 3))
+-> u32 can(Asm, Block, LockLevel <= 3) {
     if !can_park() || slot >= 512usize { return u32.MAX; }
     let first = dispatch(slot, owner, ctx, invoke);
     if first != 0u32 { return first; }
@@ -173,19 +154,19 @@ pub fn alum_cv_sleep(slot: usize, tid: u64, seen: u64, ctx: u64,
     unlock: fn(u64) -> u32 can(Block, LockLevel <= 3),
     park: fn(u64) -> u32 can(Block, LockLevel <= 3),
     relock: fn(u64, u32) -> u32 can(Block, LockLevel <= 3))
--> u32 can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+-> u32 can(Asm, Block, LockLevel <= 3) {
     if !can_park() { return INVALID; }
-    let g = mask();
+    let g = SavedIrqMask.mask();
     let admission = register(slot, tid, 0u32, seen, false);
-    restore(move g);
+    (move g).restore();
     match move admission {
         Err(code) => return code,
         Ok(ticket) => {
             let cookie = unlock(ctx);
             let reason = if cookie != 0u32 { park(ctx) } else { INVALID };
-            let last = mask();
+            let last = SavedIrqMask.mask();
             let status = finish(move ticket, reason);
-            restore(move last);
+            (move last).restore();
             if cookie == 0u32 || relock(ctx, cookie) == 0u32 { return INVALID; }
             return status;
         }

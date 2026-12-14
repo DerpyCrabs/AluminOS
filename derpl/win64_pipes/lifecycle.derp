@@ -1,0 +1,307 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import bounds.{ ALL, ARG, INVALID, BUSY, FULL };
+import handles.{ Target, open_process, resolve, duplicate, referenced, close };
+import pipes.{ Request, Create, create, connect, alias, submit_io, retire_pipe_io };
+
+const CHILDREN: usize = 512usize;
+const THREADS: usize = 1024usize;
+const ACTIVE: u32 = 259u32;
+
+struct Child {
+    pid: u32 = 0u32,
+    event: u64 = 0u64,
+    code: u32 = 0u32,
+    exited: bool = false,
+    terminated: bool = false,
+    retired: bool = false,
+}
+struct Thread {
+    pid: u32 = 0u32,
+    tid: u64 = 0u64,
+    cancelled: bool = false,
+    draining: bool = false,
+}
+struct Family {
+    primary: u32,
+    event: u64,
+    children: [Child; CHILDREN],
+    threads: [Thread; THREADS],
+}
+
+static FAMILY: IrqOrderedMutex[Family, 2] =
+IrqOrderedMutex::[Family, 2].new(Family { primary: 0u32, event: 0u64,
+        children: [Child { ..default }; CHILDREN], threads: [Thread { ..default }; THREADS] });
+
+@repr(C)
+pub struct Exit {
+    pub pid: u32 = 0u32,
+    pub error: u32 = 0u32,
+    pub event: u64 = 0u64,
+    pub primary: bool = false,
+    pub last: bool = false,
+}
+
+@max_stack(4096)
+fn child(f: Family, pid: u32) -> usize
+ensures(result <= CHILDREN) {
+    for i in 0usize..CHILDREN {
+        if f.children[i].pid == pid { return i; }
+    }
+    return CHILDREN;
+}
+
+@max_stack(4096)
+fn live(f: Family, pid: u32) -> bool {
+    if pid == 0u32 { return false; }
+    if pid == f.primary { return true; }
+    let i = child(f, pid);
+    return i < CHILDREN && !f.children[i].exited;
+}
+
+@max_stack(4096)
+fn thread(f: Family, tid: u64) -> usize
+ensures(result <= THREADS) {
+    for i in 0usize..THREADS {
+        if f.threads[i].tid == tid { return i; }
+    }
+    return THREADS;
+}
+
+@max_stack(4096)
+pub fn init(pid: u32, event: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if f.primary != 0u32 && pid != 0u32 { return BUSY; }
+            if pid == 0u32 {
+                let status = retire_pipe_io(0u32, 0u64);
+                if status != 0u32 { return status; }
+                let _ = close(0u32, 0u64);
+                for i in 0usize..CHILDREN { f.children[i] = Child { ..default }; }
+                for i in 0usize..THREADS { f.threads[i] = Thread { ..default }; }
+            }
+            f.primary = pid;
+            f.event = event;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn register_child(owner: u32, pid: u32, event: u64, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, owner) || pid == 0u32 || pid == f.primary || child(f, pid) != CHILDREN { return ARG; }
+            let i = child(f, 0u32);
+            if i >= CHILDREN { return FULL; }
+            let error = open_process(owner, pid, ALL, inout out);
+            if error == 0u32 { f.children[i] = Child { pid: pid, event: event, ..default }; }
+            return error;
+        });
+}
+
+@max_stack(4096)
+pub fn reap(pid: u32) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            let i = child(f, pid);
+            if pid == 0u32 || i >= CHILDREN { return INVALID; }
+            if !f.children[i].retired || referenced(pid) { return BUSY; }
+            f.children[i] = Child { ..default };
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn open(owner: u32, pid: u32, rights: u32, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, owner) || pid == 0u32 || (pid != f.primary && child(f, pid) == CHILDREN) { return INVALID; }
+            return open_process(owner, pid, rights, inout out);
+        });
+}
+
+@max_stack(4096)
+pub fn duplicate_process_handle(owner: u32, src: u64, h: u64, dst: u64, rights: u32, options: u32,
+    inout out: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, owner) { return INVALID; }
+            return duplicate(owner, src, h, dst, rights, options, inout out, |pid| { return live(f, pid); });
+        });
+}
+
+@max_stack(4096)
+pub fn target(owner: u32, h: u64, access: u32) -> Target can(LockLevel <= 2) {
+    return FAMILY.with::[Target](|inout f| {
+            if !live(f, owner) { return Target { error: INVALID, ..default }; }
+            return resolve(owner, h, access);
+        });
+}
+
+@max_stack(4096)
+pub fn close_process_handle(owner: u32, h: u64) -> bool can(LockLevel <= 2) {
+    if owner == 0u32 || h == 0u64 || h == u64.MAX { return false; }
+    return FAMILY.with::[bool](|inout f| { return close(owner, h); });
+}
+
+@max_stack(4096)
+pub fn get_exit_code(owner: u32, h: u64, inout code: u32) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, owner) { return INVALID; }
+            let t = resolve(owner, h, 0x1000u32);
+            if t.error != 0u32 { return t.error; }
+            if t.pid == f.primary { code = ACTIVE; return 0u32; }
+            let i = child(f, t.pid);
+            if i >= CHILDREN { return INVALID; }
+            code = if f.children[i].exited { f.children[i].code } else { ACTIVE };
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn wait_event(owner: u32, h: u64) -> u64 can(LockLevel <= 2) {
+    return FAMILY.with::[u64](|inout f| {
+            if !live(f, owner) { return 0u64; }
+            let t = resolve(owner, h, 0x100000u32);
+            if t.error != 0u32 { return 0u64; }
+            if t.pid == f.primary { return f.event; }
+            let i = child(f, t.pid);
+            if i >= CHILDREN { return 0u64; }
+            return f.children[i].event;
+        });
+}
+
+@max_stack(4096)
+pub fn register_thread(pid: u32, tid: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, pid) || tid == 0u64 || thread(f, tid) != THREADS { return ARG; }
+            let i = thread(f, 0u64);
+            if i >= THREADS { return FULL; }
+            f.threads[i] = Thread { pid: pid, tid: tid, ..default };
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn thread_cancelled(tid: u64) -> bool can(LockLevel <= 2) {
+    return FAMILY.with::[bool](|inout f| {
+            let i = thread(f, tid);
+            return i < THREADS && f.threads[i].cancelled;
+        });
+}
+
+@max_stack(4096)
+pub fn next_cancelled(pid: u32, after: u64) -> u64 can(LockLevel <= 2) {
+    return FAMILY.with::[u64](|inout f| {
+            var next = 0u64;
+            for i in 0usize..THREADS {
+                let t = f.threads[i];
+                if t.pid == pid && t.cancelled && t.tid > after && (next == 0u64 || t.tid < next) { next = t.tid; }
+            }
+            return next;
+        });
+}
+
+@max_stack(4096)
+fn finalize(inout f: Family, i: usize) -> Exit can(LockLevel <= 1)
+requires(i < CHILDREN) {
+    let pid = f.children[i].pid;
+    let status = retire_pipe_io(pid, 0u64);
+    if status != 0u32 { return Exit { error: status, ..default }; }
+    let _ = close(pid, 0u64);
+    f.children[i].retired = true;
+    return Exit { pid: pid, event: f.children[i].event, last: true, ..default };
+}
+
+@max_stack(4096)
+fn stop(inout f: Family, pid: u32, code: u32, terminate: bool) -> Exit can(LockLevel <= 1) {
+    let i = child(f, pid);
+    if pid == 0u32 || i >= CHILDREN || f.children[i].exited { return Exit { error: INVALID, ..default }; }
+    var waiting = false;
+    for j in 0usize..THREADS {
+        if f.threads[j].pid == pid {
+            f.threads[j].cancelled = true;
+            waiting = true;
+        }
+    }
+    if !waiting {
+        let done = finalize(inout f, i);
+        if done.error != 0u32 { return done; }
+    }
+    f.children[i].exited = true;
+    f.children[i].code = code;
+    f.children[i].terminated = terminate;
+    return Exit { pid: pid, last: !waiting, event: if waiting { 0u64 } else { f.children[i].event }, ..default };
+}
+
+@max_stack(4096)
+pub fn mark_child_exited(pid: u32, code: u32) -> Exit can(LockLevel <= 2) {
+    return FAMILY.with::[Exit](|inout f| { return stop(inout f, pid, code, false); });
+}
+
+@max_stack(4096)
+pub fn terminate_process_handle(owner: u32, h: u64, code: u32) -> Exit can(LockLevel <= 2) {
+    return FAMILY.with::[Exit](|inout f| {
+            if !live(f, owner) { return Exit { error: INVALID, ..default }; }
+            let t = resolve(owner, h, 1u32);
+            if t.error != 0u32 { return Exit { error: t.error, ..default }; }
+            if t.pid == f.primary { return Exit { pid: t.pid, primary: true, ..default }; }
+            return stop(inout f, t.pid, code, true);
+        });
+}
+
+@max_stack(4096)
+pub fn retire(tid: u64, io_only: bool) -> Exit can(LockLevel <= 2) {
+    return FAMILY.with::[Exit](|inout f| {
+            let i = thread(f, tid);
+            if tid == 0u64 || i >= THREADS { return Exit { error: INVALID, ..default }; }
+            let pid = f.threads[i].pid;
+            f.threads[i].draining = true;
+            let error = retire_pipe_io(pid, tid);
+            if error != 0u32 || io_only { return Exit { pid: pid, error: error, ..default }; }
+            var last = f.threads[i].cancelled;
+            for j in 0usize..THREADS {
+                if i != j && f.threads[j].pid == pid { last = false; }
+            }
+            if last {
+                let k = child(f, pid);
+                if k >= CHILDREN { return Exit { error: INVALID, ..default }; }
+                let done = finalize(inout f, k);
+                if done.error != 0u32 { return done; }
+                f.threads[i] = Thread { ..default };
+                return done;
+            }
+            f.threads[i] = Thread { ..default };
+            return Exit { pid: pid, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn server(c: Create, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, c.pid) { return INVALID; }
+            return create(c, inout out);
+        });
+}
+
+@max_stack(4096)
+pub fn client(pid: u32, name: u64, access: u32, flags: u32, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, pid) { return INVALID; }
+            return connect(pid, name, access, flags, inout out);
+        });
+}
+
+@max_stack(4096)
+pub fn duplicate_pipe(src: u32, h: u64, dst: u32, rights: u32, inherit: bool, options: u32,
+    inherited: bool, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            if !live(f, src) { return INVALID; }
+            let to = if live(f, dst) { dst } else { 0u32 };
+            return alias(src, h, to, rights, inherit, options, inherited, inout out);
+        });
+}
+
+@max_stack(4096)
+pub fn submit(req: Request, inout ticket: u64) -> u32 can(LockLevel <= 2) {
+    return FAMILY.with::[u32](|inout f| {
+            let i = thread(f, req.tid);
+            if i >= THREADS || req.tid == 0u64 || f.threads[i].pid != req.pid ||
+            f.threads[i].cancelled || f.threads[i].draining { return INVALID; }
+            return submit_io(req, inout ticket);
+        });
+}

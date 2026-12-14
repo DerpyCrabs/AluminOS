@@ -1,0 +1,289 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex, IrqOrderedMutex };
+import bounds.{ CPUS, plan };
+
+pub linear struct FolioLease { token: u64 }
+// Crossing a mutex boundary with a detached batch imposes a linear
+// obligation to deliver the complete token list to the Rust owner.
+pub linear struct BatchLease { value: Batch }
+enum Cell { Empty, Held(FolioLease) }
+
+// Both tiers use the same Rust capacities. The large class starts at 64.
+struct Magazine { slots: [Cell; 80], counts: [usize; 2] }
+@max_stack(4096)
+impl Magazine {
+    // The SDK requires a destructor. Static banks cannot move out, and
+    // any future owned instance must first return all its leases.
+    pub fn dispose(own self) requires(self.counts[0] == 0usize && self.counts[1] == 0usize) {
+        let Magazine { slots, counts: _ } = move self;
+        for cell in move slots {
+            match move cell { Cell.Held(lease) => { let FolioLease { token: _ } = move lease; }, Cell.Empty => {} }
+        }
+    }
+}
+
+// Linear mutexes need independent construction. Array repetition would
+// duplicate a non-copyable guard. The named constructors also let the
+// freestanding backend lower each nested initializer structurally.
+struct Local { lock: IrqLinearOrderedMutex[Magazine, 4] }
+struct Global { lock: IrqLinearOrderedMutex[Magazine, 3] }
+
+@max_stack(4096)
+impl Local {
+    fn new() -> Local {
+        return Local { lock: IrqLinearOrderedMutex::[Magazine, 4].new(Magazine {
+                    slots: [Cell.Empty; 80], counts: [0usize; 2]
+                }) };
+    }
+}
+
+@max_stack(4096)
+impl Global {
+    fn new() -> Global {
+        return Global { lock: IrqLinearOrderedMutex::[Magazine, 3].new(Magazine {
+                    slots: [Cell.Empty; 80], counts: [0usize; 2]
+                }) };
+    }
+}
+
+static CPU: [Local; CPUS] = [
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+    Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(), Local.new(),
+];
+static SHARD: [Global; 8] = [Global.new(), Global.new(), Global.new(), Global.new(), Global.new(), Global.new(), Global.new(), Global.new(),];
+
+@max_stack(4096)
+fn handoff(inout src: Cell, inout dst: Cell) -> bool {
+    match move src {
+        Cell.Empty => { src = Cell.Empty; return false; },
+        Cell.Held(item) => {
+            match move dst {
+                Cell.Empty => {
+                    dst = Cell.Held(move item);
+                    src = Cell.Empty;
+                    return true;
+                },
+                Cell.Held(old) => {
+                    dst = Cell.Held(move old);
+                    src = Cell.Held(move item);
+                    return false;
+                },
+            }
+        },
+    }
+}
+
+// A token is a monotonically versioned index into Rust's Pages store. Its
+// index cannot be admitted again while held, even with a newer version.
+struct Identity { last: u64, held: bool }
+struct Ledger { ids: [Identity; 8192], cached: [usize; 2] }
+static LEDGER: IrqOrderedMutex[Ledger, 2] = IrqOrderedMutex::[Ledger, 2].new(Ledger {
+        ids: [Identity { last: 0u64, held: false }; 8192], cached: [0usize; 2]
+    });
+
+@repr(C)
+pub struct Batch {
+    pub tokens: [u64; 16],
+    pub count: usize,
+    pub status: u32,
+}
+
+@max_stack(4096)
+pub fn deliver(own receipt: BatchLease) -> Batch {
+    let BatchLease { value } = move receipt;
+    return value;
+}
+
+@max_stack(4096)
+fn blank(status: u32) -> BatchLease {
+    return BatchLease { value: Batch { tokens: [0u64; 16], count: 0usize, status: status } };
+}
+
+@max_stack(4096)
+fn capacity(kind: usize) -> usize
+ensures((kind == 0usize && result == 64usize) || (kind != 0usize && result == 16usize)) {
+    return if kind == 0usize { 64usize } else { 16usize };
+}
+
+@max_stack(4096)
+fn index(kind: usize, n: usize) -> usize
+requires(kind < 2usize && n < 64usize && (kind == 0usize || n < 16usize))
+ensures(result < 80usize && (kind == 0usize || result >= 64usize)) {
+    return if kind == 0usize { n } else { 64usize + n };
+}
+
+// Stream the batch directly into its destination. No detached tail can be
+// forgotten when another CPU refills a nearly full magazine.
+@max_stack(4096)
+fn transfer(inout src: Magazine, inout dst: Magazine, kind: usize) -> usize
+ensures(result <= 16usize) {
+    if kind >= 2usize { return 0usize; }
+    let cap = capacity(kind);
+    let a = src.counts[kind];
+    let b = dst.counts[kind];
+    if a > cap || b > cap { return 0usize; }
+    let p = plan(a, b, cap, cap / 4usize);
+    let goal = p.moved;
+    if goal > a || goal > 16usize || goal > cap - b { return 0usize; }
+    var done = 0usize;
+    while done < goal
+    invariant(done <= goal && goal <= a && goal <= 16usize && b + goal <= cap && a <= cap)
+    decreases(goal - done) {
+        let i = index(kind, a - done - 1usize);
+        let j = index(kind, b + done);
+        if !handoff(inout src.slots[i], inout dst.slots[j]) { break; }
+        done += 1usize;
+    }
+    let actual = plan(a, b, cap, done);
+    src.counts[kind] = actual.remaining;
+    dst.counts[kind] = actual.filled;
+    return done;
+}
+
+@max_stack(4096)
+fn eligible(l: Ledger, kind: usize, token: u64) -> bool {
+    if kind >= 2usize || token == 0u64 { return false; }
+    let id = (token % 8192u64) as usize;
+    return !l.ids[id].held && l.ids[id].last < token;
+}
+
+@max_stack(4096)
+fn admit(inout m: Magazine, inout l: Ledger, kind: usize, token: u64) -> u32 {
+    if kind >= 2usize || !eligible(l, kind, token) { return 4u32; }
+    let n = m.counts[kind];
+    if n >= capacity(kind) { return 3u32; }
+    let old_count = l.cached[kind];
+    if old_count >= 72usize * capacity(kind) { return 4u32; }
+    let slot = inout m.slots[index(kind, n)];
+    match move slot {
+        Cell.Held(old) => { slot = Cell.Held(move old); return 4u32; },
+        Cell.Empty => {
+            slot = Cell.Held(FolioLease { token: token });
+            l.ids[(token % 8192u64) as usize] = Identity { last: token, held: true };
+            l.cached[kind] = old_count + 1usize;
+            m.counts[kind] = n + 1usize;
+            return 0u32;
+        },
+    }
+}
+
+@max_stack(4096)
+fn spill(inout m: Magazine, inout shard: Magazine, kind: usize, token: u64) -> u32 can(LockLevel <= 2) {
+    return LEDGER.with::[u32](|inout l| {
+            if !eligible(l, kind, token) { return 4u32; }
+            let moved = transfer(inout m, inout shard, kind);
+            let rc = admit(inout m, inout l, kind, token);
+            if rc == 0u32 && moved > 0usize { return 1u32; }
+            return rc;
+        });
+}
+
+@max_stack(4096)
+pub fn put(cpu: usize, kind: usize, token: u64) -> u32 can(LockLevel <= 4) {
+    if cpu >= CPUS || kind >= 2usize || token == 0u64 { return 4u32; }
+    return CPU[cpu].lock.with::[u32](|inout m| {
+            if kind >= 2usize { return 4u32; }
+            if m.counts[kind] < capacity(kind) {
+                return LEDGER.with::[u32](|inout l| admit(inout m, inout l, kind, token));
+            }
+            return SHARD[cpu % 8usize].lock.with::[u32](|inout shard| spill(inout m, inout shard, kind, token));
+        });
+}
+
+@max_stack(4096)
+fn detach(inout m: Magazine, inout ledger: Ledger, kind: usize, want: usize) -> BatchLease
+{
+    if kind >= 2usize || want > 16usize { return blank(4u32); }
+    var out = Batch { tokens: [0u64; 16], count: 0usize, status: 0u32 };
+    let n = m.counts[kind];
+    if n > capacity(kind) { return blank(4u32); }
+    var i = 0usize;
+    while i < want && i < n invariant(i <= n && i <= want) decreases(want - i) {
+        let count = ledger.cached[kind];
+        if count == 0usize { break; }
+        let slot = inout m.slots[index(kind, n - i - 1usize)];
+        match move slot {
+            Cell.Empty => { slot = Cell.Empty; break; },
+            Cell.Held(lease) => {
+                let FolioLease { token } = move lease;
+                slot = Cell.Empty;
+                ledger.ids[(token % 8192u64) as usize].held = false;
+                ledger.cached[kind] = count - 1usize;
+                out.tokens[i] = token;
+            },
+        }
+        i += 1usize;
+    }
+    m.counts[kind] = n - i;
+    out.count = i;
+    return BatchLease { value: out };
+}
+
+@max_stack(4096)
+fn remove(inout m: Magazine, kind: usize, want: usize, nonblocking: bool) -> BatchLease can(LockLevel <= 2) {
+    if nonblocking {
+        return LEDGER.try_with::[BatchLease](|inout l| detach(inout m, inout l, kind, want)) ?? blank(2u32);
+    }
+    return LEDGER.with::[BatchLease](|inout l| detach(inout m, inout l, kind, want));
+}
+
+@max_stack(4096)
+pub fn take(cpu: usize, kind: usize) -> BatchLease can(LockLevel <= 4) {
+    if cpu >= CPUS || kind >= 2usize { return blank(4u32); }
+    return CPU[cpu].lock.with::[BatchLease](|inout m| {
+            if kind >= 2usize || cpu >= CPUS { return blank(4u32); }
+            if m.counts[kind] > 0usize { return remove(inout m, kind, 1usize, false); }
+            for step in 0usize..8usize {
+                let s = (cpu + step) % 8usize;
+                let n = SHARD[s].lock.with::[usize](|inout shard| transfer(inout shard, inout m, kind));
+                if n > 0usize {
+                    var out = remove(inout m, kind, 1usize, false);
+                    out.value.status = 1u32;
+                    return move out;
+                }
+            }
+            return blank(0u32);
+        });
+}
+
+@max_stack(4096)
+pub fn drain(bank: usize, kind: usize, nonblocking: bool) -> BatchLease can(LockLevel <= 4) {
+    if bank >= 72usize || kind >= 2usize { return blank(4u32); }
+    let want = capacity(kind) / 4usize;
+    if bank < CPUS {
+        if nonblocking {
+            return CPU[bank].lock.try_with::[BatchLease](|inout m| remove(inout m, kind, want, true)) ?? blank(2u32);
+        }
+        return CPU[bank].lock.with::[BatchLease](|inout m| remove(inout m, kind, want, false));
+    }
+    if nonblocking {
+        return SHARD[bank - CPUS].lock.try_with::[BatchLease](|inout m| remove(inout m, kind, want, true)) ?? blank(2u32);
+    }
+    return SHARD[bank - CPUS].lock.with::[BatchLease](|inout m| remove(inout m, kind, want, false));
+}
+
+@repr(C)
+pub struct Inventory { pub small: usize, pub large: usize, pub bytes: u64 }
+
+@max_stack(4096)
+fn inventory_of(small: usize, large: usize) -> Inventory
+requires(small <= 4608usize && large <= 1152usize)
+ensures(result.bytes == (small as u64) * 4096u64 + (large as u64) * 65536u64)
+ensures(result.bytes <= 94371840u64) {
+    return Inventory { small: small, large: large, bytes: (small as u64) * 4096u64 + (large as u64) * 65536u64 };
+}
+
+@max_stack(4096)
+pub fn inventory() -> Inventory can(LockLevel <= 2) {
+    return LEDGER.with::[Inventory](|inout l| {
+            let small = l.cached[0];
+            let large = l.cached[1];
+            if small > 4608usize || large > 1152usize { return inventory_of(0usize, 0usize); }
+            return inventory_of(small, large);
+        });
+}

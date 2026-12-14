@@ -619,6 +619,7 @@ pub(crate) mod wait_tracing {
         );
         if enabled() {
             crate::win64_runtime::describe_pumps(out);
+            crate::win64_multiprocess::describe_children(out);
             let (stage, ops) = crate::ext4_service::diag_ext4();
             let _ = writeln!(out, "ext4-progress stage={stage} replies={ops} dirty_bytes={} pending={} writes={} flushes={}",
                 crate::file_cache::dirty_bytes(), crate::vfs_cache::pending_namespace_count(), em.blk_writes, em.tx_flushes);

@@ -1,0 +1,4 @@
+import pool.{ FolioLease };
+// DL3101. Even the overflow path must consume a lease.
+@max_stack(4096)
+fn lose(own lease: FolioLease) {}

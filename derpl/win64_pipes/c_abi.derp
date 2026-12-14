@@ -1,0 +1,194 @@
+import handles.{ Target };
+import framing.{ Step };
+import lifecycle.{ Exit };
+import pipes.{ Request, Create, Info, Completion };
+import lifecycle.{ init, register_child, reap, open, duplicate_process_handle, target, close_process_handle, get_exit_code, wait_event, register_thread, thread_cancelled, next_cancelled, mark_child_exited, terminate_process_handle, retire, server, client, duplicate_pipe, submit };
+import pipes.{ sync_step, disconnect, info, configure, close_pipe, cancel_io, progress, io_status, claim, ack };
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_init_primary(pid: u32, event: u64) -> u32 can(LockLevel <= 2) {
+    return init(pid, event);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_register_child(owner: u32, pid: u32, event: u64, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return register_child(owner, pid, event, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_reap_child(pid: u32) -> u32 can(LockLevel <= 2) {
+    return reap(pid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_open_process(owner: u32, pid: u32, rights: u32, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return open(owner, pid, rights, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_duplicate_process_handle(owner: u32, src: u64, h: u64, dst: u64, rights: u32, options: u32,
+    inout out: u64) -> u32 can(LockLevel <= 2) {
+    return duplicate_process_handle(owner, src, h, dst, rights, options, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_process_target(owner: u32, h: u64, access: u32) -> Target can(LockLevel <= 2) {
+    return target(owner, h, access);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_close_process_handle(owner: u32, h: u64) -> bool can(LockLevel <= 2) {
+    return close_process_handle(owner, h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_get_exit_code(owner: u32, h: u64, inout code: u32) -> u32 can(LockLevel <= 2) {
+    return get_exit_code(owner, h, inout code);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_process_wait_event(owner: u32, h: u64) -> u64 can(LockLevel <= 2) {
+    return wait_event(owner, h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_register_thread(pid: u32, tid: u64) -> u32 can(LockLevel <= 2) {
+    return register_thread(pid, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_thread_cancelled(tid: u64) -> bool can(LockLevel <= 2) {
+    return thread_cancelled(tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_next_cancelled(pid: u32, after: u64) -> u64 can(LockLevel <= 2) {
+    return next_cancelled(pid, after);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_mark_child_exited(pid: u32, code: u32) -> Exit can(LockLevel <= 2) {
+    return mark_child_exited(pid, code);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_terminate_process_handle(owner: u32, h: u64, code: u32) -> Exit can(LockLevel <= 2) {
+    return terminate_process_handle(owner, h, code);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_retire_thread(tid: u64) -> Exit can(LockLevel <= 2) {
+    return retire(tid, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_retire_pipe_io(tid: u64) -> Exit can(LockLevel <= 2) {
+    return retire(tid, true);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_create_pipe(c: Create, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return server(c, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_open_client(pid: u32, name: u64, access: u32, flags: u32, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return client(pid, name, access, flags, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_duplicate_pipe(src: u32, h: u64, dst: u32, rights: u32, inherit: bool, options: u32,
+    inherited: bool, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return duplicate_pipe(src, h, dst, rights, inherit, options, inherited, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_submit_io(req: Request, inout ticket: u64) -> u32 can(LockLevel <= 2) {
+    return submit(req, inout ticket);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_disconnect_pipe(pid: u32, h: u64) -> u32 can(LockLevel <= 1) {
+    return disconnect(pid, h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_pipe_info(pid: u32, h: u64) -> Info can(LockLevel <= 1) {
+    return info(pid, h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_configure_pipe(pid: u32, h: u64, modes: u32, mask: u32, flags: u32, mode: u32) -> u32 can(LockLevel <= 1) {
+    return configure(pid, h, modes, mask, flags, mode);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_close_pipe(pid: u32, h: u64) -> u32 can(LockLevel <= 1) {
+    return close_pipe(pid, h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_cancel_io(pid: u32, h: u64, over: u64, tid: u64) -> u32 can(LockLevel <= 1) {
+    return cancel_io(pid, h, over, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_progress(ticket: u64, immediate: bool) -> Step can(LockLevel <= 1) {
+    return progress(ticket, immediate);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_io_status(pid: u32, h: u64, over: u64) -> Completion can(LockLevel <= 1) {
+    return io_status(pid, h, over);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_claim(ticket: u64) -> Completion can(LockLevel <= 1) {
+    return claim(ticket);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_ack(ticket: u64) -> bool can(LockLevel <= 1) {
+    return ack(ticket);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_notification_modes(pid: u32, h: u64, modes: u32) -> u32 can(LockLevel <= 1) {
+    return configure(pid, h, modes, 0u32, 0u32, u32.MAX);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wpipe_sync_step(pid: u32, h: u64, op: u32, length: u32, waiting: bool) -> Step can(LockLevel <= 1) {
+    return sync_step(pid, h, op, length, waiting);
+}

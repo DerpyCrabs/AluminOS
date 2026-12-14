@@ -262,25 +262,16 @@ fn build_derpl_crate(
     let status = build.status().unwrap_or_else(|e| panic!("invoke DerpL compiler for {name}: {e}"));
     assert!(status.success(), "DerpL freestanding build failed for {name}");
 
-    let raw_ffi = out_dir.join(format!("{name}_ffi.raw.rs"));
+    let out_ffi = out_dir.join(format!("{name}_ffi.rs"));
     let ffi_status = std::process::Command::new(derp)
         .current_dir(&pkg_dir)
-        .args(["emit-rust-ffi", ".", "--freestanding", "--no-alloc", "--target-dir"])
+        .args(["emit-rust-ffi", ".", "--module", "--freestanding", "--no-alloc", "--target-dir"])
         .arg(&cache_dir)
         .arg("-o")
-        .arg(&raw_ffi)
+        .arg(&out_ffi)
         .status()
         .unwrap_or_else(|e| panic!("invoke DerpL emit-rust-ffi for {name}: {e}"));
     assert!(ffi_status.success(), "DerpL emit-rust-ffi failed for {name}");
-    let raw_text = fs::read_to_string(&raw_ffi)
-        .unwrap_or_else(|e| panic!("read generated {name} FFI: {e}"));
-    let cleaned: String = raw_text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("#!["))
-        .map(|line| format!("{line}\n"))
-        .collect();
-    fs::write(out_dir.join(format!("{name}_ffi.rs")), cleaned)
-        .unwrap_or_else(|e| panic!("write cleaned {name} FFI: {e}"));
 
     println!("cargo:rustc-link-lib=static={name}");
 }
@@ -298,4 +289,7 @@ fn derpl_libs(root: &std::path::Path, target: &str) {
     build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "scheduler_sync");
     build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "win64_net_io");
     build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "page_cache");
+    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "va_folio");
+    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "win64_pipes");
+    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "dma_rings");
 }

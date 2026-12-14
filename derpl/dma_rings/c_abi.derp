@@ -1,0 +1,160 @@
+import nvme.{ NvmeReceipt, nv_open, nv_submit, nv_publish, nv_complete, nv_stop, nv_drain };
+import channel.{ Ticket, block_open, block_submit, block_take, block_finish, block_poll, block_close };
+import rx.{ RxFrame, RxState, rx_open, rx_state, rx_insert, rx_release_to, rx_expire, rx_close, rx_pop };
+import tx.{ TxReceipt, tx_open, tx_submit, tx_publish, tx_report, tx_stop, tx_pop };
+
+@export("C")
+@max_stack(4096)
+pub fn dma_nv_open(q: usize, epoch: u64, depth: usize) -> bool can(LockLevel <= 4) {
+    return nv_open(q, epoch, depth);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_nv_submit(q: usize, epoch: u64, tag: u64, sector: u64, sectors: u32) -> NvmeReceipt can(LockLevel <= 4) {
+    return nv_submit(q, epoch, tag, sector, sectors);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_nv_publish(q: usize, epoch: u64, tail: usize) -> bool can(LockLevel <= 4) {
+    return nv_publish(q, epoch, tail);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn dma_nv_complete(q: usize, epoch: u64, index: usize, phase: bool, sqid: usize, sq_head: usize, cid: u16) -> NvmeReceipt can(LockLevel <= 4) {
+    return nv_complete(q, epoch, index, phase, sqid, sq_head, cid);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_nv_stop(q: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 4) {
+    return nv_stop(q, epoch, fenced);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_nv_drain(q: usize, epoch: u64) -> NvmeReceipt can(LockLevel <= 4) {
+    return nv_drain(q, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_block_open(ch: usize, epoch: u64, depth: usize, capacity: u64, limit: u32) -> bool can(LockLevel <= 3) {
+    return block_open(ch, epoch, depth, capacity, limit);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_block_submit(ch: usize, epoch: u64, op: u32, sector: u64, sectors: u32) -> Ticket can(LockLevel <= 3) {
+    return block_submit(ch, epoch, op, sector, sectors);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_block_take(ch: usize, epoch: u64, peek: bool) -> Ticket can(LockLevel <= 3) {
+    return block_take(ch, epoch, peek);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn dma_block_finish(ch: usize, epoch: u64, t: Ticket) -> bool can(LockLevel <= 3) {
+    return block_finish(ch, epoch, t);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_block_poll(ch: usize, epoch: u64, peek: bool) -> Ticket can(LockLevel <= 3) {
+    return block_poll(ch, epoch, peek);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_block_close(ch: usize, epoch: u64) -> bool can(LockLevel <= 3) {
+    return block_close(ch, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_rx_open(id: usize, epoch: u64, tid: usize, head: usize, size: usize, last_pn: u64) -> bool can(LockLevel <= 1) {
+    return rx_open(id, epoch, tid, head, size, last_pn);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_rx_state(id: usize, epoch: u64) -> RxState can(LockLevel <= 1) {
+    return rx_state(id, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn dma_rx_insert(id: usize, epoch: u64, tid: usize, f: RxFrame, nssn: usize) -> u32 can(LockLevel <= 1) {
+    return rx_insert(id, epoch, tid, f, nssn);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn dma_rx_release_to(id: usize, epoch: u64, nssn: usize) -> bool can(LockLevel <= 1) {
+    return rx_release_to(id, epoch, nssn);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn dma_rx_expire(id: usize, epoch: u64, now: u64, timeout: u64) -> bool can(LockLevel <= 1) {
+    return rx_expire(id, epoch, now, timeout);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_rx_close(id: usize, epoch: u64, discard: bool) -> bool can(LockLevel <= 1) {
+    return rx_close(id, epoch, discard);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_rx_pop(id: usize, epoch: u64) -> RxFrame can(LockLevel <= 1) {
+    return rx_pop(id, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_tx_open(lane: usize, epoch: u64, queue: u16, cursor: u16) -> bool can(LockLevel <= 2) {
+    return tx_open(lane, epoch, queue, cursor);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_tx_submit(lane: usize, epoch: u64, tag: u64, sn: u16, frames: u8) -> TxReceipt can(LockLevel <= 2) {
+    return tx_submit(lane, epoch, tag, sn, frames);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_tx_publish(lane: usize, epoch: u64, next: u16) -> bool can(LockLevel <= 2) {
+    return tx_publish(lane, epoch, next);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn dma_tx_report(lane: usize, epoch: u64, queue: u16, next: u16, base: u16, bitmap: u64) -> usize can(LockLevel <= 2) {
+    return tx_report(lane, epoch, queue, next, base, bitmap);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_tx_stop(lane: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 2) {
+    return tx_stop(lane, epoch, fenced);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn dma_tx_pop(lane: usize, epoch: u64) -> TxReceipt can(LockLevel <= 2) {
+    return tx_pop(lane, epoch);
+}

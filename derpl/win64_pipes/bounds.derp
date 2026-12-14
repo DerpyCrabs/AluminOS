@@ -1,0 +1,106 @@
+pub const INVALID: u32 = 6u32;
+pub const DENIED: u32 = 5u32;
+pub const FULL: u32 = 8u32;
+pub const ARG: u32 = 87u32;
+pub const BUSY: u32 = 170u32;
+pub const MISSING: u32 = 1168u32;
+pub const PENDING: u32 = 997u32;
+pub const CANCELLED: u32 = 995u32;
+pub const PROCESS: u64 = 0x52000000u64;
+pub const PIPE: u64 = 0x51100000u64;
+pub const ALL: u32 = 0x1fffffu32;
+pub const FRAMES: usize = 32usize;
+pub const LISTEN: u32 = 1u32;
+pub const CONNECTED: u32 = 2u32;
+pub const BROKEN: u32 = 3u32;
+pub const DETACHED: u32 = 4u32;
+
+// The complete serial is the generation. Refuse exhaustion, including across resets.
+@max_stack(4096)
+pub fn issue(base: u64, serial: u64) -> u64
+requires(base == PROCESS || base == PIPE)
+ensures(result == 0u64 || (result >= base && (result & 3u64) == 0u64))
+ensures(result == 0u64 || result == base + serial * 4u64)
+ensures(base != PIPE || result < PROCESS)
+ensures(result < 0x53000000u64) {
+    let end = if base == PIPE { PROCESS } else { 0x53000000u64 };
+    if serial >= (end - base) / 4u64 { return 0u64; }
+    return base + serial * 4u64;
+}
+
+@max_stack(4096)
+pub fn normalize(mask: u32) -> u32
+ensures((result & ~ALL) == 0u32)
+ensures((result & 0x400u32) == 0u32 || (result & 0x1000u32) != 0u32)
+ensures((mask & ALL & ~result) == 0u32) {
+    if (mask & 0x400u32) != 0u32 { return (mask & ALL) | 0x1000u32; }
+    return mask & ALL;
+}
+
+@max_stack(4096)
+pub fn permits(granted: u32, wanted: u32) -> bool
+ensures(result == ((wanted & ~granted) == 0u32))
+ensures(!result || (granted & wanted) == wanted) {
+    return (wanted & ~granted) == 0u32;
+}
+
+@max_stack(4096)
+pub fn position(head: usize, delta: usize) -> usize
+requires(head < FRAMES && delta < FRAMES)
+ensures(result < FRAMES)
+ensures(result == head + delta || result + FRAMES == head + delta) {
+    if head + delta >= FRAMES { return head + delta - FRAMES; }
+    return head + delta;
+}
+
+@max_stack(4096)
+pub fn portion(want: u32, available: u32) -> u32
+ensures(result <= want && result <= available)
+ensures(result == want || result == available) {
+    if want < available { return want; }
+    return available;
+}
+
+@max_stack(4096)
+pub fn writable(capacity: u32, used: u32, remaining: u32, framed: bool) -> u32
+requires(used <= capacity)
+ensures(result <= remaining && result <= capacity - used)
+ensures(!framed || result == 0u32 || result == remaining)
+ensures(framed || result == remaining || result == capacity - used) {
+    if framed && remaining > capacity - used { return 0u32; }
+    return portion(remaining, capacity - used);
+}
+
+@max_stack(4096)
+pub fn transition(old: u32, next: u32) -> bool
+ensures(!result || (next >= LISTEN && next <= DETACHED))
+ensures(!result || next != CONNECTED || old == LISTEN)
+ensures(!result || next != LISTEN || old == DETACHED || old == BROKEN)
+ensures(!result || next != BROKEN || old == CONNECTED) {
+    if next == LISTEN { return old == DETACHED || old == BROKEN; }
+    if next == CONNECTED { return old == LISTEN; }
+    if next == BROKEN { return old == CONNECTED; }
+    return next == DETACHED && (old == CONNECTED || old == BROKEN || old == LISTEN);
+}
+
+@max_stack(4096)
+pub fn post(event: u64, immediate: bool, error: u32, modes: u32) -> bool
+ensures(!result || (event & 1u64) == 0u64)
+ensures(immediate || result == ((event & 1u64) == 0u64))
+ensures(!result || !immediate || (error == 0u32 && (modes & 1u32) == 0u32)) {
+    return (event & 1u64) == 0u64 && (!immediate || (error == 0u32 && (modes & 1u32) == 0u32));
+}
+
+// Terminal transitions require the same live generation. Zero is reserved
+// as the wildcard for claim-next and is never an issued ticket.
+@max_stack(4096)
+pub fn claimable(ready: u64, wanted: u64, claimed: bool) -> bool
+ensures(result == (ready != 0u64 && !claimed && (wanted == 0u64 || ready == wanted))) {
+    return ready != 0u64 && !claimed && (wanted == 0u64 || ready == wanted);
+}
+
+@max_stack(4096)
+pub fn publishable(ready: u64, wanted: u64, claimed: bool) -> bool
+ensures(result == (claimed && ready == wanted && wanted != 0u64)) {
+    return claimed && ready == wanted && wanted != 0u64;
+}

@@ -1,0 +1,252 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import arithmetic.{ sn_diff, sn_add, sn_less };
+
+const SESSIONS: usize = 32usize;
+const WIDTH: usize = 256usize;
+// Sliding the window can retire the entire old window plus the input.
+const EVENTS: usize = 257usize;
+const PN_MAX: u64 = 281474976710655u64;
+
+@repr(C)
+pub struct RxFrame {
+    pub tag: u64 = 0u64,
+    pub pn: u64 = 0u64,
+    pub timestamp: u64 = 0u64,
+    pub sn: usize = 0usize,
+    pub deliver: bool = false,
+}
+
+@repr(C)
+pub struct RxState {
+    pub last_pn: u64 = 0u64,
+    pub head: usize = 0usize,
+    pub count: usize = 0usize,
+    pub queued: usize = 0usize,
+    pub active: bool = false,
+}
+
+struct Window {
+    epoch: u64,
+    tid: usize,
+    size: usize,
+    head: usize,
+    count: usize,
+    last_pn: u64,
+    read: usize,
+    written: usize,
+    slots: [RxFrame; WIDTH],
+    output: [RxFrame; EVENTS],
+}
+
+static RX: [IrqOrderedMutex[Window, 1]; SESSIONS] = [IrqOrderedMutex::[Window, 1].new(Window {
+        epoch: 0, tid: 0, size: 0, head: 0, count: 0, last_pn: 0, read: 0, written: 0,
+        slots: [RxFrame { ..default }; WIDTH], output: [RxFrame { ..default }; EVENTS],
+    }); SESSIONS];
+
+@max_stack(4096)
+pub fn rx_open(id: usize, epoch: u64, tid: usize, head: usize, size: usize, last_pn: u64) -> bool can(LockLevel <= 1) {
+    if id >= SESSIONS || tid >= 16usize || head >= 4096usize || size == 0usize || size > WIDTH || last_pn > PN_MAX {
+        return false;
+    }
+    return RX[id].with::[bool](|inout w| {
+            if epoch <= w.epoch || w.size != 0usize || w.written != 0usize || w.count != 0usize { return false; }
+            w.epoch = epoch;
+            w.tid = tid;
+            w.head = head;
+            w.size = size;
+            w.last_pn = last_pn;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn rx_state(id: usize, epoch: u64) -> RxState can(LockLevel <= 1) {
+    if id >= SESSIONS { return RxState { ..default }; }
+    return RX[id].with::[RxState](|inout w| {
+            if epoch != w.epoch || w.read > w.written { return RxState { ..default }; }
+            return RxState { head: w.head, count: w.count, last_pn: w.last_pn,
+                queued: w.written - w.read, active: w.size != 0usize };
+        });
+}
+
+@max_stack(4096)
+fn valid(w: Window, epoch: u64) -> bool
+ensures(result == (epoch == w.epoch && w.size > 0usize && w.size <= WIDTH &&
+    w.head < 4096usize && w.count <= w.size && w.written == 0usize))
+{
+    return epoch == w.epoch && w.size > 0usize && w.size <= WIDTH &&
+    w.head < 4096usize && w.count <= w.size && w.written == 0usize;
+}
+
+@max_stack(4096)
+fn slide(diff: usize, size: usize) -> usize
+requires(diff < 2048usize && size > 0usize && size <= WIDTH)
+ensures(result <= diff && diff - result < size)
+ensures((result == 0usize) == (diff < size))
+ensures(result == 0usize || diff - result + 1usize == size)
+{
+    if diff < size { return 0usize; }
+    return diff - size + 1usize;
+}
+
+// A pending reordering gap must not advance the replay counter. Recheck
+// PN in delivery order and return even discarded handles to their owner.
+@max_stack(4096)
+fn step(inout w: Window, discard: bool, total: usize, floor: u64) -> bool
+requires(w.head < 4096usize && w.count <= w.size && w.size <= WIDTH && w.written <= EVENTS && w.count + w.written == total && total <= EVENTS && w.last_pn >= floor)
+ensures(w.head < 4096usize && w.count <= w.size && w.size <= WIDTH && w.written <= EVENTS && w.count + w.written == total && total <= EVENTS && w.last_pn >= floor)
+{
+    let i = w.head % WIDTH;
+    var f = w.slots[i];
+    if f.tag != 0u64 {
+        if w.count == 0usize || f.sn != w.head || w.written >= EVENTS { return false; }
+        f.deliver = !discard && f.pn > w.last_pn;
+        if f.deliver { w.last_pn = f.pn; }
+        w.output[w.written] = f;
+        w.written += 1usize;
+        w.slots[i].tag = 0u64;
+        w.count -= 1usize;
+    }
+    w.head = sn_add(w.head, 1usize);
+    return true;
+}
+
+// Advance over holes when forced. Once all resident frames have been
+// retired, jump the remaining gap in constant time.
+@max_stack(4096)
+fn advance(inout w: Window, skip: usize, discard: bool, total: usize, floor: u64)
+requires(w.head < 4096usize && skip < 2048usize && w.count <= w.size && w.size <= WIDTH && w.written <= EVENTS && w.count + w.written == total && total <= EVENTS && w.last_pn >= floor)
+ensures(w.head < 4096usize && w.count <= w.size && w.size <= WIDTH && w.written <= EVENTS && w.count + w.written == total && total <= EVENTS && w.last_pn >= floor)
+{
+    var i = 0usize;
+    while i < skip
+    invariant(i <= skip && skip < 2048usize && w.head < 4096usize && w.count <= w.size && w.size <= WIDTH &&
+        w.written <= EVENTS && w.count + w.written == total && total <= EVENTS && w.last_pn >= floor)
+    decreases(skip - i)
+    {
+        if w.count == 0usize {
+            w.head = sn_add(w.head, skip - i);
+            return;
+        }
+        if !step(inout w, discard, total, floor) { return; }
+        i += 1usize;
+    }
+    let n = WIDTH;
+    var k = 0usize;
+    while k < n
+    invariant(k <= n && w.head < 4096usize && w.count <= w.size && w.size <= WIDTH && w.written <= EVENTS && w.count + w.written == total && total <= EVENTS && w.last_pn >= floor)
+    decreases(n - k)
+    {
+        if w.count == 0usize || w.slots[w.head % WIDTH].tag == 0u64 || !step(inout w, discard, total, floor) { break; }
+        k += 1usize;
+    }
+}
+
+@max_stack(4096)
+fn duplicate(w: Window, f: RxFrame) -> bool {
+    if w.count == 0usize { return false; }
+    for i in 0usize..WIDTH {
+        let old = w.slots[i];
+        if old.tag != 0u64 && (old.tag == f.tag || old.pn == f.pn || old.sn == f.sn) { return true; }
+    }
+    return false;
+}
+
+// Only complete authenticated MPDUs enter. One tag can own a whole list
+// of hardware-split subframes. 0 rejects, 1 accepts, 2 requires draining.
+@max_stack(4096)
+fn insert(inout w: Window, epoch: u64, tid: usize, f: RxFrame, nssn: usize) -> u32
+ensures(result <= 2u32)
+ensures(result != 1u32 || (w.head < 4096usize && w.count <= w.size && w.size <= WIDTH && w.count + w.written <= EVENTS))
+{
+    if w.epoch != epoch || w.tid != tid || w.size == 0usize || f.sn >= 4096usize ||
+    f.tag == 0u64 || f.pn <= w.last_pn || f.pn > PN_MAX || nssn > 4096usize { return 0u32; }
+    if w.written != 0usize { return 2u32; }
+    if !valid(w, epoch) { return 0u32; }
+    let diff = sn_diff(f.sn, w.head);
+    if diff >= 2048usize || duplicate(w, f) { return 0u32; }
+    let forward = nssn < 4096usize && sn_less(w.head, nssn);
+    let shift = slide(diff, w.size);
+    if shift != 0usize { advance(inout w, shift, false, w.count, w.last_pn); }
+    let i = f.sn % WIDTH;
+    if w.slots[i].tag != 0u64 || w.count >= w.size || w.count >= WIDTH ||
+    w.written > WIDTH || w.count + w.written > WIDTH { return 0u32; }
+    w.slots[i] = f;
+    w.count += 1usize;
+    var skip = 0usize;
+    if forward && nssn < 4096usize {
+        let d = sn_diff(nssn, w.head);
+        if d < 2048usize { skip = d; }
+    }
+    advance(inout w, skip, false, w.count + w.written, w.last_pn);
+    return 1u32;
+}
+
+@max_stack(4096)
+pub fn rx_insert(id: usize, epoch: u64, tid: usize, f: RxFrame, nssn: usize) -> u32 can(LockLevel <= 1) {
+    if id >= SESSIONS { return 0u32; }
+    return RX[id].with::[u32](|inout w| { return insert(inout w, epoch, tid, f, nssn); });
+}
+
+@max_stack(4096)
+pub fn rx_release_to(id: usize, epoch: u64, nssn: usize) -> bool can(LockLevel <= 1) {
+    if id >= SESSIONS { return false; }
+    return RX[id].with::[bool](|inout w| {
+            if !valid(w, epoch) || nssn >= 4096usize { return false; }
+            let d = sn_diff(nssn, w.head);
+            if d == 0usize || d >= 2048usize { return false; }
+            advance(inout w, d, false, w.count, w.last_pn);
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn expired(w: Window, now: u64, timeout: u64) -> usize
+requires(w.head < 4096usize && w.size <= WIDTH)
+ensures(result <= WIDTH)
+{
+    var i = 0usize;
+    let n = w.size;
+    while i < n invariant(n <= WIDTH && i <= n && w.head < 4096usize) decreases(n - i) {
+        let f = w.slots[sn_add(w.head, i) % WIDTH];
+        if f.tag != 0u64 && now >= f.timestamp && now - f.timestamp >= timeout { return i + 1usize; }
+        i += 1usize;
+    }
+    return 0usize;
+}
+
+@max_stack(4096)
+pub fn rx_expire(id: usize, epoch: u64, now: u64, timeout: u64) -> bool can(LockLevel <= 1) {
+    if id >= SESSIONS { return false; }
+    return RX[id].with::[bool](|inout w| {
+            if !valid(w, epoch) { return false; }
+            let skip = expired(w, now, timeout);
+            if skip == 0usize { return false; }
+            advance(inout w, skip, false, w.count + w.written, w.last_pn);
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn rx_close(id: usize, epoch: u64, discard: bool) -> bool can(LockLevel <= 1) {
+    if id >= SESSIONS { return false; }
+    return RX[id].with::[bool](|inout w| {
+            if !valid(w, epoch) { return false; }
+            advance(inout w, w.size, discard, w.count, w.last_pn);
+            w.size = 0usize;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn rx_pop(id: usize, epoch: u64) -> RxFrame can(LockLevel <= 1) {
+    if id >= SESSIONS { return RxFrame { ..default }; }
+    return RX[id].with::[RxFrame](|inout w| {
+            if epoch != w.epoch || w.read >= w.written || w.read >= EVENTS { return RxFrame { ..default }; }
+            let f = w.output[w.read];
+            w.output[w.read].tag = 0u64;
+            w.read += 1usize;
+            if w.read == w.written { w.read = 0usize; w.written = 0usize; }
+            return f;
+        });
+}

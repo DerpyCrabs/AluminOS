@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wpipe_ack };
+static LOW: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. Same-rank reacquisition is forbidden too.
+@max_stack(4096)
+fn reenter() -> bool can(LockLevel <= 1) {
+    return LOW.with::[bool](|inout ticket| { return wpipe_ack(ticket); });
+}

@@ -1,4 +1,4 @@
-import std.core.sync.{ OrderedMutex };
+import std.kernel.sync.{ IrqOrderedMutex };
 import bounds.{ CAP, ring_index, room };
 
 const PORT_COUNT: usize = 64usize;
@@ -26,8 +26,8 @@ struct Port {
 
 struct Ports { list: [Port; PORT_COUNT] }
 
-static IOCP_PORTS: OrderedMutex[Ports, 2] =
-OrderedMutex::[Ports, 2].new(Ports { list: [Port { packets: [Packet { ..default }; CAP], ..default }; PORT_COUNT] });
+static IOCP_PORTS: IrqOrderedMutex[Ports, 2] =
+IrqOrderedMutex::[Ports, 2].new(Ports { list: [Port { packets: [Packet { ..default }; CAP], ..default }; PORT_COUNT] });
 
 fn find(p: Ports, id: u64) -> Option[usize]
 ensures(match result { Some(index) => index < PORT_COUNT, None => true }) {

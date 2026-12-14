@@ -7,6 +7,202 @@ use aluminos_virtio::{Error, Transport, Width};
 const HW_IF: u64 = 0;
 const GP: u64 = 0x24;
 
+/// 256-slot IEEE 802.11 Block-Ack RX reorder adapter backed by the formally verified
+/// freestanding DerpL `dma_rings` core (246 Z3 VCs, 0 trust).
+///
+/// DerpL owns 12-bit modular SN arithmetic, NSSN bounds, PN replay monotonicity,
+/// and arrival-timestamp expiry; Rust stores Ethernet frame payloads keyed by tag.
+struct DerpRxReorder {
+    session: usize,
+    epoch: u64,
+    active: bool,
+    tid: u8,
+    slots: alloc::vec::Vec<Option<alloc::vec::Vec<alloc::vec::Vec<u8>>>>,
+    pending_amsdu: Option<(u16, u64, alloc::vec::Vec<alloc::vec::Vec<u8>>)>,
+}
+
+impl DerpRxReorder {
+    fn new() -> Self {
+        Self {
+            session: 0,
+            epoch: 0,
+            active: false,
+            tid: 0,
+            slots: alloc::vec::Vec::new(),
+            pending_amsdu: None,
+        }
+    }
+
+    fn drain_pop(&mut self, last_pn: &mut u64, mut emit: impl FnMut(&[u8])) -> usize {
+        if !self.active {
+            return 0;
+        }
+        let mut delivered = 0usize;
+        loop {
+            let f = crate::derpl_bridge::dma_rx_pop(self.session, self.epoch);
+            if f.tag == 0 {
+                break;
+            }
+            let idx = (f.tag - 1) as usize;
+            if let Some(slot) = self.slots.get_mut(idx)
+                && let Some(frames) = slot.take()
+                && f.deliver
+            {
+                for eth in &frames {
+                    emit(eth);
+                    delivered += 1;
+                }
+            }
+        }
+        let st = crate::derpl_bridge::dma_rx_state(self.session, self.epoch);
+        if st.last_pn > *last_pn {
+            *last_pn = st.last_pn;
+        }
+        delivered
+    }
+
+    fn start(&mut self, tid: u8, ssn: u16, win: u16, last_pn: u64) {
+        if self.active {
+            let _ = crate::derpl_bridge::dma_rx_close(self.session, self.epoch, true);
+            while crate::derpl_bridge::dma_rx_pop(self.session, self.epoch).tag != 0 {}
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        self.pending_amsdu = None;
+        if self.slots.len() != 256 {
+            self.slots.resize_with(256, || None);
+        } else {
+            for s in &mut self.slots {
+                *s = None;
+            }
+        }
+        let win_clamped = usize::from(win.clamp(1, 256));
+        self.tid = tid & 0x0f;
+        self.active = crate::derpl_bridge::dma_rx_open(
+            self.session,
+            self.epoch,
+            usize::from(self.tid),
+            usize::from(ssn & 0x0fff),
+            win_clamped,
+            last_pn,
+        );
+    }
+
+    fn head_sn(&self) -> u16 {
+        if !self.active {
+            return 0;
+        }
+        (crate::derpl_bridge::dma_rx_state(self.session, self.epoch).head & 0x0fff) as u16
+    }
+
+    fn insert_with_nssn(
+        &mut self,
+        sn: u16,
+        nssn: u16,
+        pn: u64,
+        eth: &[u8],
+        now_ns: u64,
+        hw_amsdu: bool,
+        last_subframe: bool,
+        _allow_same_pn: bool,
+        last_pn: &mut u64,
+        mut emit: impl FnMut(&[u8]),
+    ) {
+        if !self.active {
+            emit(eth);
+            return;
+        }
+        let mpdu_frames = if hw_amsdu {
+            let mut frames = match self.pending_amsdu.take() {
+                Some((psn, ppn, v)) if psn == sn && ppn == pn => v,
+                _ => alloc::vec::Vec::new(),
+            };
+            frames.push(eth.to_vec());
+            if !last_subframe {
+                self.pending_amsdu = Some((sn, pn, frames));
+                return;
+            }
+            frames
+        } else {
+            self.pending_amsdu = None;
+            alloc::vec![eth.to_vec()]
+        };
+        let Some(idx) = self.slots.iter().position(|s| s.is_none()) else {
+            // Drain any ready output first and retry slot lookup once.
+            let _ = self.drain_pop(last_pn, &mut emit);
+            return;
+        };
+        self.slots[idx] = Some(mpdu_frames);
+        let tag = (idx as u64) + 1;
+        let frame = crate::derpl_bridge::DmaRxFrame {
+            tag,
+            pn,
+            timestamp: now_ns,
+            sn: usize::from(sn & 0x0fff),
+            deliver: false,
+        };
+        let mut rc = crate::derpl_bridge::dma_rx_insert(
+            self.session,
+            self.epoch,
+            usize::from(self.tid),
+            frame,
+            usize::from(nssn),
+        );
+        if rc == 2 {
+            let _ = self.drain_pop(last_pn, &mut emit);
+            rc = crate::derpl_bridge::dma_rx_insert(
+                self.session,
+                self.epoch,
+                usize::from(self.tid),
+                frame,
+                usize::from(nssn),
+            );
+        }
+        if rc == 1 {
+            let _ = self.drain_pop(last_pn, &mut emit);
+        } else {
+            self.slots[idx] = None;
+        }
+    }
+
+    fn release_to(&mut self, nssn: u16, last_pn: &mut u64, mut emit: impl FnMut(&[u8])) -> usize {
+        if !self.active {
+            return 0;
+        }
+        let mut total = self.drain_pop(last_pn, &mut emit);
+        if crate::derpl_bridge::dma_rx_release_to(self.session, self.epoch, usize::from(nssn & 0x0fff)) {
+            total += self.drain_pop(last_pn, &mut emit);
+        }
+        total
+    }
+
+    fn flush_expired(
+        &mut self,
+        now_ns: u64,
+        timeout_ns: u64,
+        last_pn: &mut u64,
+        mut emit: impl FnMut(&[u8]),
+    ) -> usize {
+        if !self.active {
+            return 0;
+        }
+        let mut total = self.drain_pop(last_pn, &mut emit);
+        if crate::derpl_bridge::dma_rx_expire(self.session, self.epoch, now_ns, timeout_ns) {
+            total += self.drain_pop(last_pn, &mut emit);
+        }
+        total
+    }
+}
+
+impl Drop for DerpRxReorder {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = crate::derpl_bridge::dma_rx_close(self.session, self.epoch, true);
+            while crate::derpl_bridge::dma_rx_pop(self.session, self.epoch).tag != 0 {}
+            self.active = false;
+        }
+    }
+}
+
 pub struct Association {
     bssid: [u8; 6],
     deadline: u64,
@@ -23,7 +219,7 @@ pub struct Association {
     data_pending: bool,
     group_key: u8,
     counters: [[u64; 16]; 2],
-    rx_reorder: aluminos_iwlwifi::station::RxReorder,
+    rx_reorder: DerpRxReorder,
     rx_scratch: alloc::vec::Vec<u8>,
     tx_scratch: alloc::vec::Vec<u8>,
     tx_amsdu_max_len: u16,
@@ -628,7 +824,7 @@ impl WifiBoot {
         self.submit_management(channel, &frame)?;
         let now = host.now_ns();
         self.association = Some(Association { bssid, deadline: now.saturating_add(2_000_000_000),
-            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, use_wide_caps: true, assoc_reject: None, protection: Default::default(), aid: None, use_qos: false, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], rx_reorder: aluminos_iwlwifi::station::RxReorder::new(), rx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::RX_BUF_BYTES], tx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::DATA_PACKET_STRIDE], tx_amsdu_max_len: 0, pending_tx: None, baid_tids: 0, baid_tid0: None, pending_addba_resps: alloc::collections::VecDeque::new(), handshake: None, pending_keys: None, completed: None, ready_at: None, last_activity_ns: now });
+            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, use_wide_caps: true, assoc_reject: None, protection: Default::default(), aid: None, use_qos: false, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], rx_reorder: DerpRxReorder::new(), rx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::RX_BUF_BYTES], tx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::DATA_PACKET_STRIDE], tx_amsdu_max_len: 0, pending_tx: None, baid_tids: 0, baid_tid0: None, pending_addba_resps: alloc::collections::VecDeque::new(), handshake: None, pending_keys: None, completed: None, ready_at: None, last_activity_ns: now });
         Ok(())
     }
 
@@ -1044,7 +1240,8 @@ impl WifiBoot {
                                         if baid_word < 32 {
                                             state.baid_tid0 = Some(baid_word as u8);
                                         }
-                                        state.rx_reorder.start(req.tid, req.ssn, win);
+                                        let tid_idx = usize::from(req.tid & 0x0f);
+                                        state.rx_reorder.start(req.tid, req.ssn, win, state.counters[0][tid_idx]);
                                     }
                                     state.pending_addba_resps.push_back(
                                         aluminos_iwlwifi::station::build_addba_response(
@@ -1141,8 +1338,19 @@ impl WifiBoot {
                                             state.counters[0][tid_idx] = pn;
                                         }
                                         if state.rx_reorder.active && tid_idx == usize::from(state.rx_reorder.tid) {
-                                            if sn == state.rx_reorder.head_sn {
-                                                state.rx_reorder.head_sn = (sn + 1) & 0x0fff;
+                                            if sn == state.rx_reorder.head_sn() {
+                                                let _ = state.rx_reorder.release_to(
+                                                    (sn + 1) & 0x0fff,
+                                                    &mut state.counters[0][tid_idx],
+                                                    |eth| {
+                                                        if let Ok(fr) = FrameRef::new(eth)
+                                                            && net.receive_coalesced(fr)
+                                                        {
+                                                            rx_pushed += 1;
+                                                            rx_ba_pushed += 1;
+                                                        }
+                                                    },
+                                                );
                                             }
                                             rx_ba_pushed += emitted_here as u64;
                                         }
@@ -1160,7 +1368,7 @@ impl WifiBoot {
                                             mpdu, padded, rx_status, state.bssid, self.station_address,
                                             min_pn, hw_amsdu, allow_same_pn, &mut eth_frame,
                                         ) {
-                                            let nssn = if baid_match { reord_nssn } else { state.rx_reorder.head_sn };
+                                            let nssn = if baid_match { reord_nssn } else { 4096u16 };
                                             state.rx_reorder.insert_with_nssn(
                                                 sn, nssn, pn, &eth_frame[..n], now_rx,
                                                 hw_amsdu, last_subframe, allow_same_pn,

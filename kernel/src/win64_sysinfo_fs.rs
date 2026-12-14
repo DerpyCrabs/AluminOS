@@ -513,6 +513,9 @@ pub(crate) fn pipe_read(handle: u64, dst: &mut [u8]) -> Option<Result<usize, u32
         }
         #[cfg(not(test))]
         {
+            if rt::is_process_exiting() {
+                return Some(Err(109));
+            }
             rt::sleep(1);
         }
     }

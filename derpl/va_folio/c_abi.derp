@@ -1,0 +1,112 @@
+import bounds.{ Budget, budget, size_class };
+import slab.{ Va, alloc, finish, operate, generation, reset, RELEASE, DECOMMIT, RECOMMIT, QUERY, HEAP_RELEASE };
+import pool.{ Batch, deliver, put, take, drain, Inventory, inventory };
+
+@max_stack(4096)
+@export("C")
+pub fn vf_size_class(bytes: u64) -> usize {
+    return size_class(bytes);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_generation() -> u64 can(LockLevel <= 1) {
+    return generation();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_alloc_fast(epoch: u64, cpu: usize, bytes: u64) -> Va can(LockLevel <= 2) {
+    return alloc(epoch, cpu, bytes, 0u64, false, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_alloc_refill(epoch: u64, cpu: usize, bytes: u64) -> Va can(LockLevel <= 2) {
+    return alloc(epoch, cpu, bytes, 0u64, true, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_register_chunk(epoch: u64, cpu: usize, bytes: u64, base: u64) -> Va can(LockLevel <= 2) {
+    if base == 0u64 { return Va { status: 4u32, ..default }; }
+    return alloc(epoch, cpu, bytes, base, false, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_finish(ticket: u64, success: bool) -> bool can(LockLevel <= 1) {
+    return finish(ticket, success);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_try_free_release(epoch: u64, addr: u64, size: u64) -> u32 can(LockLevel <= 1) {
+    return operate(epoch, addr, size, RELEASE).status;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_try_decommit(epoch: u64, addr: u64, size: u64) -> u32 can(LockLevel <= 1) {
+    return operate(epoch, addr, size, DECOMMIT).status;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_try_recommit(epoch: u64, addr: u64, size: u64) -> Va can(LockLevel <= 1) {
+    return operate(epoch, addr, size, RECOMMIT);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_try_query(epoch: u64, addr: u64) -> Va can(LockLevel <= 1) {
+    return operate(epoch, addr, 0u64, QUERY);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_reset_process(epoch: u64) -> u32 can(LockLevel <= 1) {
+    return reset(epoch);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_put(cpu: usize, kind: usize, token: u64) -> u32 can(LockLevel <= 4) {
+    return put(cpu, kind, token);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_take(cpu: usize, kind: usize) -> Batch can(LockLevel <= 4) {
+    return deliver(take(cpu, kind));
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_drain(bank: usize, kind: usize, nonblocking: bool) -> Batch can(LockLevel <= 4) {
+    return deliver(drain(bank, kind, nonblocking));
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_inventory() -> Inventory can(LockLevel <= 2) {
+    return inventory();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_budget(total: u64, free: u64, clean: u64, extra: u64) -> Budget {
+    return budget(total, free, clean, extra);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_heap_alloc(epoch: u64, cpu: usize, bytes: u64, base: u64) -> Va can(LockLevel <= 2) {
+    return alloc(epoch, cpu, bytes, base, true, true);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn vf_heap_release(epoch: u64, addr: u64) -> u32 can(LockLevel <= 1) {
+    return operate(epoch, addr, 0u64, HEAP_RELEASE).status;
+}

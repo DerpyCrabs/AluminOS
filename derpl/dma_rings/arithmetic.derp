@@ -1,0 +1,78 @@
+// Inputs are checked at the ABI. Exclusive endpoints must fit even when
+// the namespace has u64.MAX sectors. Only flush/admin use the empty range.
+@max_stack(4096)
+pub fn endpoint(start: u64, length: u64) -> Option[u64]
+ensures(match result { Some(end) => end >= start && end - start == length,
+        None => length > u64.MAX - start })
+{
+    if length > u64.MAX - start { return None; }
+    return Some(start + length);
+}
+
+@max_stack(4096)
+pub fn overlap(a: u64, end_a: u64, b: u64, end_b: u64) -> bool
+ensures(result == (a < end_a && b < end_b && a < end_b && b < end_a))
+ensures(!result || !(end_a <= b || end_b <= a))
+{
+    return a < end_a && b < end_b && a < end_b && b < end_a;
+}
+
+// The inverse relation uniquely specifies the forward displacement.
+@max_stack(4096)
+pub fn sn_diff(a: usize, b: usize) -> usize
+requires(a < 4096usize && b < 4096usize)
+ensures(result < 4096usize && (b + result == a || b + result == a + 4096usize))
+ensures((result == 0usize) == (a == b))
+{
+    if a >= b { return a - b; }
+    return (4096usize - b) + a;
+}
+
+@max_stack(4096)
+pub fn sn_add(b: usize, step: usize) -> usize
+requires(b < 4096usize && step < 4096usize)
+ensures(result < 4096usize && (result == b + step || result + 4096usize == b + step))
+ensures(sn_diff(result, b) == step)
+{
+    let sum = b + step;
+    if sum >= 4096usize { return sum - 4096usize; }
+    return sum;
+}
+
+@max_stack(4096)
+pub fn sn_less(a: usize, b: usize) -> bool
+requires(a < 4096usize && b < 4096usize)
+ensures(result == (sn_diff(b, a) > 0usize && sn_diff(b, a) < 2048usize))
+ensures(!result || sn_diff(a, b) > 2048usize)
+{
+    let d = sn_diff(b, a);
+    return d > 0usize && d < 2048usize;
+}
+
+@max_stack(4096)
+pub fn next_index(i: usize, depth: usize) -> usize
+requires(depth >= 2usize && i < depth)
+ensures(result < depth && ((result == 0usize) == (i + 1usize == depth)))
+ensures(result == 0usize || result == i + 1usize)
+{
+    if i + 1usize == depth { return 0usize; }
+    return i + 1usize;
+}
+
+@max_stack(4096)
+pub fn next_phase(i: usize, depth: usize, phase: bool) -> bool
+requires(depth >= 2usize && i < depth)
+ensures((result != phase) == (i + 1usize == depth))
+{
+    if next_index(i, depth) == 0usize { return !phase; }
+    return phase;
+}
+
+@max_stack(4096)
+pub fn distance(head: usize, next: usize, depth: usize) -> usize
+requires(depth >= 2usize && depth <= 65536usize && head < depth && next < depth)
+ensures(result < depth && (head + result == next || head + result == next + depth))
+{
+    if next >= head { return next - head; }
+    return (depth - head) + next;
+}

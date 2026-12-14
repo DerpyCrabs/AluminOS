@@ -202,6 +202,19 @@ pub(crate) fn GetMonitorInfoW(monitor: u64, info: u64) -> u32 {
 pub(crate) fn GetMonitorInfoA(monitor: u64, info: u64) -> u32 {
     kernel(|teb| monitor_info(monitor, info, false, teb))
 }
+fn MsgWaitForMultipleObjects(count: u32, handles: u64, wait_all: u32, timeout_ms: u32, wake_mask: u32) -> u32 {
+    rt::exit_if_cancelled();
+    let flags = if wait_all != 0 { 1 } else { 0 };
+    let res = kernel(|_| rt::msg_wait_multiple(count, handles, timeout_ms, wake_mask, flags));
+    rt::exit_if_cancelled();
+    res
+}
+fn MsgWaitForMultipleObjectsEx(count: u32, handles: u64, timeout_ms: u32, wake_mask: u32, flags: u32) -> u32 {
+    rt::exit_if_cancelled();
+    let res = kernel(|_| rt::msg_wait_multiple(count, handles, timeout_ms, wake_mask, flags));
+    rt::exit_if_cancelled();
+    res
+}
 fn SystemParametersInfoA(action: u32, _ui_param: u32, pv_param: u64, _win_ini: u32) -> u32 {
     match action {
         0x0030 => kernel(|teb| { // SPI_GETWORKAREA
@@ -351,13 +364,6 @@ fn SetPropW(hwnd: u64, name: u64, data: u64) -> u32 {
 }
 fn RemovePropW(hwnd: u64, name: u64) -> u64 {
     WINDOW_PROPS.lock().remove(&(hwnd, prop_key(name))).unwrap_or(0)
-}
-fn MsgWaitForMultipleObjects(count: u32, handles: u64, wait_all: u32, timeout_ms: u32, wake_mask: u32) -> u32 {
-    let flags = if wait_all != 0 { 1 } else { 0 };
-    rt::msg_wait_multiple(count, handles, timeout_ms, wake_mask, flags)
-}
-fn MsgWaitForMultipleObjectsEx(count: u32, handles: u64, timeout_ms: u32, wake_mask: u32, flags: u32) -> u32 {
-    rt::msg_wait_multiple(count, handles, timeout_ms, wake_mask, flags)
 }
 fn GetDoubleClickTime() -> u32 { 500 }
 fn GetCaretBlinkTime() -> u32 { 530 }

@@ -1,0 +1,6 @@
+import pool.{ FolioLease };
+// DL3102. The second return uses a moved lease.
+@max_stack(4096)
+fn duplicate(own lease: FolioLease) -> (FolioLease, FolioLease) {
+    return (move lease, move lease);
+}

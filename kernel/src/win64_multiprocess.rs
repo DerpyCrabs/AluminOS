@@ -12,6 +12,7 @@ use aluminos_win64::process::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
+use crate::derpl_bridge;
 
 pub(crate) const NAMED_PIPE_HANDLE_BASE: u64 = 0x5110_0000;
 pub(crate) const NAMED_PIPE_HANDLE_END: u64 = 0x5200_0000;
@@ -60,62 +61,22 @@ pub(crate) struct ChildProcessRecord {
 }
 
 pub(crate) const PROCESS_QUERY_LIMITED: u32 = 0x1000;
-pub(crate) const PROCESS_DUP_HANDLE: u32 = 0x40;
-const PROCESS_ALL: u32 = 0x1fffff;
-
-#[derive(Clone, Copy)]
-struct ProcessHandle {
-    owner: u32,
-    target: u32,
-    access: u32,
-}
-
-impl ProcessHandle {
-    fn new(owner: u32, target: u32, mut access: u32) -> Self {
-        if access & 0x0400 != 0 { access |= PROCESS_QUERY_LIMITED; }
-        Self { owner, target, access }
-    }
-}
 
 struct MultiProcessState {
-    next_handle: u64,
     primary_pid: u32,
     primary_exit_event: u64,
-    threads: Option<aluminos_win64::process::ChildThreads>,
     dpi_contexts: BTreeMap<u32, i32>,
     children: BTreeMap<u32, ChildProcessRecord>,
-    handles: BTreeMap<u64, ProcessHandle>,
 }
 
 impl MultiProcessState {
     const fn new() -> Self {
         Self {
-            next_handle: PROCESS_HANDLE_BASE,
             primary_pid: 0,
             primary_exit_event: 0,
-            threads: None,
             dpi_contexts: BTreeMap::new(),
             children: BTreeMap::new(),
-            handles: BTreeMap::new(),
         }
-    }
-
-    fn process(&self, owner: u32, h: u64, access: u32) -> Result<u32, u32> {
-        if h == u64::MAX { return Ok(owner); }
-        let entry = self.handles.get(&h).filter(|e| e.owner == owner).ok_or(6u32)?;
-        if access & !entry.access != 0 { return Err(5); }
-        Ok(entry.target)
-    }
-
-    fn alloc_handle(&mut self, entry: ProcessHandle) -> Option<u64> {
-        let h = self.next_handle;
-        if h >= PROCESS_HANDLE_END {
-            return None;
-        }
-        self.next_handle = h.wrapping_add(4);
-        self.handles.insert(h, entry);
-        PROCESS_HANDLE_COUNT.fetch_add(1, Ordering::Release);
-        Some(h)
     }
 }
 
@@ -123,7 +84,6 @@ static PROCESSES: Mutex<MultiProcessState> = Mutex::new(MultiProcessState::new()
 static CANCELLING: AtomicBool = AtomicBool::new(false);
 static PRIMARY_PID: AtomicU32 = AtomicU32::new(0);
 static CHILD_COUNT: AtomicUsize = AtomicUsize::new(0);
-static PROCESS_HANDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 pub(crate) fn is_process_handle_range(handle: u64) -> bool {
@@ -132,7 +92,7 @@ pub(crate) fn is_process_handle_range(handle: u64) -> bool {
 
 #[inline]
 pub(crate) fn is_process_handle(handle: u64) -> bool {
-    if PROCESS_HANDLE_COUNT.load(Ordering::Acquire) == 0 || !is_process_handle_range(handle) {
+    if !is_process_handle_range(handle) {
         return false;
     }
     process_handle_pid(handle).is_some()
@@ -173,16 +133,13 @@ pub(crate) fn set_dpi_context(pid: u32, context: i32) -> bool {
 pub(crate) fn init_primary(pid: u32, exit_event: u64) {
     PRIMARY_PID.store(pid, Ordering::Release);
     let mut state = PROCESSES.lock();
+    let _ = derpl_bridge::wpipe_init_primary(pid, exit_event);
     state.primary_pid = pid;
-    state.threads = Some(Default::default());
     CANCELLING.store(false, Ordering::Release);
     state.primary_exit_event = exit_event;
     state.children.clear();
     state.dpi_contexts.clear();
-    state.handles.clear();
-    state.next_handle = PROCESS_HANDLE_BASE;
     CHILD_COUNT.store(0, Ordering::Release);
-    PROCESS_HANDLE_COUNT.store(0, Ordering::Release);
 }
 
 pub(crate) fn reset_all() -> Vec<u64> {
@@ -190,6 +147,7 @@ pub(crate) fn reset_all() -> Vec<u64> {
     let mut events_to_close = Vec::new();
     {
         let mut state = PROCESSES.lock();
+        let _ = derpl_bridge::wpipe_init_primary(0, 0);
         if state.primary_exit_event != 0 {
             events_to_close.push(state.primary_exit_event);
             state.primary_exit_event = 0;
@@ -199,14 +157,10 @@ pub(crate) fn reset_all() -> Vec<u64> {
                 events_to_close.push(rec.exit_event);
             }
         }
-        state.handles.clear();
         state.dpi_contexts.clear();
         state.primary_pid = 0;
-        state.threads = None;
         CANCELLING.store(false, Ordering::Release);
-        state.next_handle = PROCESS_HANDLE_BASE;
         CHILD_COUNT.store(0, Ordering::Release);
-        PROCESS_HANDLE_COUNT.store(0, Ordering::Release);
     }
     info::reset();
     reset_named_pipes();
@@ -215,8 +169,9 @@ pub(crate) fn reset_all() -> Vec<u64> {
 
 pub(crate) fn register_child(record: ChildProcessRecord) -> Option<u64> {
     let pid = record.pid;
+    let exit_event = record.exit_event;
     let mut state = PROCESSES.lock();
-    let handle = state.alloc_handle(ProcessHandle::new(rt::pid(), pid, PROCESS_ALL))?;
+    let handle = derpl_bridge::wpipe_register_child(rt::pid(), pid, exit_event).ok()?;
     state.children.insert(pid, record);
     CHILD_COUNT.fetch_add(1, Ordering::Release);
     Some(handle)
@@ -226,118 +181,97 @@ pub(crate) fn open_process(pid: u32, access: u32) -> Option<u64> {
     if pid == 0 {
         return None;
     }
-    let mut state = PROCESSES.lock();
-    let valid = pid == state.primary_pid || state.children.contains_key(&pid);
-    if !valid {
-        return None;
-    }
-    state.alloc_handle(ProcessHandle::new(rt::pid(), pid, access))
+    derpl_bridge::wpipe_open_process(rt::pid(), pid, access).ok()
 }
 
 pub(crate) fn duplicate_process_handle(
     src: u64, handle: u64, dst: u64, access: u32, options: u32,
 ) -> Result<u64, u32> {
-    let owner = rt::pid();
-    let mut state = PROCESSES.lock();
-    let from = state.process(owner, src, PROCESS_DUP_HANDLE)?;
-    let entry = if handle == u64::MAX {
-        ProcessHandle::new(from, from, PROCESS_ALL)
-    } else {
-        *state.handles.get(&handle).filter(|e| e.owner == from).ok_or(6u32)?
-    };
-    let to = state.process(owner, dst, PROCESS_DUP_HANDLE);
-    if options & 1 != 0 && handle != u64::MAX {
-        state.handles.remove(&handle);
-        PROCESS_HANDLE_COUNT.fetch_sub(1, Ordering::Release);
-    }
-    let grant = if options & 2 != 0 { entry.access } else { access };
-    if grant & !entry.access != 0 { return Err(5); }
-    state.alloc_handle(ProcessHandle::new(to?, entry.target, grant)).ok_or(8)
+    derpl_bridge::wpipe_duplicate_process_handle(rt::pid(), src, handle, dst, access, options)
 }
 
 pub(crate) fn process_identity(owner: u32, handle: u64) -> Result<(u32, Token), u32> {
-    let state = PROCESSES.lock();
-    let target = state.process(owner, handle, PROCESS_QUERY_LIMITED)?;
-    if target == state.primary_pid {
-        return Ok((target, crate::win64_security::session()));
+    let t = derpl_bridge::wpipe_process_target(owner, handle, PROCESS_QUERY_LIMITED);
+    if t.error != 0 {
+        return Err(t.error);
     }
-    let record = state.children.get(&target).ok_or(6u32)?;
-    Ok((target, record.identity.clone()))
+    let state = PROCESSES.lock();
+    if t.pid == state.primary_pid {
+        return Ok((t.pid, crate::win64_security::session()));
+    }
+    let record = state.children.get(&t.pid).ok_or(6u32)?;
+    Ok((t.pid, record.identity.clone()))
 }
 
 pub(crate) fn close_process_handle(handle: u64) -> bool {
-    if PROCESS_HANDLE_COUNT.load(Ordering::Acquire) == 0 || !is_process_handle_range(handle) {
+    if !is_process_handle_range(handle) {
         return false;
     }
-    let mut state = PROCESSES.lock();
-    if state.process(rt::pid(), handle, 0).is_ok() && state.handles.remove(&handle).is_some() {
-        PROCESS_HANDLE_COUNT.fetch_sub(1, Ordering::Release);
-        true
-    } else {
-        false
-    }
+    derpl_bridge::wpipe_close_process_handle(rt::pid(), handle)
 }
 
 pub(crate) fn process_handle_pid(handle: u64) -> Option<u32> {
-    if handle == u64::MAX {
-        return None;
-    }
-    if PROCESS_HANDLE_COUNT.load(Ordering::Acquire) == 0 || !is_process_handle_range(handle) {
+    if handle == u64::MAX || !is_process_handle_range(handle) {
         return None;
     }
     process_target(handle, 0).ok()
 }
 
 pub(crate) fn process_target(handle: u64, access: u32) -> Result<u32, u32> {
-    let caller = rt::pid();
-    PROCESSES.lock().process(caller, handle, access)
+    let t = derpl_bridge::wpipe_process_target(rt::pid(), handle, access);
+    if t.error == 0 { Ok(t.pid) } else { Err(t.error) }
 }
 
 pub(crate) fn process_wait_event(handle: u64) -> Option<u64> {
-    if PROCESS_HANDLE_COUNT.load(Ordering::Acquire) == 0 || !is_process_handle_range(handle) {
+    if !is_process_handle_range(handle) {
         return None;
     }
-    let state = PROCESSES.lock();
-    let pid = state.process(rt::pid(), handle, 0x100000).ok()?;
-    if pid == state.primary_pid {
-        return (state.primary_exit_event != 0).then_some(state.primary_exit_event);
-    }
-    state
-        .children
-        .get(&pid)
-        .and_then(|c| (c.exit_event != 0).then_some(c.exit_event))
+    let event = derpl_bridge::wpipe_process_wait_event(rt::pid(), handle);
+    (event != 0).then_some(event)
 }
 
 pub(crate) fn register_thread(pid: u32, tid: u64) -> bool {
     if pid == primary_pid() {
         return true;
     }
-    let mut state = PROCESSES.lock();
-    if !state.children.get(&pid).is_some_and(|c| !c.exited) {
-        return false;
-    }
-    let Some(threads) = state.threads.as_mut() else {
-        return false;
-    };
-    threads.register(pid, tid);
-    true
+    derpl_bridge::wpipe_register_thread(pid, tid) == 0
 }
 
 pub(crate) fn thread_cancelled(tid: u64) -> bool {
-    CANCELLING.load(Ordering::Acquire)
-        && PROCESSES
-            .lock()
-            .threads
-            .as_ref()
-            .is_some_and(|t| t.cancelled(tid))
+    CANCELLING.load(Ordering::Acquire) && derpl_bridge::wpipe_thread_cancelled(tid)
 }
 
 pub(crate) fn describe_children(out: &mut impl core::fmt::Write) {
     let Some(state) = PROCESSES.try_lock() else { return };
     for child in state.children.values().rev().take(32) {
-        let live = state.threads.as_ref().map_or(0, |t| t.live_threads(child.pid));
-        let _ = writeln!(out, "win64-child pid={} threads={live} exited={} terminated={} code={:#x} parent={}",
-            child.pid, child.exited, child.terminated, child.exit_code, child.parent);
+        let mut rem = Vec::new();
+        let mut after = 0u64;
+        while rem.len() < 8 {
+            let tid = derpl_bridge::wpipe_next_cancelled(child.pid, after);
+            if tid == 0 {
+                break;
+            }
+            rem.push(tid);
+            after = tid;
+        }
+        let _ = writeln!(out, "win64-child pid={} exited={} terminated={} code={:#x} parent={} cancelled_tids={:?}",
+            child.pid, child.exited, child.terminated, child.exit_code, child.parent, rem);
+    }
+}
+
+fn wake_cancelled_threads(pid: u32) {
+    let mut wake = Vec::new();
+    let mut after = 0u64;
+    loop {
+        let tid = derpl_bridge::wpipe_next_cancelled(pid, after);
+        if tid == 0 {
+            break;
+        }
+        wake.push(tid);
+        after = tid;
+    }
+    if !wake.is_empty() {
+        crate::win64_runtime::wake_tids(&wake);
     }
 }
 
@@ -345,58 +279,64 @@ pub(crate) fn retire_thread(tid: u64) -> Option<(u32, u64)> {
     if CHILD_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    let mut state = PROCESSES.lock();
-    let threads = state.threads.as_mut()?;
-    let last = threads.retire(tid);
-    CANCELLING.store(threads.has_cancellations(), Ordering::Release);
-    let pid = last?;
-    Some((pid, state.children.get(&pid)?.exit_event))
+    let exit = derpl_bridge::wpipe_retire_thread(tid);
+    if exit.error == 0 && exit.last && exit.pid != 0 {
+        Some((exit.pid, exit.event))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn mark_child_exited(pid: u32, code: u32) -> Option<u64> {
-    let mut state = PROCESSES.lock();
-    let rec = state.children.get_mut(&pid)?;
-    if rec.exited {
+    let exit = derpl_bridge::wpipe_mark_child_exited(pid, code);
+    if exit.error != 0 {
         return None;
     }
-    rec.exit_code = code;
-    rec.exited = true;
-    let event = rec.exit_event;
-    let wake = state.threads.as_mut()?.stop(pid);
-    if wake.is_empty() {
-        return (event != 0).then_some(event);
+    {
+        let mut state = PROCESSES.lock();
+        if let Some(rec) = state.children.get_mut(&pid) {
+            rec.exit_code = code;
+            rec.exited = true;
+        }
+    }
+    if exit.last {
+        return (exit.event != 0).then_some(exit.event);
     }
     CANCELLING.store(true, Ordering::Release);
-    drop(state);
-    crate::win64_runtime::wake_tids(&wake);
+    wake_cancelled_threads(pid);
     // Only the last retiring thread can publish termination.
     None
 }
 
 pub(crate) fn terminate_process_handle(handle: u64, code: u32) -> Option<(u32, bool, u64)> {
-    let pid = process_target(handle, 1).ok()?;
-    if pid == primary_pid() {
-        return Some((pid, true, 0));
+    let exit = derpl_bridge::wpipe_terminate_process_handle(rt::pid(), handle, code);
+    if exit.error != 0 {
+        return None;
     }
-    PROCESSES.lock().children.get_mut(&pid)?.terminated = true;
-    Some((pid, false, mark_child_exited(pid, code).unwrap_or(0)))
+    if exit.primary {
+        return Some((exit.pid, true, 0));
+    }
+    {
+        let mut state = PROCESSES.lock();
+        if let Some(rec) = state.children.get_mut(&exit.pid) {
+            rec.terminated = true;
+            rec.exited = true;
+            rec.exit_code = code;
+        }
+    }
+    if !exit.last {
+        CANCELLING.store(true, Ordering::Release);
+        wake_cancelled_threads(exit.pid);
+        return Some((exit.pid, false, 0));
+    }
+    Some((exit.pid, false, exit.event))
 }
 
 pub(crate) fn get_exit_code(handle: u64) -> Option<u32> {
-    if PROCESS_HANDLE_COUNT.load(Ordering::Acquire) == 0 || !is_process_handle_range(handle) {
+    if !is_process_handle_range(handle) {
         return None;
     }
-    let state = PROCESSES.lock();
-    let pid = state.process(rt::pid(), handle, PROCESS_QUERY_LIMITED).ok()?;
-    if pid == state.primary_pid {
-        return Some(STILL_ACTIVE);
-    }
-    let rec = state.children.get(&pid)?;
-    Some(if rec.exited {
-        rec.exit_code
-    } else {
-        STILL_ACTIVE
-    })
+    derpl_bridge::wpipe_get_exit_code(rt::pid(), handle).ok()
 }
 
 pub(crate) fn with_child<R>(pid: u32, f: impl FnOnce(&ChildProcessRecord) -> R) -> Option<R> {
@@ -423,7 +363,7 @@ use crate::win64_overlapped::{CANCELLED, Completion, PENDING, WakeList};
 
 struct Submission {
     pid: u32,
-    tid: u32,
+    tid: u64,
     handle: u64,
     over: u64,
     destination: u64,
@@ -437,12 +377,21 @@ impl Submission {
         immediate: bool,
         wake: &mut WakeList,
     ) -> Result<usize, u32> {
-        let count = result.map(|transfer| match transfer {
+        let count = result.and_then(|transfer| match transfer {
             Transfer::Read(bytes) => {
+                if !bytes.is_empty()
+                    && !rt::is_overlapped_writable(self.pid, self.destination, bytes.len())
+                {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-pipe-dst-reject pid={} h={:#x} dst={:#x} len={}",
+                        self.pid, self.handle, self.destination, bytes.len()
+                    ));
+                    return Err(ERROR_INVALID_PARAMETER);
+                }
                 copy(self.destination, &bytes);
-                bytes.len()
+                Ok(bytes.len())
             }
-            Transfer::Sent(n) => n,
+            Transfer::Sent(n) => Ok(n),
         });
         self.completion.finish(count, immediate, wake);
         count
@@ -517,7 +466,7 @@ pub(crate) fn submit_io(
         return Err(ERROR_INVALID_PARAMETER);
     }
     let pid = rt::pid();
-    let tid = rt::tid();
+    let tid = rt::full_tid();
     let mut wake = WakeList::default();
     let mut guard = NAMED_PIPES.lock();
     let mgr = guard.as_mut().ok_or(ERROR_INVALID_HANDLE)?;
@@ -591,7 +540,7 @@ pub(crate) fn io_status(over: u64) -> Result<u32, u32> {
 }
 
 pub(crate) fn cancel_io(handle: u64, over: u64, current_thread: bool) -> Result<(), u32> {
-    let (pid, tid) = (rt::pid(), rt::tid());
+    let (pid, tid) = (rt::pid(), rt::full_tid());
     let mut wake = WakeList::default();
     let mut guard = NAMED_PIPES.lock();
     let mgr = guard
@@ -622,7 +571,7 @@ pub(crate) fn retire_pipe_io(tid: u64) {
     if let Some(mgr) = guard.as_mut() {
         // The retiring worker may have supplied stack buffers. Never
         // dereference them after return, even to publish cancellation.
-        mgr.pending.cancel(|tag| u64::from(tag.tid) == tid, |_| {});
+        mgr.pending.cancel(|tag| tag.tid == tid, |_| {});
         mgr.pump(&mut wake);
     }
 }

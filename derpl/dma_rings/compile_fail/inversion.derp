@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ dma_nv_publish };
+
+static LOW: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005. A rank-2 callback cannot reenter an NVMe pair at rank 4.
+@max_stack(4096)
+fn invert() -> bool can(LockLevel <= 4) {
+    return LOW.with::[bool](|inout n| { return dma_nv_publish(0usize, 1u64, 1usize); });
+}

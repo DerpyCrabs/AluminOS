@@ -1,0 +1,4 @@
+import pool.{ BatchLease };
+// DL3101. A detached batch must reach the owner.
+@max_stack(4096)
+fn discard(own receipt: BatchLease) {}

@@ -1,0 +1,5 @@
+import handles.{ ProcessHandle };
+
+// DL3101. A process handle cannot be abandoned.
+@max_stack(4096)
+fn leak(own lease: ProcessHandle) {}

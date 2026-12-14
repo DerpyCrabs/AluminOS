@@ -1,0 +1,133 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import bounds.{ ALL, PROCESS, issue, normalize, permits, INVALID, DENIED, FULL, ARG };
+
+const COUNT: usize = 1024usize;
+pub linear struct ProcessHandle { owner: u32, target: u32, value: u64, access: u32 }
+enum Slot { Empty, Live(ProcessHandle) }
+struct Table { serial: u64, list: [Slot; COUNT] }
+
+@max_stack(4096)
+impl Table {
+    pub fn dispose(own self) can(Panic) {
+        let Table { serial: _, list } = move self;
+        for slot in move list {
+            if let Slot.Live(h) = move slot {
+                let ProcessHandle { owner: _, target: _, value: _, access: _ } = move h;
+            }
+        }
+    }
+}
+
+static HANDLES: IrqLinearOrderedMutex[Table, 1] =
+IrqLinearOrderedMutex::[Table, 1].new(Table { serial: 0u64, list: [Slot.Empty; COUNT] });
+
+@repr(C)
+pub struct Target {
+    pub pid: u32 = 0u32,
+    pub access: u32 = 0u32,
+    pub error: u32 = 0u32,
+}
+
+@max_stack(4096)
+fn lookup(t: Table, owner: u32, h: u64, access: u32) -> Target {
+    if h == u64.MAX && owner != 0u32 && permits(ALL, access) {
+        return Target { pid: owner, access: ALL, ..default };
+    }
+    for i in 0usize..COUNT {
+        if let Slot.Live(e) = t.list[i] {
+            if e.owner == owner && e.value == h {
+                if !permits(e.access, access) { return Target { error: DENIED, ..default }; }
+                return Target { pid: e.target, access: e.access, ..default };
+            }
+        }
+    }
+    return Target { error: INVALID, ..default };
+}
+
+@max_stack(4096)
+pub fn resolve(owner: u32, h: u64, access: u32) -> Target can(LockLevel <= 1) {
+    return HANDLES.with::[Target](|inout t| { return lookup(t, owner, h, access); });
+}
+
+@max_stack(4096)
+fn allocate(inout t: Table, owner: u32, pid: u32, rights: u32, inout out: u64) -> u32 {
+    let h = issue(PROCESS, t.serial);
+    if h == 0u64 { return FULL; }
+    for i in 0usize..COUNT {
+        let s = inout t.list[i];
+        match move s {
+            Slot.Empty => {
+                s = Slot.Live(ProcessHandle { owner: owner, target: pid, value: h, access: rights });
+                t.serial += 1u64;
+                out = h;
+                return 0u32;
+            },
+            Slot.Live(e) => { s = Slot.Live(move e); },
+        }
+    }
+    return FULL;
+}
+
+@max_stack(4096)
+pub fn open_process(owner: u32, pid: u32, rights: u32, inout out: u64) -> u32 can(LockLevel <= 1) {
+    return HANDLES.with::[u32](|inout t| { return allocate(inout t, owner, pid, normalize(rights), inout out); });
+}
+
+@max_stack(4096)
+fn release(inout t: Table, owner: u32, h: u64) -> bool {
+    var found = false;
+    for i in 0usize..COUNT {
+        let s = inout t.list[i];
+        match move s {
+            Slot.Empty => { s = Slot.Empty; },
+            Slot.Live(e) => {
+                if owner == 0u32 || (owner == e.owner && (h == 0u64 || e.value == h)) {
+                    let ProcessHandle { owner: _, target: _, value: _, access: _ } = move e;
+                    s = Slot.Empty;
+                    found = true;
+                    if h != 0u64 { return true; }
+                } else { s = Slot.Live(move e); }
+            },
+        }
+    }
+    return found;
+}
+
+@max_stack(4096)
+pub fn close(owner: u32, h: u64) -> bool can(LockLevel <= 1) {
+    return HANDLES.with::[bool](|inout t| { return release(inout t, owner, h); });
+}
+
+@max_stack(4096)
+pub fn referenced(pid: u32) -> bool can(LockLevel <= 1) {
+    return HANDLES.with::[bool](|inout t| {
+            for i in 0usize..COUNT {
+                if let Slot.Live(e) = t.list[i] {
+                    if e.target == pid { return true; }
+                }
+            }
+            return false;
+        });
+}
+
+// Caller holds the lifecycle lock. Source and destination rights are resolved
+// against the same snapshot, including when CLOSE_SOURCE aliases either one.
+@max_stack(4096)
+pub fn duplicate(owner: u32, src: u64, h: u64, dst: u64, rights: u32, options: u32,
+    inout out: u64, live: scoped fn(u32) -> bool) -> u32 can(LockLevel <= 1) {
+    if options > 3u32 { return ARG; }
+    return HANDLES.with::[u32](|inout t| {
+            let from = lookup(t, owner, src, 0x40u32);
+            if from.error != 0u32 { return from.error; }
+            let entry = lookup(t, from.pid, h, 0u32);
+            if entry.error != 0u32 { return entry.error; }
+            let to = lookup(t, owner, dst, 0x40u32);
+            if (options & 1u32) != 0u32 && h != u64.MAX { let _ = release(inout t, from.pid, h); }
+            if to.error != 0u32 { return to.error; }
+            if !live(from.pid) || !live(to.pid) { return INVALID; }
+            let same = (options & 2u32) != 0u32;
+            let grant = if same { entry.access } else { normalize(rights) };
+            if (!same && !permits(ALL, rights)) || !permits(entry.access, grant) { return DENIED; }
+            return allocate(inout t, to.pid, entry.pid, grant, inout out);
+        });
+}

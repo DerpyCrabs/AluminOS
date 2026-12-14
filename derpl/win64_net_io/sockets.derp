@@ -1,4 +1,4 @@
-import std.core.sync.{ OrderedMutex };
+import std.kernel.sync.{ IrqOrderedMutex };
 import bounds.{ transition, UNBOUND, BOUND, LISTENING, CONNECTING, CONNECTED, FAILED, CLOSED };
 import overlapped.{ Request, Progress, ACCEPT, CONNECT, SEND, RECEIVE, ADDRESS_CHANGE,
     INVALID_ARG, MISSING, submit, attach, publish_ready, reserved, cancel };
@@ -21,8 +21,8 @@ struct Socket {
 
 struct Table { entries: [Socket; LIMIT] }
 
-static SOCKETS: OrderedMutex[Table, 4] =
-OrderedMutex::[Table, 4].new(Table { entries: [Socket { ..default }; LIMIT] });
+static SOCKETS: IrqOrderedMutex[Table, 4] =
+IrqOrderedMutex::[Table, 4].new(Table { entries: [Socket { ..default }; LIMIT] });
 
 fn find(t: Table, pid: u32, socket: u64) -> Option[usize]
 ensures(match result { Some(index) => index < LIMIT, None => true }) {

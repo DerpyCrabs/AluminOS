@@ -471,8 +471,11 @@ impl<B: InterruptBus> Controller<B> {
 impl<B: Bus> Drop for Controller<B> {
     fn drop(&mut self) {
         if self.armed && self.disable().is_err() {
-            // Safety fallback: the bus may still DMA. Reclaiming its pages or
-            // BAR/IRQ owners here would turn a device failure into corruption.
+            // Safety fallback: the controller may still DMA into submitted I/O buffers.
+            // Quarantine both the bus and all live I/O queues (which own direct read/write
+            // DMA spans) so pages are never returned to a pool while DMA may continue.
+            let leaked_queues = core::mem::take(&mut self.io_queues);
+            core::mem::forget(leaked_queues);
             if let Some(bus) = self.bus.take() { core::mem::forget(bus); }
         }
     }

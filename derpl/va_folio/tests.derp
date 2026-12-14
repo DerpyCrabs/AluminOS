@@ -1,0 +1,405 @@
+import c_abi.{ vf_generation, vf_size_class, vf_register_chunk, vf_alloc_fast, vf_alloc_refill, vf_finish, vf_try_free_release, vf_try_query, vf_try_decommit, vf_try_recommit, vf_reset_process, vf_put, vf_take, vf_drain, vf_inventory, vf_budget, vf_heap_alloc, vf_heap_release };
+import bounds.{ CHUNK, PAGE, stride, plan };
+import std.linux.thread.{ ThreadGroup };
+
+@test
+@max_stack(4096)
+fn classes_and_bounds() can(Panic, LockLevel <= 4) {
+    assert_eq(vf_size_class(0), 8usize);
+    for c in 0usize..8usize {
+        let n = (stride(c) as u64) * PAGE;
+        assert_eq(vf_size_class(n), c);
+        assert_eq(vf_size_class(n + 1u64), c + 1usize);
+        let e = vf_generation();
+        assert_eq(vf_register_chunk(e, 63, n, CHUNK).base, CHUNK);
+        assert_eq(vf_try_query(e, CHUNK + n - 1u64).bytes, PAGE);
+        assert_eq(vf_register_chunk(e, 0, PAGE, CHUNK).status, 4u32);
+        assert_eq(vf_try_free_release(e, CHUNK + 1u64, 0), 4u32);
+        assert_eq(vf_try_free_release(e, CHUNK, 1), 4u32);
+        assert_eq(vf_try_decommit(e, CHUNK + n - 1u64, 2), 4u32);
+        assert_eq(vf_try_decommit(e, CHUNK, u64.MAX), 4u32);
+        assert_eq(vf_try_free_release(e, CHUNK, 0), 0u32);
+        assert_eq(vf_try_free_release(e, CHUNK, 0), 4u32);
+        assert_eq(vf_reset_process(e), 0u32);
+    }
+    let g = vf_generation();
+    assert_eq(vf_register_chunk(g, 64, PAGE, CHUNK).status, 4u32);
+    assert_eq(vf_register_chunk(g, 0, 1, CHUNK).status, 4u32);
+    assert_eq(vf_register_chunk(g, 0, PAGE, 0).status, 4u32);
+    assert_eq(vf_register_chunk(g, 0, PAGE, CHUNK + PAGE).status, 4u32);
+    assert_eq(vf_register_chunk(g, 0, PAGE, u64.MAX - CHUNK + 1u64).status, 4u32);
+    assert_eq(vf_try_query(g, CHUNK).status, 1u32);
+}
+
+@test
+@max_stack(4096)
+fn generation_and_zero_fence() can(Panic, LockLevel <= 4) {
+    let e = vf_generation();
+    assert_eq(vf_register_chunk(e, 1, 12288, CHUNK).status, 0u32);
+    assert_eq(vf_try_query(e, CHUNK + 12288u64).status, 4u32);
+    assert_eq(vf_try_recommit(e, CHUNK + 8192u64, 8192).status, 4u32);
+    assert_eq(vf_alloc_fast(e, 2, 12288).status, 1u32);
+    assert_eq(vf_alloc_fast(e, 1, PAGE).status, 1u32);
+    let stolen = vf_alloc_refill(e, 2, 12288);
+    assert_eq(stolen.base, CHUNK + 16384u64);
+    assert_eq(stolen.zero_lo, 7u64);
+    assert_eq(vf_try_query(e, stolen.base).status, 2u32);
+    assert_eq(vf_try_free_release(e, stolen.base, 0), 2u32);
+    assert_eq(vf_try_decommit(e, stolen.base, PAGE), 2u32);
+    assert_eq(vf_reset_process(e), 2u32);
+    assert(vf_finish(stolen.ticket, false));
+    assert(!vf_finish(stolen.ticket, true));
+    let reused = vf_alloc_fast(e, 1, 16384);
+    assert_eq(reused.base, stolen.base);
+    assert_eq(reused.zero_lo, 15u64);
+    assert(vf_finish(reused.ticket, true));
+    assert_eq(vf_reset_process(e), 0u32);
+    let next = vf_generation();
+    assert_eq(next, e + 1u64);
+    assert_eq(vf_register_chunk(next, 1, PAGE, CHUNK).status, 0u32);
+    assert_eq(vf_try_free_release(e, CHUNK, 0), 4u32);
+    assert_eq(vf_alloc_fast(e, 1, PAGE).status, 4u32);
+    assert_eq(vf_alloc_fast(next, 1, 16384).status, 1u32);
+    assert_eq(vf_reset_process(e), 4u32);
+    assert_eq(vf_try_query(next, CHUNK).bytes, PAGE);
+    assert_eq(vf_reset_process(next), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn interior_holes_and_mask_boundary() can(Panic, LockLevel <= 4) {
+    let e = vf_generation();
+    let n = 128u64 * PAGE;
+    assert_eq(vf_register_chunk(e, 0, n, CHUNK).status, 0u32);
+    assert_eq(vf_try_decommit(e, CHUNK, 0), 4u32);
+    assert_eq(vf_try_recommit(e, CHUNK + 1u64, PAGE).status, 4u32);
+    assert_eq(vf_try_recommit(e, CHUNK, 1).status, 4u32);
+    let middle = CHUNK + 64u64 * PAGE;
+    assert_eq(vf_try_decommit(e, middle - 1u64, 2), 0u32);
+    assert_eq(vf_try_query(e, CHUNK).bytes, 63u64 * PAGE);
+    assert_eq(vf_try_query(e, middle).committed, 0u32);
+    assert_eq(vf_try_query(e, middle - 1u64).bytes, 2u64 * PAGE);
+    assert_eq(vf_try_query(e, middle + PAGE).committed, 1u32);
+    let a = vf_try_recommit(e, CHUNK, n);
+    assert_eq(a.zero_lo, 1u64 << 63u32);
+    assert_eq(a.zero_hi, 1u64);
+    assert_eq(vf_try_recommit(e, CHUNK, n).status, 2u32);
+    assert(vf_finish(a.ticket, false));
+    assert_eq(vf_try_query(e, middle).committed, 0u32);
+    let b = vf_try_recommit(e, middle - PAGE, 3u64 * PAGE);
+    assert_eq(b.zero_lo, 3u64);
+    assert(vf_finish(b.ticket, true));
+    assert_eq(vf_try_query(e, CHUNK).bytes, n);
+    assert_eq(vf_try_free_release(e, CHUNK, 0), 0u32);
+    let c = vf_alloc_fast(e, 0, n);
+    assert_eq(c.zero_hi, u64.MAX);
+    assert_eq(c.zero_lo, u64.MAX);
+    assert(vf_finish(c.ticket, true));
+    assert_eq(vf_try_decommit(e, CHUNK, n), 0u32);
+    assert_eq(vf_try_query(e, CHUNK).committed, 0u32);
+    assert_eq(vf_reset_process(e), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn differential_page_map() can(Panic, LockLevel <= 4) {
+    let e = vf_generation();
+    let base = CHUNK * 2u64;
+    assert_eq(vf_register_chunk(e, 3, 32u64 * PAGE, base).status, 0u32);
+    var model = [true; 32];
+    var state = 17u64;
+    for step in 0usize..80usize {
+        state = state *% 1664525u64 +% 1013904223u64;
+        let a = ((state >> 8u32) % 32u64) as usize;
+        let n = 1usize + (state as usize) % (32usize - a);
+        let addr = base + (a as u64) * PAGE;
+        let commit = step % 3usize == 2usize;
+        if commit {
+            let tx = vf_try_recommit(e, addr, (n as u64) * PAGE);
+            var expected = 0u64;
+            for k in 0usize..n {
+                if !model[a + k] { expected |= 1u64 << (k as u32); }
+            }
+            assert_eq(tx.zero_lo, expected);
+            assert(vf_finish(tx.ticket, true));
+        } else {
+            assert_eq(vf_try_decommit(e, addr, (n as u64) * PAGE), 0u32);
+        }
+        for k in 0usize..n { model[a + k] = commit; }
+        let q = (state % 32u64) as usize;
+        var end = q + 1usize;
+        while end < 32usize && model[end] == model[q] { end += 1usize; }
+        let actual = vf_try_query(e, base + (q as u64) * PAGE);
+        assert_eq(actual.committed == 1u32, model[q]);
+        assert_eq(actual.bytes, ((end - q) as u64) * PAGE);
+    }
+    assert_eq(vf_reset_process(e), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn all_slot_words_and_full_chunk() can(Panic, LockLevel <= 4) {
+    let e = vf_generation();
+    assert_eq(vf_register_chunk(e, 0, PAGE, CHUNK).status, 0u32);
+    for i in 1u64..512u64 {
+        let v = vf_alloc_fast(e, 0, PAGE);
+        assert_eq(v.base, CHUNK + i * PAGE);
+        assert(vf_finish(v.ticket, true));
+    }
+    assert_eq(vf_alloc_refill(e, 1, PAGE).status, 1u32);
+    assert_eq(vf_try_free_release(e, 2u64 * CHUNK - PAGE, 0), 0u32);
+    let last = vf_alloc_refill(e, 63, PAGE);
+    assert_eq(last.base, 2u64 * CHUNK - PAGE);
+    assert(vf_finish(last.ticket, true));
+    assert_eq(vf_reset_process(e), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn budget_and_partial_transfer() can(Panic) {
+    assert_eq(vf_budget(u64.MAX, u64.MAX - 1u64, 18, 0).available, u64.MAX);
+    assert_eq(vf_budget(0, 0, u64.MAX, 0).pressure, 1u64);
+    assert_eq(vf_budget(100, 30, 60, 5).available, 90u64);
+    assert_eq(vf_budget(100, 30, 60, 5).pressure, 1u64);
+    assert_eq(vf_budget(100, 30, 60, 4).pressure, 0u64);
+    assert_eq(vf_budget(100, 110, 0, u64.MAX).available, 100u64);
+    for src in 0usize..17usize {
+        for dst in 0usize..17usize {
+            let p = plan(src, dst, 16, 4);
+            var expected = 0usize;
+            while expected < src && dst + expected < 16usize && expected < 4usize { expected += 1usize; }
+            assert_eq(p.moved, expected);
+            assert_eq(p.remaining + p.filled, src + dst);
+        }
+    }
+}
+
+@test
+@max_stack(4096)
+fn duplicate_stale_and_wrong_class() can(Panic, LockLevel <= 4) {
+    assert_eq(vf_put(64, 0, 1), 4u32);
+    assert_eq(vf_put(0, 2, 1), 4u32);
+    assert_eq(vf_put(0, 0, 0), 4u32);
+    assert_eq(vf_drain(72, 0, true).status, 4u32);
+    assert_eq(vf_take(63, 2).status, 4u32);
+    assert_eq(vf_put(0, 0, 5), 0u32);
+    assert_eq(vf_put(63, 1, 5), 4u32);
+    assert_eq(vf_put(1, 1, 8197), 4u32);
+    assert_eq(vf_take(0, 1).count, 0usize);
+    assert_eq(vf_inventory().bytes, PAGE);
+    assert_eq(vf_take(0, 0).tokens[0], 5u64);
+    assert_eq(vf_put(0, 0, 5), 4u32);
+    assert_eq(vf_put(1, 1, 8197), 0u32);
+    assert_eq(vf_drain(1, 1, true).tokens[0], 8197u64);
+    assert_eq(vf_inventory().bytes, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn full_shard_refill_and_drain_conserve_ids() can(Panic, LockLevel <= 4) {
+    for k in 0usize..2usize {
+        let cap = if k == 0usize { 64usize } else { 16usize };
+        let bytes = if k == 0usize { PAGE } else { 65536u64 };
+        let base = 100u64 + (k as u64) * 200u64;
+        for i in 0usize..(2usize * cap) {
+            let rc = vf_put(63, k, base + (i as u64));
+            if i >= cap && i % (cap / 4usize) == 0usize { assert_eq(rc, 1u32); }
+            else { assert_eq(rc, 0u32); }
+        }
+        let extra = base + (2usize * cap) as u64;
+        assert_eq(vf_put(63, k, extra), 3u32);
+        assert_eq(vf_inventory().bytes, (2usize * cap) as u64 * bytes);
+        let first = vf_take(8, k);
+        assert_eq(first.status, 1u32);
+        assert_eq(first.count, 1usize);
+        var seen = [false; 129];
+        let first_id = (first.tokens[0] - base) as usize;
+        assert(first_id < 2usize * cap);
+        seen[first_id] = true;
+        assert_eq(vf_put(63, k, extra), 1u32);
+        var total = 1usize;
+        for bank in 0usize..72usize {
+            for step in 0usize..5usize {
+                let b = vf_drain(bank, k, step % 2usize == 0usize);
+                assert_eq(b.status, 0u32);
+                if b.count == 0usize { break; }
+                assert(b.count <= cap / 4usize);
+                for i in 0usize..b.count {
+                    let id = (b.tokens[i] - base) as usize;
+                    assert(id <= 2usize * cap && !seen[id]);
+                    seen[id] = true;
+                    total += 1usize;
+                }
+            }
+        }
+        assert_eq(total, 2usize * cap + 1usize);
+        assert_eq(vf_inventory().bytes, 0u64);
+    }
+}
+
+@test
+@max_stack(4096)
+fn differential_magazine_stack() can(Panic, LockLevel <= 4) {
+    var model = [0u64; 16];
+    var n = 0usize;
+    var state = 23u64;
+    for step in 0u64..128u64 {
+        state = state *% 1103515245u64 +% 12345u64;
+        if n == 0usize || (n < 16usize && (state & 256u64) != 0u64) {
+            let token = 500u64 + step;
+            assert_eq(vf_put(17, 1, token), 0u32);
+            model[n] = token;
+            n += 1usize;
+        } else {
+            n -= 1usize;
+            assert_eq(vf_take(17, 1).tokens[0], model[n]);
+        }
+        assert_eq(vf_inventory().bytes, (n as u64) * 65536u64);
+    }
+    while n > 0usize {
+        n -= 1usize;
+        assert_eq(vf_take(17, 1).tokens[0], model[n]);
+    }
+    assert_eq(vf_inventory().bytes, 0u64);
+}
+
+static ERRORS: AtomicU32 = AtomicU32.new(0u32);
+static WINNERS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn fail() { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); }
+
+@max_stack(4096)
+fn contender(own id: u64) can(Block, Alloc, Ffi, LockLevel <= 4) {
+    let e = vf_generation();
+    if vf_try_free_release(e, CHUNK, 0) == 0u32 { let _ = WINNERS.fetch_add(1u32, Ordering.Relaxed); }
+    let cpu = id as usize;
+    if vf_put(cpu, 1, 999) == 0u32 { let _ = WINNERS.fetch_add(1u32, Ordering.Relaxed); }
+    for i in 0u64..12u64 {
+        let v = vf_alloc_refill(e, cpu, PAGE);
+        if v.status != 0u32 || !vf_finish(v.ticket, true) { fail(); }
+        if vf_try_query(e, v.base).committed != 1u32 { fail(); }
+        if vf_put(7, 0, 1000u64 + id * 12u64 + i) != 0u32 { fail(); }
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_release_and_duplicate_admission() can(Panic, Block, Alloc, Ffi, LockLevel <= 4) {
+    let e = vf_generation();
+    assert_eq(vf_register_chunk(e, 0, 65536, CHUNK).status, 0u32);
+    assert_eq(vf_register_chunk(e, 1, PAGE, 2u64 * CHUNK).status, 0u32);
+    ERRORS.store(0u32, Ordering.Relaxed);
+    WINNERS.store(0u32, Ordering.Relaxed);
+    var group = ThreadGroup.new();
+    for i in 0u64..4u64 {
+        match group.start::[u64](i, contender) { Ok(_) => {}, Err(_) => fail() }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    assert_eq(WINNERS.load(Ordering.Relaxed), 2u32);
+    let counts = vf_inventory();
+    assert_eq(counts.small, 48usize);
+    assert_eq(counts.large, 1usize);
+    assert_eq(counts.bytes, 65536u64 + PAGE * 48u64);
+    var seen = [false; 48];
+    for i in 0u64..48u64 {
+        let v = vf_try_query(e, 2u64 * CHUNK + (i + 1u64) * PAGE);
+        assert_eq(v.committed, 1u32);
+        let token = vf_take(7, 0).tokens[0];
+        let pos = (token - 1000u64) as usize;
+        assert(pos < 48usize && !seen[pos]);
+        seen[pos] = true;
+    }
+    for cpu in 0usize..4usize {
+        let b = vf_drain(cpu, 1, true);
+        if b.count > 0usize { assert_eq(b.tokens[0], 999u64); }
+    }
+    assert_eq(vf_inventory().bytes, 0u64);
+    assert_eq(vf_reset_process(e), 0u32);
+}
+
+@irq_handler
+@max_stack(4096)
+fn interrupt_path() can(LockLevel <= 4) {
+    let _ = vf_try_query(vf_generation(), CHUNK);
+    let _ = vf_inventory();
+}
+
+@test
+@max_stack(4096)
+fn ticket_exhaustion_and_rollback() can(Panic, LockLevel <= 4) {
+    let e = vf_generation();
+    assert_eq(vf_register_chunk(e, 0, PAGE, CHUNK).status, 0u32);
+    var tickets = [0u64; 128];
+    for i in 0usize..128usize {
+        let v = vf_alloc_fast(e, 0, PAGE);
+        assert_eq(v.status, 0u32);
+        tickets[i] = v.ticket;
+    }
+    assert_eq(vf_alloc_fast(e, 0, PAGE).status, 2u32);
+    assert_eq(vf_reset_process(e), 2u32);
+    for i in 0usize..128usize { assert(vf_finish(tickets[i], false)); }
+    let retry = vf_alloc_fast(e, 0, PAGE);
+    assert_eq(retry.base, CHUNK + PAGE);
+    assert(!vf_finish(tickets[0], true));
+    assert(vf_finish(retry.ticket, true));
+    assert_eq(vf_reset_process(e), 0u32);
+}
+
+@max_stack(4096)
+fn spill_worker(own id: u64) can(Block, Alloc, Ffi, LockLevel <= 4) {
+    let cpu = (id * 8u64) as usize;
+    for i in 0u64..20u64 {
+        let code = vf_put(cpu, 1, 2000u64 + id * 20u64 + i);
+        if code > 1u32 { fail(); }
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_spill_to_shared_shard() can(Panic, Block, Alloc, Ffi, LockLevel <= 4) {
+    ERRORS.store(0u32, Ordering.Relaxed);
+    var group = ThreadGroup.new();
+    for i in 0u64..4u64 {
+        match group.start::[u64](i, spill_worker) { Ok(_) => {}, Err(_) => fail() }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    assert_eq(vf_inventory().large, 80usize);
+    var seen = [false; 80];
+    for i in 0usize..80usize {
+        let cpu = if i < 16usize { 32usize } else { (i / 16usize - 1usize) * 8usize };
+        let b = vf_take(cpu, 1);
+        assert_eq(b.count, 1usize);
+        let id = (b.tokens[0] - 2000u64) as usize;
+        assert(id < 80usize && !seen[id]);
+        seen[id] = true;
+    }
+    assert_eq(vf_inventory().bytes, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn mapped_heap_cannot_be_freed_as_virtual_alloc() can(Panic, LockLevel <= 4) {
+    let e = vf_generation();
+    let n = 262144u64;
+    let h = vf_heap_alloc(e, 7, n, CHUNK);
+    assert_eq(h.status, 0u32);
+    assert_eq(vf_try_free_release(e, h.base, 0), 4u32);
+    assert_eq(vf_try_decommit(e, h.base, n), 4u32);
+    assert_eq(vf_try_recommit(e, h.base, n).status, 4u32);
+    assert_eq(vf_try_query(e, h.base).bytes, n);
+    let guest = vf_alloc_fast(e, 7, n);
+    assert_eq(guest.base, CHUNK + n);
+    assert(vf_finish(guest.ticket, true));
+    assert_eq(vf_heap_release(e, guest.base), 4u32);
+    assert_eq(vf_heap_release(e, h.base), 0u32);
+    assert_eq(vf_try_free_release(e, guest.base, 0), 0u32);
+    let retry = vf_heap_alloc(e, 7, n, 0);
+    assert_eq(retry.base, h.base);
+    assert(vf_finish(retry.ticket, true));
+    assert_eq(vf_try_free_release(e, retry.base, 0), 4u32);
+    assert_eq(vf_heap_release(e, retry.base), 0u32);
+    assert_eq(vf_reset_process(e), 0u32);
+}

@@ -18,7 +18,8 @@ pub struct File {
     pub count: usize,
     pub dirty_bytes: u64,
     pub logical_size: u64,
-    pub pending_truncate: Option[u64],
+    pub pending_truncate: u64,
+    pub has_truncate: bool,
 }
 
 struct Edit {
@@ -76,12 +77,13 @@ ensures(result == n - (after - first) + 1usize && result <= spans.len())
 
 impl File {
     pub fn reset(inout self, base: u64)
-    ensures(self.count == 0usize && self.dirty_bytes == 0u64 && self.logical_size == base)
+    ensures(self.count == 0usize && self.dirty_bytes == 0u64 && self.logical_size == base && !self.has_truncate)
     {
         self.count = 0usize;
         self.dirty_bytes = 0u64;
         self.logical_size = base;
-        self.pending_truncate = None;
+        self.pending_truncate = 0u64;
+        self.has_truncate = false;
     }
 
     pub fn record_write(inout self, offset: u64, length: usize) -> i32
@@ -132,8 +134,9 @@ impl File {
         }
         self.count = keep;
         self.dirty_bytes = replace_bytes(used, used - bytes, 0u64);
-        let prior = self.pending_truncate ?? eof;
-        self.pending_truncate = Some(if prior < eof { prior } else { eof });
+        let prior = if self.has_truncate { self.pending_truncate } else { eof };
+        self.pending_truncate = if prior < eof { prior } else { eof };
+        self.has_truncate = true;
         self.logical_size = eof;
         return OK;
     }

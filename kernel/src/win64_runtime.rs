@@ -1919,7 +1919,7 @@ impl HeapBlock {
                 let _ = host.unmap_owned(mapping);
             }
             HeapBacking::Slab => {
-                let _ = crate::win64_va_slab::try_free_release(self.ptr);
+                let _ = crate::win64_va_slab::heap_release(self.ptr);
             }
         }
     }
@@ -3204,8 +3204,18 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
     crate::win64_user_gdi_ext::retire_timers(None, tid);
     crate::win64_winsock::overlapped::retire_thread(tid);
     crate::win64_multiprocess::retire_pipe_io(tid);
-    if let Some(p) = ACTIVE.lock().as_mut() {
+    let thread_hwnds = if let Some(p) = ACTIVE.lock().as_mut() {
+        let hwnds = p.windows.thread_windows(tid);
         p.windows.retire_queue(tid);
+        if p.windows.is_message_queue_empty() {
+            WIN32_HAS_MESSAGES.store(false, Ordering::Release);
+        }
+        hwnds
+    } else {
+        Vec::new()
+    };
+    for hwnd in thread_hwnds {
+        remove_window(hwnd);
     }
     win64_event(format_args!("finish tid={tid} exit={exit_code}"));
     if WIN32_THREAD_PRIORITIES_COUNT.load(Ordering::Acquire) != 0 {
@@ -3220,6 +3230,17 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
         .unwrap_or_default();
     wake_tids(&woken);
     if let Some((pid, event)) = crate::win64_multiprocess::retire_thread(tid) {
+        let proc_hwnds = if let Some(p) = ACTIVE.lock().as_mut() {
+            p.windows.process_windows(pid)
+        } else {
+            Vec::new()
+        };
+        for hwnd in proc_hwnds {
+            remove_window(hwnd);
+        }
+        if let Some(p) = ACTIVE.lock().as_mut() {
+            p.windows.retire_process_classes(pid);
+        }
         crate::win64_multiprocess::retire_pipes(pid);
         crate::win64_user_gdi_ext::USER_OBJECTS.lock().retire(pid);
         if let Some(sync) = SYNC_ENGINE.lock().as_mut() { sync.release_named_handles(pid); }
@@ -10094,7 +10115,7 @@ fn win32_virtual_free(address:u64,size:usize,flags:u32)->i32 {
 }
 fn virtual_free_inner(address: u64, size: usize, free_type: u32) -> i32 {
     if (free_type & MEM_RELEASE) != 0 {
-        if let Some(ok) = crate::win64_va_slab::try_free_release(address) {
+        if let Some(ok) = crate::win64_va_slab::try_free_release(address, size as u64) {
             return i32::from(ok);
         }
     } else if (free_type & MEM_DECOMMIT) != 0 && size > 0 {
@@ -10255,8 +10276,15 @@ fn win32_virtual_protect(
     old_protect: *mut u32,
 ) -> i32 {
     unsafe {
-        if size != 0 && !old_protect.is_null() && crate::win64_va_slab::try_query(address).is_some() {
-            if (new_protect & 0xFF) == PAGE_READWRITE && (new_protect & PAGE_GUARD) == 0 {
+        if size != 0
+            && !old_protect.is_null()
+            && let Some(q) = crate::win64_va_slab::try_query(address)
+        {
+            let covered = q.committed
+                && address
+                    .checked_add(size as u64)
+                    .is_some_and(|end| end <= q.region_base.saturating_add(q.region_size));
+            if covered && (new_protect & 0xFF) == PAGE_READWRITE && (new_protect & PAGE_GUARD) == 0 {
                 old_protect.write(PAGE_READWRITE);
                 return 1;
             }
@@ -12300,7 +12328,7 @@ fn alloc_mapped_heap_block(env: &HostEnv, size: usize) -> Option<(HeapBlock, boo
     if (bytes as u64) <= crate::win64_va_slab::MAX_VA_SLAB_BYTES {
         if let Some(cpu) = crate::arch::runtime::current_cpu_index() {
             if let Some(ptr) =
-                crate::win64_va_slab::alloc_refill(env.host, env.frames, cpu, bytes as u64)
+                crate::win64_va_slab::alloc_heap(env.host, env.frames, cpu, bytes as u64)
             {
                 return Some((
                     HeapBlock {
@@ -13692,7 +13720,10 @@ fn win32_peek_message(
 
 fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32) -> i32 {
     ensure_user_queue();
-    crate::win64_extended::kernel(|teb| {
+    if worker_exiting(current_win64_tid(current_teb_raw())) {
+        win32_exit_thread(0);
+    }
+    let res = crate::win64_extended::kernel(|teb| {
         trace_pump(|a| a.waits += 1);
         let caller_tid = if teb != 0 {
             crate::win64_extended::get::<u64>(teb + 72).unwrap_or(0)
@@ -13719,14 +13750,14 @@ fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32)
                 if !out_msg.is_null() {
                     crate::win64_extended::put(out_msg as u64, m);
                 }
-                return if m.message == aluminos_win64::window::WM_QUIT {
+                return Some(if m.message == aluminos_win64::window::WM_QUIT {
                     0
                 } else {
                     1
-                };
+                });
             }
             if worker_exiting(caller_tid) {
-                return 0;
+                return None;
             }
             let tok = WIN32_MSG_WAIT.try_call_once(aluminos_scheduler::WaitToken::new).ok();
             let deadline = HOST_ENV
@@ -13738,7 +13769,7 @@ fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32)
                     core::panic::Location::caller(),
                 );
                 let _ = home.wait(tok, deadline, &mut || {
-                    !PROCESS_EXITING.load(Ordering::Acquire)
+                    !worker_exiting(caller_tid)
                         && WIN32_MSG_EPOCH.load(Ordering::Acquire) == observed
                         && !crate::desktop_window::has_pending_input()
                 });
@@ -13748,7 +13779,8 @@ fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32)
                 core::hint::spin_loop();
             }
         }
-    })
+    });
+    res.unwrap_or_else(|| win32_exit_thread(0))
 }
 
 fn win32_dispatch_message(msg_ptr: *const WinMsg) -> i64 {
@@ -15266,16 +15298,19 @@ fn win32_virtual_query(addr: u64, out_buf: *mut u8, len: usize) -> usize {
         return 0;
     }
     unsafe {
-        if let Some((alloc_base, committed)) = crate::win64_va_slab::try_query(addr) {
-            let base = addr & !(PAGE_BYTES - 1);
-            let region_size = alloc_base.saturating_add(committed).saturating_sub(base).max(PAGE_BYTES);
+        if let Some(q) = crate::win64_va_slab::try_query(addr) {
+            let (state, protect) = if q.committed {
+                (MEM_COMMIT, PAGE_READWRITE)
+            } else {
+                (MEM_RESERVE, 0)
+            };
             ptr::write_bytes(out_buf, 0, 48);
-            (out_buf as *mut u64).write(base);
-            (out_buf.add(8) as *mut u64).write(alloc_base);
+            (out_buf as *mut u64).write(q.region_base);
+            (out_buf.add(8) as *mut u64).write(q.alloc_base);
             (out_buf.add(16) as *mut u32).write(PAGE_READWRITE);
-            (out_buf.add(24) as *mut u64).write(region_size);
-            (out_buf.add(32) as *mut u32).write(MEM_COMMIT);
-            (out_buf.add(36) as *mut u32).write(PAGE_READWRITE);
+            (out_buf.add(24) as *mut u64).write(q.region_size);
+            (out_buf.add(32) as *mut u32).write(state);
+            (out_buf.add(36) as *mut u32).write(protect);
             (out_buf.add(40) as *mut u32).write(0x20000); // MEM_PRIVATE
             return 48;
         }
@@ -18129,6 +18164,14 @@ pub(crate) mod cp2077 {
     pub fn tid() -> u32 {
         win32_get_current_thread_id()
     }
+    pub fn full_tid() -> u64 {
+        current_win64_tid(current_teb_any())
+    }
+    pub fn exit_if_cancelled() {
+        if worker_exiting(current_win64_tid(current_teb_raw())) {
+            win32_exit_thread(0);
+        }
+    }
     pub fn callback_teb() -> u64 { current_teb_any() }
     pub fn teb_va() -> u64 {
         current_teb_raw()
@@ -18239,8 +18282,8 @@ pub(crate) mod cp2077 {
         let Some(end) = addr.checked_add(len as u64) else {
             return false;
         };
-        if let Some((base, committed)) = crate::win64_va_slab::try_query(addr) {
-            return end <= base.saturating_add(committed);
+        if let Some(q) = crate::win64_va_slab::try_query(addr) {
+            return q.committed && end <= q.region_base.saturating_add(q.region_size);
         }
         if crate::win64_heap::contains_range(addr, len) {
             return true;
@@ -18386,7 +18429,10 @@ pub(crate) mod cp2077 {
     ) -> u32 {
         ensure_user_queue();
         trace_pump(|a| a.waits += 1);
-        let caller_tid = u64::from(tid());
+        let caller_tid = full_tid();
+        if worker_exiting(caller_tid) {
+            return if count == 0 { 0 } else { 0x102 };
+        }
         let wait_all = (flags & 1) != 0;
         let input_avail = (flags & 4) != 0;
         let check_msg = || -> bool {
@@ -18419,7 +18465,7 @@ pub(crate) mod cp2077 {
                 start.saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000))
             };
             loop {
-                if check_msg() || PROCESS_EXITING.load(Ordering::Acquire) {
+                if check_msg() || worker_exiting(caller_tid) {
                     return 0;
                 }
                 let now = now_ns();
@@ -18460,7 +18506,7 @@ pub(crate) mod cp2077 {
             if check_msg() {
                 return count;
             }
-            if timeout_ms == 0 || now_ns() >= limit_ns || PROCESS_EXITING.load(Ordering::Acquire) {
+            if timeout_ms == 0 || now_ns() >= limit_ns || worker_exiting(caller_tid) {
                 return 0x102;
             }
         }
@@ -18620,6 +18666,7 @@ pub(crate) mod cp2077 {
     }
     pub fn is_process_exiting() -> bool {
         PROCESS_EXITING.load(Ordering::Acquire)
+            || crate::win64_multiprocess::thread_cancelled(full_tid())
     }
     pub fn move_file(teb: u64, src_win: &str, dst_win: &str, replace_existing: bool) -> u32 {
         let Ok(backend) = get_backend() else {

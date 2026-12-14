@@ -162,7 +162,7 @@ fn record(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32 can(
 }
 
 fn reenter(ctx: u64, routine: u64, error: u32, bytes: u64, over: u64) -> u32
-can(Asm, IrqUnsafe, Block, LockLevel <= 3) {
+can(Asm, Block, LockLevel <= 3) {
     if routine == 1u64 && alum_apc_queue(0usize, 1u64, apc(3u64)) {
         let nested = alum_alertable_wait(0usize, 1u64, ctx, fail_park, record);
         NESTED.store(nested, Ordering.Release);

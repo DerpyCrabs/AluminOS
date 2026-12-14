@@ -1,0 +1,100 @@
+pub const PAGE: u64 = 4096u64;
+pub const CHUNK: u64 = 2097152u64;
+pub const CPUS: usize = 64usize;
+pub const LIMIT: usize = 1024usize;
+
+// Class 8 is the rejection sentinel. The runtime can still require at least
+// 64 KiB for guest VirtualAlloc while the heap uses the smaller classes.
+@max_stack(4096)
+pub fn size_class(bytes: u64) -> usize
+ensures(result <= 8usize)
+ensures((result == 8usize) == (bytes == 0u64 || bytes > 524288u64))
+ensures(result != 0usize || (bytes > 0u64 && bytes <= 4096u64))
+ensures(result != 1usize || (bytes > 4096u64 && bytes <= 8192u64))
+ensures(result != 2usize || (bytes > 8192u64 && bytes <= 16384u64))
+ensures(result != 3usize || (bytes > 16384u64 && bytes <= 32768u64))
+ensures(result != 4usize || (bytes > 32768u64 && bytes <= 65536u64))
+ensures(result != 5usize || (bytes > 65536u64 && bytes <= 131072u64))
+ensures(result != 6usize || (bytes > 131072u64 && bytes <= 262144u64))
+ensures(result != 7usize || (bytes > 262144u64 && bytes <= 524288u64)) {
+    if bytes == 0u64 || bytes > 524288u64 { return 8usize; }
+    if bytes <= 4096u64 { return 0usize; }
+    if bytes <= 8192u64 { return 1usize; }
+    if bytes <= 16384u64 { return 2usize; }
+    if bytes <= 32768u64 { return 3usize; }
+    if bytes <= 65536u64 { return 4usize; }
+    if bytes <= 131072u64 { return 5usize; }
+    if bytes <= 262144u64 { return 6usize; }
+    return 7usize;
+}
+
+@max_stack(4096)
+pub fn stride(cls: usize) -> usize
+requires(cls < 8usize)
+ensures(result >= 1usize && result <= 128usize && 512usize % result == 0usize)
+ensures(result == (1usize << (cls as u32))) {
+    return 1usize << (cls as u32);
+}
+
+@max_stack(4096)
+pub fn word(page: usize) -> usize
+requires(page < 512usize)
+ensures(result < 8usize && result * 64usize <= page && page < result * 64usize + 64usize) {
+    return page / 64usize;
+}
+
+@max_stack(4096)
+pub fn bit(page: usize) -> u64
+ensures(result != 0u64 && (result & (result - 1u64)) == 0u64) {
+    return 1u64 << ((page % 64usize) as u32);
+}
+
+@max_stack(4096)
+pub fn contains(base: u64, addr: u64, len: u64) -> bool
+ensures(!result || (base <= addr && len > 0u64 && addr <= u64.MAX - len && addr + len <= base + CHUNK))
+ensures(!result || base != 0u64 && base % CHUNK == 0u64) {
+    if base == 0u64 || base % CHUNK != 0u64 || base > u64.MAX - CHUNK { return false; }
+    if addr < base || addr >= base + CHUNK || len == 0u64 { return false; }
+    return len <= base + CHUNK - addr;
+}
+
+@max_stack(4096)
+pub fn within(start: u64, offset: u64, len: u64, pages: usize) -> bool
+requires(pages <= 128usize)
+ensures(!result || (len != 0u64 && start <= offset && offset + len <= start + (pages as u64) * PAGE)) {
+    if start > CHUNK || offset < start || len == 0u64 { return false; }
+    let end = start + (pages as u64) * PAGE;
+    return offset < end && len <= end - offset;
+}
+
+pub struct Transfer { pub remaining: usize, pub filled: usize, pub moved: usize }
+
+@max_stack(4096)
+pub fn plan(src: usize, dst: usize, cap: usize, batch: usize) -> Transfer
+requires(src <= cap && dst <= cap && cap <= 64usize)
+ensures(result.remaining + result.moved == src)
+ensures(result.moved <= src && result.moved <= cap - dst)
+ensures(result.filled == dst + result.moved && result.filled <= cap)
+ensures(result.remaining + result.filled == src + dst)
+ensures(result.moved <= batch && (result.moved == batch || result.remaining == 0usize || result.filled == cap)) {
+    var count = src;
+    if count > batch { count = batch; }
+    if count > cap - dst { count = cap - dst; }
+    return Transfer { remaining: src - count, filled: dst + count, moved: count };
+}
+
+@repr(C)
+pub struct Budget { pub available: u64, pub low: u64, pub pressure: u64 }
+
+@max_stack(4096)
+pub fn budget(total: u64, free: u64, clean: u64, extra: u64) -> Budget
+ensures(result.available <= total && result.low == total / 4u64)
+ensures(free >= total || clean >= total - free || result.available == free + clean)
+ensures((free < total && clean < total - free) || result.available == total)
+ensures((result.pressure == 0u64) == (free > extra && free - extra > result.low)) {
+    var available = total;
+    if free < total && clean < total - free { available = free + clean; }
+    let low = total / 4u64;
+    let pressure = if free > extra && free - extra > low { 0u64 } else { 1u64 };
+    return Budget { available: available, low: low, pressure: pressure };
+}

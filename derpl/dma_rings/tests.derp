@@ -1,0 +1,461 @@
+import c_abi.{ dma_nv_open, dma_nv_submit, dma_nv_publish, dma_nv_complete, dma_nv_stop, dma_nv_drain, dma_block_open, dma_block_submit, dma_block_take, dma_block_finish, dma_block_poll, dma_block_close, dma_rx_open, dma_rx_state, dma_rx_insert, dma_rx_release_to, dma_rx_expire, dma_rx_close, dma_rx_pop, dma_tx_open, dma_tx_submit, dma_tx_publish, dma_tx_report, dma_tx_stop, dma_tx_pop };
+import rx.{ RxFrame };
+import arithmetic.{ sn_add, sn_diff, sn_less, overlap, endpoint };
+import std.linux.thread.{ ThreadGroup };
+
+@test
+@max_stack(4096)
+fn cq_wrap() can(Panic, LockLevel <= 4) {
+    assert(dma_nv_open(1usize, 1u64, 2usize));
+    for i in 0usize..4usize {
+        let c = dma_nv_submit(1usize, 1u64, 88u64, 4u64, 2u32);
+        assert_eq(c.tag, 88u64);
+        assert(dma_nv_publish(1usize, 1u64, c.tail as usize));
+        let done = dma_nv_complete(1usize, 1u64, i % 2usize, i < 2usize, 1usize, c.tail as usize, c.cid);
+        assert_eq(done.tag, 88u64);
+        assert_eq(done.phase, i == 0usize || i == 3usize);
+    }
+}
+
+@test
+@max_stack(4096)
+fn nv_consumed_sq_is_not_an_owner_release() can(Panic, LockLevel <= 4) {
+    assert(dma_nv_open(2usize, 1u64, 3usize));
+    let a = dma_nv_submit(2usize, 1u64, 11u64, 8u64, 4u32);
+    let b = dma_nv_submit(2usize, 1u64, 12u64, 16u64, 4u32);
+    assert(a.cid != b.cid);
+    assert_eq(dma_nv_submit(2usize, 1u64, 13u64, 24u64, 4u32).tag, 0u64);
+    assert(!dma_nv_publish(2usize, 1u64, 1usize));
+    assert(dma_nv_publish(2usize, 1u64, 2usize));
+    assert_eq(dma_nv_complete(2usize, 1u64, 0usize, false, 2usize, 2usize, b.cid).tag, 0u64);
+    assert_eq(dma_nv_complete(2usize, 1u64, 0usize, true, 2usize, 2usize, b.cid).tag, 12u64);
+    assert_eq(dma_nv_submit(2usize, 1u64, 11u64, 8u64, 4u32).tag, 0u64);
+    let c = dma_nv_submit(2usize, 1u64, 13u64, 24u64, 4u32);
+    assert_eq(c.tail, 0u16);
+    assert(dma_nv_publish(2usize, 1u64, 0usize));
+    assert_eq(dma_nv_complete(2usize, 1u64, 1usize, true, 2usize, 0usize, c.cid).tag, 13u64);
+    let last = dma_nv_complete(2usize, 1u64, 2usize, true, 2usize, 0usize, a.cid);
+    assert_eq(last.tag, 11u64);
+    assert_eq(last.sector, 8u64);
+    assert_eq(last.sectors, 4u32);
+    assert(!last.phase);
+}
+
+@test
+@max_stack(4096)
+fn nv_quarantine_preserves_cross_queue_pins() can(Panic, LockLevel <= 4) {
+    assert(dma_nv_open(3usize, 1u64, 128usize));
+    assert(dma_nv_open(4usize, 1u64, 128usize));
+    let c = dma_nv_submit(3usize, 1u64, 23u64, 1u64, 7u32);
+    assert_eq(dma_nv_submit(4usize, 1u64, 65559u64, 2u64, 1u32).tag, 0u64);
+    // CQ cannot acknowledge an un-rung SQ.
+    assert(dma_nv_complete(3usize, 1u64, 0usize, true, 3usize, 1usize, c.cid).fault);
+    assert(!dma_nv_publish(3usize, 1u64, 1usize));
+    assert_eq(dma_nv_drain(3usize, 1u64).tag, 0u64);
+    assert(!dma_nv_open(3usize, 2u64, 128usize));
+    assert(dma_nv_stop(3usize, 1u64, true));
+    assert(!dma_nv_open(3usize, 2u64, 128usize));
+    assert_eq(dma_nv_drain(3usize, 1u64).tag, 23u64);
+    assert_eq(dma_nv_drain(3usize, 1u64).tag, 0u64);
+    assert(dma_nv_open(3usize, 2u64, 128usize));
+    assert(!dma_nv_stop(3usize, 1u64, true));
+    assert_eq(dma_nv_submit(4usize, 1u64, 65559u64, 2u64, 1u32).tag, 65559u64);
+    assert(dma_nv_stop(4usize, 1u64, false));
+    assert_eq(dma_nv_drain(4usize, 1u64).tag, 0u64);
+    assert(dma_nv_stop(4usize, 1u64, true));
+    assert_eq(dma_nv_drain(4usize, 1u64).tag, 65559u64);
+}
+
+@test
+@max_stack(4096)
+fn nv_corrupt_identity_never_frees_dma() can(Panic, LockLevel <= 4) {
+    for epoch in 1u64..5u64 {
+        assert(dma_nv_open(0usize, epoch, 16usize));
+        let c = dma_nv_submit(0usize, epoch, 99u64, 0u64, 0u32);
+        assert_eq(dma_nv_submit(0usize, epoch, 100u64, 0u64, 0u32).tag, 0u64);
+        assert(dma_nv_publish(0usize, epoch, 1usize));
+        let sq = if epoch == 1u64 { 1usize } else { 0usize };
+        let head = if epoch == 2u64 { 2usize } else { if epoch == 3u64 { 0usize } else { 1usize } };
+        let cid = if epoch == 4u64 { c.cid +% 64u16 } else { c.cid };
+        assert(dma_nv_complete(0usize, epoch, 0usize, true, sq, head, cid).fault);
+        assert(dma_nv_stop(0usize, epoch, true));
+        assert_eq(dma_nv_drain(0usize, epoch).tag, 99u64);
+    }
+}
+
+@test
+@max_stack(4096)
+fn interval_differential() can(Panic) {
+    assert_eq(endpoint(u64.MAX - 8u64, 8u64), Some(u64.MAX));
+    assert_eq(endpoint(u64.MAX, 1u64), None);
+    for a in 0u64..6u64 {
+        for b in 0u64..6u64 {
+            for x in 0u64..4u64 {
+                for y in 0u64..4u64 {
+                    var common = false;
+                    for k in 0u64..9u64 {
+                        if a <= k && k < a + x && b <= k && k < b + y { common = true; }
+                    }
+                    assert_eq(overlap(a, a + x, b, b + y), common);
+                }
+            }
+        }
+    }
+}
+
+@test
+@max_stack(4096)
+fn queued_barrier_and_disjoint_bypass() can(Panic, LockLevel <= 3) {
+    assert(dma_block_open(0usize, 1u64, 6usize, u64.MAX, 8u32));
+    let a = dma_block_submit(0usize, 1u64, 0u32, 0u64, 4u32);
+    let b = dma_block_submit(0usize, 1u64, 1u32, 3u64, 4u32);
+    let c = dma_block_submit(0usize, 1u64, 0u32, 6u64, 1u32);
+    let d = dma_block_submit(0usize, 1u64, 1u32, 7u64, 2u32);
+    let flush = dma_block_submit(0usize, 1u64, 2u32, 0u64, 0u32);
+    let e = dma_block_submit(0usize, 1u64, 0u32, 30u64, 1u32);
+    assert_eq(dma_block_take(0usize, 1u64, true), a);
+    assert_eq(dma_block_take(0usize, 1u64, false), a);
+    assert_eq(dma_block_take(0usize, 1u64, false), d);
+    assert_eq(dma_block_take(0usize, 1u64, false).sequence, 0u64);
+    assert(dma_block_finish(0usize, 1u64, a));
+    assert_eq(dma_block_take(0usize, 1u64, false), b);
+    assert(dma_block_finish(0usize, 1u64, b));
+    assert_eq(dma_block_take(0usize, 1u64, false), c);
+    assert(dma_block_finish(0usize, 1u64, c));
+    assert_eq(dma_block_take(0usize, 1u64, true).sequence, 0u64);
+    assert(dma_block_finish(0usize, 1u64, d));
+    assert_eq(dma_block_take(0usize, 1u64, false), flush);
+    assert_eq(dma_block_take(0usize, 1u64, false).sequence, 0u64);
+    assert(dma_block_finish(0usize, 1u64, flush));
+    assert_eq(dma_block_take(0usize, 1u64, false), e);
+    assert(dma_block_finish(0usize, 1u64, e));
+    assert_eq(dma_block_poll(0usize, 1u64, true), a);
+    for i in 1u64..7u64 { assert_eq(dma_block_poll(0usize, 1u64, false).sequence, i); }
+    assert_eq(dma_block_poll(0usize, 1u64, false).sequence, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn stale_ticket_and_last_lba() can(Panic, LockLevel <= 3) {
+    assert(dma_block_open(1usize, 1u64, 1usize, u64.MAX, 4u32));
+    assert_eq(dma_block_submit(1usize, 1u64, 1u32, u64.MAX, 1u32).sequence, 0u64);
+    assert_eq(dma_block_submit(1usize, 1u64, 0u32, 0u64, 0u32).sequence, 0u64);
+    let a = dma_block_submit(1usize, 1u64, 0u32, u64.MAX - 4u64, 4u32);
+    assert(a.sequence != 0u64);
+    assert(!dma_block_finish(1usize, 1u64, a));
+    assert_eq(dma_block_take(1usize, 1u64, false), a);
+    assert(dma_block_finish(1usize, 1u64, a));
+    assert_eq(dma_block_poll(1usize, 1u64, false), a);
+    let b = dma_block_submit(1usize, 1u64, 1u32, 1u64, 1u32);
+    assert_eq(a.slot, b.slot);
+    assert_eq(dma_block_take(1usize, 1u64, false), b);
+    assert(!dma_block_finish(1usize, 1u64, a));
+    assert(dma_block_close(1usize, 1u64));
+    assert(dma_block_open(1usize, 2u64, 1usize, 20u64, 3u32));
+    assert(!dma_block_finish(1usize, 1u64, b));
+}
+
+@test
+@max_stack(4096)
+fn sequence_differential() can(Panic) {
+    for sn in 0usize..4096usize {
+        let start = (sn * 27usize + 3usize) % 4096usize;
+        let delta = (sn + 4096usize - start) % 4096usize;
+        assert_eq(sn_diff(sn, start), delta);
+        assert_eq(sn_add(start, delta), sn);
+        assert_eq(sn_less(start, sn), delta != 0usize && delta < 2048usize);
+    }
+    assert(!sn_less(0usize, 2048usize) && !sn_less(2048usize, 0usize));
+}
+
+@max_stack(4096)
+fn frame(sn: usize, pn: u64, tag: u64, ts: u64) -> RxFrame {
+    return RxFrame { sn: sn, pn: pn, tag: tag, timestamp: ts, ..default };
+}
+
+@test
+@max_stack(4096)
+fn rx_wrap_stale_nssn_and_duplicate() can(Panic, LockLevel <= 1) {
+    assert(dma_rx_open(0usize, 1u64, 7usize, 4094usize, 256usize, 1u64));
+    let old = frame(4090usize, 20u64, 20u64, 1u64);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, old, 4091usize), 0u32);
+    assert_eq(dma_rx_state(0usize, 1u64).head, 4094usize);
+    let z = frame(0usize, 4u64, 4u64, 0u64);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, z, 4096usize), 1u32);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, z, 4096usize), 0u32);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, frame(1usize, 4u64, 5u64, 1u64), 1usize), 0u32);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, frame(4095usize, 3u64, 3u64, 1u64), 4096usize), 1u32);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, frame(4094usize, 2u64, 2u64, 2u64), 4096usize), 1u32);
+    assert_eq(dma_rx_state(0usize, 1u64).head, 1usize);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, frame(1usize, 5u64, 5u64, 3u64), 2usize), 2u32);
+    for i in 2u64..5u64 {
+        let f = dma_rx_pop(0usize, 1u64);
+        assert(f.deliver && f.tag == i);
+    }
+    assert_eq(dma_rx_pop(0usize, 1u64).tag, 0u64);
+    assert_eq(dma_rx_insert(0usize, 1u64, 7usize, frame(1usize, 4u64, 6u64, 2u64), 2usize), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn timeout_scans_past_fresh_lower_sn() can(Panic, LockLevel <= 1) {
+    assert(dma_rx_open(1usize, 1u64, 2usize, 8usize, 8usize, 0u64));
+    assert_eq(dma_rx_insert(1usize, 1u64, 2usize, frame(12usize, 10u64, 10u64, 10u64), 4096usize), 1u32);
+    assert_eq(dma_rx_insert(1usize, 1u64, 2usize, frame(9usize, 11u64, 11u64, 29u64), 4096usize), 1u32);
+    assert(!dma_rx_expire(1usize, 1u64, 9u64, 20u64));
+    assert(dma_rx_expire(1usize, 1u64, 30u64, 20u64));
+    let first = dma_rx_pop(1usize, 1u64);
+    let last = dma_rx_pop(1usize, 1u64);
+    assert(first.deliver && first.tag == 11u64);
+    assert(!last.deliver && last.tag == 10u64);
+    assert_eq(dma_rx_state(1usize, 1u64).last_pn, 11u64);
+}
+
+@test
+@max_stack(4096)
+fn overflow_alias_bar_and_close() can(Panic, LockLevel <= 1) {
+    assert(!dma_rx_open(2usize, 1u64, 4usize, 0usize, 257usize, 0u64));
+    assert(dma_rx_open(2usize, 1u64, 4usize, 0usize, 256usize, 0u64));
+    assert_eq(dma_rx_insert(2usize, 1u64, 4usize, frame(1usize, 1u64, 1u64, 1u64), 4096usize), 1u32);
+    assert_eq(dma_rx_insert(2usize, 1u64, 4usize, frame(257usize, 2u64, 2u64, 2u64), 4096usize), 1u32);
+    assert_eq(dma_rx_state(2usize, 1u64).head, 2usize);
+    assert_eq(dma_rx_pop(2usize, 1u64).tag, 1u64);
+    assert(!dma_rx_release_to(2usize, 1u64, 1usize));
+    assert(dma_rx_release_to(2usize, 1u64, 257usize));
+    assert_eq(dma_rx_pop(2usize, 1u64).tag, 2u64);
+    assert_eq(dma_rx_state(2usize, 1u64).head, 258usize);
+    let f = frame(260usize, 3u64, 3u64, 3u64);
+    assert_eq(dma_rx_insert(2usize, 1u64, 5usize, f, 4096usize), 0u32);
+    assert_eq(dma_rx_insert(2usize, 1u64, 4usize, f, 4096usize), 1u32);
+    assert(dma_rx_close(2usize, 1u64, true));
+    assert(!dma_rx_open(2usize, 2u64, 5usize, 1usize, 2usize, 0u64));
+    let discarded = dma_rx_pop(2usize, 1u64);
+    assert(!discarded.deliver && discarded.tag == 3u64);
+    assert(dma_rx_open(2usize, 2u64, 5usize, 1usize, 2usize, 0u64));
+    assert_eq(dma_rx_insert(2usize, 1u64, 4usize, f, 4096usize), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn rx_permutation_differential() can(Panic, LockLevel <= 1) {
+    // Reference uses absolute sequence numbers. Each 16-frame block
+    // arrives in a different permutation and crosses the SN wrap.
+    assert(dma_rx_open(3usize, 1u64, 15usize, 4089usize, 16usize, 0u64));
+    var expected = 0usize;
+    for block in 0usize..8usize {
+        var seen = [false; 16];
+        for i in 0usize..16usize {
+            let j = (i * 5usize + block) % 16usize;
+            let abs = block * 16usize + j;
+            let tag = (abs + 1usize) as u64;
+            let f = frame((4089usize + abs) % 4096usize, tag, tag, i as u64);
+            assert_eq(dma_rx_insert(3usize, 1u64, 15usize, f, 4096usize), 1u32);
+            seen[j] = true;
+            while expected < (block + 1usize) * 16usize && seen[expected % 16usize] {
+                let out = dma_rx_pop(3usize, 1u64);
+                assert(out.deliver && out.tag == ((expected + 1usize) as u64));
+                expected += 1usize;
+            }
+            assert_eq(dma_rx_pop(3usize, 1u64).tag, 0u64);
+            let state = dma_rx_state(3usize, 1u64);
+            assert_eq(state.head, (4089usize + expected) % 4096usize);
+            assert_eq(state.count, block * 16usize + i + 1usize - expected);
+        }
+    }
+    assert_eq(expected, 128usize);
+}
+
+@test
+@max_stack(4096)
+fn rx_full_window_and_nssn_release() can(Panic, LockLevel <= 1) {
+    assert(dma_rx_open(4usize, 1u64, 0usize, 0usize, 256usize, 0u64));
+    for i in 0usize..256usize {
+        let sn = 255usize - i;
+        let tag = (sn + 1usize) as u64;
+        assert_eq(dma_rx_insert(4usize, 1u64, 0usize, frame(sn, tag, tag, 0u64), 4096usize), 1u32);
+    }
+    assert_eq(dma_rx_state(4usize, 1u64).queued, 256usize);
+    for tag in 1u64..257u64 { assert_eq(dma_rx_pop(4usize, 1u64).tag, tag); }
+    assert_eq(dma_rx_insert(4usize, 1u64, 0usize, frame(270usize, 271u64, 271u64, 0u64), 271usize), 1u32);
+    assert_eq(dma_rx_pop(4usize, 1u64).tag, 271u64);
+    assert_eq(dma_rx_state(4usize, 1u64).head, 271usize);
+}
+
+@test
+@max_stack(4096)
+fn tx_response_ba_wrap_reset() can(Panic, LockLevel <= 2) {
+    assert(dma_tx_open(0usize, 1u64, 257u16, 65534u16));
+    let a = dma_tx_submit(0usize, 1u64, 7u64, 4095u16, 3u8);
+    assert_eq(a.tfd, 1022u16);
+    assert_eq(a.packet, 510u16);
+    assert_eq(dma_tx_submit(0usize, 1u64, 7u64, 0u16, 1u8).tag, 0u64);
+    assert_eq(dma_tx_submit(0usize, 1u64, 8u64, 0u16, 1u8).cursor, 65535u16);
+    assert_eq(dma_tx_submit(0usize, 1u64, 9u64, 1u16, 1u8).cursor, 0u16);
+    assert_eq(dma_tx_report(0usize, 1u64, 257u16, 1u16, 4096u16, 0u64), 0usize);
+    assert(dma_tx_publish(0usize, 1u64, 1u16));
+    assert_eq(dma_tx_report(0usize, 1u64, 1u16, 1u16, 4096u16, 0u64), 0usize);
+    // Same physical TFD, stale scheduler generation.
+    assert_eq(dma_tx_report(0usize, 1u64, 257u16, 64513u16, 4096u16, 0u64), 0usize);
+    assert_eq(dma_tx_report(0usize, 1u64, 257u16, 2u16, 4096u16, 0u64), 0usize);
+    assert_eq(dma_tx_pop(0usize, 1u64).tag, 0u64);
+    assert_eq(dma_tx_report(0usize, 1u64, 257u16, 0u16, 4095u16, 1u64), 2usize);
+    assert_eq(dma_tx_report(0usize, 1u64, 257u16, 0u16, 4095u16, 1u64), 0usize);
+    let first = dma_tx_pop(0usize, 1u64);
+    assert(first.tag == 7u64 && first.ack == 1u8 && first.frames == 3u8);
+    assert_eq(dma_tx_report(0usize, 1u64, 257u16, 1u16, 4096u16, 0u64), 1usize);
+    let second = dma_tx_pop(0usize, 1u64);
+    assert(second.tag == 8u64 && second.ack == 2u8);
+    assert_eq(dma_tx_submit(0usize, 1u64, 10u64, 2u16, 1u8).tag, 10u64);
+    assert(dma_tx_stop(0usize, 1u64, false));
+    let third = dma_tx_pop(0usize, 1u64);
+    assert(third.tag == 9u64 && !third.cancelled && third.ack == 0u8);
+    assert_eq(dma_tx_pop(0usize, 1u64).tag, 0u64);
+    assert(dma_tx_stop(0usize, 1u64, true));
+    assert(!dma_tx_open(0usize, 2u64, 1u16, 0u16));
+    let last = dma_tx_pop(0usize, 1u64);
+    assert(last.cancelled && last.tag == 10u64);
+    assert_eq(dma_tx_pop(0usize, 1u64).tag, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn tx_packet_capacity_and_management() can(Panic, LockLevel <= 2) {
+    assert(dma_tx_open(0usize, 2u64, 3u16, 1022u16));
+    assert(!dma_tx_open(1usize, 2u64, 3u16, 100u16));
+    assert(dma_tx_open(1usize, 2u64, 4u16, 100u16));
+    assert_eq(dma_tx_submit(1usize, 2u64, 800u64, 0u16, 1u8).tag, 800u64);
+    assert_eq(dma_tx_submit(1usize, 2u64, 801u64, 1u16, 1u8).tag, 0u64);
+    assert(dma_tx_publish(1usize, 2u64, 101u16));
+    assert_eq(dma_tx_submit(0usize, 2u64, 800u64, 1u16, 1u8).tag, 0u64);
+    assert_eq(dma_tx_report(1usize, 2u64, 4u16, 101u16, 4096u16, 0u64), 1usize);
+    assert_eq(dma_tx_pop(1usize, 2u64).tag, 800u64);
+    assert(dma_tx_stop(1usize, 2u64, true));
+    for i in 0u16..512u16 {
+        let cmd = dma_tx_submit(0usize, 2u64, (i as u64) + 1u64, i, 1u8);
+        assert_eq(cmd.cursor, 1022u16 + i);
+        assert_eq(cmd.tfd, (1022u16 + i) % 1024u16);
+        assert_eq(cmd.packet, (1022u16 + i) % 512u16);
+    }
+    assert_eq(dma_tx_submit(0usize, 2u64, 513u64, 512u16, 1u8).tag, 0u64);
+    assert(dma_tx_publish(0usize, 2u64, 1534u16));
+    assert_eq(dma_tx_report(0usize, 2u64, 3u16, 1534u16, 4096u16, 0u64), 512usize);
+    for tag in 1u64..513u64 { assert_eq(dma_tx_pop(0usize, 2u64).tag, tag); }
+    assert_eq(dma_tx_pop(0usize, 2u64).tag, 0u64);
+    assert(dma_tx_stop(0usize, 2u64, true));
+}
+
+static START: AtomicBool = AtomicBool.new(false);
+static CLAIMS: AtomicU32 = AtomicU32.new(0u32);
+static REPORTS: AtomicU32 = AtomicU32.new(0u32);
+static POPPED: AtomicU32 = AtomicU32.new(0u32);
+static RX_CLAIMS: AtomicU32 = AtomicU32.new(0u32);
+static TICKETS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn contender(own id: usize) can(LockLevel <= 4) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    let c = dma_nv_submit(5usize + id, 1u64, 91u64, 0u64, 1u32);
+    if c.tag == 91u64 { let _ = CLAIMS.fetch_add(1u32, Ordering.AcqRel); }
+    if dma_tx_report(0usize, 3u64, 5u16, 101u16, 4096u16, 0u64) == 1usize {
+        let _ = REPORTS.fetch_add(1u32, Ordering.AcqRel);
+    }
+    if dma_tx_pop(0usize, 3u64).tag == 92u64 {
+        let _ = POPPED.fetch_add(1u32, Ordering.AcqRel);
+    }
+    if dma_rx_insert(5usize, 1u64, 0usize, frame(2usize, 2u64, 93u64, 0u64), 4096usize) == 1u32 {
+        let _ = RX_CLAIMS.fetch_add(1u32, Ordering.AcqRel);
+    }
+    if dma_block_take(2usize, 1u64, false).sequence != 0u64 {
+        let _ = TICKETS.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_admit_report_and_pop() can(LockLevel <= 4, Panic, Alloc, Block) {
+    assert(dma_tx_open(0usize, 3u64, 5u16, 100u16));
+    assert_eq(dma_tx_submit(0usize, 3u64, 92u64, 0u16, 1u8).tag, 92u64);
+    assert(dma_tx_publish(0usize, 3u64, 101u16));
+    assert(dma_rx_open(5usize, 1u64, 0usize, 1usize, 16usize, 0u64));
+    assert(dma_block_open(2usize, 1u64, 4usize, 100u64, 2u32));
+    let t = dma_block_submit(2usize, 1u64, 1u32, 1u64, 1u32);
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        assert(dma_nv_open(5usize + i, 1u64, 4usize));
+        match group.start::[usize](i, contender) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(CLAIMS.load(Ordering.Acquire), 1u32);
+    assert_eq(REPORTS.load(Ordering.Acquire), 1u32);
+    assert_eq(POPPED.load(Ordering.Acquire), 1u32);
+    assert_eq(RX_CLAIMS.load(Ordering.Acquire), 1u32);
+    assert_eq(TICKETS.load(Ordering.Acquire), 1u32);
+    assert(dma_block_finish(2usize, 1u64, t));
+    assert_eq(dma_block_poll(2usize, 1u64, false), t);
+    assert(dma_rx_release_to(5usize, 1u64, 3usize));
+    assert_eq(dma_rx_pop(5usize, 1u64).tag, 93u64);
+    var drained = 0usize;
+    for q in 5usize..9usize {
+        assert(dma_nv_stop(q, 1u64, true));
+        if dma_nv_drain(q, 1u64).tag == 91u64 { drained += 1usize; }
+    }
+    assert_eq(drained, 1usize);
+    assert(dma_tx_stop(0usize, 3u64, true));
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static RELEASED: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn completer(own id: usize) can(LockLevel <= 4) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    if id == 0usize {
+        let _ = dma_nv_stop(9usize, 1u64, true);
+        if dma_nv_drain(9usize, 1u64).tag == 130u64 {
+            let _ = RELEASED.fetch_add(1u32, Ordering.AcqRel);
+        }
+    } else {
+        if dma_nv_complete(9usize, 1u64, 0usize, true, 9usize, 1usize, 0u16).tag == 130u64 {
+            let _ = RELEASED.fetch_add(1u32, Ordering.AcqRel);
+        }
+    }
+}
+
+@test
+@max_stack(4096)
+fn completion_races_fenced_drain() can(Panic, Alloc, Block, LockLevel <= 4) {
+    assert(dma_nv_open(9usize, 1u64, 8usize));
+    let c = dma_nv_submit(9usize, 1u64, 130u64, 0u64, 1u32);
+    assert(c.tag == 130u64 && c.cid == 0u16);
+    assert(dma_nv_publish(9usize, 1u64, 1usize));
+    var group = ThreadGroup.new();
+    for i in 0usize..3usize {
+        match group.start::[usize](i, completer) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(RELEASED.load(Ordering.Acquire), 1u32);
+    assert_eq(dma_nv_drain(9usize, 1u64).tag, 0u64);
+    assert(dma_nv_open(9usize, 2u64, 8usize));
+}
+
+@test
+@max_stack(4096)
+fn nv_owner_wrap_skips_the_live_cid() can(Panic, LockLevel <= 4) {
+    assert(dma_nv_open(10usize, 1u64, 128usize));
+    let slow = dma_nv_submit(10usize, 1u64, 200u64, 0u64, 1u32);
+    for i in 0usize..65usize {
+        let c = dma_nv_submit(10usize, 1u64, 201u64, 1u64, 1u32);
+        assert(c.tag == 201u64 && c.cid % 64u16 != slow.cid % 64u16);
+        assert(dma_nv_publish(10usize, 1u64, i + 2usize));
+        assert_eq(dma_nv_complete(10usize, 1u64, i, true, 10usize, i + 2usize, c.cid).tag, 201u64);
+    }
+    assert_eq(dma_nv_complete(10usize, 1u64, 65usize, true, 10usize, 66usize, slow.cid).tag, 200u64);
+}

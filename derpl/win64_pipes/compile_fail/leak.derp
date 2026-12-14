@@ -1,0 +1,5 @@
+import pipes.{ PendingPipeIo };
+
+// DL3101. A waiting ticket must be returned to the queue or consumed.
+@max_stack(4096)
+fn leak(own ticket: PendingPipeIo) {}

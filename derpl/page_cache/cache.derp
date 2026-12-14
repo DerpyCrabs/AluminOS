@@ -1,4 +1,4 @@
-import std.core.sync.{ OrderedMutex };
+import std.kernel.sync.{ IrqOrderedMutex };
 import intervals.{ Span };
 import extents.{ File, OK, BUSY, FULL, MISS, INVALID, IO, RUNS };
 
@@ -23,20 +23,20 @@ struct Index {
 
 // The index serializes routing, reservations and flush transitions.
 // File extent ledgers serialize per-slot. A pinned key cannot be relocated.
-static INDEX: OrderedMutex[Index, 5] = OrderedMutex::[Index, 5].new(Index {
+static INDEX: IrqOrderedMutex[Index, 5] = IrqOrderedMutex::[Index, 5].new(Index {
         slots: [Slot { key: 0, tick: 0, bytes: 0, pinned: false, flushing: false }; SLOTS],
         clock: 0,
     });
-static DIRTY: [OrderedMutex[File, 4]; SLOTS] = [OrderedMutex::[File, 4].new(File {
+static DIRTY: [IrqOrderedMutex[File, 4]; SLOTS] = [IrqOrderedMutex::[File, 4].new(File {
         spans: [Span { lo: 0, hi: 0 }; RUNS],
-        count: 0, dirty_bytes: 0, logical_size: 0, pending_truncate: None,
+        count: 0, dirty_bytes: 0, logical_size: 0, pending_truncate: 0, has_truncate: false,
     }); SLOTS];
 
 // Generation fences for the kernel's clean, stat and directory caches.
 // Initialized to 1 so 0 remains a distinct "unset" sentinel.
-static CLEAN: OrderedMutex[u64, 3] = OrderedMutex::[u64, 3].new(1u64);
-static STAT: OrderedMutex[u64, 2] = OrderedMutex::[u64, 2].new(1u64);
-static DIRECTORY: OrderedMutex[u64, 1] = OrderedMutex::[u64, 1].new(1u64);
+static CLEAN: IrqOrderedMutex[u64, 3] = IrqOrderedMutex::[u64, 3].new(1u64);
+static STAT: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(1u64);
+static DIRECTORY: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(1u64);
 
 pub fn invalidate_layers(mask: u32) can(LockLevel <= 3) {
     if (mask & 1u32) != 0u32 { CLEAN.with::[()](|inout g| { g = g +% 1u64; }); }
@@ -235,8 +235,8 @@ pub fn inspect(key: u64, run: usize, inout plan: Plan) -> i32 can(LockLevel <= 5
                 if run != 0usize && run >= file.count { return MISS; }
                 plan = Plan {
                     logical_size: file.logical_size,
-                    pending_truncate: file.pending_truncate ?? 0u64,
-                    has_truncate: (file.pending_truncate != None) as u32,
+                    pending_truncate: if file.has_truncate { file.pending_truncate } else { 0u64 },
+                    has_truncate: file.has_truncate as u32,
                     flushing: slot.flushing as u32,
                     dirty_bytes: file.dirty_bytes, runs: file.count,
                     offset: 0, length: 0,

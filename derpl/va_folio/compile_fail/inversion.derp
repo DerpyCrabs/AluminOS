@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+static TABLE: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+static CACHE: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(0u64);
+
+// DL4005. A chunk-table operation cannot acquire a CPU cache.
+@max_stack(4096)
+fn invert() -> u64 can(LockLevel <= 2) {
+    return TABLE.with::[u64](|inout t| CACHE.with::[u64](|inout c| c));
+}

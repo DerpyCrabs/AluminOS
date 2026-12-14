@@ -1,0 +1,5 @@
+import nvme.{ NvmeCmdLease };
+
+// DL3101. A CID cannot go out of scope while its DMA tag is held.
+@max_stack(4096)
+fn abandon(own lease: NvmeCmdLease) {}
