@@ -2,8 +2,60 @@
 #![forbid(unsafe_code)]
 use alloc::{sync::Arc,vec::Vec};
 use aluminos_block::{BlockDevice,Completion,Error,Geometry};
-use aluminos_nvme::{channel::{self,Client,Server,Notify,Work,Ticket},identify::Namespace};
+use aluminos_nvme::{channel::{self,Client,Server,Notify,SchedTicket,Scheduler,Work,Ticket},identify::Namespace};
 use crate::completion_event::Event;
+use core::sync::atomic::{AtomicU64,AtomicUsize,Ordering};
+
+static NEXT_BLOCK_CH: AtomicUsize = AtomicUsize::new(0);
+static NEXT_BLOCK_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+struct DerpBlockScheduler {
+    ch: usize,
+    epoch: u64,
+}
+
+impl DerpBlockScheduler {
+    fn open(depth: usize, capacity: u64, limit: u32) -> Option<Arc<dyn Scheduler>> {
+        let ch = NEXT_BLOCK_CH.fetch_add(1, Ordering::AcqRel);
+        if ch >= 16 {
+            return None;
+        }
+        let epoch = NEXT_BLOCK_EPOCH.fetch_add(1, Ordering::AcqRel);
+        if !crate::derpl_bridge::dma_block_open(ch, epoch, depth, capacity, limit) {
+            return None;
+        }
+        Some(Arc::new(Self { ch, epoch }))
+    }
+}
+
+impl Scheduler for DerpBlockScheduler {
+    fn submit(&self, op: u32, sector: u64, sectors: u32) -> Option<SchedTicket> {
+        let t = crate::derpl_bridge::dma_block_submit(self.ch, self.epoch, op, sector, sectors);
+        (t.sequence != 0).then_some(SchedTicket { sequence: t.sequence, slot: t.slot, channel: t.channel })
+    }
+    fn take(&self, peek: bool) -> Option<SchedTicket> {
+        let t = crate::derpl_bridge::dma_block_take(self.ch, self.epoch, peek);
+        (t.sequence != 0).then_some(SchedTicket { sequence: t.sequence, slot: t.slot, channel: t.channel })
+    }
+    fn finish(&self, ticket: SchedTicket) -> bool {
+        crate::derpl_bridge::dma_block_finish(
+            self.ch,
+            self.epoch,
+            crate::derpl_bridge::DmaBlockTicket {
+                sequence: ticket.sequence,
+                slot: ticket.slot,
+                channel: ticket.channel,
+            },
+        )
+    }
+    fn poll(&self, peek: bool) -> Option<SchedTicket> {
+        let t = crate::derpl_bridge::dma_block_poll(self.ch, self.epoch, peek);
+        (t.sequence != 0).then_some(SchedTicket { sequence: t.sequence, slot: t.slot, channel: t.channel })
+    }
+    fn close(&self) {
+        let _ = crate::derpl_bridge::dma_block_close(self.ch, self.epoch);
+    }
+}
 fn masked<T>(f:impl FnOnce()->T)->T {crate::arch::runtime::with_local_interrupts_masked(f)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Key {pub owner:u64,pub namespace:u32}
@@ -45,7 +97,8 @@ impl Publisher {
             let max = u32::try_from(sectors).map_err(|_| Error::Bounds)?;
             let geometry=Geometry{sectors:ns.sectors(),read_only:ns.read_only()};
             let notify=Arc::new(Notification{owner:request.clone(),client:event.clone()});
-            let (client,server)=channel::pair(geometry,max,4,notify)?;
+            let sched = DerpBlockScheduler::open(4, geometry.sectors, max);
+            let (client,server)=channel::pair_with_scheduler(geometry,max,4,notify,sched)?;
             servers.push((ns.id(),server));
             entries.push(Entry{key:Key{owner,namespace:ns.id()},geometry,client:Some(client),event});
         }

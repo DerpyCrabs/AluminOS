@@ -672,7 +672,6 @@ pub(crate) fn dma_nv_drain(q: usize, epoch: u64) -> DmaNvmeReceipt {
     dma_rings_ffi::dma_nv_drain(q, epoch)
 }
 
-#[allow(dead_code)]
 pub(crate) fn dma_block_open(
     ch: usize,
     epoch: u64,
@@ -683,7 +682,6 @@ pub(crate) fn dma_block_open(
     dma_rings_ffi::dma_block_open(ch, epoch, depth, capacity, limit)
 }
 
-#[allow(dead_code)]
 pub(crate) fn dma_block_submit(
     ch: usize,
     epoch: u64,
@@ -694,22 +692,18 @@ pub(crate) fn dma_block_submit(
     dma_rings_ffi::dma_block_submit(ch, epoch, op, sector, sectors)
 }
 
-#[allow(dead_code)]
 pub(crate) fn dma_block_take(ch: usize, epoch: u64, peek: bool) -> DmaBlockTicket {
     dma_rings_ffi::dma_block_take(ch, epoch, peek)
 }
 
-#[allow(dead_code)]
 pub(crate) fn dma_block_finish(ch: usize, epoch: u64, ticket: DmaBlockTicket) -> bool {
     dma_rings_ffi::dma_block_finish(ch, epoch, ticket)
 }
 
-#[allow(dead_code)]
 pub(crate) fn dma_block_poll(ch: usize, epoch: u64, peek: bool) -> DmaBlockTicket {
     dma_rings_ffi::dma_block_poll(ch, epoch, peek)
 }
 
-#[allow(dead_code)]
 pub(crate) fn dma_block_close(ch: usize, epoch: u64) -> bool {
     dma_rings_ffi::dma_block_close(ch, epoch)
 }
