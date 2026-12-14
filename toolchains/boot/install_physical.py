@@ -314,12 +314,14 @@ def install(args, esp, root):
     if old:
         (gen/'previous-limine.conf').write_bytes(old)
     manifest = dict(generation=gen.name, kernel_sha256=kernel_hash, resources_sha256=digest(gen/bundle.name),
-                    timestamp=now, compressed=args.compress_kernel, ext4=str(args.ext4) if args.ext4 else None)
+                    timestamp=now, compressed=args.compress_kernel, watchdog=args.watchdog,
+                    ext4=str(args.ext4) if args.ext4 else None)
     (gen/'manifest.json').write_text(json.dumps(manifest)+'\n')
     kernel_prefix = '$boot():/' if args.compress_kernel else 'boot():/'
     lines = ['timeout: 0', '', '/AluminOS', '    protocol: limine',
              f'    path: {kernel_prefix}{(gen/source.name).relative_to(root)}', '    resolution: 1024x768x32']
-    for directory, entries in [(gen, modules), (esp, SHARED)]:
+    shared = {k: v for k, v in SHARED.items() if args.watchdog or k != 'trial-watchdog'}
+    for directory, entries in [(gen, modules), (esp, shared)]:
         for name, tag in entries.items():
             path = directory/name
             if directory == gen or path.exists():
@@ -382,6 +384,7 @@ def main(argv=None):
     parser.add_argument('--ext4', type=Path)
     parser.add_argument('--journal-peer')
     parser.add_argument('--compress-kernel', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--watchdog', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--retain', type=int, default=2)
     parser.add_argument('--bootnext')
     parser.add_argument('--verify-only', action='store_true')

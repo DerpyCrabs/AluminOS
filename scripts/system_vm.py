@@ -419,6 +419,43 @@ def interactive_session(value, verify_control, diagnostic, boot_media, stress_se
     return True
 
 
+def host_input_arguments(interactive, existing_args=(), by_path=Path('/dev/input/by-path')):
+    value = os.environ.get('ALUMINOS_VM_HOST_INPUT', '0')
+    if value not in ('0', '1'):
+        raise ValueError('ALUMINOS_VM_HOST_INPUT must be 0 or 1')
+    if value == '0':
+        return []
+    if not interactive:
+        raise ValueError('ALUMINOS_VM_HOST_INPUT requires ALUMINOS_VM_INTERACTIVE')
+    if not by_path.is_dir():
+        return []
+    seen = set()
+    kbds = []
+    ptrs = []
+    for entry in sorted(by_path.iterdir()):
+        name = entry.name
+        if not (name.endswith('-event-kbd') or name.endswith('-event-mouse')):
+            continue
+        if ',' in str(entry):
+            continue
+        resolved = entry.resolve()
+        if resolved in seen or not resolved.exists():
+            continue
+        seen.add(resolved)
+        if name.endswith('-event-kbd'):
+            kbds.append(entry)
+        else:
+            ptrs.append(entry)
+    extra = []
+    if ptrs and not any(str(a).startswith('virtio-mouse-pci') for a in existing_args):
+        extra += ['-device', 'virtio-mouse-pci,disable-legacy=on,disable-modern=off']
+    for i, path in enumerate(kbds):
+        extra += ['-object', f'input-linux,id=host-kbd-{i},evdev={path},grab_all=on,repeat=on']
+    for i, path in enumerate(ptrs):
+        extra += ['-object', f'input-linux,id=host-ptr-{i},evdev={path}']
+    return extra
+
+
 def offline_desktop(args, port, *, intel=False):
     # Keep only the explicit host-to-guest control connection. No NIC
     # passthrough or second backend can provide an alternate route.
@@ -662,6 +699,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             args[0] = str(igd.QEMU)
             index = next(i for i, arg in enumerate(args) if arg.startswith('virtio-gpu-pci,'))
             args[index-1:index+1] = igd.arguments() + ['-mem-prealloc']
+        args += host_input_arguments(interactive, args)
         if offline:
             offline_desktop(args, port, intel=intel)
             outcome.update(network_restricted=True, publish_root=False)

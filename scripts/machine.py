@@ -282,9 +282,13 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
             raise ValueError('interactive Intel desktop requires loopback control and no extra fixtures')
         verify_fresh_published_image(ROOT, config['name'])
         if os.geteuid() != 0:
-            command = ['sudo', '-n', 'env', 'ALUMINOS_INTEL_GPU=1',
-                       'ALUMINOS_VM_INTERACTIVE=' + session,
-                       'ALUMINOS_VM_MEMORY_MIB=' + os.environ.get('ALUMINOS_VM_MEMORY_MIB', '8192'),
+            env_vars = ['ALUMINOS_INTEL_GPU=1',
+                        'ALUMINOS_VM_INTERACTIVE=' + session,
+                        'ALUMINOS_VM_MEMORY_MIB=' + os.environ.get('ALUMINOS_VM_MEMORY_MIB', '8192')]
+            host_input = os.environ.get('ALUMINOS_VM_HOST_INPUT', '0')
+            if host_input != '0':
+                env_vars.append('ALUMINOS_VM_HOST_INPUT=' + host_input)
+            command = ['sudo', '-n', 'env', *env_vars,
                        sys.executable, '-B', __file__, 'run', '--machine', config['name'],
                        '--application', application, '--gpu', gpu, '--timeout', str(timeout),
                        '--journal-peer', journal_peer]

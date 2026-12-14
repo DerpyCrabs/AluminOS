@@ -233,5 +233,32 @@ class Interaction(unittest.TestCase):
         for failure in ('AluminOS: TEST FAIL', 'panicked at kernel/src/example.rs:12:3:'):
             with self.assertRaises(ValueError): validate_shutdown('\n'.join(lines+[failure]))
 
+    def test_host_input_arguments_require_interactive_and_dedupe_evdev_paths(self):
+        import os
+        from unittest.mock import patch
+        from system_vm import host_input_arguments
+        with patch.dict(os.environ, {'ALUMINOS_VM_HOST_INPUT': '0'}):
+            self.assertEqual(host_input_arguments(False), [])
+        with patch.dict(os.environ, {'ALUMINOS_VM_HOST_INPUT': '1'}):
+            with self.assertRaises(ValueError):
+                host_input_arguments(False)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ev_kbd = root / 'event3'
+                ev_ptr = root / 'event11'
+                ev_kbd.write_text('')
+                ev_ptr.write_text('')
+                by_path = root / 'by-path'
+                by_path.mkdir()
+                (by_path / 'a-event-kbd').symlink_to(ev_kbd)
+                (by_path / 'b-event-kbd').symlink_to(ev_kbd)
+                (by_path / 'c-event-mouse').symlink_to(ev_ptr)
+                (by_path / 'd-event').symlink_to(ev_ptr)
+                args = host_input_arguments(True, [], by_path=by_path)
+                self.assertIn('virtio-mouse-pci,disable-legacy=on,disable-modern=off', args)
+                self.assertIn(f'input-linux,id=host-kbd-0,evdev={by_path / "a-event-kbd"},grab_all=on,repeat=on', args)
+                self.assertIn(f'input-linux,id=host-ptr-0,evdev={by_path / "c-event-mouse"}', args)
+                self.assertEqual(sum(1 for a in args if a == '-object'), 2)
+
 
 if __name__ == '__main__': unittest.main()

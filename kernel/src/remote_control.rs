@@ -324,6 +324,7 @@ impl Session {
                     crate::browser_guest::wait_tracing::describe(&mut status);
                     let (frames,max_ns)=crate::browser_services::presented_input();
                     writeln!(status,"input-redraws-presented={frames} max-input-to-present-us={}",max_ns/1000).ok();
+                    crate::browser_owner::describe_input(&mut status);
                     crate::wifi_network::describe_tx(&mut status);
                 }
                 status.into_bytes()
@@ -453,8 +454,10 @@ impl Session {
                 net.describe_connections(&mut out).ok()?;
                 crate::wifi_network::describe_tx(&mut out);
                 crate::usb_device::describe(&mut out);
+                crate::browser_owner::describe_input(&mut out);
                 let _ = crate::ext4_channel::describe_io(&mut out);
                 let _ = crate::nvme_device::describe_io(&mut out);
+                crate::win64_runtime::describe_pumps(&mut out);
                 out.into_bytes()
             }
             2 => {

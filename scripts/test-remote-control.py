@@ -33,6 +33,7 @@ class ControlTests(unittest.TestCase):
 
     def test_screenshot_region(self):
         import struct
+        import zlib
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
             key = bytes(range(32))
             keyfile = Path(tmp) / "key"
@@ -40,16 +41,24 @@ class ControlTests(unittest.TestCase):
             image = Path(tmp) / "sample.png"
             listener.bind(("127.0.0.1", 0))
             listener.listen()
-            payload = struct.pack(">4s4I", b"AS56", 1, 1, 2880, 1800) + bytes.fromhex("0000f8")
-            with ThreadPoolExecutor(1) as pool:
-                server = pool.submit(self.serve, listener, struct.pack(">B4H", 27, 1050, 680, 1, 1), key, payload)
-                cli = [sys.executable, "-B", CLIENT, f"127.0.0.1:{listener.getsockname()[1]}",
-                       "screenshot", "--key", keyfile, "--out", image, "--region"]
-                result = subprocess.run([*cli, "1050", "680", "1", "1"], capture_output=True, timeout=4)
-                server.result()
-                self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(image.read_bytes()[16:24], struct.pack(">2I", 1, 1))
-            for bad in [("-1", "0", "1", "1"), ("0", "0", "0", "8"), ("0", "0", "3000", "3000")]:
+            for magic, body, expected_rgb in [
+                (b"AS88", bytes([0, 28, 28, 31]), bytes([28, 28, 31])),
+                (b"AS56", bytes.fromhex("0000f8"), bytes([255, 0, 0])),
+            ]:
+                payload = struct.pack(">4s4I", magic, 1, 1, 2880, 1920) + body
+                with ThreadPoolExecutor(1) as pool:
+                    server = pool.submit(self.serve, listener, struct.pack(">B4H", 27, 1050, 680, 1, 1), key, payload)
+                    cli = [sys.executable, "-B", CLIENT, f"127.0.0.1:{listener.getsockname()[1]}",
+                           "screenshot", "--key", keyfile, "--out", image, "--region"]
+                    result = subprocess.run([*cli, "1050", "680", "1", "1"], capture_output=True, timeout=4)
+                    server.result()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                png = image.read_bytes()
+                self.assertEqual(png[16:24], struct.pack(">2I", 1, 1))
+                idat = png.find(b"IDAT")
+                length = struct.unpack(">I", png[idat - 4:idat])[0]
+                self.assertEqual(zlib.decompress(png[idat + 4:idat + 4 + length]), b"\x00" + expected_rgb)
+            for bad in [("-1", "0", "1", "1"), ("0", "0", "0", "8"), ("0", "0", "5000", "5000")]:
                 self.assertEqual(subprocess.run([*cli, *bad], capture_output=True, timeout=4).returncode, 2)
 
     def test_journal_burst_returns_to_idle_rate(self):

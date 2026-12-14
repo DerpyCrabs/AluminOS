@@ -130,6 +130,18 @@ class PhysicalInstall(unittest.TestCase):
         (self.esp/'limine.conf').write_text(config.replace('$boot():/', 'boot():/', 1))
         self.assertIn('$boot():/', self.invoke('--verify-only', ok=False)['error'])
 
+    def test_no_watchdog_omits_trial_watchdog_module(self):
+        (self.esp/'trial-watchdog').write_bytes(b'\x00\x3c')
+        res = self.invoke('--no-watchdog')
+        self.assertFalse(res['watchdog'])
+        config = (self.esp/'limine.conf').read_text()
+        self.assertNotIn('trial-watchdog', config)
+        self.assertNotIn('aluminos-trial-watchdog-v1', config)
+        self.assertTrue((self.esp/'trial-watchdog').exists())
+        res_default = self.invoke()
+        self.assertTrue(res_default['watchdog'])
+        self.assertIn('aluminos-trial-watchdog-v1', (self.esp/'limine.conf').read_text())
+
     def test_mounted_device(self):
         image = self.root/'root.ext4'
         image.touch()

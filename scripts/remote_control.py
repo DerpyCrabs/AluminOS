@@ -77,7 +77,7 @@ def control(connection, key, command, cursor=0, boot_id=bytes(16), application=N
         connection.sendall(body + auth)
         header = read(4)
         size = int.from_bytes(header, "big")
-        max_size = {"screenshot": 16 * 1024 * 1024, "devices": 1024 * 1024,
+        max_size = {"screenshot": 32 * 1024 * 1024, "devices": 1024 * 1024,
                     "status": 64 * 1024}.get(command, 16384)
         if size > max_size:
             raise ValueError("oversized control response")
@@ -209,6 +209,59 @@ def journal_idle_delay(empty_reads):
     return min(0.2, 0.01 * (1 << min(empty_reads, 5)))
 
 
+def decode_screenshot(payload):
+    """Decode an AluminOS AS88/AS56 screenshot payload into (w, h, orig_w, orig_h, rgb_bytes)."""
+    import struct
+    if payload == b"invalid screenshot region":
+        raise ValueError("screenshot rectangle outside the output")
+    if len(payload) < 20 or payload[:4] not in (b"AS88", b"AS56"):
+        raise ValueError("invalid screenshot header")
+    magic = payload[:4]
+    out_w, out_h, orig_w, orig_h = struct.unpack(">4I", payload[4:20])
+    rgb = bytearray()
+    pos = 20
+    end = len(payload)
+    if magic == b"AS88":
+        while pos < end:
+            ctrl = payload[pos]
+            pos += 1
+            if ctrl & 0x80:
+                count = (ctrl & 0x7f) + 2
+                rgb.extend(payload[pos:pos + 3] * count)
+                pos += 3
+            else:
+                count = (ctrl & 0x7f) + 1
+                nbytes = count * 3
+                rgb.extend(payload[pos:pos + nbytes])
+                pos += nbytes
+    else:
+        while pos < end:
+            ctrl = payload[pos]
+            pos += 1
+            if ctrl & 0x80:
+                count = (ctrl & 0x7f) + 2
+                px = payload[pos] | (payload[pos + 1] << 8)
+                pos += 2
+                r = ((px >> 11) & 0x1f) * 255 // 31
+                g = ((px >> 5) & 0x3f) * 255 // 63
+                b = (px & 0x1f) * 255 // 31
+                rgb.extend(bytes((r, g, b)) * count)
+            else:
+                count = (ctrl & 0x7f) + 1
+                for _ in range(count):
+                    px = payload[pos] | (payload[pos + 1] << 8)
+                    pos += 2
+                    r = ((px >> 11) & 0x1f) * 255 // 31
+                    g = ((px >> 5) & 0x3f) * 255 // 63
+                    b = (px & 0x1f) * 255 // 31
+                    rgb.append(r)
+                    rgb.append(g)
+                    rgb.append(b)
+    if len(rgb) != out_w * out_h * 3:
+        raise ValueError(f"screenshot pixel count mismatch: got {len(rgb)} for {out_w}x{out_h}")
+    return out_w, out_h, orig_w, orig_h, bytes(rgb)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("peer", help="guest IPv4:journal-port")
@@ -233,7 +286,7 @@ if __name__ == "__main__":
     if args.region is not None:
         x, y, width, height = args.region
         if (args.command != "screenshot" or not all(0 <= n <= 65535 for n in args.region)
-                or not 1 <= width * height <= 4194304):
+                or not 1 <= width * height <= 16777216):
             parser.error("--region requires screenshot and a valid pixel rectangle")
     arguments = tokens[split + 1:]
     if arguments and args.command != "launch":
@@ -278,38 +331,7 @@ if __name__ == "__main__":
         import zlib
         paths.timeout = max(paths.timeout, 20.0)
         payload = paths.query("screenshot", region=args.region)
-        if payload == b"invalid screenshot region":
-            raise ValueError("screenshot rectangle outside the output")
-        if len(payload) < 20 or payload[:4] != b"AS56":
-            raise ValueError("invalid screenshot header")
-        out_w, out_h, orig_w, orig_h = struct.unpack(">4I", payload[4:20])
-        rgb = bytearray()
-        pos = 20
-        end = len(payload)
-        while pos < end:
-            ctrl = payload[pos]
-            pos += 1
-            if ctrl & 0x80:
-                count = (ctrl & 0x7f) + 2
-                px = payload[pos] | (payload[pos + 1] << 8)
-                pos += 2
-                r = ((px >> 11) & 0x1f) * 255 // 31
-                g = ((px >> 5) & 0x3f) * 255 // 63
-                b = (px & 0x1f) * 255 // 31
-                rgb.extend(bytes((r, g, b)) * count)
-            else:
-                count = (ctrl & 0x7f) + 1
-                for _ in range(count):
-                    px = payload[pos] | (payload[pos + 1] << 8)
-                    pos += 2
-                    r = ((px >> 11) & 0x1f) * 255 // 31
-                    g = ((px >> 5) & 0x3f) * 255 // 63
-                    b = (px & 0x1f) * 255 // 31
-                    rgb.append(r)
-                    rgb.append(g)
-                    rgb.append(b)
-        if len(rgb) != out_w * out_h * 3:
-            raise ValueError(f"screenshot pixel count mismatch: got {len(rgb)} for {out_w}x{out_h}")
+        out_w, out_h, orig_w, orig_h, rgb = decode_screenshot(payload)
         raw = bytearray()
         stride = out_w * 3
         for y in range(out_h):
