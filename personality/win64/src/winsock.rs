@@ -798,6 +798,45 @@ pub fn inet_ntop(family: i32, bytes: &[u8]) -> Result<String, i32> {
     }
 }
 
+// Common services shared by getaddrinfo and the legacy SERVENT entry points.
+const SERVICES: &[(&str, u16, &str)] = &[
+    ("http", 80, "tcp"),
+    ("https", 443, "tcp"),
+    ("https", 443, "udp"),
+    ("domain", 53, "udp"),
+    ("domain", 53, "tcp"),
+    ("ftp", 21, "tcp"),
+    ("ssh", 22, "tcp"),
+    ("smtp", 25, "tcp"),
+    ("ntp", 123, "udp"),
+    ("irc", 6667, "tcp"),
+    ("mysql", 3306, "tcp"),
+    ("postgresql", 5432, "tcp"),
+    ("redis", 6379, "tcp"),
+];
+
+pub fn service_entry(
+    name: Option<&str>,
+    port: Option<u16>,
+    protocol: Option<&str>,
+) -> Option<(&'static str, u16, &'static str)> {
+    if name.is_none() && port.is_none() {
+        return None;
+    }
+    let name = name.map(|n| match n {
+        n if n.eq_ignore_ascii_case("ws") => "http",
+        n if n.eq_ignore_ascii_case("wss") => "https",
+        n if n.eq_ignore_ascii_case("dns") => "domain",
+        n if n.eq_ignore_ascii_case("postgres") => "postgresql",
+        _ => n,
+    });
+    SERVICES.iter().copied().find(|&(key, number, proto)| {
+        name.is_none_or(|n| key.eq_ignore_ascii_case(n))
+            && port.is_none_or(|p| p == number)
+            && protocol.is_none_or(|p| proto.eq_ignore_ascii_case(p))
+    })
+}
+
 /// Parses a `getaddrinfo` service string (numeric port or common well-known service name).
 pub fn parse_service_port(service: &str, numeric_only: bool) -> Option<u16> {
     if let Ok(port) = service.parse::<u16>() {
@@ -806,33 +845,15 @@ pub fn parse_service_port(service: &str, numeric_only: bool) -> Option<u16> {
     if numeric_only {
         return None;
     }
-    if service.eq_ignore_ascii_case("http") || service.eq_ignore_ascii_case("ws") {
-        Some(80)
-    } else if service.eq_ignore_ascii_case("https") || service.eq_ignore_ascii_case("wss") {
-        Some(443)
-    } else if service.eq_ignore_ascii_case("dns") || service.eq_ignore_ascii_case("domain") {
-        Some(53)
-    } else if service.eq_ignore_ascii_case("ftp") {
-        Some(21)
-    } else if service.eq_ignore_ascii_case("ssh") {
-        Some(22)
-    } else if service.eq_ignore_ascii_case("smtp") {
-        Some(25)
-    } else if service.eq_ignore_ascii_case("ntp") {
-        Some(123)
-    } else if service.eq_ignore_ascii_case("irc") {
-        Some(6667)
-    } else if service.eq_ignore_ascii_case("mysql") {
-        Some(3306)
-    } else if service.eq_ignore_ascii_case("postgres")
-        || service.eq_ignore_ascii_case("postgresql")
-    {
-        Some(5432)
-    } else if service.eq_ignore_ascii_case("redis") {
-        Some(6379)
-    } else {
-        None
-    }
+    service_entry(Some(service), None, None).map(|(_, port, _)| port)
+}
+
+#[test]
+fn service_lookups_match_transport_and_network_order() {
+    assert_eq!(service_entry(Some("WSS"), None, Some("TCP")), Some(("https", 443, "tcp")));
+    assert_eq!(service_entry(None, Some(ntohs(0x3500)), Some("udp")), Some(("domain", 53, "udp")));
+    assert_eq!(service_entry(Some("ssh"), None, Some("udp")), None);
+    assert_eq!(parse_service_port("dns", true), None);
 }
 
 /// Negotiates a Winsock2 version word (low byte = major, high byte = minor).

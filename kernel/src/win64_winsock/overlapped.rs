@@ -8,6 +8,14 @@ static QUEUE: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 enum Operation {
+    AddressChange(u64),
+    Connect {
+        payload: Vec<u8>,
+    },
+    Send {
+        payload: Vec<u8>,
+        sent: usize,
+    },
     Accept {
         target: u64,
         output: u64,
@@ -104,21 +112,40 @@ fn attach(table: &mut Table, listener: u64, target: u64) -> Result<bool, i32> {
     Ok(true)
 }
 
-fn scatter(bytes: &[u8], buffers: &[WsaBuf]) -> Result<usize, i32> {
-    let mut total = 0;
+fn scatter_slices(s1: &[u8], s2: &[u8], buffers: &[WsaBuf]) -> Result<usize, i32> {
+    let available = s1.len().saturating_add(s2.len()).min(MAX_IO_CHUNK_BYTES);
+    let mut total = 0usize;
     for buf in buffers {
-        let n = (buf.len as usize)
-            .min(bytes.len() - total)
-            .min(MAX_IO_CHUNK_BYTES - total);
-        if n != 0 && !copy(buf.buf, &bytes[total..total + n]) {
-            return Err(WSAEFAULT);
+        let mut want = (buf.len as usize).min(available - total);
+        let mut dst = buf.buf;
+        while want > 0 {
+            let chunk = if total < s1.len() {
+                let n = want.min(s1.len() - total);
+                &s1[total..total + n]
+            } else {
+                let off = total - s1.len();
+                let n = want.min(s2.len() - off);
+                &s2[off..off + n]
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            if !copy(dst, chunk) {
+                return Err(WSAEFAULT);
+            }
+            dst = dst.wrapping_add(chunk.len() as u64);
+            total += chunk.len();
+            want -= chunk.len();
         }
-        total += n;
-        if total == bytes.len() || total == MAX_IO_CHUNK_BYTES {
+        if total == available {
             break;
         }
     }
     Ok(total)
+}
+
+fn scatter(bytes: &[u8], buffers: &[WsaBuf]) -> Result<usize, i32> {
+    scatter_slices(bytes, &[], buffers)
 }
 
 fn receive(
@@ -126,16 +153,17 @@ fn receive(
     buffers: &[WsaBuf],
     peek: bool,
     sender: Option<(u64, u64)>,
+    wake_net: &mut bool,
 ) -> Result<Option<usize>, i32> {
     if entry.options.shutdown_recv {
         return Err(WSAESHUTDOWN);
     }
-    if let SocketState::Failed(code) = entry.state {
-        return Err(code);
-    }
     if let SocketTransport::LoopbackUdp { rx_datagrams }
     | SocketTransport::NativeUdp { rx_datagrams, .. } = &mut entry.transport
     {
+        if let SocketState::Failed(code) = entry.state {
+            return Err(code);
+        }
         let Some((ip, port, bytes)) = rx_datagrams.front() else {
             return Ok(None);
         };
@@ -153,30 +181,137 @@ fn receive(
             Ok(Some(total))
         };
     }
-    let (rx, eof) = match &mut entry.transport {
+    let (rx, eof, is_native) = match &mut entry.transport {
         SocketTransport::LoopbackTcp {
             rx_queue, peer_eof, ..
-        }
-        | SocketTransport::NativeTcp {
+        } => (rx_queue, *peer_eof, false),
+        SocketTransport::NativeTcp {
             rx_queue, peer_eof, ..
-        } => (rx_queue, *peer_eof),
-        _ => return Err(WSAENOTCONN),
+        } => (rx_queue, *peer_eof, true),
+        _ => {
+            if let SocketState::Failed(code) = entry.state {
+                return Err(code);
+            }
+            return Err(WSAENOTCONN);
+        }
     };
-    if rx.is_empty() && !eof {
+    if rx.is_empty() {
+        if eof || entry.state == SocketState::Closed {
+            return Ok(Some(0));
+        }
+        if let SocketState::Failed(code) = entry.state {
+            return Err(code);
+        }
         return Ok(None);
     }
     // A zero-size WSARecv is a readiness request and consumes no data.
-    let bytes = rx.make_contiguous();
-    let total = scatter(bytes, buffers)?;
+    // Scatter directly from VecDeque's two ring slices without rotating the queue.
+    let (s1, s2) = rx.as_slices();
+    let total = scatter_slices(s1, s2, buffers)?;
     if !peek {
         rx.drain(..total);
+        if is_native && total > 0 {
+            *wake_net = true;
+        }
     }
     Ok(Some(total))
 }
 
+fn send_stream(
+    table: &mut Table,
+    socket: u64,
+    payload: &[u8],
+    sent: &mut usize,
+    wake_net: &mut bool,
+    notify_peer: &mut bool,
+) -> Result<Option<usize>, i32> {
+    let entry = table.get(&socket).ok_or(WSAENOTSOCK)?;
+    if entry.options.shutdown_send {
+        return Err(WSAESHUTDOWN);
+    }
+    match entry.state {
+        SocketState::Failed(code) => return Err(code),
+        SocketState::Closed => return Err(WSAECONNRESET),
+        SocketState::Connecting => return Ok(None),
+        SocketState::Connected => {}
+        _ => return Err(WSAENOTCONN),
+    }
+    let snd_buf = (entry.options.snd_buf as usize).max(64 * 1024);
+    let peer_handle = match &entry.transport {
+        SocketTransport::LoopbackTcp { peer_handle, .. } => Some(*peer_handle),
+        SocketTransport::NativeTcp { .. } => None,
+        _ => return Err(WSAENOTCONN),
+    };
+    if let Some(peer_opt) = peer_handle {
+        let peer_h = peer_opt.ok_or(WSAECONNRESET)?;
+        let peer = table.get_mut(&peer_h).ok_or(WSAECONNRESET)?;
+        if peer.options.shutdown_recv {
+            return Err(WSAECONNRESET);
+        }
+        let SocketTransport::LoopbackTcp { rx_queue, .. } = &mut peer.transport else {
+            return Err(WSAECONNRESET);
+        };
+        if *sent < payload.len() {
+            rx_queue.extend(&payload[*sent..]);
+            *sent = payload.len();
+            *notify_peer = true;
+        }
+        return Ok(Some(*sent));
+    }
+    let entry = table.get_mut(&socket).ok_or(WSAENOTSOCK)?;
+    let SocketTransport::NativeTcp { tx_queue, .. } = &mut entry.transport else {
+        return Err(WSAENOTCONN);
+    };
+    let rem = payload.len().saturating_sub(*sent);
+    if rem == 0 {
+        return Ok(Some(*sent));
+    }
+    let avail = snd_buf.saturating_sub(tx_queue.len());
+    if avail == 0 {
+        *wake_net = true;
+        return Ok(None);
+    }
+    let take = rem.min(avail);
+    tx_queue.extend(&payload[*sent..*sent + take]);
+    *sent += take;
+    *wake_net = true;
+    if *sent == payload.len() {
+        Ok(Some(*sent))
+    } else {
+        Ok(None)
+    }
+}
+
 impl Request {
-    fn progress(&mut self, table: &mut Table) -> Result<Option<usize>, i32> {
+    fn progress(
+        &mut self,
+        table: &mut Table,
+        wake_net: &mut bool,
+        notify_peer: &mut bool,
+    ) -> Result<Option<usize>, i32> {
         match &mut self.op {
+            Operation::AddressChange(start) => Ok((*start != namespace::generation()).then_some(0)),
+            Operation::Connect { payload } => {
+                let entry = table.get_mut(&self.socket).ok_or(WSAENOTSOCK)?;
+                match entry.state {
+                    SocketState::Connecting => return Ok(None),
+                    SocketState::Failed(code) => return Err(code),
+                    SocketState::Connected => {}
+                    _ => return Err(WSAECONNREFUSED),
+                }
+                let SocketTransport::NativeTcp { tx_queue, .. } = &mut entry.transport else {
+                    return Err(WSAENOTCONN);
+                };
+                let n = payload.len();
+                tx_queue.extend(payload.drain(..));
+                if n > 0 {
+                    *wake_net = true;
+                }
+                Ok(Some(n))
+            }
+            Operation::Send { payload, sent } => {
+                send_stream(table, self.socket, payload, sent, wake_net, notify_peer)
+            }
             Operation::Accept {
                 target,
                 output,
@@ -199,7 +334,7 @@ impl Request {
                         len: *n,
                         _pad: 0,
                     };
-                    let Some(count) = receive(entry, &[buffer], false, None)? else {
+                    let Some(count) = receive(entry, &[buffer], false, None, wake_net)? else {
                         return Ok(None);
                     };
                     count
@@ -223,6 +358,7 @@ impl Request {
                 buffers,
                 *peek,
                 *sender,
+                wake_net,
             ),
         }
     }
@@ -239,6 +375,8 @@ fn submit(
     over: u64,
     op: Operation,
     wake: &mut WakeList,
+    wake_net: &mut bool,
+    notify_peer: &mut bool,
 ) -> Result<usize, i32> {
     let mut queue = QUEUE.lock();
     let owner = rt::pid();
@@ -263,7 +401,7 @@ fn submit(
         op,
         completion,
     };
-    match request.progress(table) {
+    match request.progress(table, wake_net, notify_peer) {
         Ok(None) => {
             queue.push_back(request);
             ACTIVE.store(true, Ordering::Release);
@@ -279,6 +417,67 @@ fn submit(
     }
 }
 
+pub(super) fn address_change(socket: u64, over: u64) -> Result<usize, i32> {
+    let mut wake = WakeList::default();
+    let (mut wake_net, mut notify_peer) = (false, false);
+    let mut table = SOCKETS.lock();
+    let op = Operation::AddressChange(namespace::generation());
+    let res = submit(&mut table, socket, over, op, &mut wake, &mut wake_net, &mut notify_peer);
+    drop(table);
+    drop(wake);
+    res
+}
+
+pub(super) fn connect(socket: u64, over: u64, ptr: u64, len: u32) -> Result<usize, i32> {
+    let payload = read_send_payload_in_kernel(SendSource::Flat {
+        ptr,
+        len: len as usize,
+    })?;
+    let mut wake = WakeList::default();
+    let (mut wake_net, mut notify_peer) = (false, false);
+    let mut table = SOCKETS.lock();
+    let res = submit(
+        &mut table,
+        socket,
+        over,
+        Operation::Connect { payload },
+        &mut wake,
+        &mut wake_net,
+        &mut notify_peer,
+    );
+    drop(table);
+    drop(wake);
+    if wake_net {
+        wake_network_worker();
+    }
+    res
+}
+
+pub(super) fn send(socket: u64, ptr: u64, count: u32, over: u64) -> Result<usize, i32> {
+    let payload = read_send_payload_in_kernel(SendSource::WsaBufs { ptr, count })?;
+    let mut wake = WakeList::default();
+    let (mut wake_net, mut notify_peer) = (false, false);
+    let mut table = SOCKETS.lock();
+    let res = submit(
+        &mut table,
+        socket,
+        over,
+        Operation::Send { payload, sent: 0 },
+        &mut wake,
+        &mut wake_net,
+        &mut notify_peer,
+    );
+    drop(table);
+    drop(wake);
+    if wake_net {
+        wake_network_worker();
+    }
+    if notify_peer {
+        notify_sockets();
+    }
+    res
+}
+
 pub(super) fn accept(
     listener: u64,
     target: u64,
@@ -289,6 +488,7 @@ pub(super) fn accept(
     over: u64,
 ) -> Result<usize, i32> {
     let mut wake = WakeList::default();
+    let (mut wake_net, mut notify_peer) = (false, false);
     let mut table = SOCKETS.lock();
     let entry = table.get(&listener).ok_or(WSAENOTSOCK)?;
     let dest = table.get(&target).ok_or(WSAENOTSOCK)?;
@@ -308,7 +508,7 @@ pub(super) fn accept(
     {
         return Err(WSAEINVAL);
     }
-    submit(
+    let res = submit(
         &mut table,
         listener,
         over,
@@ -320,7 +520,15 @@ pub(super) fn accept(
             attached: false,
         },
         &mut wake,
-    )
+        &mut wake_net,
+        &mut notify_peer,
+    );
+    drop(table);
+    drop(wake);
+    if wake_net {
+        wake_network_worker();
+    }
+    res
 }
 
 pub(super) fn read(
@@ -344,6 +552,7 @@ pub(super) fn read(
         .map(|i| get::<WsaBuf>(ptr + u64::from(i) * 16).ok_or(WSAEFAULT))
         .collect::<Result<Vec<_>, _>>()?;
     let mut wake = WakeList::default();
+    let (mut wake_net, mut notify_peer) = (false, false);
     let mut table = SOCKETS.lock();
     let entry = table.get(&socket).ok_or(WSAENOTSOCK)?;
     let mut sender = None;
@@ -359,7 +568,7 @@ pub(super) fn read(
             sender = Some((from, fromlen));
         }
     }
-    submit(
+    let res = submit(
         &mut table,
         socket,
         over,
@@ -369,7 +578,15 @@ pub(super) fn read(
             peek: flags & MSG_PEEK != 0,
         },
         &mut wake,
-    )
+        &mut wake_net,
+        &mut notify_peer,
+    );
+    drop(table);
+    drop(wake);
+    if wake_net {
+        wake_network_worker();
+    }
+    res
 }
 
 pub(super) fn immediate(socket: u64, over: u64, n: usize) -> Result<(), i32> {
@@ -389,14 +606,16 @@ pub(super) fn immediate(socket: u64, over: u64, n: usize) -> Result<(), i32> {
     Ok(())
 }
 
-pub(super) fn progress(table: &mut Table, wake: &mut WakeList) {
+pub(super) fn progress(table: &mut Table, wake: &mut WakeList) -> bool {
     if !ACTIVE.load(Ordering::Acquire) {
-        return;
+        return false;
     }
+    let mut wake_net = false;
+    let mut notify_peer = false;
     let mut queue = QUEUE.lock();
     for _ in 0..queue.len() {
         let mut request = queue.pop_front().unwrap();
-        match request.progress(table) {
+        match request.progress(table, &mut wake_net, &mut notify_peer) {
             Ok(None) => queue.push_back(request),
             result => request.completion.finish(
                 result.map(Option::unwrap).map_err(|e| e as u32),
@@ -406,6 +625,7 @@ pub(super) fn progress(table: &mut Table, wake: &mut WakeList) {
         }
     }
     ACTIVE.store(!queue.is_empty(), Ordering::Release);
+    wake_net
 }
 
 fn cancel_matching(wake: &mut WakeList, predicate: impl Fn(&Request) -> bool) -> bool {
@@ -455,6 +675,70 @@ pub(crate) fn retire_thread(tid: u64) {
 pub(super) fn reset() {
     QUEUE.lock().clear();
     ACTIVE.store(false, Ordering::Release);
+}
+
+pub(super) fn describe(table: &Table, out: &mut impl core::fmt::Write) {
+    let Some(queue) = QUEUE.try_lock() else {
+        let _ = writeln!(out, "win64-wsa-overlapped busy");
+        return;
+    };
+    let (mut n_acc, mut n_rcv, mut n_rcv0, mut n_snd, mut n_conn, mut n_addr) = (0usize, 0, 0, 0, 0, 0);
+    for req in queue.iter() {
+        match &req.op {
+            Operation::Accept { .. } => n_acc += 1,
+            Operation::Receive { buffers, .. } if buffers.iter().all(|b| b.len == 0) => n_rcv0 += 1,
+            Operation::Receive { .. } => n_rcv += 1,
+            Operation::Send { .. } => n_snd += 1,
+            Operation::Connect { .. } => n_conn += 1,
+            Operation::AddressChange(_) => n_addr += 1,
+        }
+    }
+    let _ = writeln!(
+        out,
+        "win64-wsa-overlapped count={} accept={n_acc} recv={n_rcv} recv0={n_rcv0} send={n_snd} connect={n_conn} addr={n_addr}",
+        queue.len()
+    );
+    let mut shown = 0usize;
+    for req in queue.iter() {
+        if matches!(req.op, Operation::Accept { .. }) {
+            continue;
+        }
+        if shown >= 32 {
+            break;
+        }
+        shown += 1;
+        let kind = match &req.op {
+            Operation::AddressChange(_) => "addr-change",
+            Operation::Connect { .. } => "connect",
+            Operation::Send { sent, payload } => if *sent > 0 { "send-partial" } else if payload.is_empty() { "send-0" } else { "send" },
+            Operation::Accept { .. } => "accept",
+            Operation::Receive { buffers, .. } => if buffers.iter().all(|b| b.len == 0) { "recv-0" } else { "recv" },
+        };
+        if let Some(entry) = table.get(&req.socket) {
+            let (rx, tx, eof) = match &entry.transport {
+                SocketTransport::NativeTcp { rx_queue, tx_queue, peer_eof, .. } => {
+                    (rx_queue.len(), tx_queue.len(), *peer_eof)
+                }
+                SocketTransport::LoopbackTcp { rx_queue, peer_eof, .. } => {
+                    (rx_queue.len(), 0, *peer_eof)
+                }
+                _ => (0, 0, false),
+            };
+            let _ = writeln!(
+                out,
+                "win64-wsa-ov pid={} tid={} sock={:#x} over={:#x} op={kind} state={:?} peer={}.{}.{}.{}:{} rx={rx} tx={tx} eof={eof} modes={}",
+                req.owner, req.thread, req.socket, req.over, entry.state,
+                entry.peer_ip[0], entry.peer_ip[1], entry.peer_ip[2], entry.peer_ip[3], entry.peer_port,
+                entry.modes
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "win64-wsa-ov pid={} tid={} sock={:#x} over={:#x} op={kind} missing-sock",
+                req.owner, req.thread, req.socket, req.over
+            );
+        }
+    }
 }
 
 pub(crate) fn status(socket: u64, over: u64) -> Result<u32, i32> {

@@ -30,15 +30,31 @@ pub(crate) fn serialize_snapshot() -> Vec<u8> {
 
 /// Replaces the active registry tree from a previously serialized snapshot.
 pub(crate) fn restore_snapshot(bytes: &[u8]) -> Result<(), DeserializeError> {
-    let restored = Registry::deserialize(bytes)?;
+    let mut restored = Registry::deserialize(bytes)?;
+    seed_dns(&mut restored);
     *REGISTRY.lock() = Some(restored);
     Ok(())
 }
 
+fn seed_dns(reg: &mut Registry) {
+    let [a, b, c, d] = crate::browser_http::active_dns_server();
+    reg.ensure_dns_defaults(&alloc::format!("{a}.{b}.{c}.{d}"));
+}
+
 pub(super) fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut guard = REGISTRY.lock();
-    let reg = guard.get_or_insert_with(Registry::with_default_windows10);
-    f(reg)
+    let reg = guard.get_or_insert_with(|| {
+        let mut reg = Registry::with_default_windows10();
+        seed_dns(&mut reg);
+        reg
+    });
+    let result = f(reg);
+    let events = reg.take_notifications();
+    drop(guard);
+    for event in events {
+        rt::set_event(event);
+    }
+    result
 }
 
 fn zero_guest_buffer(dst: u64, len: usize) {
@@ -549,6 +565,25 @@ fn query_info_key_impl(
 }
 
 win64_fn! {
+pub(crate) fn reg_notify_change_key_value(key: u64, subtree: u32, filter: u32, event: u64, asynchronous: u32) -> u32 {
+    kernel(|_| {
+        let sync = asynchronous == 0;
+        let event = if sync { rt::event(0, 0, 0) } else { event };
+        if event == 0 { return ERROR_INVALID_HANDLE; }
+        let status = with_registry(|reg| {
+            if !reg.is_valid_handle(key) { return Err(ERROR_INVALID_HANDLE); }
+            if !sync && !rt::reset_event(event) { return Err(ERROR_INVALID_HANDLE); }
+            reg.watch_key(key, subtree != 0, filter, event)
+        });
+        if sync {
+            let failed = status.is_ok() && rt::wait_single(event, u32::MAX) != 0;
+            rt::close_handle(event);
+            if failed { return ERROR_INVALID_HANDLE; }
+        }
+        status.err().unwrap_or(ERROR_SUCCESS)
+    })
+}
+
 pub(crate) fn RegOpenKeyA(hKey: u64, lpSubKey: u64, phkResult: u64) -> u32 {
     open_key_impl(hKey, lpSubKey, phkResult, false)
 }

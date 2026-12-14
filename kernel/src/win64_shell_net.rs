@@ -821,10 +821,13 @@ fn GetTimeZoneInformationForYear(_year: u16, _dtzi: u64, out_tzi: u64) -> u32 {
     1
 }
 fn GetQueuedCompletionStatusEx(
-    port: u64, entries: u64, count: u32, removed_out: u64, timeout_ms: u32, _alertable: u32,
+    port: u64, entries: u64, count: u32, removed_out: u64, timeout_ms: u32, alertable: u32,
 ) -> u32 {
     if entries == 0 || count == 0 || removed_out == 0 { return fail(87); }
     put(removed_out,0u32);
+    if alertable != 0 && crate::win64_sysinfo_fs::run_pending_apcs() {
+        return fail(0xc0);
+    }
     let mut removed=0u32;
     while removed<count {
         let (mut bytes,mut key,mut ov)=(0u32,0u64,0u64);
@@ -1020,8 +1023,6 @@ fn BuildTrusteeWithSidW(trustee: u64, sid: u64) {
 fn GetSecurityDescriptorDacl(sd: u64, present: u64, dacl: u64, defaulted: u64) -> u32 {
     crate::win64_sysapi::descriptor_part(sd, 3, present, dacl, defaulted)
 }
-fn GetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64, _sd: u64) -> u32 { 5 }
-fn SetNamedSecurityInfoW(_name: u64, _ty: u32, _info: u32, _own: u64, _grp: u64, _dacl: u64, _sacl: u64) -> u32 { 50 }
 fn SetEntriesInAclW(count:u32, list:u64, old:u64, out:u64) -> u32 {
     crate::win64_security::merge_acl(count,list,old,out)
 }
@@ -1041,8 +1042,22 @@ fn RegisterTraceGuidsW(_req: u64, _ctx: u64, _ctrl: u64, _count: u32, _guids: u6
 fn UnregisterTraceGuids(_h: u64) -> u32 { 0 }
 fn TraceEvent(_h: u64, _ev: u64) -> u32 { 0 }
 fn GetTraceLoggerHandle(_buf: u64) -> u64 { 0 }
-fn OpenSCManagerW(_m: u64, _db: u64, _access: u32) -> u64 { fail(5); 0 }
-fn OpenServiceW(_scm: u64, _name: u64, _access: u32) -> u64 { fail(1060); 0 }
+fn OpenSCManagerW(_m: u64, _db: u64, _access: u32) -> u64 {
+    kernel(|_| crate::win64_extended::scm().lock().open_sc_manager())
+}
+fn OpenServiceW(scm: u64, name: u64, _access: u32) -> u64 {
+    let result = kernel(|_| {
+        let name = wide(name).ok_or(aluminos_win64::scm::ERROR_INVALID_PARAMETER)?;
+        crate::win64_extended::scm().lock().open_service(scm, &name)
+    });
+    match result {
+        Ok(handle) => handle,
+        Err(code) => {
+            fail(code);
+            0
+        }
+    }
+}
 fn RegCreateKeyTransactedW(
     hkey: u64, subkey: u64, res: u32, class: u64, opts: u32, sam: u32, sec: u64, out: u64, disp: u64, _txn: u64, _ext: u64,
 ) -> u32 {
@@ -1225,7 +1240,9 @@ fn GetSystemMetricsForDpi(index:i32,dpi:u32)->i32 {
 fn GetWindowDpiAwarenessContext(hwnd: u64) -> u64 {
     kernel(|_| rt::window_dpi_context(hwnd)).map_or_else(|| u64::from(fail(1400)), |v| v as u64)
 }
-fn GetDpiForWindow(_hwnd: u64) -> u32 { 96 }
+fn GetDpiForWindow(hwnd: u64) -> u32 {
+    kernel(|_| crate::win64_runtime::window_effective_dpi(hwnd))
+}
 fn EnableNonClientDpiScaling(_hwnd: u64) -> u32 { 1 }
 fn SetThreadDpiAwarenessContext(ctx: u64) -> u64 {
     let teb = rt::teb_va();
@@ -1578,7 +1595,6 @@ fn GetUserNameExW(_fmt: u32, buf: u64, size_ptr: u64) -> u32 {
     put(size_ptr, name.len() as u32);
     1
 }
-fn InitSecurityInterfaceW() -> u64 { 0 }
 fn LsaConnectUntrusted(_out: u64) -> i32 { STATUS_NOT_IMPLEMENTED }
 fn LsaDeregisterLogonProcess(_h: u64) -> i32 { 0 }
 fn LsaFreeReturnBuffer(_buf: u64) -> i32 { 0 }
@@ -2036,7 +2052,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::DuplicateToken => crate::win64_security::DuplicateToken as *const (),
         ExtendedWin32Api::EqualSid => EqualSid as *const (),
         ExtendedWin32Api::EventWrite => EventWrite as *const (),
-        ExtendedWin32Api::GetNamedSecurityInfoW => GetNamedSecurityInfoW as *const (),
+        ExtendedWin32Api::GetNamedSecurityInfoW => crate::win64_security::GetNamedSecurityInfoW as *const (),
         ExtendedWin32Api::GetSecurityDescriptorDacl => GetSecurityDescriptorDacl as *const (),
         ExtendedWin32Api::GetTraceLoggerHandle => GetTraceLoggerHandle as *const (),
         ExtendedWin32Api::LogonUserW => LogonUserW as *const (),
@@ -2051,7 +2067,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::RegSetKeyValueW => RegSetKeyValueW as *const (),
         ExtendedWin32Api::RegisterTraceGuidsW => RegisterTraceGuidsW as *const (),
         ExtendedWin32Api::SetEntriesInAclW => SetEntriesInAclW as *const (),
-        ExtendedWin32Api::SetNamedSecurityInfoW => SetNamedSecurityInfoW as *const (),
+        ExtendedWin32Api::SetNamedSecurityInfoW => crate::win64_security::SetNamedSecurityInfoW as *const (),
         ExtendedWin32Api::SetThreadToken => SetThreadToken as *const (),
         ExtendedWin32Api::TraceEvent => TraceEvent as *const (),
         ExtendedWin32Api::UnregisterTraceGuids => UnregisterTraceGuids as *const (),
@@ -2167,7 +2183,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::ImmSetCompositionFontW => ImmSetCompositionFontW as *const (),
         ExtendedWin32Api::ImmSetOpenStatus => ImmSetOpenStatus as *const (),
         ExtendedWin32Api::GetUserNameExW => GetUserNameExW as *const (),
-        ExtendedWin32Api::InitSecurityInterfaceW => InitSecurityInterfaceW as *const (),
+        ExtendedWin32Api::InitSecurityInterfaceW => crate::win64_crypto::InitSecurityInterfaceW as *const (),
         ExtendedWin32Api::LsaConnectUntrusted => LsaConnectUntrusted as *const (),
         ExtendedWin32Api::LsaDeregisterLogonProcess => LsaDeregisterLogonProcess as *const (),
         ExtendedWin32Api::LsaFreeReturnBuffer => LsaFreeReturnBuffer as *const (),

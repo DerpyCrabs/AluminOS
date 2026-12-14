@@ -332,6 +332,9 @@ impl Tokens {
         }
         Ok((grant, id))
     }
+    pub fn object_id(&self, pid: u32, h: u64) -> Result<u64, u32> {
+        self.resolve(pid, h, 0).map(|(_, id)| id)
+    }
     pub fn get(&self, pid: u32, h: u64, desired: u32) -> Result<&Token, u32> {
         let (_, id) = self.resolve(pid, h, desired)?;
         self.objects
@@ -515,6 +518,8 @@ mod tests {
         let restricted = tokens
             .derive(1, h, 0, |t| t.restrict(1, vec![], vec![]))
             .unwrap();
+        assert_eq!(tokens.object_id(1, h), tokens.object_id(2, alias));
+        assert_ne!(tokens.object_id(1, h), tokens.object_id(1, restricted));
         assert!(tokens.adjust(2, alias).is_err());
         assert!(tokens.get(1, alias, QUERY).is_err());
         assert!(tokens.duplicate(2, alias, 1, Some(ALL)).is_err());
@@ -639,4 +644,337 @@ fn logon_group_is_stable_across_derivation_and_unique_per_session() {
     assert_eq!(limited.logon_sid(), id);
     assert!(!limited.member(id));
     assert_ne!(Token::session(4).logon_sid(), id);
+}
+
+/// SECURITY_DESCRIPTOR_RELATIVE, with offsets in owner/group/SACL/DACL order.
+pub fn relative_descriptor(parts: [Option<&[u8]>; 4]) -> Vec<u8> {
+    let mut bytes = vec![0; 20];
+    bytes[0] = 1;
+    bytes[3] = 0x80;
+    for (i, part) in parts.into_iter().enumerate() {
+        if let Some(part) = part {
+            let offset = bytes.len() as u32;
+            bytes[4 + i * 4..8 + i * 4].copy_from_slice(&offset.to_le_bytes());
+            bytes[2] |= [0, 0, 16, 4][i];
+            bytes.extend_from_slice(part);
+        }
+    }
+    bytes
+}
+
+fn sddl_bits(mut text: &str, names: &[(&str, u32)]) -> Result<u32, u32> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16).map_err(|_| 1338u32);
+    }
+    let mut bits = 0;
+    while !text.is_empty() {
+        let (name, value) = names
+            .iter()
+            .find(|(name, _)| text.starts_with(name))
+            .ok_or(1338u32)?;
+        bits |= value;
+        text = &text[name.len()..];
+    }
+    Ok(bits)
+}
+
+/// Explicit SID ACEs for pipe and file descriptors. Never silently drop
+/// unsupported SDDL sections or turn a malformed DACL into a null DACL.
+pub fn parse_descriptor(mut text: &str) -> Result<Vec<u8>, u32> {
+    let mut parts: [Option<Vec<u8>>; 4] = Default::default();
+    let mut control = 0u8;
+    text = text.trim();
+    if text.is_empty() || !text.is_ascii() {
+        return Err(1338);
+    }
+    while !text.is_empty() {
+        let index = match text.get(..2) {
+            Some("O:") => 0,
+            Some("G:") => 1,
+            Some("S:") => 2,
+            Some("D:") => 3,
+            _ => return Err(1338),
+        };
+        if parts[index].is_some() {
+            return Err(1338);
+        }
+        text = &text[2..];
+        if index < 2 {
+            let end = text.find(':').map_or(text.len(), |i| i.saturating_sub(1));
+            parts[index] = Some(sid::parse(text[..end].trim()).ok_or(1337u32)?);
+            text = &text[end..];
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('P') {
+            control |= if index == 2 { 0x20 } else { 0x10 };
+            text = rest;
+        }
+        let mut acl = vec![2, 0, 0, 0, 0, 0, 0, 0];
+        let mut count = 0u16;
+        while let Some(rest) = text.strip_prefix('(') {
+            let (body, tail) = rest.split_once(')').ok_or(1338u32)?;
+            text = tail.trim_start();
+            let mut fields = body.split(';');
+            let kind = match (index, fields.next()) {
+                (2, Some("ML")) => 17,
+                (3, Some("A")) => 0,
+                (3, Some("D")) => 1,
+                _ => return Err(1338),
+            };
+            let flags = sddl_bits(
+                fields.next().ok_or(1338u32)?,
+                &[("OI", 1), ("CI", 2), ("NP", 4), ("IO", 8), ("ID", 16)],
+            )?;
+            let rights = fields.next().ok_or(1338u32)?;
+            let mask = if kind == 17 {
+                sddl_bits(rights, &[("NW", 1), ("NR", 2), ("NX", 4)])?
+            } else {
+                sddl_bits(
+                    rights,
+                    &[
+                        ("GA", 0x10000000),
+                        ("GR", 0x80000000),
+                        ("GW", 0x40000000),
+                        ("GX", 0x20000000),
+                        ("FA", 0x1f01ff),
+                        ("FR", 0x120089),
+                        ("FW", 0x120116),
+                        ("FX", 0x1200a0),
+                    ],
+                )?
+            };
+            if fields.next() != Some("") || fields.next() != Some("") {
+                return Err(1338);
+            }
+            let principal = sid::parse(fields.next().ok_or(1338u32)?).ok_or(1337u32)?;
+            if fields.next().is_some() {
+                return Err(1338);
+            }
+            acl.extend(ace(
+                kind,
+                u8::try_from(flags).map_err(|_| 1338u32)?,
+                mask,
+                &principal,
+            )?);
+            if acl.len() > u16::MAX as usize {
+                return Err(1344);
+            }
+            count += 1;
+        }
+        let size = acl.len() as u16;
+        acl[2..4].copy_from_slice(&size.to_le_bytes());
+        acl[4..6].copy_from_slice(&count.to_le_bytes());
+        parts[index] = Some(acl);
+    }
+    let mut result = relative_descriptor(parts.each_ref().map(Option::as_deref));
+    result[3] |= control;
+    Ok(result)
+}
+
+#[test]
+fn low_integrity_pipe_descriptor_preserves_both_acls() {
+    let sd = parse_descriptor("O:SYG:BUD:P(A;;GRGW;;;WD)S:(ML;;NW;;;LW)").unwrap();
+    assert_eq!(&sd[..4], &[1, 0, 20, 0x90]);
+    assert_eq!(&sd[20..32], sid::parse("SY").unwrap());
+    let sacl = u32::from_le_bytes(sd[12..16].try_into().unwrap()) as usize;
+    let dacl = u32::from_le_bytes(sd[16..20].try_into().unwrap()) as usize;
+    assert_eq!(
+        entries(&sd[sacl..dacl]).unwrap()[0],
+        ace(17, 0, 1, &sid::well_known(66).unwrap()).unwrap()
+    );
+    assert_eq!(
+        entries(&sd[dacl..]).unwrap()[0],
+        ace(0, 0, 0xc0000000, &sid::parse("WD").unwrap()).unwrap()
+    );
+    for bad in [
+        "S:(ML;;NW;;;WD)",
+        "S:(ML;;GA;;;LW)",
+        "D:(A;;GA;;;WD)D:",
+        "S:(ML;;NW;;;LW",
+        "D:(A;;GA;;;WD)junk",
+    ] {
+        assert!(parse_descriptor(bad).is_err());
+    }
+}
+
+/// Apply inheritable access entries to a newly observed child object.
+pub fn inherit_dacl(parent: &[u8], directory: bool) -> Result<Option<Vec<u8>>, u32> {
+    let mut child = vec![parent.first().copied().unwrap_or(0), 0, 0, 0, 0, 0, 0, 0];
+    let mut count = 0u16;
+    for entry in entries(parent)? {
+        let flags = entry[1];
+        let inherited = if directory && flags & 2 != 0 {
+            if flags & 4 != 0 { 0 } else { flags & 3 }
+        } else if directory && flags & 5 == 1 {
+            9 // OI | IO: propagate through the directory to files only.
+        } else if !directory && flags & 1 != 0 {
+            0
+        } else {
+            continue;
+        };
+        let start = child.len();
+        child.extend_from_slice(entry);
+        child[start + 1] = inherited | 16;
+        count += 1;
+    }
+    let len = child.len() as u16;
+    child[2..4].copy_from_slice(&len.to_le_bytes());
+    child[4..6].copy_from_slice(&count.to_le_bytes());
+    Ok((count != 0).then_some(child))
+}
+
+#[test]
+fn cache_grants_propagate_to_files_and_respect_no_propagate() {
+    let package = sid::parse("AC").unwrap();
+    let acl = merge_acl(None, &[(1, 1, 1, package.clone()), (1, 2, 7, package)]).unwrap();
+    let dir = inherit_dacl(&acl, true).unwrap().unwrap();
+    let flags: Vec<_> = entries(&dir).unwrap().iter().map(|e| e[1]).collect();
+    assert_eq!(flags, [16, 25]);
+    let file = inherit_dacl(&dir, false).unwrap().unwrap();
+    assert_eq!(entries(&file).unwrap().len(), 1);
+    assert_eq!(
+        &file[8..],
+        ace(0, 16, 1, &sid::parse("AC").unwrap()).unwrap()
+    );
+}
+
+pub const LABEL: u32 = 0x10;
+pub const PROTECTED_DACL: u32 = 0x8000_0000;
+pub const UNPROTECTED_DACL: u32 = 0x2000_0000;
+
+pub fn validate_fields(ty: u32, fields: u32, set: bool) -> Result<(), u32> {
+    if !matches!(ty, 1 | 6) || fields & !(7 | LABEL | PROTECTED_DACL | UNPROTECTED_DACL) != 0 {
+        return Err(50);
+    }
+    let protection = fields & (PROTECTED_DACL | UNPROTECTED_DACL);
+    if fields == 0 || (protection != 0 && (!set || fields & 4 == 0 || protection.count_ones() != 1))
+    {
+        return Err(INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct ObjectSecurity {
+    owner: Option<Vec<u8>>,
+    group: Option<Vec<u8>>,
+    label: Option<Vec<u8>>,
+    pub dacl: Option<Vec<u8>>,
+    protected: bool,
+}
+
+impl ObjectSecurity {
+    // Validate the entire update before changing any part of the descriptor.
+    pub fn update(&mut self, ty: u32, fields: u32, parts: [Option<Vec<u8>>; 4]) -> Result<(), u32> {
+        validate_fields(ty, fields, true)?;
+        for (part, bit) in parts.iter().zip([1, 2, LABEL, 4]) {
+            if part.is_some() != (fields & bit != 0) {
+                return Err(INVALID_PARAMETER);
+            }
+        }
+        let [owner, group, label, dacl] = parts;
+        for id in [&owner, &group].into_iter().flatten() {
+            if !sid::valid(id) {
+                return Err(1337);
+            }
+        }
+        if let Some(acl) = &label {
+            let records = entries(acl)?;
+            let [entry] = records.as_slice() else {
+                return Err(INVALID_ACL);
+            };
+            if entry.len() != 20 || entry[0] != 17 {
+                return Err(INVALID_ACL);
+            }
+            ace(
+                17,
+                entry[1],
+                u32::from_le_bytes(entry[4..8].try_into().unwrap()),
+                &entry[8..],
+            )?;
+        }
+        if let Some(acl) = dacl {
+            self.dacl = Some(merge_acl(Some(&acl), &[])?);
+            if fields & (PROTECTED_DACL | UNPROTECTED_DACL) != 0 {
+                self.protected = fields & PROTECTED_DACL != 0;
+            }
+        }
+        if owner.is_some() {
+            self.owner = owner;
+        }
+        if group.is_some() {
+            self.group = group;
+        }
+        if label.is_some() {
+            self.label = label;
+        }
+        Ok(())
+    }
+
+    pub fn descriptor(&self, ty: u32, fields: u32, inherited: &[u8]) -> Result<Vec<u8>, u32> {
+        validate_fields(ty, fields, false)?;
+        let group = sid::well_known(27).ok_or(1337u32)?;
+        let medium = if fields & LABEL != 0 && self.label.is_none() {
+            parse_descriptor("S:(ML;;NW;;;ME)")?
+        } else {
+            Vec::new()
+        };
+        let mut bytes = relative_descriptor([
+            (fields & 1 != 0).then_some(self.owner.as_deref().unwrap_or(&SESSION_SID)),
+            (fields & 2 != 0).then_some(self.group.as_deref().unwrap_or(&group)),
+            (fields & LABEL != 0).then(|| self.label.as_deref().unwrap_or_else(|| &medium[20..])),
+            (fields & 4 != 0).then_some(self.dacl.as_deref().unwrap_or(inherited)),
+        ]);
+        if self.protected && fields & 4 != 0 {
+            bytes[3] |= 0x10;
+        }
+        Ok(bytes)
+    }
+}
+
+#[test]
+fn kernel_and_file_labels_round_trip_without_replacing_protected_dacl() {
+    for ty in [1, 6] {
+        let mut object = ObjectSecurity::default();
+        let low = parse_descriptor("S:(ML;;NW;;;LW)").unwrap();
+        assert_eq!(
+            object.descriptor(ty, LABEL, &[]).unwrap(),
+            parse_descriptor("S:(ML;;NW;;;ME)").unwrap()
+        );
+        let acl = parse_descriptor("D:(A;;GR;;;WD)").unwrap()[20..].to_vec();
+        object
+            .update(
+                ty,
+                PROTECTED_DACL | 7,
+                [sid::parse("SY"), sid::parse("BU"), None, Some(acl.clone())],
+            )
+            .unwrap();
+        object
+            .update(ty, LABEL, [None, None, Some(low[20..].to_vec()), None])
+            .unwrap();
+        assert_eq!(object.descriptor(ty, LABEL, &[]).unwrap(), low);
+        assert_eq!(
+            object.descriptor(ty, LABEL | 7, &[]).unwrap(),
+            parse_descriptor("O:SYG:BUS:(ML;;NW;;;LW)D:P(A;;GR;;;WD)").unwrap()
+        );
+        let before = object.clone();
+        assert!(
+            object
+                .update(
+                    ty,
+                    LABEL | 4,
+                    [None, None, Some(acl.clone()), Some(acl.clone())]
+                )
+                .is_err()
+        );
+        assert_eq!(object, before);
+        object
+            .update(ty, UNPROTECTED_DACL | 4, [None, None, None, Some(acl)])
+            .unwrap();
+        assert_eq!(object.descriptor(ty, 4, &[]).unwrap()[3], 0x80);
+        assert_eq!(
+            validate_fields(ty, PROTECTED_DACL | UNPROTECTED_DACL | 4, true),
+            Err(87)
+        );
+    }
 }

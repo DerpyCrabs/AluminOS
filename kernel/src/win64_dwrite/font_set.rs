@@ -2,7 +2,7 @@
 //! The regular family and its compatibility aliases point at one TTF file.
 use super::*;
 
-fn output(vt: u64, tag: u64, out: u64) -> i32 {
+pub(super) fn output(vt: u64, tag: u64, out: u64) -> i32 {
     if out == 0 { return E_INVALIDARG; }
     let obj = if vt == 0 { 0 } else { alloc_com_obj(vt, tag) };
     put(out, obj);
@@ -18,16 +18,50 @@ pub(super) fn nth(mut mask: u64, mut n: u32) -> Option<usize> {
     None
 }
 
+// A collection enumerates family names once. Font sets and file loaders
+// retain one bit per face so a custom subset never gains extra styles.
+pub(super) fn family_mask(collection: u64, st: &DWriteState) -> u64 {
+    let mut mask = custom::mask(collection, st);
+    for (i, face) in st.families.iter().enumerate() {
+        if st.families[..i].iter().enumerate().any(|(j, prev)| mask & (1 << j) != 0 && prev.name == face.name) {
+            mask &= !(1 << i);
+        }
+    }
+    mask
+}
+
+pub(super) fn family_faces(this: u64, st: &DWriteState) -> u64 {
+    let Some(face) = st.families.get(obj_tag(this) as usize) else { return 0 };
+    let mut mask = st.loaders.family_sources.get(&this).map_or(u64::MAX, |&col| custom::mask(col, st));
+    mask &= (1 << st.families.len()) - 1;
+    for (i, other) in st.families.iter().enumerate() {
+        if face.name != other.name { mask &= !(1 << i); }
+    }
+    mask
+}
+
+pub(super) fn family_index(this: u64, index: u32) -> Option<usize> {
+    let mask = family_faces(this, &state());
+    let first = obj_tag(this) as usize;
+    if first >= 63 || mask & (1 << first) == 0 { return None }
+    if index == 0 { Some(first) } else { nth(mask & !(1 << first), index - 1) }
+}
+
+pub(super) fn best_face(st: &DWriteState, mask: u64, weight: u32, style: u32) -> Option<usize> {
+    st.families.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
+        .min_by_key(|(_, f)| f.metrics.rank(weight, style)).map(|(i, _)| i)
+}
+
 fn filter(mut mask: u64, property: u32, text: &str) -> u64 {
     let st = state();
     for (i, face) in st.families.iter().enumerate() {
         let matched = match property {
-            1 | 2 | 4 | 5 => face.name.eq_ignore_ascii_case(text),
-            3 | 13 => text.eq_ignore_ascii_case("Regular"),
-            6 => face.name.replace(' ', "").eq_ignore_ascii_case(text),
-            10 => text == "400",
+            1 | 2 | 5 => face.name.eq_ignore_ascii_case(text),
+            4 | 6 => face.full_name(property == 6).eq_ignore_ascii_case(text),
+            3 | 13 => text.eq_ignore_ascii_case(face.metrics.name()),
+            10 => text.parse() == Ok(face.metrics.weight),
             11 => text == "5",
-            12 => text == "0",
+            12 => text.parse() == Ok(face.metrics.style),
             _ => false,
         };
         if !matched { mask &= !(1 << i); }
@@ -84,8 +118,15 @@ pub(super) fn set_find(this: u64, face: u64, pos: u64, exists: u64) -> i32 {
 }
 pub(super) fn set_family(this: u64, family: u64, _weight: u32, _stretch: u32, _style: u32, out: u64) -> i32 {
     let Some(name) = wide(family) else { return E_INVALIDARG; };
-    let mask = filter(obj_tag(this), 1, &name);
-    output(state().vt_set, mask, out)
+    let st = state();
+    let mut mask = obj_tag(this);
+    for (i, face) in st.families.iter().enumerate() {
+        if mask & (1 << i) != 0 && !st.families.iter().any(|alias| {
+            alias.win_path == face.win_path && alias.name.eq_ignore_ascii_case(&name)
+        }) { mask &= !(1 << i); }
+    }
+    let matched = best_face(&st, mask, _weight, _style).map_or(0, |i| 1 << i);
+    output(st.vt_set, matched, out)
 }
 pub(super) fn set_properties(this: u64, props: u64, count: u32, out: u64) -> i32 {
     if count > 64 || (count != 0 && props == 0) { return E_INVALIDARG; }
@@ -126,10 +167,10 @@ pub(super) fn reference_size(this: u64) -> u64 {
     state().families.get(obj_tag(this) as usize).map_or(0, |f| f.ttf_len as u64)
 }
 pub(super) fn reference_locality(_this: u64) -> u32 { 2 }
-pub(super) fn family_locality(_this: u64, index: u32) -> u32 { if index == 0 { 2 } else { 0 } }
+pub(super) fn family_locality(_this: u64, index: u32) -> u32 { if family_index(_this, index).is_some() { 2 } else { 0 } }
 pub(super) fn family_reference(this: u64, index: u32, out: u64) -> i32 {
-    if index != 0 { return E_INVALIDARG; }
-    reference(obj_tag(this) as usize, out)
+    let Some(i) = family_index(this, index) else { return E_INVALIDARG };
+    reference(i, out)
 }
 pub(super) fn face_reference(this: u64, out: u64) -> i32 { reference(obj_tag(this) as usize, out) }
 pub(super) fn face_monospace(this: u64) -> i32 {
@@ -143,7 +184,7 @@ pub(super) fn face_is_glyph_local(this: u64, glyph: u16) -> i32 {
     i32::from(glyph < face_get_glyph_count(this))
 }
 pub(super) fn face_metrics1(_this: u64, out: u64) {
-    if out != 0 { copy(out, &[0u8; 48]); write_font_metrics(out); }
+    if let Some(m) = face_metrics(_this) { copy(out, &m.words); }
 }
 pub(super) fn face_caret(_this: u64, out: u64) {
     if out != 0 { copy(out, &[1i16, 0, 0]); }
@@ -215,9 +256,11 @@ pub(super) fn map_characters(
             }
         }
         let supports = |f: &FontFamilyDef| char::from_u32(cp).is_some_and(|c| f.parsed.glyph_index(c) != 0);
-        let select = || st.families.iter().position(|f| {
-            preferred.as_ref().is_some_and(|name| f.name.eq_ignore_ascii_case(name)) && supports(f)
-        }).or_else(|| st.families.iter().position(supports));
+        let select = || st.families.iter().enumerate().filter(|(_, f)| supports(f))
+            .min_by_key(|(_, f)| {
+                let named = preferred.as_ref().is_some_and(|name| f.name.eq_ignore_ascii_case(name));
+                (!named, f.metrics.rank(_weight, _style))
+            }).map(|(i, _)| i);
         if units == 0 {
             chosen = select();
         } else if chosen.map_or_else(|| select().is_some(), |i| !supports(&st.families[i])) {

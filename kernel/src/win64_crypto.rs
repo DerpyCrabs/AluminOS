@@ -406,6 +406,7 @@ static CRYPTO: Mutex<CryptoTable> = Mutex::new(CryptoTable {
 });
 
 pub(crate) fn reset_process_state() {
+    STORE_EVENTS.lock().clear();
     *CRYPTO.lock() = CryptoTable {
         providers: Handles::new(0x4400_0000),
         hashes: Handles::new(0x4500_0000),
@@ -440,24 +441,54 @@ fn acquire(out: u64, prov_type: u32) -> u32 {
     })
 }
 
-fn dpapi_machine_key() -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"AluminOS-Win64-DPAPI-v1-MachineKey");
-    h.finalize().into()
+// Provision once before starting Win64. A profile key must come from the
+// host, never from a guest-readable file or a public image constant.
+static PROFILE_KEY: spin::Once<[u8; 32]> = spin::Once::new();
+
+pub(crate) fn install_dpapi_key(key: [u8; 32]) -> bool {
+    key != [0; 32] && PROFILE_KEY.call_once(|| key) == &key
 }
 
-fn dpapi_nonce(plain: &[u8], aad: &[u8]) -> [u8; 12] {
-    static COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-    let seq = COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let mut h = Sha256::new();
-    h.update(&seq.to_le_bytes());
-    h.update(&(plain.len() as u64).to_le_bytes());
-    h.update(aad);
-    h.update(plain);
-    let digest = h.finalize();
-    let mut out = [0u8; 12];
-    out.copy_from_slice(&digest[..12]);
-    out
+fn dpapi_profile_key() -> Result<&'static [u8; 32], u32> {
+    PROFILE_KEY.get().ok_or(0x8009_0016) // NTE_BAD_KEYSET
+}
+
+fn protect_blob(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plain: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let (ciphertext, tag) =
+        aluminos_tls::symmetric::aes_gcm_encrypt(key, nonce, aad, plain).map_err(|_| 87u32)?;
+    let mut blob = Vec::with_capacity(32 + ciphertext.len());
+    blob.extend_from_slice(b"ADP2");
+    blob.extend_from_slice(nonce);
+    blob.extend_from_slice(&tag);
+    blob.extend_from_slice(&ciphertext);
+    Ok(blob)
+}
+
+fn unprotect_blob(key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Result<Vec<u8>, u32> {
+    if blob.len() < 32 || &blob[..4] != b"ADP2" {
+        return Err(13);
+    }
+    aluminos_tls::symmetric::aes_gcm_decrypt(key, &blob[4..16], aad, &blob[32..], &blob[16..32])
+        .map_err(|_| 13)
+}
+
+#[test]
+fn profile_blob_authenticates_key_entropy_nonce_and_payload() {
+    let key = [3; 32];
+    let blob = protect_blob(&key, &[4; 12], b"context", b"data").unwrap();
+    assert_eq!(unprotect_blob(&key, b"context", &blob).unwrap(), b"data");
+    assert_eq!(unprotect_blob(&key, b"other", &blob), Err(13));
+    assert_eq!(unprotect_blob(&[5; 32], b"context", &blob), Err(13));
+    for i in [0, 4, 16, 32] {
+        let mut bad = blob.clone();
+        bad[i] ^= 1;
+        assert_eq!(unprotect_blob(&key, b"context", &bad), Err(13));
+    }
 }
 
 fn read_dpapi_entropy(blob_ptr: u64) -> Result<Vec<u8>, u32> {
@@ -670,6 +701,7 @@ win64_fn! {
                     _ => return NOT_FOUND,
                 };
                 if let Some(p) = table.providers.entries.get_mut(&obj) {
+                    if !p.is_aes { return BAD_PARAM; }
                     p.aes_mode = mode;
                     return 0;
                 }
@@ -683,7 +715,7 @@ win64_fn! {
                 || table.keys.entries.contains_key(&obj)
                 || table.hashes.entries.contains_key(&obj)
             {
-                0
+                NOT_FOUND
             } else {
                 BAD_HANDLE
             }
@@ -746,7 +778,7 @@ win64_fn! {
         flags: u32,
     ) -> u32 {
         kernel(|_| {
-            if result_len == 0 || (input_len != 0 && input == 0) {
+            if input_len > 64 * 1024 * 1024 || result_len == 0 || (input_len != 0 && input == 0) {
                 return BAD_PARAM;
             }
             let (key_bytes, mode) = {
@@ -794,7 +826,7 @@ win64_fn! {
                     let aad_len = get::<u32>(padding_info + 32).unwrap_or(0) as usize;
                     let tag_ptr = get::<u64>(padding_info + 40).unwrap_or(0);
                     let tag_len = get::<u32>(padding_info + 48).unwrap_or(0) as usize;
-                    if nonce_ptr == 0 || nonce_len != 12 || tag_ptr == 0 || tag_len < 12 || tag_len > 16 {
+                    if aad_len > 16 * 1024 * 1024 || nonce_ptr == 0 || nonce_len != 12 || tag_ptr == 0 || tag_len != 16 {
                         return BAD_PARAM;
                     }
                     let mut nonce = [0u8; 12];
@@ -861,7 +893,7 @@ win64_fn! {
         flags: u32,
     ) -> u32 {
         kernel(|_| {
-            if result_len == 0 || (input_len != 0 && input == 0) {
+            if input_len > 64 * 1024 * 1024 || result_len == 0 || (input_len != 0 && input == 0) {
                 return BAD_PARAM;
             }
             let (key_bytes, mode) = {
@@ -891,7 +923,7 @@ win64_fn! {
                     let aad_len = get::<u32>(padding_info + 32).unwrap_or(0) as usize;
                     let tag_ptr = get::<u64>(padding_info + 40).unwrap_or(0);
                     let tag_len = get::<u32>(padding_info + 48).unwrap_or(0) as usize;
-                    if nonce_ptr == 0 || nonce_len != 12 || tag_ptr == 0 || tag_len != 16 {
+                    if aad_len > 16 * 1024 * 1024 || nonce_ptr == 0 || nonce_len != 12 || tag_ptr == 0 || tag_len != 16 {
                         return BAD_PARAM;
                     }
                     let mut nonce = [0u8; 12];
@@ -972,15 +1004,10 @@ win64_fn! {
                 return Err(87);
             }
             let aad = read_dpapi_entropy(opt_entropy)?;
-            let key = dpapi_machine_key();
-            let nonce = dpapi_nonce(&plain, &aad);
-            let (ct, tag) = aluminos_tls::symmetric::aes_gcm_encrypt(&key, &nonce, &aad, &plain)
-                .map_err(|_| 87u32)?;
-            let mut blob = Vec::with_capacity(4 + 12 + 16 + ct.len());
-            blob.extend_from_slice(b"ADP1");
-            blob.extend_from_slice(&nonce);
-            blob.extend_from_slice(&tag);
-            blob.extend_from_slice(&ct);
+            let key = dpapi_profile_key()?;
+            let mut nonce = [0; 12];
+            crate::arch::entropy::fill(&mut nonce).map_err(|_| 31u32)?;
+            let blob = protect_blob(key, &nonce, &aad, &plain)?;
             let out_ptr = crate::win64_runtime::cp2077::alloc(blob.len().max(1), true);
             if out_ptr == 0 {
                 return Err(8u32);
@@ -1009,23 +1036,16 @@ win64_fn! {
             }
             let in_len = get::<u32>(data_in).ok_or(87u32)? as usize;
             let in_ptr = get::<u64>(data_in + 8).ok_or(87u32)?;
-            if in_len < 32 || in_len > 16 * 1024 * 1024 || in_ptr == 0 {
+            if in_len < 32 || in_len > 16 * 1024 * 1024 + 32 || in_ptr == 0 {
                 return Err(13); // ERROR_INVALID_DATA
             }
             let mut blob = alloc::vec![0u8; in_len];
-            if !read_bytes(in_ptr, &mut blob) || &blob[..4] != b"ADP1" {
+            if !read_bytes(in_ptr, &mut blob) {
                 return Err(13);
             }
             let aad = read_dpapi_entropy(opt_entropy)?;
-            let key = dpapi_machine_key();
-            let plain = aluminos_tls::symmetric::aes_gcm_decrypt(
-                &key,
-                &blob[4..16],
-                &aad,
-                &blob[32..],
-                &blob[16..32],
-            )
-            .map_err(|_| 13u32)?;
+            let key = dpapi_profile_key()?;
+            let plain = unprotect_blob(key, &aad, &blob)?;
             let out_ptr = crate::win64_runtime::cp2077::alloc(plain.len().max(1), true);
             if out_ptr == 0 {
                 return Err(8u32);
@@ -1487,4 +1507,167 @@ mod tests {
         assert_eq!(EventUnregister(first), 0);
         assert_eq!(EventUnregister(second), 0);
     }
+}
+
+// The store owner holds CERT_STATE across registration and removal. System
+// roots are immutable and memory stores publish each mutation immediately.
+static STORE_EVENTS: Mutex<BTreeMap<u64, Vec<u64>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn cert_control_store(store: u64, valid: bool, control: u32, parameter: u64) -> u32 {
+    if !valid || store == 0 {
+        return fail(6);
+    }
+    match control {
+        3 | 4 => 1, // COMMIT, AUTO_RESYNC
+        1 | 2 if parameter == 0 => 1, // No external event to rearm.
+        1 | 2 => {
+            if parameter < 65536 || parameter.checked_add(8).is_none() {
+                return fail(87);
+            }
+            // CERT_STORE_CTRL_NOTIFY_CHANGE takes a pointer to a HANDLE.
+            let Some(event) = get::<u64>(parameter).filter(|h| *h != 0 && *h != u64::MAX) else {
+                return fail(87);
+            };
+            let mut events = STORE_EVENTS.lock();
+            let list = events.entry(store).or_default();
+            if !list.contains(&event) {
+                list.push(event);
+            }
+            1
+        }
+        _ => fail(87),
+    }
+}
+
+pub(crate) fn cert_store_changed(store: u64) {
+    let events = STORE_EVENTS.lock().remove(&store).unwrap_or_default();
+    for event in events {
+        crate::win64_runtime::cp2077::set_event(event);
+    }
+}
+
+pub(crate) fn cert_store_closed(store: u64) {
+    STORE_EVENTS.lock().remove(&store);
+}
+
+#[test]
+fn live_certificate_store_controls_and_notifications() {
+    for control in [1, 2, 3, 4] {
+        assert_eq!(cert_control_store(42, true, control, 0), 1);
+    }
+    let event = 123u64;
+    let ptr = &raw const event as u64;
+    assert_eq!(cert_control_store(42, true, 2, ptr), 1);
+    assert_eq!(STORE_EVENTS.lock().get(&42).unwrap(), &[123]);
+    cert_store_closed(42);
+    assert!(!STORE_EVENTS.lock().contains_key(&42));
+}
+
+/// The guest can add issuers to a memory store, never to the trust anchors
+/// used by the verifier. Return DER for the existing CERT_CONTEXT allocator.
+pub(crate) fn system_store_roots(provider: u64, parameter: u64) -> Result<&'static [Vec<u8>], u32> {
+    let name = match provider {
+        9 | 12 => crate::win64_extended::ansi(parameter),
+        10 | 13 => wide(parameter),
+        _ => return Ok(&[]),
+    }
+    .ok_or(87u32)?;
+    if !name.eq_ignore_ascii_case("ROOT") {
+        return Ok(&[]);
+    }
+    static ROOTS: spin::Once<Option<Vec<Vec<u8>>>> = spin::Once::new();
+    ROOTS
+        .call_once(|| aluminos_tls::public_roots().ok())
+        .as_deref()
+        .ok_or(13)
+}
+
+/// Return CERT_TRUST_STATUS.dwErrorStatus for a server-authentication chain.
+/// Only the embedded public roots are trusted. Additional store certificates
+/// are unordered, untrusted intermediates, even when self-signed.
+pub(crate) fn server_chain_status(
+    leaf: &[u8],
+    issuers: &[Vec<u8>],
+    unix_seconds: u64,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+) -> u32 {
+    use rustls::{
+        CertificateError as Cert, Error, RootCertStore,
+        pki_types::{CertificateDer, UnixTime},
+        server::ParsedCertificate,
+    };
+    static ANCHORS: spin::Once<Option<RootCertStore>> = spin::Once::new();
+    let Some(roots) = ANCHORS.call_once(|| {
+        let mut roots = RootCertStore::empty();
+        for der in aluminos_tls::public_roots().ok()? {
+            roots.add(CertificateDer::from(der)).ok()?;
+        }
+        Some(roots)
+    }) else {
+        return 0x20;
+    };
+    let der = CertificateDer::from(leaf);
+    let Ok(cert) = ParsedCertificate::try_from(&der) else {
+        return 8;
+    };
+    let intermediates: Vec<_> = issuers
+        .iter()
+        .map(|der| CertificateDer::from(der.as_slice()))
+        .collect();
+    let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(unix_seconds));
+    match rustls::client::verify_server_cert_signed_by_trust_anchor(
+        &cert,
+        roots,
+        &intermediates,
+        now,
+        algorithms.all,
+    ) {
+        Ok(()) => 0,
+        Err(Error::InvalidCertificate(
+            Cert::Expired
+            | Cert::ExpiredContext { .. }
+            | Cert::NotValidYet
+            | Cert::NotValidYetContext { .. },
+        )) => 1,
+        Err(Error::InvalidCertificate(Cert::UnknownIssuer)) => 0x20,
+        Err(Error::InvalidCertificate(
+            Cert::InvalidPurpose | Cert::InvalidPurposeContext { .. },
+        )) => 0x10,
+        Err(_) => 8,
+    }
+}
+
+/// Evaluate base/SSL policy against the kernel's recorded chain status and
+/// original leaf. Do not read trust bits back from mutable guest memory.
+pub(crate) fn chain_policy_error(status: u32, leaf: &[u8], hostname: Option<&str>) -> u32 {
+    use rustls::{
+        pki_types::{CertificateDer, ServerName},
+        server::ParsedCertificate,
+    };
+    if status & 1 != 0 {
+        return 0x800b0101;
+    }
+    if status & 0x10 != 0 {
+        return 0x800b0110;
+    }
+    if status & 0x20 != 0 {
+        return 0x800b0109;
+    }
+    if status != 0 {
+        return 0x80096004;
+    }
+    let Some(name) = hostname else {
+        return 0;
+    };
+    let der = CertificateDer::from(leaf);
+    let Ok(cert) = ParsedCertificate::try_from(&der) else {
+        return 0x80096004;
+    };
+    let Ok(server) = ServerName::try_from(name) else {
+        return 0x800b010f;
+    };
+    if rustls::client::verify_server_name(&cert, &server).is_err() {
+        return 0x800b010f;
+    }
+    0
 }

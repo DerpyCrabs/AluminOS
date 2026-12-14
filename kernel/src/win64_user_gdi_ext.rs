@@ -164,13 +164,62 @@ fn prop_key(name: u64) -> String {
 }
 
 macro_rules! kwin64_fn {
-    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
+    ($($vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block)*) => {
         win64_fn! {
-            $(fn $name($($arg: $ty),*) $(-> $ret)? {
+            $($vis fn $name($($arg: $ty),*) $(-> $ret)? {
                 kernel(|_| $body)
             })*
         }
     };
+}
+
+win64_fn! {
+pub(crate) fn MonitorFromRect(rect: u64, flags: u32) -> u64 {
+    kernel(|teb| get(rect).map_or(0, |r| primary_monitor(r, flags, teb)))
+}
+pub(crate) fn MonitorFromPoint(point: u64, flags: u32) -> u64 {
+    let (x, y) = (point as i32, (point >> 32) as i32);
+    kernel(|teb| primary_monitor([x, y, x.saturating_add(1), y.saturating_add(1)], flags, teb))
+}
+pub(crate) fn MonitorFromWindow(hwnd: u64, flags: u32) -> u64 {
+    kernel(|teb| {
+        let mut r = aluminos_win64::window::WinRect::default();
+        if rt::rect(hwnd, &mut r) == 0 { return primary_monitor([0; 4], flags, teb); }
+        let ptr = core::ptr::from_mut(&mut r) as u64;
+        if rt::translate(hwnd, 0, ptr, 2).is_none() { return primary_monitor([0; 4], flags, teb); }
+        let r = [
+            crate::win64_runtime::scale_physical_to_thread(r.left, teb),
+            crate::win64_runtime::scale_physical_to_thread(r.top, teb),
+            crate::win64_runtime::scale_physical_to_thread(r.right, teb),
+            crate::win64_runtime::scale_physical_to_thread(r.bottom, teb),
+        ];
+        primary_monitor(r, flags, teb)
+    })
+}
+pub(crate) fn GetMonitorInfoW(monitor: u64, info: u64) -> u32 {
+    kernel(|teb| monitor_info(monitor, info, true, teb))
+}
+pub(crate) fn GetMonitorInfoA(monitor: u64, info: u64) -> u32 {
+    kernel(|teb| monitor_info(monitor, info, false, teb))
+}
+fn SystemParametersInfoA(action: u32, _ui_param: u32, pv_param: u64, _win_ini: u32) -> u32 {
+    match action {
+        0x0030 => kernel(|teb| { // SPI_GETWORKAREA
+            let (w, h) = crate::win64_runtime::thread_output_size(teb);
+            if pv_param != 0 { put(pv_param, [0i32, 0, w as i32, h as i32]); }
+            1
+        }),
+        0x0068 => { // SPI_GETWHEELSCROLLLINES
+            if pv_param != 0 { put(pv_param, 3u32); }
+            1
+        }
+        0x006C => { // SPI_GETWHEELSCROLLCHARS
+            if pv_param != 0 { put(pv_param, 3u32); }
+            1
+        }
+        _ => 0,
+    }
+}
 }
 
 fn write_window_name(text:Option<String>,buf:u64,max:i32)->i32 {
@@ -223,6 +272,30 @@ fn create_user_object(desktop: bool, name: u64, flags: u32, access: u32, sa: u64
         "user-object create desktop={desktop} flags={flags:#x} access={access:#x} result={result:?}"
     ));
     result.unwrap_or_else(|code| u64::from(fail(code)))
+}
+
+fn primary_monitor([left, top, right, bottom]: [i32; 4], flags: u32, teb: u64) -> u64 {
+    let (width, height) = crate::win64_runtime::thread_output_size(teb);
+    let intersects = left < right && top < bottom && right > 0 && bottom > 0
+        && left < width as i32 && top < height as i32;
+    u64::from(intersects || matches!(flags, 1 | 2))
+}
+
+fn monitor_info(monitor: u64, info: u64, unicode: bool, teb: u64) -> u32 {
+    if monitor != 1 { return fail(1461); }
+    let size = get::<u32>(info).unwrap_or(0);
+    if size != 40 && size != (if unicode { 104 } else { 72 }) { return fail(87); }
+    let (w, h) = crate::win64_runtime::thread_output_size(teb);
+    let rect = [0i32, 0, w as i32, h as i32];
+    put(info + 4, rect);
+    put(info + 20, rect);
+    put(info + 36, 1u32);
+    if size > 40 {
+        let device = r"\\.\DISPLAY1";
+        if unicode { write_text(device, info + 40, 32); }
+        else { crate::win64_extended::write_ansi(device, info + 40, 32); }
+    }
+    1
 }
 
 kwin64_fn! {
@@ -335,7 +408,28 @@ fn PtInRect(r: u64, pt: u64) -> u32 {
     let y = (pt >> 32) as i32;
     u32::from(x >= rc[0] && x < rc[2] && y >= rc[1] && y < rc[3])
 }
-fn MonitorFromRect(_rect: u64, _flags: u32) -> u64 { 1 }
+pub(crate) fn GetWindow(hwnd: u64, command: u32) -> u64 {
+    let next = |parent, after| rt::find_window(parent, after, 0, 0, true);
+    if hwnd == aluminos_win64::window::DESKTOP_WINDOW && command == 5 { return next(0, 0); }
+    let Some((_, owner)) = rt::window_owner(hwnd) else { return fail(1400) as u64 };
+    let child = rt::window_long(hwnd, -16) & 0x4000_0000 != 0 || owner == (-3i64) as u64;
+    let parent = if child { owner } else { 0 };
+    match command {
+        0 => next(parent, 0),
+        1 | 3 => {
+            let mut last = 0;
+            loop {
+                let item = next(parent, last);
+                if item == 0 || (command == 3 && item == hwnd) { break last; }
+                last = item;
+            }
+        }
+        2 => next(parent, hwnd),
+        4 => if child { 0 } else { owner },
+        5 => next(hwnd, 0),
+        _ => fail(87) as u64,
+    }
+}
 fn CharLowerW(s:u64)->u64 { crate::win64_extended::case_string(s,false) }
 fn wsprintfW(dst: u64, fmt: u64) -> i32 {
     if dst == 0 || fmt == 0 { return 0; }
@@ -366,24 +460,6 @@ fn GetKeyboardState(buf: u64) -> u32 {
 fn SetKeyboardState(_buf: u64) -> u32 { 1 }
 fn MapVirtualKeyExW(code: u32, _map_type: u32, _hkl: u64) -> u32 { code }
 fn ToUnicodeEx(_vk: u32, _scan: u32, _state: u64, _buf: u64, _cch: i32, _flags: u32, _hkl: u64) -> i32 { 0 }
-fn SystemParametersInfoA(action: u32, _ui_param: u32, pv_param: u64, _win_ini: u32) -> u32 {
-    match action {
-        0x0030 => { // SPI_GETWORKAREA
-            let (w, h) = rt::physical_output_size();
-            if pv_param != 0 { put(pv_param, [0i32, 0, w as i32, h as i32]); }
-            1
-        }
-        0x0068 => { // SPI_GETWHEELSCROLLLINES
-            if pv_param != 0 { put(pv_param, 3u32); }
-            1
-        }
-        0x006C => { // SPI_GETWHEELSCROLLCHARS
-            if pv_param != 0 { put(pv_param, 3u32); }
-            1
-        }
-        _ => 0,
-    }
-}
 fn EnumDisplaySettingsExW(_dev: u64, _mode: u32, dm: u64, _flags: u32) -> u32 {
     if dm == 0 { return 0; }
     let (w, h) = rt::physical_output_size();
@@ -436,7 +512,32 @@ fn GetWindowTextLengthW(hwnd:u64)->i32 {
 fn GetClassNameW(hwnd:u64,buf:u64,max:i32)->i32 {
     kernel(|_|write_window_name(rt::window_class(hwnd),buf,max))
 }
-fn GetClassInfoW(_inst: u64, _name: u64, _wc: u64) -> u32 { 0 }
+fn GetClassInfoW(_inst: u64, name: u64, wc: u64) -> u32 {
+    if wc == 0 {
+        return fail(87);
+    }
+    let Some((atom, style, wnd_proc, instance)) = kernel(|_| rt::class_info(name, true)) else {
+        return fail(1411); // ERROR_CLASS_DOES_NOT_EXIST
+    };
+    copy(wc, &[0u8; 72]);
+    put(wc, style);
+    put(wc + 0x08, wnd_proc);
+    put(wc + 0x18, instance);
+    put(wc + 0x40, name);
+    u32::from(atom)
+}
+pub(crate) fn UnregisterClassA(name: u64, _inst: u64) -> u32 {
+    match kernel(|_| rt::unregister_class(name, false)) {
+        Ok(()) => 1,
+        Err(code) => fail(code),
+    }
+}
+pub(crate) fn UnregisterClassW(name: u64, _inst: u64) -> u32 {
+    match kernel(|_| rt::unregister_class(name, true)) {
+        Ok(()) => 1,
+        Err(code) => fail(code),
+    }
+}
 fn GetClassLongPtrW(_hwnd: u64, _idx: i32) -> u64 { 0 }
 fn SetClassLongPtrW(_hwnd: u64, _idx: i32, _val: u64) -> u64 { 0 }
 fn GetClassWord(_hwnd: u64, _idx: i32) -> u16 { 0 }
@@ -445,7 +546,7 @@ fn EnableWindow(_hwnd: u64, _en: u32) -> u32 { 0 }
 fn IsWindowEnabled(_hwnd: u64) -> u32 { 1 }
 fn IsIconic(_hwnd: u64) -> u32 { 0 }
 fn IsChild(parent: u64, child: u64) -> u32 { kernel(|_| u32::from(rt::child_of(parent, child))) }
-fn BringWindowToTop(_hwnd: u64) -> u32 { 1 }
+fn BringWindowToTop(hwnd: u64) -> u32 { kernel(|_| rt::raise_window(hwnd)) }
 fn AnimateWindow(_hwnd: u64, _time: u32, _flags: u32) -> u32 { 1 }
 fn BroadcastSystemMessageW(_flags: u32, _info: u64, _msg: u32, _w: u64, _l: u64) -> i32 { 1 }
 fn CallNextHookEx(_hhk: u64, _code: i32, _w: u64, _l: u64) -> i64 { 0 }
@@ -563,7 +664,12 @@ fn SendMessageTimeoutW(_hwnd: u64, _msg: u32, _w: u64, _l: u64, _flags: u32, _to
     1
 }
 fn SendNotifyMessageW(_hwnd: u64, _msg: u32, _w: u64, _l: u64) -> u32 { 1 }
-fn SetParent(_child: u64, _new_parent: u64) -> u64 { 0 }
+fn SetParent(child: u64, new_parent: u64) -> u64 {
+    kernel(|_| match rt::set_parent(child, new_parent) {
+        Some(prev) => { rt::error(0); prev }
+        None => { fail(1400); 0 }
+    })
+}
 fn SetWinEventHook(_min: u32, _max: u32, _hmod: u64, _proc: u64, _pid: u32, _tid: u32, _flags: u32) -> u64 { 0x5100_0003 }
 fn UnhookWinEvent(_h: u64) -> u32 { 1 }
 fn SetWindowsHookExW(_id: i32, _proc: u64, _hmod: u64, _tid: u32) -> u64 { 0x5100_0004 }
@@ -575,49 +681,70 @@ fn WindowFromPoint(pt: u64) -> u64 {
 // --- gdi32.dll ---
 fn CreateDCW(_driver: u64, _dev: u64, _port: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
 fn CreateICW(_driver: u64, _dev: u64, _port: u64, _dm: u64) -> u64 { alloc_gdi_handle() }
-fn CreateFontIndirectW(lf: u64) -> u64 { get::<i32>(lf).map_or(0, crate::win64_gdi::text::create) }
-fn CreateBitmap(_w: i32, _h: i32, _planes: u32, _bpp: u32, _bits: u64) -> u64 { alloc_gdi_handle() }
-fn CreateDIBitmap(_hdc: u64, _pbmih: u64, _init: u32, _bits: u64, _pbmi: u64, _usage: u32) -> u64 { alloc_gdi_handle() }
+fn CreateFontIndirectA(lf: u64) -> u64 {
+    kernel(|_| {
+        let Some(font) = get::<aluminos_win64::gdi::LOGFONTA>(lf) else { return 0 };
+        let name = &font.lfFaceName;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let face = String::from_utf8_lossy(&name[..len]);
+        crate::win64_gdi::text::create_font_info(
+            font.lfHeight, font.lfWeight, font.lfItalic != 0, font.lfUnderline != 0,
+            font.lfStrikeOut != 0, font.lfCharSet, &face,
+        )
+    })
+}
+fn CreateFontIndirectW(lf: u64) -> u64 {
+    kernel(|_| {
+        let Some(font) = get::<aluminos_win64::gdi::LOGFONTW>(lf) else { return 0 };
+        let name = &font.lfFaceName;
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let face = String::from_utf16_lossy(&name[..len]);
+        crate::win64_gdi::text::create_font_info(
+            font.lfHeight, font.lfWeight, font.lfItalic != 0, font.lfUnderline != 0,
+            font.lfStrikeOut != 0, font.lfCharSet, &face,
+        )
+    })
+}
+fn CreateBitmap(w: i32, h: i32, planes: u32, bpp: u32, bits: u64) -> u64 {
+    kernel(|_| crate::win64_gdi::bitmap(w, h, planes, bpp, bits))
+}
+fn CreateDIBitmap(hdc: u64, header: u64, init: u32, bits: u64, info: u64, usage: u32) -> u64 {
+    kernel(|_| crate::win64_gdi::dibitmap(hdc, header, init, bits, info, usage))
+}
 fn ExtCreatePen(_style: u32, _w: u32, _lb: u64, _cnt: u32, _pat: u64) -> u64 { alloc_gdi_handle() }
 fn GetTextMetricsW(hdc: u64, tm: u64) -> u32 {
-    if tm == 0 { return 0; }
-    let Some((height, ascent, px)) = crate::win64_gdi::text::metrics(hdc) else { return 0 };
-    copy(tm, &[0u8; 60]);
-    put(tm, [height, ascent, height-ascent, (height-px).max(0), 0, (px*6+5)/10, px*2, 400, 0, 96, 96]);
-    put(tm + 44, [32u16, 0xffff, b'?' as u16, b' ' as u16]);
-    1
+    kernel(|_| {
+        if tm == 0 { return 0; }
+        let Some((height, ascent, px)) = crate::win64_gdi::text::metrics(hdc) else { return 0 };
+        copy(tm, &[0u8; 60]);
+        put(tm, [height, ascent, height-ascent, (height-px).max(0), 0, (px*6+5)/10, px*2, 400, 0, 96, 96]);
+        put(tm + 44, [32u16, 0xffff, b'?' as u16, b' ' as u16]);
+        put(tm + 55, 0x27u8);
+        1
+    })
 }
 fn GetTextMetricsA(hdc: u64, tm: u64) -> u32 {
-    if tm == 0 { return 0; }
-    let Some((height, ascent, px)) = crate::win64_gdi::text::metrics(hdc) else { return 0 };
-    copy(tm, &[0u8; 56]);
-    put(tm, [height, ascent, height-ascent, (height-px).max(0), 0, (px*6+5)/10, px*2, 400, 0, 96, 96]);
-    put(tm + 44, [32u8, 255, b'?', b' ']);
-    1
+    kernel(|_| {
+        if tm == 0 { return 0; }
+        let Some((height, ascent, px)) = crate::win64_gdi::text::metrics(hdc) else { return 0 };
+        copy(tm, &[0u8; 56]);
+        put(tm, [height, ascent, height-ascent, (height-px).max(0), 0, (px*6+5)/10, px*2, 400, 0, 96, 96]);
+        put(tm + 44, [32u8, 255, b'?', b' ']);
+        put(tm + 51, 0x27u8);
+        1
+    })
 }
 fn GetOutlineTextMetricsA(_hdc: u64, _cb: u32, _otm: u64) -> u32 { 0 }
-fn GetCharWidth32A(_hdc: u64, first: u32, last: u32, buf: u64) -> u32 {
-    if buf != 0 && last >= first && (last - first) < 512 {
-        for i in 0..=(last - first) {
-            put(buf + u64::from(i) * 4, 8i32);
-        }
-    }
-    1
+fn GetCharWidth32A(hdc: u64, first: u32, last: u32, buf: u64) -> u32 {
+    kernel(|_| crate::win64_gdi::text::advances(hdc, first, last, buf))
 }
 fn GetFontData(_hdc: u64, _table: u32, _off: u32, _buf: u64, _cj: u32) -> u32 { u32::MAX }
 fn GetFontUnicodeRanges(_hdc: u64, _lpgs: u64) -> u32 { 0 }
-fn GetGlyphIndicesW(_hdc: u64, _str: u64, c: i32, pgi: u64, _fl: u32) -> u32 {
-    if pgi != 0 && c > 0 && c < 4096 {
-        for i in 0..(c as u64) {
-            put(pgi + i * 2, 1u16);
-        }
-        return c as u32;
-    }
-    0
+fn GetGlyphIndicesW(hdc: u64, text: u64, count: i32, out: u64, flags: u32) -> u32 {
+    kernel(|_| crate::win64_gdi::text::indices(hdc, text, count, out, flags))
 }
-fn GetGlyphOutlineW(_hdc: u64, _ch: u32, _fmt: u32, gm: u64, _cj: u32, _buf: u64, _mat: u64) -> u32 {
-    if gm != 0 { copy(gm, &[0u8; 20]); put(gm + 16, 8i16); }
-    u32::MAX
+fn GetGlyphOutlineW(hdc: u64, ch: u32, fmt: u32, gm: u64, cj: u32, buf: u64, _mat: u64) -> u32 {
+    kernel(|_| crate::win64_gdi::text::outline(hdc, ch, fmt, gm, cj, buf))
 }
 fn GetWorldTransform(_hdc: u64, xf: u64) -> u32 {
     if xf != 0 {
@@ -630,9 +757,9 @@ fn ModifyWorldTransform(_hdc: u64, _xf: u64, _mode: u32) -> u32 { 1 }
 fn GetGraphicsMode(_hdc: u64) -> i32 { 1 }
 fn SetGraphicsMode(_hdc: u64, _mode: i32) -> i32 { 1 }
 fn SetMapMode(_hdc: u64, _mode: i32) -> i32 { 1 }
-fn SetBkMode(_hdc: u64, _mode: i32) -> i32 { 1 }
-fn SetTextColor(_hdc: u64, _color: u32) -> u32 { 0 }
-fn SetTextAlign(hdc: u64, align: u32) -> u32 { crate::win64_gdi::text::align(hdc, align) }
+fn SetTextAlign(hdc: u64, align: u32) -> u32 {
+    kernel(|_| crate::win64_gdi::text::align(hdc, align))
+}
 fn SetStretchBltMode(_hdc: u64, _mode: i32) -> i32 { 3 }
 fn SetPolyFillMode(_hdc: u64, _mode: i32) -> i32 { 1 }
 fn SetMiterLimit(_hdc: u64, _lim: f32, old: u64) -> u32 {
@@ -647,9 +774,9 @@ fn GdiFlush() -> u32 { 1 }
 fn GetRandomRgn(_hdc: u64, _rgn: u64, _i: i32) -> i32 { 0 }
 fn SelectClipPath(_hdc: u64, _mode: i32) -> u32 { 1 }
 fn ExtTextOutW(hdc: u64, x: i32, y: i32, opts: u32, rc: u64, text: u64, count: u32, dx: u64) -> u32 {
-    crate::win64_gdi::text::out(hdc, x, y, opts, rc, text, count, dx, true) as u32
+    kernel(|_| crate::win64_gdi::text::out(hdc, x, y, opts, rc, text, count, dx, true) as u32)
 }
-fn GetDIBits(_hdc: u64, _hbm: u64, _start: u32, _lines: u32, _bits: u64, _bmi: u64, _usage: u32) -> i32 { 0 }
+
 fn GetICMProfileW(_hdc: u64, _cch: u64, _name: u64) -> u32 { 0 }
 fn ChoosePixelFormat(_hdc: u64, _pfd: u64) -> i32 { 1 }
 fn SetPixelFormat(_hdc: u64, _fmt: i32, _pfd: u64) -> u32 { 1 }
@@ -661,11 +788,12 @@ fn FillPath(_hdc: u64) -> u32 { 1 }
 fn StrokePath(_hdc: u64) -> u32 { 1 }
 fn StrokeAndFillPath(_hdc: u64) -> u32 { 1 }
 fn WidenPath(_hdc: u64) -> u32 { 1 }
-fn MoveToEx(_hdc: u64, _x: i32, _y: i32, pt: u64) -> u32 {
-    if pt != 0 { put(pt, [0i32, 0]); }
-    1
+fn MoveToEx(hdc: u64, x: i32, y: i32, pt: u64) -> u32 {
+    kernel(|_| crate::win64_gdi::move_to(hdc, x, y, pt))
 }
-fn LineTo(_hdc: u64, _x: i32, _y: i32) -> u32 { 1 }
+fn LineTo(hdc: u64, x: i32, y: i32) -> u32 {
+    kernel(|_| crate::win64_gdi::draw_dc(hdc, |gdi| gdi.line_to(hdc, x, y)) as u32)
+}
 fn PolyBezierTo(_hdc: u64, _pts: u64, _cnt: u32) -> u32 { 1 }
 fn PolyDraw(_hdc: u64, _pts: u64, _types: u64, _cnt: i32) -> u32 { 1 }
 fn ExtEscape(_hdc: u64, _esc: i32, _cb_in: i32, _in: u64, _cb_out: i32, _out: u64) -> i32 { 0 }
@@ -816,7 +944,8 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CreateBitmap => CreateBitmap as *const (),
         ExtendedWin32Api::CreateDCW => CreateDCW as *const (),
         ExtendedWin32Api::CreateDIBitmap => CreateDIBitmap as *const (),
-        ExtendedWin32Api::CreateFontIndirectA | ExtendedWin32Api::CreateFontIndirectW => CreateFontIndirectW as *const (),
+        ExtendedWin32Api::CreateFontIndirectA => CreateFontIndirectA as *const (),
+        ExtendedWin32Api::CreateFontIndirectW => CreateFontIndirectW as *const (),
         ExtendedWin32Api::CreateICW => CreateICW as *const (),
         ExtendedWin32Api::CreateRectRgnIndirect => crate::win64_gdi::region::CreateRectRgnIndirect as *const (),
         ExtendedWin32Api::PtInRegion => crate::win64_gdi::region::PtInRegion as *const (),
@@ -838,7 +967,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetCharWidth32A => GetCharWidth32A as *const (),
         ExtendedWin32Api::GetClipBox => crate::win64_gdi::region::GetClipBox as *const (),
         ExtendedWin32Api::GetClipRgn => crate::win64_gdi::region::GetClipRgn as *const (),
-        ExtendedWin32Api::GetDIBits => GetDIBits as *const (),
+        ExtendedWin32Api::GetDIBits => crate::win64_gdi::GetDIBits as *const (),
         ExtendedWin32Api::GetFontData => GetFontData as *const (),
         ExtendedWin32Api::GetFontUnicodeRanges => GetFontUnicodeRanges as *const (),
         ExtendedWin32Api::GetGlyphIndicesW => GetGlyphIndicesW as *const (),
@@ -863,7 +992,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::SaveDC => crate::win64_gdi::region::SaveDC as *const (),
         ExtendedWin32Api::SelectClipPath => SelectClipPath as *const (),
         ExtendedWin32Api::SelectClipRgn => crate::win64_gdi::region::SelectClipRgn as *const (),
-        ExtendedWin32Api::SetBkMode => SetBkMode as *const (),
+        ExtendedWin32Api::SetBkMode => crate::win64_gdi::SetBkMode as *const (),
         ExtendedWin32Api::SetBrushOrgEx => SetBrushOrgEx as *const (),
         ExtendedWin32Api::SetGraphicsMode => SetGraphicsMode as *const (),
         ExtendedWin32Api::SetMapMode => SetMapMode as *const (),
@@ -872,7 +1001,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::SetPolyFillMode => SetPolyFillMode as *const (),
         ExtendedWin32Api::SetStretchBltMode => SetStretchBltMode as *const (),
         ExtendedWin32Api::SetTextAlign => SetTextAlign as *const (),
-        ExtendedWin32Api::SetTextColor => SetTextColor as *const (),
+        ExtendedWin32Api::SetTextColor => crate::win64_gdi::SetTextColor as *const (),
         ExtendedWin32Api::SetWorldTransform => SetWorldTransform as *const (),
         ExtendedWin32Api::StartDocW => StartDocW as *const (),
         ExtendedWin32Api::StartPage => StartPage as *const (),

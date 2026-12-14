@@ -59,7 +59,7 @@ pub fn with_kernel_gs<R>(f: impl FnOnce(u64) -> R) -> R {
 pub fn exit_win64_thread(_code: u32) -> ! {
     panic!("Win64 execution is unavailable on aarch64")
 }
-pub fn call_win64_entry(_entry: u64, _args: [u64; 5], _teb: u64) -> u64 { 0 }
+pub fn call_win64_entry(_entry: u64, _args: [u64; 8], _teb: u64) -> u64 { 0 }
 pub fn call_win64_callback(
     _entry: u64,
     _arg0: u64,

@@ -27,7 +27,17 @@ pub(super) fn init() -> Analyses {
     }
 }
 
+// Position LCD ink on the nearest third of a pixel. One pixel of padding
+// either side contains both the phase shift and the filter's outer samples.
+fn lcd_sample(row: &[u8], column: usize, phase: i32) -> u8 {
+    let center = column as i32 - 3 - phase;
+    let sample = |i: i32| u16::from(row.get(i as usize).copied().unwrap_or(0));
+    // Equal energy for each RGB stripe, including at the edges of a stem.
+    ((sample(center - 1) + sample(center) + sample(center + 1) + 1) / 3) as u8
+}
+
 struct Placed {
+    phase: i32,
     id: u16,
     rect: [i32; 4],
 }
@@ -69,6 +79,10 @@ pub(super) fn design(face: u64, glyphs: u64, count: u32, out: u64) -> i32 {
     let Some(font) = font(face) else {
         return E_INVALIDARG;
     };
+    let Some(metrics) = face_metrics(face) else {
+        return E_INVALIDARG;
+    };
+    let origin = i32::from(metrics.words[1]);
     let em = i32::from(font.units_per_em());
     for i in 0..u64::from(count) {
         let Some(id) = get::<u16>(glyphs + i * 2) else {
@@ -78,7 +92,6 @@ pub(super) fn design(face: u64, glyphs: u64, count: u32, out: u64) -> i32 {
             return E_INVALIDARG;
         };
         let advance = (m.advance + 0.5) as i32;
-        let origin = 1854;
         let top = origin + m.top;
         let metrics = [
             m.left,
@@ -126,6 +139,7 @@ impl Run {
             return Err(E_INVALIDARG);
         }
         let font = font(face).ok_or(E_INVALIDARG)?;
+        let lcd = mode != 1 && aa == 0;
         let mut glyphs = Vec::with_capacity(count as usize);
         let mut bounds = [0; 4];
         let mut pen = x * scale + dx * ppd;
@@ -150,7 +164,15 @@ impl Run {
             if rtl {
                 pen -= advance;
             }
-            let left = pixel(pen + if rtl { -ax * scale } else { ax * scale })? + m.left;
+            let position = pen + if rtl { -ax * scale } else { ax * scale };
+            let origin = pixel(position)?;
+            let phase = if lcd {
+                pixel((position - origin as f32) * 3.0)?
+            } else {
+                0
+            };
+            let pad = i32::from(lcd);
+            let left = origin + m.left - pad;
             let top = pixel(baseline - ay * scale)? + m.top;
             if !rtl {
                 pen += advance;
@@ -163,7 +185,12 @@ impl Run {
                 return Err(E_INVALIDARG);
             }
             remaining = remaining.checked_sub(area).ok_or(E_INVALIDARG)?;
-            let rect = [left, top, left + m.width as i32, top + m.height as i32];
+            let rect = [
+                left,
+                top,
+                left + m.width as i32 + 2 * pad,
+                top + m.height as i32,
+            ];
             bounds = if glyphs.is_empty() {
                 rect
             } else {
@@ -174,7 +201,7 @@ impl Run {
                     bounds[3].max(rect[3]),
                 ]
             };
-            glyphs.push(Placed { id, rect });
+            glyphs.push(Placed { id, rect, phase });
         }
         Ok(Self {
             font,
@@ -182,7 +209,7 @@ impl Run {
             glyphs,
             bounds,
             mono: mode == 1,
-            lcd: mode != 1 && aa == 0,
+            lcd,
         })
     }
 
@@ -213,12 +240,19 @@ impl Run {
             let Ok(mask) = self.font.glyph_coverage(glyph.id, self.px, self.lcd) else {
                 return E_FAIL;
             };
-            let stride = (right - x) as usize;
+            let stride = ((right - x) as usize - 2 * usize::from(self.lcd)) * channels;
             let n = (last - first) as usize * channels;
             for row in y.max(t)..bottom.min(b) {
-                let from = ((row - y) as usize * stride + (first - x) as usize) * channels;
+                let from = (row - y) as usize * stride;
+                let source = &mask[from..from + stride];
+                let start = (first - x) as usize * channels;
                 let to = ((row - t) as usize * width + (first - l) as usize) * channels;
-                for (dst, &src) in pixels[to..to + n].iter_mut().zip(&mask[from..from + n]) {
+                for (i, dst) in pixels[to..to + n].iter_mut().enumerate() {
+                    let src = if self.lcd {
+                        lcd_sample(source, start + i, glyph.phase)
+                    } else {
+                        source[start + i]
+                    };
                     let alpha = if self.mono {
                         u8::from(src >= 128) * 255
                     } else {
@@ -346,7 +380,7 @@ fn texture(this: u64, kind: u32, rect: u64, out: u64, len: u32) -> i32 {
     run.raster(rect, out, len)
 }
 fn blend(_this: u64, params: u64, gamma: u64, contrast: u64, level: u64) -> i32 {
-    if params == 0 || gamma == 0 || contrast == 0 || level == 0 {
+    if params == 0 || get::<u64>(params) != Some(state().vt_params) || gamma == 0 || contrast == 0 || level == 0 {
         return E_INVALIDARG;
     }
     put(gamma, params_get_gamma(params));
@@ -355,4 +389,21 @@ fn blend(_this: u64, params: u64, gamma: u64, contrast: u64, level: u64) -> i32 
     S_OK
 }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lcd_phase_preserves_ink_and_channel_balance() {
+        for phase in -2..=2 {
+            let mut rgb = [0u32; 3];
+            for i in 0..9 {
+                let v = lcd_sample(&[255, 0, 0], i, phase);
+                rgb[i % 3] += u32::from(v);
+                assert_eq!(v != 0, (i as i32 - 3 - phase).abs() <= 1);
+            }
+            assert_eq!(rgb, [85; 3]);
+        }
+    }
 }

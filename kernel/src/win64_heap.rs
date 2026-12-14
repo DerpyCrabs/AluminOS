@@ -294,6 +294,18 @@ impl SlabState {
         None
     }
 
+    fn contains_range(&self, addr: u64, len: usize) -> bool {
+        if len == 0 || addr == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(len as u64) else {
+            return false;
+        };
+        let first_chunk = addr & !((CHUNK_BYTES as u64) - 1);
+        let last_chunk = (end - 1) & !((CHUNK_BYTES as u64) - 1);
+        first_chunk == last_chunk && self.find_chunk(first_chunk).is_some()
+    }
+
     /// Register a newly allocated 2 MiB chunk (must be serialized by caller, e.g. `CHUNKS` lock).
     fn register_chunk(&self, chunk_base: u64) -> Option<usize> {
         if chunk_base == 0
@@ -823,6 +835,11 @@ pub(crate) fn size(ptr_val: u64) -> Option<usize> {
 }
 
 #[cfg(not(test))]
+pub(crate) fn contains_range(addr: u64, len: usize) -> bool {
+    STATE.contains_range(addr, len)
+}
+
+#[cfg(not(test))]
 pub(crate) fn try_realloc_in_place(ptr_val: u64, new_size: usize, zero: bool) -> Option<u64> {
     STATE.try_realloc_in_place(ptr_val, new_size, zero)
 }
@@ -1101,5 +1118,19 @@ mod tests {
         let (p64, _) = TEST_STATE.try_alloc_teb(&mut teb, 0, 55, c64k).unwrap();
         assert!(!TEST_STATE.free_slot(Some(&mut teb), 55, (p64 as u64) + 16));
         assert!(TEST_STATE.free_slot(Some(&mut teb), 55, p64 as u64));
+    }
+
+    #[test]
+    fn contains_range_accepts_registered_chunk_and_rejects_boundaries() {
+        static TEST_STATE: SlabState = SlabState::new();
+        let (_backing, base) = alloc_aligned_chunk();
+        let base_u64 = base as u64;
+        assert!(!TEST_STATE.contains_range(base_u64, 32));
+        assert!(TEST_STATE.register_chunk(base_u64).is_some());
+        assert!(TEST_STATE.contains_range(base_u64, 32));
+        assert!(TEST_STATE.contains_range(base_u64 + (CHUNK_BYTES as u64) - 32, 32));
+        assert!(!TEST_STATE.contains_range(base_u64 + (CHUNK_BYTES as u64) - 16, 32));
+        assert!(!TEST_STATE.contains_range(base_u64, 0));
+        assert!(!TEST_STATE.contains_range(0, 32));
     }
 }

@@ -578,12 +578,24 @@ struct OpenHandle {
     path: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+struct Watch {
+    handle: u64,
+    hive: RootHive,
+    path: Vec<String>,
+    subtree: bool,
+    filter: u32,
+    event: u64,
+}
+
 /// Hierarchical read/write Windows Registry engine.
 #[derive(Clone, Debug)]
 pub struct Registry {
     roots: BTreeMap<RootHive, KeyNode>,
     handles: BTreeMap<u64, OpenHandle>,
     next_handle: u64,
+    watches: Vec<Watch>,
+    ready: Vec<u64>,
 }
 
 impl Default for Registry {
@@ -606,6 +618,8 @@ impl Registry {
             roots,
             handles: BTreeMap::new(),
             next_handle: FIRST_DYNAMIC_HANDLE,
+            watches: Vec::new(),
+            ready: Vec::new(),
         }
     }
 
@@ -615,6 +629,63 @@ impl Registry {
         let mut reg = Self::new();
         reg.populate_windows10_defaults(DEFAULT_FILETIME);
         reg
+    }
+
+    /// Also used when loading snapshots created before DNS keys were seeded.
+    pub fn ensure_dns_defaults(&mut self, server: &str) {
+        let path = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
+        let Ok((key, _)) = self.create_key(HKEY_LOCAL_MACHINE, Some(path), None, DEFAULT_FILETIME) else { return };
+        for (name, value) in [
+            ("NameServer", server), ("DhcpNameServer", server),
+            ("Domain", ""), ("SearchList", ""),
+            ("DataBasePath", r"C:\Windows\System32\drivers\etc"),
+        ] {
+            if self.query_value(key, Some(name)).is_err() {
+                let _ = self.set_value(key, Some(name), RegValue::Sz(value.to_string()), DEFAULT_FILETIME);
+            }
+        }
+        let _ = self.close_key(key);
+        for path in [
+            r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces",
+            r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+            r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
+            r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+        ] {
+            if let Ok((key, _)) = self.create_key(HKEY_LOCAL_MACHINE, Some(path), None, DEFAULT_FILETIME) {
+                let _ = self.close_key(key);
+            }
+        }
+    }
+
+    pub fn watch_key(&mut self, handle: u64, subtree: bool, filter: u32, event: u64) -> Result<(), u32> {
+        if filter & 15 == 0 || filter & !0x1000_000f != 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        self.get_node(handle)?;
+        let (hive, path) = self.resolve_handle(handle)?;
+        self.watches.push(Watch { handle, hive, path, subtree, filter, event });
+        Ok(())
+    }
+
+    pub fn take_notifications(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.ready)
+    }
+
+    fn notify(&mut self, hive: RootHive, path: &[String], filter: u32) {
+        self.watches.retain(|w| {
+            if w.hive == hive && (w.path == path || (w.subtree && path.starts_with(&w.path)))
+                && w.filter & filter != 0 {
+                self.ready.push(w.event);
+                return false;
+            }
+            true
+        });
+    }
+
+    fn notify_write(&mut self, handle: u64) {
+        if !self.watches.is_empty() && let Ok((hive, path)) = self.resolve_handle(handle) {
+            self.notify(hive, &path, 4);
+        }
     }
 
     fn populate_windows10_defaults(&mut self, now: u64) {
@@ -883,7 +954,7 @@ impl Registry {
             .ok_or(ERROR_FILE_NOT_FOUND)?;
 
         let segments: Vec<&str> = subkey.map(split_subkey_segments).unwrap_or_default();
-        let mut created_any = false;
+        let mut first_created = None;
         let seg_count = segments.len();
 
         for (idx, raw_seg) in segments.into_iter().enumerate() {
@@ -898,13 +969,16 @@ impl Registry {
                 cur.last_write = now;
                 cur.subkeys
                     .insert(key_lower.clone(), KeyNode::new(raw_seg.to_string(), cls, now));
-                created_any = true;
+                first_created.get_or_insert(full_path.len() - 1);
             }
             cur = cur.subkeys.get_mut(&key_lower).ok_or(ERROR_FILE_NOT_FOUND)?;
         }
 
+        if let Some(depth) = first_created {
+            self.notify(hive, &full_path[..depth], 1);
+        }
         let handle = self.allocate_handle(hive, full_path);
-        let disposition = if created_any {
+        let disposition = if first_created.is_some() {
             REG_CREATED_NEW_KEY
         } else {
             REG_OPENED_EXISTING_KEY
@@ -921,6 +995,10 @@ impl Registry {
             return Ok(());
         }
         if self.handles.remove(&handle).is_some() {
+            self.watches.retain(|w| {
+                if w.handle == handle { self.ready.push(w.event); }
+                w.handle != handle
+            });
             Ok(())
         } else {
             Err(ERROR_INVALID_HANDLE)
@@ -1099,6 +1177,7 @@ impl Registry {
         let lookup = orig.to_ascii_lowercase();
         node.values.insert(lookup, (orig, value));
         node.last_write = now;
+        self.notify_write(handle);
         Ok(())
     }
 
@@ -1113,6 +1192,7 @@ impl Registry {
         let lookup = normalize_value_name(name);
         if node.values.remove(&lookup).is_some() {
             node.last_write = now;
+            self.notify_write(handle);
             Ok(())
         } else {
             Err(ERROR_FILE_NOT_FOUND)
@@ -1143,6 +1223,15 @@ impl Registry {
         }
         parent_node.subkeys.remove(&target_key);
         parent_node.last_write = now;
+        self.notify(hive, &parent_path, 1);
+        parent_path.push(target_key);
+        self.watches.retain(|w| {
+            if w.hive == hive && w.path == parent_path {
+                self.ready.push(w.event);
+                return false;
+            }
+            true
+        });
         Ok(())
     }
 
@@ -1551,6 +1640,42 @@ fn deserialize_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_defaults_upgrade_snapshots_without_overwriting_configuration() {
+        let mut r = Registry::new();
+        r.ensure_dns_defaults("10.0.2.3");
+        let mut r = Registry::deserialize(&r.serialize()).unwrap();
+        r.ensure_dns_defaults("192.0.2.1");
+        assert_eq!(r.open_handle_count(), 0);
+        let key = r.open_key(HKEY_LOCAL_MACHINE, Some(r"System\CurrentControlSet\Services\Tcpip\Parameters")).unwrap();
+        assert_eq!(r.query_value(key, Some("NameServer")).unwrap().as_str(), Some("10.0.2.3"));
+        assert!(r.open_key(key, Some("Interfaces")).is_ok());
+    }
+
+    #[test]
+    fn watches_follow_key_identity_filters_subtrees_and_close_once() {
+        let mut r = Registry::new();
+        let (key, _) = r.create_key(HKEY_CURRENT_USER, Some("Test"), None, 1).unwrap();
+        let alias = r.open_key(HKEY_CURRENT_USER, Some("test")).unwrap();
+        assert_eq!(r.watch_key(key, false, 16, 1), Err(ERROR_INVALID_PARAMETER));
+        r.watch_key(key, false, 1, 10).unwrap();
+        r.watch_key(key, false, 4, 20).unwrap();
+        r.watch_key(alias, true, 0x1000_0004, 30).unwrap();
+        let (child, _) = r.create_key(alias, Some(r"Child\Leaf"), None, 1).unwrap();
+        assert_eq!(r.take_notifications(), [10]);
+        r.set_value(child, None, RegValue::Dword(1), 2).unwrap();
+        assert_eq!(r.take_notifications(), [30]);
+        r.set_value(alias, None, RegValue::Dword(2), 3).unwrap();
+        r.delete_value(alias, None, 4).unwrap();
+        assert_eq!(r.take_notifications(), [20]);
+        r.watch_key(key, false, 4, 40).unwrap();
+        r.close_key(alias).unwrap();
+        assert!(r.take_notifications().is_empty());
+        r.close_key(key).unwrap();
+        assert_eq!(r.take_notifications(), [40]);
+        assert_eq!(r.watch_key(key, false, 4, 1), Err(ERROR_INVALID_HANDLE));
+    }
 
     #[test]
     fn windows10_prepopulated_keys_and_values() {

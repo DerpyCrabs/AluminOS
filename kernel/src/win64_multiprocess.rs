@@ -1240,6 +1240,11 @@ pub(crate) fn named_pipe_close(handle: u64) -> bool {
         .is_some_and(|mgr| mgr.close(rt::pid(), handle, false, &mut wake))
 }
 
+pub(crate) fn is_process_alive(pid: u32) -> bool {
+    let state = PROCESSES.lock();
+    state.children.get(&pid).map_or(true, |c| !c.exited)
+}
+
 pub(crate) fn retire_pipes(pid: u32) {
     let mut wake = WakeList::default();
     let mut guard = NAMED_PIPES.lock();

@@ -70,16 +70,16 @@ fn register(factory: u64, collection: bool, obj: u64, add: bool) -> i32 {
 fn match_stream(stream: u64) -> Result<usize, i32> {
     let mut size = 0u64;
     call(stream, 5, [&raw mut size as u64, 0, 0, 0])?;
-    if size == 0 || !state().families.iter().any(|f| f.ttf_len as u64 == size) {
-        return Err(FILE_FORMAT);
-    }
+    if size < 4 { return Err(FILE_FORMAT) }
+    let candidate = state().families.iter().any(|f| f.ttf_len as u64 == size);
+    let read_size = if candidate { size } else { 4 };
     let (mut fragment, mut ctx) = (0u64, 0u64);
     call(
         stream,
         3,
-        [&raw mut fragment as u64, 0, size, &raw mut ctx as u64],
+        [&raw mut fragment as u64, 0, read_size, &raw mut ctx as u64],
     )?;
-    let matched = if fragment == 0 || fragment.checked_add(size).is_none() {
+    let matched = if !candidate || fragment == 0 || fragment.checked_add(size).is_none() {
         None
     } else {
         let st = state();
@@ -92,6 +92,17 @@ fn match_stream(stream: u64) -> Result<usize, i32> {
                     .all(|i| get::<u8>(fragment + i) == get::<u8>(f.guest_ttf + i))
         })
     };
+    if matched.is_none() && fragment != 0 && fragment.checked_add(4).is_some() {
+        let kind = match get::<[u8; 4]>(fragment).as_ref() {
+            Some(b"\0\x01\0\0" | b"true") => "unmatched-ttf",
+            Some(b"OTTO") => "unmatched-otf",
+            Some(b"ttcf") => "unmatched-ttc",
+            Some(b"wOFF") => "unmatched-woff",
+            Some(b"wOF2") => "unmatched-woff2",
+            _ => "unmatched-stream",
+        };
+        trace(kind, FILE_FORMAT, size.min(u64::from(u32::MAX)) as u32);
+    }
     let _ = call(stream, 4, [ctx, 0, 0, 0]);
     matched.ok_or(FILE_FORMAT)
 }

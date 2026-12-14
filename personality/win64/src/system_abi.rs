@@ -48,6 +48,7 @@ macro_rules! geekbench_exports {
 
 geekbench_exports! {
     "crypt32" => [
+        CertControlStore,
         CertVerifyTimeValidity,
     ],
     "kernel32" => [
@@ -321,8 +322,8 @@ pub fn unavailable(dll: &str, name: &str) -> Option<Unavailable> {
         "EvtClose" | "EvtCreateRenderContext" | "EvtNext" | "EvtQuery" | "EvtRender" => ("wevtapi", Win32),
         "GetPrinterDriverW" | "GetPrinterW" => ("winspool", Win32),
         "CertAddEncodedCertificateToStore" | "CertAddStoreToCollection" | "CertCompareCertificateName"
-        | "CertControlStore" | "CertFindChainInStore" | "CertGetEnhancedKeyUsage"
-        | "CertGetIntendedKeyUsage" | "CertOpenSystemStoreW" | "CryptAcquireCertificatePrivateKey"
+        | "CertFindChainInStore" | "CertGetEnhancedKeyUsage"
+        | "CertGetIntendedKeyUsage" | "CryptAcquireCertificatePrivateKey"
         | "CryptMsgGetParam" | "CryptProtectMemory" | "CryptUnprotectMemory"
         | "CryptVerifyCertificateSignatureEx" => ("crypt32", Win32),
         "CryptCATAdminAcquireContext" | "CryptCATAdminCalcHashFromFileHandle"
@@ -332,7 +333,6 @@ pub fn unavailable(dll: &str, name: &str) -> Option<Unavailable> {
         "StackWalk64" | "SymFunctionTableAccess64" | "SymGetModuleBase64"
         | "SymGetSearchPathW" | "SymSetSearchPathW" => ("dbghelp", NoDebugSymbols),
         "DhcpCApiInitialize" => ("dhcpcsvc", NotSupported),
-        "CancelIPChangeNotify" => ("iphlpapi", Win32),
         "GetIfTable2" | "GetInterfaceInfo" => ("iphlpapi", NoNetworkData),
         "IpReleaseAddress" | "IpRenewAddress" => ("iphlpapi", NotSupported),
         "AcquireCredentialsHandleW" | "InitializeSecurityContextW" | "QueryContextAttributesW"
@@ -349,8 +349,7 @@ pub fn unavailable(dll: &str, name: &str) -> Option<Unavailable> {
         "midiInAddBuffer" | "midiInClose" | "midiInPrepareHeader" | "midiInReset" | "midiInStart"
         | "midiInUnprepareHeader" | "midiOutClose" | "midiOutLongMsg" | "midiOutPrepareHeader"
         | "midiOutReset" | "midiOutShortMsg" | "midiOutUnprepareHeader" => ("winmm", BadDeviceHandle),
-        "WSAEnumNameSpaceProvidersW" | "WSALookupServiceBeginW" | "WSALookupServiceEnd"
-        | "WSALookupServiceNextW" | "WSASetServiceW" => ("ws2_32", NamespaceProvider),
+        "WSAEnumNameSpaceProvidersW" | "WSASetServiceW" => ("ws2_32", NamespaceProvider),
         _ => return None,
     };
     stem.eq_ignore_ascii_case(response.0).then_some(response.1)

@@ -32,6 +32,7 @@ static TOKENS: Mutex<Tokens> = Mutex::new(Tokens::new());
 pub(crate) fn reset() {
     LOGON_LUID.store(0, Ordering::Release);
     *TOKENS.lock() = Tokens::new();
+    OBJECTS.lock().clear();
 }
 pub(crate) fn retire(pid: u32) {
     TOKENS.lock().retire(pid);
@@ -447,4 +448,235 @@ pub(crate) fn AddAccessAllowedAceEx(acl:u64,rev:u32,flags:u32,mask:u32,principal
 pub(crate) fn AddMandatoryAce(acl:u64,rev:u32,flags:u32,mask:u32,principal:u64)->u32{
     add_sid_ace(acl,rev,flags,mask,principal,17)
 }
+}
+
+// Win64 session metadata shared by the broker and child processes.
+use alloc::{collections::BTreeMap, string::String};
+
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+enum Object {
+    File(String),
+    Named(String),
+    Process(u32),
+    Thread(u32),
+    Token(u64),
+    Handle(u64),
+    Sync(u64),
+}
+static OBJECTS: Mutex<BTreeMap<Object, security::ObjectSecurity>> = Mutex::new(BTreeMap::new());
+
+fn resolve(target: Target, ty: u32) -> Result<(Object, bool), u32> {
+    let (raw, dir) = match target {
+        Target::Name(name) => {
+            let raw = crate::win64_extended::wide(name)
+                .filter(|n| !n.is_empty())
+                .ok_or(87u32)?;
+            if ty == 6 {
+                return Ok((Object::Named(raw), false));
+            }
+            let (attrs, _) = rt::file_metadata(&raw).ok_or(2u32)?;
+            (raw, attrs & 16 != 0)
+        }
+        Target::Handle(h, sync) if ty == 6 => {
+            use crate::win64_multiprocess as mp;
+            let key = if h == u64::MAX {
+                Object::Process(rt::pid())
+            } else if h == u64::MAX - 1 {
+                Object::Thread(rt::tid())
+            } else if let Some(pid) = mp::process_handle_pid(h) {
+                Object::Process(pid)
+            } else if is_token(h) {
+                Object::Token(TOKENS.lock().object_id(rt::pid(), h)?)
+            } else if let Some(tid) = rt::thread_id_for_handle(h) {
+                Object::Thread(tid)
+            } else if let Some(id) = sync {
+                Object::Sync(id)
+            } else if rt::object_basic_info(h).is_some()
+                || crate::win64_jobs::valid(h)
+                || mp::is_named_pipe_handle(h)
+                || crate::win64_sysinfo_fs::is_pipe_handle(h)
+                || crate::win64_sync_once::is_iocp_handle(h)
+            {
+                Object::Handle(h)
+            } else {
+                return Err(6);
+            };
+            return Ok((key, false));
+        }
+        Target::Handle(h, _) => {
+            let (path, attrs, _) = rt::file_handle_info(h).ok_or(6u32)?;
+            (path, attrs & 16 != 0)
+        }
+    };
+    let raw = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\??\"))
+        .unwrap_or(&raw);
+    let path = raw
+        .get(2..)
+        .filter(|_| raw.as_bytes()[1] == b':')
+        .unwrap_or(raw);
+    let cwd = rt::current_dir();
+    let prefix = if path.starts_with(['/', '\\']) {
+        ""
+    } else {
+        cwd.strip_prefix("C:").unwrap_or(&cwd)
+    };
+    let mut parts = Vec::new();
+    for piece in prefix.split(['/', '\\']).chain(path.split(['/', '\\'])) {
+        match piece {
+            "" | "." => (),
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(piece),
+        }
+    }
+    Ok((Object::File(parts.join("/").to_ascii_lowercase()), dir))
+}
+
+fn file_dacl(path: &str, directory: bool) -> Result<Vec<u8>, u32> {
+    let table = OBJECTS.lock();
+    let mut current = path;
+    let mut levels = 0;
+    loop {
+        if let Some(parent) = table
+            .get(&Object::File(String::from(current)))
+            .and_then(|o| o.dacl.as_ref())
+        {
+            let mut acl = parent.clone();
+            drop(table);
+            for depth in (0..levels).rev() {
+                let Some(next) = security::inherit_dacl(&acl, depth != 0 || directory)? else {
+                    return Ok(session().dacl);
+                };
+                acl = next;
+            }
+            return Ok(acl);
+        }
+        if current.is_empty() {
+            break;
+        }
+        current = current.rsplit_once('/').map_or("", |(parent, _)| parent);
+        levels += 1;
+    }
+    Ok(session().dacl)
+}
+
+win64_fn! {
+pub(crate) fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text:u64, rev:u32, out:u64, size:u64)->u32 {
+    if !put(out,0u64) { return fail(87); }
+    put(size,0u32);
+    if rev!=1 { return fail(1305); }
+    let parsed = kernel(|_| security::parse_descriptor(&crate::win64_extended::wide(text).ok_or(87u32)?));
+    let bytes = match parsed { Ok(bytes)=>bytes, Err(e)=>return fail(e) };
+    let base = rt::alloc(bytes.len(),false);
+    if base==0 { return fail(8); }
+    copy(base,&bytes);
+    put(out,base);
+    put(size,bytes.len() as u32);
+    1
+}
+
+pub(crate) fn GetNamedSecurityInfoW(name:u64, ty:u32, fields:u32, owner:u64, group:u64, dacl:u64, sacl:u64, sd:u64)->u32 {
+    get_security(Target::Name(name),ty,fields,owner,group,dacl,sacl,sd)
+}
+pub(crate) fn SetNamedSecurityInfoW(name:u64, ty:u32, fields:u32, owner:u64, group:u64, dacl:u64, sacl:u64)->u32 {
+    set_security(Target::Name(name),ty,fields,owner,group,dacl,sacl)
+}
+}
+
+pub(crate) enum Target {
+    Name(u64),
+    Handle(u64, Option<u64>),
+}
+
+pub(crate) fn get_security(
+    target: Target,
+    ty: u32,
+    fields: u32,
+    owner: u64,
+    group: u64,
+    dacl: u64,
+    sacl: u64,
+    sd: u64,
+) -> u32 {
+    for output in [owner, group, dacl, sacl, sd] {
+        put(output, 0u64);
+    }
+    if sd == 0 {
+        return 87;
+    }
+    let result = kernel(|_| {
+        security::validate_fields(ty, fields, false)?;
+        let (key, dir) = resolve(target, ty)?;
+        let object = OBJECTS.lock().get(&key).cloned().unwrap_or_default();
+        let inherited = if fields & 4 == 0 || object.dacl.is_some() {
+            Vec::new()
+        } else if let Object::File(path) = key {
+            file_dacl(&path, dir)?
+        } else {
+            session().dacl
+        };
+        object.descriptor(ty, fields, &inherited)
+    });
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(e) => return e,
+    };
+    let base = rt::alloc(bytes.len(), false);
+    if base == 0 {
+        return 8;
+    }
+    copy(base, &bytes);
+    put(sd, base);
+    for (out, i) in [(owner, 4), (group, 8), (sacl, 12), (dacl, 16)] {
+        let offset = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        if offset != 0 {
+            put(out, base + u64::from(offset));
+        }
+    }
+    0
+}
+
+pub(crate) fn set_security(
+    target: Target,
+    ty: u32,
+    fields: u32,
+    owner: u64,
+    group: u64,
+    dacl: u64,
+    sacl: u64,
+) -> u32 {
+    kernel(|_| {
+        security::validate_fields(ty, fields, true)?;
+        let (key, _) = resolve(target, ty)?;
+        let (_, identity) = crate::win64_multiprocess::process_identity(rt::pid(), u64::MAX)?;
+        if identity.restricted || identity.integrity < 0x2000 || !identity.member(&SESSION_SID) {
+            return Err(5u32);
+        }
+        let parts = [
+            (fields & 1 != 0).then(|| read_sid(owner)).transpose()?,
+            (fields & 2 != 0).then(|| read_sid(group)).transpose()?,
+            (fields & security::LABEL != 0)
+                .then(|| read_acl(sacl))
+                .transpose()?,
+            (fields & 4 != 0).then(|| read_acl(dacl)).transpose()?,
+        ];
+        let mut objects = OBJECTS.lock();
+        let mut object = objects.get(&key).cloned().unwrap_or_default();
+        object.update(ty, fields, parts)?;
+        let changed = match &key {
+            Object::File(path) => Some(alloc::format!("/{path}")),
+            _ => None,
+        };
+        objects.insert(key, object);
+        drop(objects);
+        if let Some(path) = changed {
+            crate::win64_sysinfo_fs::notify_directory_change(&path, 3, 0x100);
+        }
+        Ok(())
+    })
+    .err()
+    .unwrap_or(0)
 }

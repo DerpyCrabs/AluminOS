@@ -12,6 +12,10 @@ use rustls::{
 };
 use zeroize::Zeroize;
 
+pub(crate) fn verification_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    verify::ALGORITHMS
+}
+
 /// Failure to obtain cryptographically secure random bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntropyError;

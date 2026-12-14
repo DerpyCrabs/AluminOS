@@ -132,8 +132,20 @@ struct FontFamilyDef {
     guest_key: u64,
     key_bytes: u32,
     glyph_count: u16,
+    metrics: metrics::Metrics,
     parsed: Arc<aluminos_font::Font>,
     tables: Vec<(u32, u32, u32)>, // (tag_le, offset, length)
+}
+
+impl FontFamilyDef {
+    fn full_name(&self, postscript: bool) -> String {
+        let mut name = String::from(self.name);
+        if self.metrics.name() != "Regular" {
+            name.push(if postscript { '-' } else { ' ' });
+            name.push_str(self.metrics.name());
+        }
+        if postscript { name.replace(' ', "") } else { name }
+    }
 }
 
 #[derive(Default)]
@@ -155,6 +167,10 @@ struct DWriteState {
     vt_strings: u64,
     vt_params: u64,
     vt_gdi: u64,
+    vt_text_format: u64,
+    vt_text_layout: u64,
+    vt_bitmap_rt: u64,
+    text_objects: layout::Objects,
     families: Vec<FontFamilyDef>,
     strings: Vec<String>,
 }
@@ -234,6 +250,26 @@ fn parse_sfnt_tables(data: &[u8]) -> (u16, Vec<(u32, u32, u32)>) {
     (glyph_count, tables)
 }
 
+fn load_faces(ext4_path: &'static str, win_path: &'static str, names: &[&'static str]) -> Vec<FontFamilyDef> {
+    let Some(bytes) = crate::win64_runtime::read_ext4_file_opt(ext4_path) else { return Vec::new() };
+    let (glyph_count, tables) = parse_sfnt_tables(&bytes);
+    let Some(metrics) = metrics::Metrics::read(&bytes, &tables) else { return Vec::new() };
+    let Ok(font) = aluminos_font::Font::parse(&bytes) else { return Vec::new() };
+    let parsed = Arc::new(font);
+    let key: Vec<u16> = win_path.encode_utf16().chain(core::iter::once(0)).collect();
+    let key_bytes = (key.len() * 2) as u32;
+    let guest_ttf = rt::alloc(bytes.len(), false);
+    if guest_ttf == 0 { return Vec::new() }
+    let guest_key = rt::alloc(key_bytes as usize, false);
+    if guest_key == 0 { rt::free(guest_ttf); return Vec::new() }
+    copy(guest_ttf, &bytes);
+    copy(guest_key, &key);
+    names.iter().map(|&name| FontFamilyDef {
+        name, win_path, ext4_path, guest_ttf, ttf_len: bytes.len(), guest_key, key_bytes,
+        glyph_count, metrics, parsed: parsed.clone(), tables: tables.clone(),
+    }).collect()
+}
+
 fn ensure_init_unlocked() {
     {
         let st = state();
@@ -241,31 +277,28 @@ fn ensure_init_unlocked() {
             return;
         }
     }
-    // Load the 3 distinct TTF files outside the DWRITE mutex.
-    const FONT_FILES: &[&str] = &[
-        "/res/fonts/LiberationSans-Regular.ttf",
-        "/res/fonts/LiberationSerif-Regular.ttf",
-        "/res/fonts/LiberationMono-Regular.ttf",
-    ];
-    let mut loaded: [(u64, usize, u16, Vec<(u32, u32, u32)>); 3] = [
-        (0, 0, 512, Vec::new()),
-        (0, 0, 512, Vec::new()),
-        (0, 0, 512, Vec::new()),
-    ];
-    let mut parsed = [None, None, None];
-    for (idx, &ext4_path) in FONT_FILES.iter().enumerate() {
-        if let Some(bytes) = crate::win64_runtime::read_ext4_file_opt(ext4_path) {
-            if let Ok(font) = aluminos_font::Font::parse(&bytes) {
-                let (gc, tbls) = parse_sfnt_tables(&bytes);
-                let mem = rt::alloc(bytes.len(), false);
-                if mem != 0 {
-                    copy(mem, &bytes);
-                    parsed[idx] = Some(Arc::new(font));
-                    loaded[idx] = (mem, bytes.len(), gc, tbls);
-                }
-            }
-        }
+    // Only the packaged resource set is parsed, never guest stream bytes.
+    macro_rules! load {
+        ($family:literal, $style:literal, $names:expr) => {
+            load_faces(
+                concat!("/res/fonts/Liberation", $family, "-", $style, ".ttf"),
+                concat!(r"C:\res\fonts\Liberation", $family, "-", $style, ".ttf"),
+                $names,
+            )
+        };
     }
+    let mut families = Vec::new();
+    macro_rules! load_style {
+        ($style:literal) => {
+            families.extend(load!("Sans", $style, &["Arial", "Segoe UI", "Liberation Sans"]));
+            families.extend(load!("Serif", $style, &["Times New Roman", "Liberation Serif"]));
+            families.extend(load!("Mono", $style, &["Courier New", "Liberation Mono"]));
+        };
+    }
+    load_style!("Regular");
+    load_style!("Bold");
+    load_style!("Italic");
+    load_style!("BoldItalic");
     let vt_factory = alloc_vtable(&[
         factory_qi as *const () as u64,
         com_addref as *const () as u64,
@@ -282,11 +315,11 @@ fn ensure_init_unlocked() {
         factory_create_custom_rendering_params as *const () as u64,
         custom::register_file as *const () as u64,
         custom::unregister_file as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
+        layout::create_format as *const () as u64,
         stub_notimpl_5 as *const () as u64,
         factory_get_gdi_interop as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
+        layout::create_layout as *const () as u64,
+        layout::create_gdi_layout as *const () as u64,
         stub_notimpl_5 as *const () as u64,
         stub_notimpl_5 as *const () as u64,
         create_number_substitution as *const () as u64,
@@ -500,41 +533,8 @@ fn ensure_init_unlocked() {
         gdi_convert_font_to_logfont as *const () as u64,
         gdi_convert_face_to_logfont as *const () as u64,
         gdi_create_face_from_hdc as *const () as u64,
-        stub_notimpl_5 as *const () as u64,
+        layout::create_bitmap as *const () as u64,
     ]);
-    const SPECS: &[(&str, &str, &str, usize)] = &[
-        ("Arial", r"C:\res\fonts\LiberationSans-Regular.ttf", "/res/fonts/LiberationSans-Regular.ttf", 0),
-        ("Segoe UI", r"C:\res\fonts\LiberationSans-Regular.ttf", "/res/fonts/LiberationSans-Regular.ttf", 0),
-        ("Times New Roman", r"C:\res\fonts\LiberationSerif-Regular.ttf", "/res/fonts/LiberationSerif-Regular.ttf", 1),
-        ("Courier New", r"C:\res\fonts\LiberationMono-Regular.ttf", "/res/fonts/LiberationMono-Regular.ttf", 2),
-        ("Liberation Sans", r"C:\res\fonts\LiberationSans-Regular.ttf", "/res/fonts/LiberationSans-Regular.ttf", 0),
-        ("Liberation Serif", r"C:\res\fonts\LiberationSerif-Regular.ttf", "/res/fonts/LiberationSerif-Regular.ttf", 1),
-        ("Liberation Mono", r"C:\res\fonts\LiberationMono-Regular.ttf", "/res/fonts/LiberationMono-Regular.ttf", 2),
-    ];
-    let mut families = Vec::with_capacity(SPECS.len());
-    for &(name, win_path, ext4_path, slot) in SPECS {
-        let Some(parsed) = parsed[slot].clone() else { continue };
-        let wchars: Vec<u16> = win_path.encode_utf16().chain(core::iter::once(0)).collect();
-        let key_bytes = (wchars.len() * 2) as u32;
-        let guest_key = rt::alloc(key_bytes as usize, true);
-        if guest_key != 0 {
-            for (i, &u) in wchars.iter().enumerate() {
-                put(guest_key + (i * 2) as u64, u);
-            }
-        }
-        families.push(FontFamilyDef {
-            name,
-            win_path,
-            ext4_path,
-            parsed,
-            guest_ttf: loaded[slot].0,
-            ttf_len: loaded[slot].1,
-            guest_key,
-            key_bytes,
-            glyph_count: loaded[slot].2,
-            tables: loaded[slot].3.clone(),
-        });
-    }
     let mut st = state();
     if st.vt_factory != 0 {
         return;
@@ -557,6 +557,10 @@ fn ensure_init_unlocked() {
         vt_strings,
         vt_params,
         vt_gdi,
+        vt_text_format: layout::format_table(),
+        vt_text_layout: layout::layout_table(),
+        vt_bitmap_rt: layout::bitmap_table(),
+        text_objects: layout::Objects::default(),
         families,
         strings: Vec::new(),
     };
@@ -579,21 +583,12 @@ fn check_qi(this: u64, riid: u64, ppv: u64, allowed: &[[u8; 16]]) -> i32 {
     E_NOINTERFACE
 }
 
-fn write_font_metrics(out: u64) {
-    if out == 0 {
-        return;
-    }
-    // DWRITE_FONT_METRICS (20 bytes)
-    put(out, 2048u16);       // designUnitsPerEm
-    put(out + 2, 1854u16);   // ascent
-    put(out + 4, 434u16);    // descent
-    put(out + 6, 67i16);     // lineGap
-    put(out + 8, 1409u16);   // capHeight
-    put(out + 10, 1082u16);  // xHeight
-    put(out + 12, -292i16);  // underlinePosition
-    put(out + 14, 150u16);   // underlineThickness
-    put(out + 16, 530i16);   // strikethroughPosition
-    put(out + 18, 102u16);   // strikethroughThickness
+fn face_metrics(this: u64) -> Option<metrics::Metrics> {
+    state().families.get(obj_tag(this) as usize).map(|f| f.metrics)
+}
+
+fn write_font_metrics(this: u64, out: u64) {
+    if let Some(m) = face_metrics(this) { copy(out, &m.words[..10]); }
 }
 
 fn make_localized_strings(st: &mut DWriteState, text: &str) -> u64 {
@@ -612,6 +607,8 @@ macro_rules! kwin64_fn {
     };
 }
 
+mod layout;
+mod metrics;
 mod analysis;
 mod custom;
 mod font_set;
@@ -686,17 +683,27 @@ fn factory_create_font_face(
 }
 fn factory_create_rendering_params(_this: u64, out_params: u64) -> i32 {
     if out_params == 0 { return E_INVALIDARG; }
-    let vt = state().vt_params;
-    put(out_params, alloc_com_obj(vt, 0));
-    S_OK
+    factory_create_custom_rendering_params(_this, 1.8, 0.5, 1.0, 1, 0, out_params)
 }
 fn factory_create_monitor_rendering_params(_this: u64, _mon: u64, out_params: u64) -> i32 {
     factory_create_rendering_params(_this, out_params)
 }
 fn factory_create_custom_rendering_params(
-    _this: u64, _g: f32, _c: f32, _ct: f32, _pg: u32, _rm: u32, out_params: u64,
+    _this: u64, gamma: f32, contrast: f32, level: f32, geometry: u32, mode: u32, out_params: u64,
 ) -> i32 {
-    factory_create_rendering_params(_this, out_params)
+    if !put(out_params, 0u64) || !gamma.is_finite() || gamma <= 0.0 || gamma > 256.0
+        || !contrast.is_finite() || contrast < 0.0 || !(0.0..=1.0).contains(&level)
+        || geometry > 2 || mode > 6 { return E_INVALIDARG }
+    let obj = rt::alloc(32, false);
+    if obj == 0 { return E_FAIL }
+    put(obj, state().vt_params);
+    put(obj + 8, gamma);
+    put(obj + 12, contrast);
+    put(obj + 16, level);
+    put(obj + 20, geometry);
+    put(obj + 24, mode);
+    put(out_params, obj);
+    S_OK
 }
 fn factory_get_gdi_interop(_this: u64, out_gdi: u64) -> i32 {
     if out_gdi == 0 { return E_INVALIDARG; }
@@ -710,13 +717,13 @@ fn collection_qi(this: u64, riid: u64, ppv: u64) -> i32 {
     check_qi(this, riid, ppv, &[IID_IDWRITE_FONT_COLLECTION, IID_IDWRITE_FONT_COLLECTION1])
 }
 fn collection_get_family_count(this: u64) -> u32 {
-    custom::mask(this,&state()).count_ones()
+    family_mask(this, &state()).count_ones()
 }
 fn collection_get_family(this: u64, index: u32, out_family: u64) -> i32 {
     if !put(out_family,0u64) { return E_INVALIDARG; }
     let (vt, idx) = {
         let st=state();
-        (st.vt_family,font_set::nth(custom::mask(this,&st),index))
+        (st.vt_family,font_set::nth(family_mask(this,&st),index))
     };
     let Some(idx)=idx else {return E_INVALIDARG};
     let family=alloc_com_obj(vt,idx as u64);
@@ -729,7 +736,7 @@ fn collection_find_family_name(this: u64, name: u64, out_idx: u64, out_exists: u
     let wanted = wide(name).unwrap_or_default();
     let found = {
         let st = state();
-        let mask=custom::mask(this,&st);
+        let mask=family_mask(this,&st);
         st.families.iter().enumerate().filter(|(i,_)|mask&(1<<i)!=0)
             .position(|(_,f)| f.name.eq_ignore_ascii_case(&wanted))
     };
@@ -770,10 +777,11 @@ fn family_get_collection(this: u64, out_col: u64) -> i32 {
     put(out_col, alloc_com_obj(vt, 0));
     S_OK
 }
-fn family_get_font_count(_this: u64) -> u32 { 1 }
+fn family_get_font_count(this: u64) -> u32 { family_faces(this, &state()).count_ones() }
 fn family_get_font(this: u64, index: u32, out_font: u64) -> i32 {
-    if out_font == 0 || index != 0 { return E_INVALIDARG; }
-    let idx = obj_tag(this);
+    let Some(idx) = family_index(this, index) else { return E_INVALIDARG };
+    if out_font == 0 { return E_INVALIDARG; }
+    let idx = idx as u64;
     let vt = state().vt_font;
     put(out_font, alloc_com_obj(vt, idx));
     S_OK
@@ -792,13 +800,22 @@ fn family_get_family_names(this: u64, out_names: u64) -> i32 {
 fn family_get_first_matching_font(
     this: u64, _weight: u32, _stretch: u32, _style: u32, out_font: u64,
 ) -> i32 {
-    family_get_font(this, 0, out_font)
+    let st = state();
+    let Some(idx) = best_face(&st, family_faces(this, &st), _weight, _style) else { return E_FAIL };
+    font_set::output(st.vt_font, idx as u64, out_font)
 }
 fn family_get_matching_fonts(
     this: u64, _weight: u32, _stretch: u32, _style: u32, out_list: u64,
 ) -> i32 {
     if out_list == 0 { return E_INVALIDARG; }
-    put(out_list, this);
+    let mut st = state();
+    let Some(idx) = best_face(&st, family_faces(this, &st), _weight, _style) else { return E_FAIL };
+    let list = alloc_com_obj(st.vt_family, idx as u64);
+    if list == 0 { return E_FAIL }
+    if let Some(&source) = st.loaders.family_sources.get(&this) {
+        st.loaders.family_sources.insert(list, source);
+    }
+    put(out_list, list);
     S_OK
 }
 
@@ -813,15 +830,16 @@ fn font_get_family(this: u64, out_family: u64) -> i32 {
     put(out_family, alloc_com_obj(vt, idx));
     S_OK
 }
-fn font_get_weight(_this: u64) -> u32 { 400 }
+fn font_get_weight(this: u64) -> u32 { face_metrics(this).map_or(400, |m| m.weight) }
 fn font_get_stretch(_this: u64) -> u32 { 5 }
-fn font_get_style(_this: u64) -> u32 { 0 }
+fn font_get_style(this: u64) -> u32 { face_metrics(this).map_or(0, |m| m.style) }
 fn font_is_symbol(_this: u64) -> i32 { 0 }
 fn font_get_face_names(_this: u64, out_names: u64) -> i32 {
     if out_names == 0 { return E_INVALIDARG; }
     let obj = {
         let mut st = state();
-        make_localized_strings(&mut st, "Regular")
+        let name = st.families.get(obj_tag(_this) as usize).map_or("Regular", |f| f.metrics.name());
+        make_localized_strings(&mut st, name)
     };
     put(out_names, obj);
     S_OK
@@ -830,19 +848,25 @@ fn font_get_info_strings(this: u64, id: u32, out_strings: u64, out_exists: u64) 
     let idx = obj_tag(this) as usize;
     let obj = {
         let mut st = state();
-        let fam = st.families.get(idx).map_or("Arial", |f| f.name);
+        let Some(face) = st.families.get(idx) else { return E_INVALIDARG };
         let text = match id {
-            1 | 4 | 6 => fam, // FULL_NAME / WIN32_FAMILY_NAMES / POSTSCRIPT_NAME
-            _ => "Regular",
+            11 | 13 | 19 => String::from(face.name),
+            12 | 14 => String::from(face.metrics.name()),
+            16 | 17 => face.full_name(id == 17),
+            _ => {
+                put(out_strings, 0u64);
+                put(out_exists, 0u32);
+                return S_OK;
+            }
         };
-        make_localized_strings(&mut st, text)
+        make_localized_strings(&mut st, &text)
     };
     if out_strings != 0 { put(out_strings, obj); }
     if out_exists != 0 { put(out_exists, 1u32); }
     S_OK
 }
 fn font_get_simulations(_this: u64) -> u32 { 0 }
-fn font_get_metrics(_this: u64, out_metrics: u64) { write_font_metrics(out_metrics); }
+fn font_get_metrics(_this: u64, out_metrics: u64) { write_font_metrics(_this, out_metrics); }
 fn font_has_character(this: u64, cp: u32, out_exists: u64) -> i32 {
     if out_exists == 0 { return E_INVALIDARG; }
     put(out_exists, face_has_character(this, cp));
@@ -880,7 +904,7 @@ fn face_get_files(this: u64, num_files: u64, out_files: u64) -> i32 {
 fn face_get_index(_this: u64) -> u32 { 0 }
 fn face_get_simulations(_this: u64) -> u32 { 0 }
 fn face_is_symbol(_this: u64) -> i32 { 0 }
-fn face_get_metrics(_this: u64, out_metrics: u64) { write_font_metrics(out_metrics); }
+fn face_get_metrics(_this: u64, out_metrics: u64) { write_font_metrics(_this, out_metrics); }
 fn face_get_glyph_count(this: u64) -> u16 {
     let idx = obj_tag(this) as usize;
     state().families.get(idx).map_or(512, |f| f.glyph_count)
@@ -933,13 +957,17 @@ fn face_release_font_table(_this: u64, _ctx: u64) {}
 fn face_get_recommended_rendering_mode(
     _this: u64, _em: f32, _ppd: f32, _mm: u32, _params: u64, out_mode: u64,
 ) -> i32 {
-    if out_mode != 0 { put(out_mode, 4u32); } // DWRITE_RENDERING_MODE_NATURAL
+    if out_mode == 0 { return E_INVALIDARG }
+    let mode = if _params != 0 && get::<u64>(_params) == Some(state().vt_params) {
+        params_get_rendering_mode(_params)
+    } else { 0 };
+    put(out_mode, if mode == 0 { 4 } else { mode });
     S_OK
 }
 fn face_get_gdi_compatible_metrics(
     _this: u64, _em: f32, _ppd: f32, _xf: u64, out_metrics: u64,
 ) -> i32 {
-    write_font_metrics(out_metrics);
+    write_font_metrics(_this, out_metrics);
     S_OK
 }
 fn face_get_gdi_compatible_glyph_metrics(
@@ -1117,27 +1145,35 @@ fn strings_get_string(this: u64, _idx: u32, out_buf: u64, size: u32) -> i32 {
 fn params_qi(this: u64, riid: u64, ppv: u64) -> i32 {
     check_qi(this, riid, ppv, &[IID_IDWRITE_RENDERING_PARAMS])
 }
-fn params_get_gamma(_this: u64) -> f32 { 1.8 }
-fn params_get_contrast(_this: u64) -> f32 { 0.5 }
-fn params_get_cleartype(_this: u64) -> f32 { 0.5 }
-fn params_get_pixel_geom(_this: u64) -> u32 { 1 }
-fn params_get_rendering_mode(_this: u64) -> u32 { 4 }
+fn params_get_gamma(this: u64) -> f32 { get(this + 8).unwrap_or_default() }
+fn params_get_contrast(this: u64) -> f32 { get(this + 12).unwrap_or_default() }
+fn params_get_cleartype(this: u64) -> f32 { get(this + 16).unwrap_or_default() }
+fn params_get_pixel_geom(this: u64) -> u32 { get(this + 20).unwrap_or_default() }
+fn params_get_rendering_mode(this: u64) -> u32 { get(this + 24).unwrap_or_default() }
 
 // IDWriteGdiInterop
 fn gdi_qi(this: u64, riid: u64, ppv: u64) -> i32 {
     check_qi(this, riid, ppv, &[IID_IDWRITE_GDI_INTEROP])
 }
-fn gdi_create_font_from_logfont(_this: u64, _lf: u64, out_font: u64) -> i32 {
-    if out_font == 0 { return E_INVALIDARG; }
-    let vt = state().vt_font;
-    put(out_font, alloc_com_obj(vt, 0));
-    S_OK
+fn gdi_create_font_from_logfont(_this: u64, lf: u64, out_font: u64) -> i32 {
+    if lf == 0 || !put(out_font, 0u64) { return E_INVALIDARG; }
+    let Some(name) = get::<[u16; 32]>(lf + 28) else { return E_INVALIDARG };
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..end]);
+    let weight = get::<u32>(lf + 16).unwrap_or(400);
+    let style = u32::from(get::<u8>(lf + 20) != Some(0)) * 2;
+    let st = state();
+    let Some((idx, _)) = st.families.iter().enumerate().min_by_key(|(_, f)| {
+        (!f.name.eq_ignore_ascii_case(&name), f.metrics.rank(weight, style))
+    }) else { return E_FAIL };
+    font_set::output(st.vt_font, idx as u64, out_font)
 }
 fn gdi_convert_font_to_logfont(_this: u64, font: u64, out_lf: u64, out_sys: u64) -> i32 {
     if out_lf != 0 {
         copy(out_lf, &[0u8; 92]);
         put(out_lf, -16i32);
-        put(out_lf + 16, 400i32);
+        put(out_lf + 16, font_get_weight(font));
+        put(out_lf + 20, u8::from(font_get_style(font) != 0));
         let idx = obj_tag(font) as usize;
         let name = state().families.get(idx).map_or("Arial", |f| f.name);
         let _ = write_text(name, out_lf + 28, 32);

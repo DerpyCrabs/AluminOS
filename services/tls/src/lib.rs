@@ -11,6 +11,10 @@ pub use public_roots::public_roots;
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::time::Duration;
 pub use crypto::{Entropy, EntropyError, Runtime};
+
+pub fn verification_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+    crypto::verification_algorithms()
+}
 use rustls::{
     client::UnbufferedClientConnection,
     pki_types::{CertificateDer, ServerName, UnixTime},

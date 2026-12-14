@@ -34,35 +34,40 @@ pub(crate) fn fetch_https_bytes(
     let Some(channel) = browser_http::global() else {
         return Err("https-channel-unavailable");
     };
-    let Some(roots) = cached_public_roots() else {
-        return Err("https-roots-unavailable");
+    let mut request = PreparedRequest {
+        host: String::from(host),
+        authority: String::from(host),
+        port: 443,
+        secure: true,
+        method: String::from("GET"),
+        path: String::from(path),
+        headers: vec![
+            (String::from("User-Agent"), String::from("Valve/Steam HTTP Client 1.0")),
+            (String::from("Accept"), String::from("*/*")),
+        ],
+        body: Vec::new(),
+        timeout_ms,
     };
-    let dns_server = browser_http::active_dns_server();
-    let work = aluminos_http::worker::Work {
-        destination: aluminos_http::worker::Destination::Resolve {
-            server_name: String::from(host),
-            authority: host.as_bytes().to_vec(),
-            port: 443,
-            dns_server,
-        },
-        request: aluminos_http::client::Request {
-            method: b"GET".to_vec(),
-            path: path.as_bytes().to_vec(),
-            headers: alloc::vec![
-                aluminos_http::Header::new(b"User-Agent", b"Valve/Steam HTTP Client 1.0"),
-                aluminos_http::Header::new(b"Accept", b"*/*"),
-            ],
-            body: Vec::new(),
-        },
-        roots,
-        limits: aluminos_http::client::Limits::unbounded(),
+    let submit = |req| match submit_prepared_in_kernel(req) {
+        Ok(SubmitOutcome::Submitted { key, .. }) => Ok(key),
+        Err(ERROR_WINHTTP_SECURE_FAILURE) => Err("https-roots-unavailable"),
+        _ => Err("https-submit-failed"),
     };
-    let key = channel.submit_kernel(work).map_err(|_| "https-submit-failed")?;
+    let mut key = submit(request.clone())?;
+    let mut hops = 0;
     let deadline = rt::now_ns().saturating_add(u64::from(timeout_ms.max(10_000)) * 1_000_000);
     loop {
         if let Some(resp) = channel.poll_kernel(key) {
             if resp.error.is_some() {
                 return Err("https-request-failed");
+            }
+            if request.follow_redirect(resp.status, &resp.headers, hops).map_err(|_| "https-redirect-failed")? {
+                if rt::now_ns() >= deadline {
+                    return Err("https-timeout");
+                }
+                hops += 1;
+                key = submit(request.clone())?;
+                continue;
             }
             if !(200..300).contains(&resp.status) {
                 return Err("https-non-2xx");
@@ -131,6 +136,7 @@ enum SubmitOutcome {
 #[derive(Clone, Copy)]
 enum PollOutcome {
     Pending,
+    Redirect(aluminos_http::worker::Key),
     Done(Result<(), u32>),
 }
 
@@ -149,7 +155,7 @@ fn submit_prepared_in_kernel(req: PreparedRequest) -> Result<SubmitOutcome, u32>
     let timeout_ms = req.timeout_ms.max(5_000);
     let method_log = req.method.clone();
     let authority_log = req.authority.clone();
-    let path_log = req.path.clone();
+    let path_log = String::from(req.path.split('?').next().unwrap_or("/"));
     let dns_server = browser_http::active_dns_server();
     let destination = if req.secure {
         aluminos_http::worker::Destination::Resolve {
@@ -193,9 +199,10 @@ fn submit_prepared_in_kernel(req: PreparedRequest) -> Result<SubmitOutcome, u32>
 
 fn await_submitted(
     request: u64,
-    key: aluminos_http::worker::Key,
+    mut key: aluminos_http::worker::Key,
     timeout_ms: u32,
 ) -> Result<(), u32> {
+    let mut hops = 0;
     let deadline = kernel(|_| rt::now_ns().saturating_add(u64::from(timeout_ms) * 1_000_000));
     loop {
         let outcome = kernel(|_| {
@@ -216,6 +223,18 @@ fn await_submitted(
                     return PollOutcome::Done(Err(code));
                 }
                 let status = resp.status;
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let next = HANDLES.lock().redirect_download(request, status, &resp.headers, hops);
+                    match next {
+                        Ok(Some(req)) => return match submit_prepared_in_kernel(req) {
+                            Ok(SubmitOutcome::Submitted { key, .. }) => PollOutcome::Redirect(key),
+                            Ok(SubmitOutcome::Deferred) => PollOutcome::Done(Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)),
+                            Err(code) => PollOutcome::Done(Err(code)),
+                        },
+                        Err(code) => return PollOutcome::Done(Err(code)),
+                        Ok(None) => {}
+                    }
+                }
                 let body_len = resp.body.len();
                 crate::application_runtime::log_line(format_args!(
                     "AluminOS: winhttp-ok key={} status={status} bytes={body_len}",
@@ -243,6 +262,10 @@ fn await_submitted(
         match outcome {
             PollOutcome::Done(res) => return res,
             PollOutcome::Pending => rt::sleep(2),
+            PollOutcome::Redirect(next) => {
+                key = next;
+                hops += 1;
+            }
         }
     }
 }
@@ -455,7 +478,7 @@ pub(crate) fn WinHttpQueryHeaders(
         };
         let queried = HANDLES
             .lock()
-            .query_headers(request, info_level, custom.as_deref())?;
+            .query_headers_at(request, info_level, custom.as_deref(), get::<u32>(index_ptr).unwrap_or(0))?;
         match queried {
             HeaderQueryResult::Number(value) => {
                 let Some(cap) = get::<u32>(buffer_len_ptr) else {

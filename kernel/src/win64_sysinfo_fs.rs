@@ -7,6 +7,7 @@ use crate::win64_extended::{
     write_ansi, write_text,
 };
 use crate::win64_runtime::cp2077 as rt;
+use crate::win64_overlapped::{CANCELLED, Completion, WakeList};
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     format,
@@ -133,6 +134,7 @@ pub(crate) fn release_file_locks(handle: u64) {
 
 #[allow(dead_code)]
 pub(crate) fn on_file_handle_close(handle: u64, path: &str) {
+    cancel_directory_io(handle, 0, false);
     release_file_locks(handle);
     if DELETE_ON_CLOSE_COUNT.load(Ordering::Acquire) == 0 {
         return;
@@ -390,6 +392,8 @@ fn is_pipe_handle_range(handle: u64) -> bool {
 }
 
 pub(crate) fn reset_process_state() {
+    WATCHES.lock().clear();
+    DIRECTORY_APCS.lock().clear();
     {
         let mut table = PIPES.lock();
         table.buffers.clear();
@@ -541,7 +545,489 @@ pub(crate) fn pipe_close(handle: u64) -> bool {
     true
 }
 
+const HOSTS_DIR: &str = r"C:\Windows\System32\drivers\etc";
+const HOSTS: &str = r"C:\Windows\System32\drivers\etc\hosts";
+
+pub(crate) fn ensure_hosts_file() -> bool {
+    if rt::file_metadata(HOSTS).is_some() { return true; }
+    rt::ensure_directory(HOSTS_DIR) && crate::win64_runtime::write_ext4_file_opt(
+        HOSTS, b"127.0.0.1 localhost\r\n::1 localhost\r\n",
+    )
+}
+
+struct DirectoryWatch {
+    path: String,
+    subtree: bool,
+    filter: u32,
+    handle: u64,
+    request: Option<DirectoryRead>,
+}
+
+struct DirectoryRead {
+    tid: u32,
+    buf: u64,
+    len: usize,
+    over: u64,
+    completion: DirectoryCompletion,
+}
+
+enum DirectoryCompletion {
+    Overlapped(Completion),
+    Routine(u64),
+}
+
+struct DirectoryApc {
+    tid: u32,
+    routine: u64,
+    args: [u64; 3],
+}
+
+static DIRECTORY_APCS: Mutex<VecDeque<DirectoryApc>> = Mutex::new(VecDeque::new());
+
+fn read_file_ex_completion_status(requested: u32, read: u32) -> (u32, u64) {
+    if requested > 0 && read == 0 {
+        (38, 0xc000_0011u64) // ERROR_HANDLE_EOF / STATUS_END_OF_FILE
+    } else {
+        (0, 0)
+    }
+}
+
+fn queue_io_apc(tid: u32, routine: u64, error: u32, bytes: u64, over: u64) {
+    if routine == 0 {
+        return;
+    }
+    DIRECTORY_APCS.lock().push_back(DirectoryApc {
+        tid,
+        routine,
+        args: [u64::from(error), bytes, over],
+    });
+}
+
+fn take_ready_apcs(tid: u32) -> Vec<DirectoryApc> {
+    let mut queue = DIRECTORY_APCS.lock();
+    if queue.is_empty() {
+        return Vec::new();
+    }
+    let mut ready = Vec::new();
+    let mut remaining = VecDeque::with_capacity(queue.len());
+    while let Some(apc) = queue.pop_front() {
+        if apc.tid == tid {
+            ready.push(apc);
+        } else {
+            remaining.push_back(apc);
+        }
+    }
+    *queue = remaining;
+    ready
+}
+
+pub(crate) fn run_pending_apcs() -> bool {
+    let ready = kernel(|_| take_ready_apcs(rt::tid()));
+    if ready.is_empty() {
+        return false;
+    }
+    for apc in ready {
+        kernel(|teb| crate::win64_extended::callback(apc.routine, apc.args, teb));
+    }
+    true
+}
+
+impl DirectoryRead {
+    fn finish(self, result: Result<usize, u32>, wake: &mut WakeList) {
+        match self.completion {
+            DirectoryCompletion::Overlapped(io) => io.finish(result, false, wake),
+            DirectoryCompletion::Routine(routine) => {
+                let bytes = result.unwrap_or(0) as u64;
+                let error = result.err().unwrap_or(0);
+                put(self.over + 8, bytes);
+                put(
+                    self.over,
+                    if error == CANCELLED { 0xc0000120u64 } else { 0 },
+                );
+                queue_io_apc(self.tid, routine, error, bytes, self.over);
+            }
+        }
+    }
+}
+
+pub(crate) fn retire_directory_thread(tid: u32) {
+    WATCHES.lock().retain(|w| {
+        !w.request.as_ref().is_some_and(|r| {
+            r.tid == tid && matches!(r.completion, DirectoryCompletion::Routine(_))
+        })
+    });
+    DIRECTORY_APCS.lock().retain(|a| a.tid != tid);
+}
+
+// A completion routine runs on the issuing thread, only in an alertable wait.
+// Bound wait slices only while that thread actually has a pending directory APC.
+pub(crate) fn alertable_wait(ms: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
+    let (tid, start) = kernel(|_| (rt::tid(), rt::now_ns()));
+    loop {
+        let (ready, pending) = kernel(|_| {
+            let watches = WATCHES.lock();
+            let pending = watches.iter().any(|w| {
+                w.request.as_ref().is_some_and(|r| {
+                    r.tid == tid && matches!(r.completion, DirectoryCompletion::Routine(_))
+                })
+            });
+            drop(watches);
+            (take_ready_apcs(tid), pending)
+        });
+        if !ready.is_empty() {
+            for apc in ready {
+                kernel(|teb| crate::win64_extended::callback(apc.routine, apc.args, teb));
+            }
+            return 0xc0; // WAIT_IO_COMPLETION
+        }
+        let remaining = if ms == u32::MAX {
+            ms
+        } else {
+            let elapsed = kernel(|_| rt::now_ns()).saturating_sub(start) / 1_000_000;
+            ms.saturating_sub(elapsed.min(u32::MAX as u64) as u32)
+        };
+        let slice = if pending {
+            remaining.min(10)
+        } else {
+            remaining
+        };
+        let result = wait(slice);
+        if result != 258 || !pending || remaining == 0 {
+            return result;
+        }
+    }
+}
+
+static WATCHES: Mutex<Vec<DirectoryWatch>> = Mutex::new(Vec::new());
+
+fn valid_filter(filter: u32) -> bool {
+    filter != 0 && filter & !0x17f == 0
+}
+
+fn first_change(path: Option<String>, subtree: u32, filter: u32) -> Result<u64, u32> {
+    let path = path.filter(|s| !s.is_empty()).ok_or(87u32)?;
+    if !valid_filter(filter) { return Err(87); }
+    let key = canonical_lock_key(path.strip_prefix(r"\\?\").unwrap_or(&path));
+    let key = if key.starts_with('/') { key } else {
+        canonical_lock_key(&format!("{}/{}", rt::current_dir(), key))
+    };
+    if key == canonical_lock_key(HOSTS_DIR) { ensure_hosts_file(); }
+    let (attrs, _) = rt::file_metadata(&path).ok_or(3u32)?;
+    if attrs & 16 == 0 { return Err(267); }
+    let event = rt::event(0, 0, 1);
+    if event == 0 { return Err(8); }
+    WATCHES.lock().push(DirectoryWatch {
+        path: key, subtree: subtree != 0, filter, handle: event, request: None,
+    });
+    Ok(event)
+}
+
+fn relative_change<'a>(directory: &str, path: &'a str, subtree: bool) -> Option<&'a str> {
+    let name = path.strip_prefix(directory.trim_end_matches('/'))?.strip_prefix('/')?;
+    (!name.is_empty() && (subtree || !name.contains('/'))).then_some(name)
+}
+
+fn write_change(buf: u64, len: usize, action: u32, name: &str) -> usize {
+    let name: Vec<u16> = name.replace('/', "\\").encode_utf16().collect();
+    let size = (12 + name.len() * 2 + 3) & !3;
+    if size > len { return 0; } // Overflow requests a directory rescan.
+    put(buf, [0u32, action, (name.len() * 2) as u32]);
+    copy(buf + 12, &name);
+    size
+}
+
+pub(crate) fn notify_file_write(handle: u64) {
+    if !WATCHES.lock().is_empty() && let Some(path) = rt::file_path(handle) {
+        notify_directory_change(&path, 3, 0x18);
+    }
+}
+
+/// Called after successful mutations, with FILE_ACTION_* and FILE_NOTIFY_CHANGE_*.
+pub(crate) fn notify_directory_change(path: &str, action: u32, filter: u32) {
+    let mut wake = WakeList::default();
+    let mut watches = WATCHES.lock();
+    if watches.is_empty() { return; }
+    let path = path.trim_end_matches(['/', '\\']);
+    let key = canonical_lock_key(path);
+    watches.retain_mut(|watch| {
+        if watch.filter & filter == 0 { return true; }
+        let Some(name) = relative_change(&watch.path, &key, watch.subtree) else { return true };
+        let Some(request) = watch.request.take() else {
+            rt::set_event(watch.handle);
+            return true;
+        };
+        let name = &path[path.len() - name.len()..];
+        let count = write_change(request.buf, request.len, action, name);
+        request.finish(Ok(count), &mut wake);
+        false
+    });
+}
+
+pub(crate) fn cancel_directory_io(handle: u64, over: u64, current_thread: bool) -> bool {
+    let mut wake = WakeList::default();
+    let mut found = false;
+    WATCHES.lock().retain_mut(|watch| {
+        if watch.handle != handle { return true; }
+        let Some(req) = watch.request.as_ref() else { return true };
+        if (over != 0 && req.over != over) || (current_thread && req.tid != rt::tid()) {
+            return true;
+        }
+        let req = watch.request.take().unwrap();
+        req.finish(Err(CANCELLED), &mut wake);
+        found = true;
+        false
+    });
+    found
+}
+
+// Chromium deliberately requests one DWORD and rescans on a zero-byte completion.
+fn valid_change_buffer(buf: u64, len: u32) -> bool {
+    buf >= 65536 && buf & 3 == 0 && len != 0 && buf.checked_add(u64::from(len)).is_some()
+}
+
+fn read_changes(
+    dir: u64,
+    buf: u64,
+    len: u32,
+    subtree: u32,
+    filter: u32,
+    bytes: u64,
+    over: u64,
+    callback: u64,
+) -> Result<u32, u32> {
+    if !valid_change_buffer(buf, len)
+        || !valid_filter(filter)
+        || (over == 0 && (bytes == 0 || callback != 0))
+    {
+        return Err(87);
+    }
+    let sync = over == 0;
+    let event = if sync { rt::event(0, 0, 1) } else { 0 };
+    if sync && event == 0 {
+        return Err(8);
+    }
+    // A private synchronous request must not post to the directory's IOCP.
+    let mut local = [0u64, 0, 0, event | 1];
+    let over = if sync {
+        local.as_mut_ptr() as u64
+    } else {
+        over
+    };
+    let result = (|| {
+        let mut watches = WATCHES.lock();
+        let (path, attrs, _) = rt::file_handle_info(dir).ok_or(6u32)?;
+        if attrs & 16 == 0 {
+            return Err(267);
+        }
+        let completion = if callback == 0 {
+            DirectoryCompletion::Overlapped(Completion::begin(rt::pid(), dir, 0, over)?)
+        } else {
+            // hEvent is application-owned for completion routines.
+            if over < 65536
+                || over.checked_add(32).is_none()
+                || callback < 65536
+                || crate::win64_sync_once::association(rt::pid(), dir).is_some()
+            {
+                return Err(87);
+            }
+            put(over + 8, 0u64);
+            put(over, crate::win64_overlapped::PENDING);
+            DirectoryCompletion::Routine(callback)
+        };
+        watches.push(DirectoryWatch {
+            path: canonical_lock_key(&path),
+            subtree: subtree != 0,
+            filter,
+            handle: dir,
+            request: Some(DirectoryRead {
+                tid: rt::tid(),
+                buf,
+                len: len as usize,
+                over,
+                completion,
+            }),
+        });
+        drop(watches);
+        if sync {
+            if rt::wait_single(event, u32::MAX) != 0 {
+                cancel_directory_io(dir, over, false);
+                return Err(6);
+            }
+            if local[0] != 0 {
+                return Err(CANCELLED);
+            }
+            put(bytes, local[1] as u32);
+        }
+        Ok(1)
+    })();
+    if sync {
+        rt::close_handle(event);
+    }
+    result
+}
+
+fn system_message(id: u32) -> Option<&'static str> {
+    let code = if id >> 16 == 0x8007 { id & 0xffff } else { id };
+    Some(match code {
+        0 => "The operation completed successfully.",
+        2 => "The system cannot find the file specified.",
+        3 => "The system cannot find the path specified.",
+        5 => "Access is denied.",
+        6 => "The handle is invalid.",
+        8 => "Not enough memory resources are available to process this command.",
+        13 => "The data is invalid.",
+        14 => "Not enough storage is available to complete this operation.",
+        18 => "There are no more files.",
+        32 => "The process cannot access the file because it is being used by another process.",
+        33 => "The process cannot access the file because another process has locked a portion of the file.",
+        38 => "Reached the end of the file.",
+        50 => "The request is not supported.",
+        80 => "The file exists.",
+        87 => "The parameter is incorrect.",
+        109 => "The pipe has been ended.",
+        112 => "There is not enough space on the disk.",
+        120 => "This function is not supported on this system.",
+        122 => "The data area passed to a system call is too small.",
+        123 => "The filename, directory name, or volume label syntax is incorrect.",
+        126 => "The specified module could not be found.",
+        127 => "The specified procedure could not be found.",
+        183 => "Cannot create a file when that file already exists.",
+        203 => "The system could not find the environment option that was entered.",
+        234 => "More data is available.",
+        258 => "The wait operation timed out.",
+        259 => "No more data is available.",
+        267 => "The directory name is invalid.",
+        995 => "The I/O operation has been aborted because of either a thread exit or an application request.",
+        996 => "Overlapped I/O event is not in a signaled state.",
+        997 => "Overlapped I/O operation is in progress.",
+        1168 => "Element not found.",
+        1400 => "Invalid window handle.",
+        1460 => "This operation returned because the timeout period expired.",
+        10054 => "An existing connection was forcibly closed by the remote host.",
+        10060 => "A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+        10061 => "No connection could be made because the target machine actively refused it.",
+        11001 => "No such host is known.",
+        _ => return None,
+    })
+}
+
+fn message_string(template: &str, unicode: bool, args: u64) -> Result<String, u32> {
+    let mut out = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '%' { out.push(ch); continue; }
+        match chars.next().ok_or(87u32)? {
+            '0' => break,
+            'n' => out.push_str("\r\n"),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push(' '),
+            digit @ '1'..='9' => {
+                if args == 0 { return Err(87); }
+                let mut index = digit as u64 - '0' as u64;
+                if let Some(second) = chars.next_if(char::is_ascii_digit) {
+                    index = index * 10 + second as u64 - '0' as u64;
+                }
+                let arg = get::<u64>(args.checked_add((index - 1) * 8).ok_or(87u32)?).ok_or(87u32)?;
+                let mut spec = String::new();
+                if chars.next_if_eq(&'!').is_some() {
+                    loop {
+                        let c = chars.next().ok_or(87u32)?;
+                        if c == '!' { break; }
+                        spec.push(c);
+                    }
+                }
+                let value = match spec.as_str() {
+                    "d" | "i" | "ld" => format!("{}", arg as i32),
+                    "u" | "lu" => format!("{}", arg as u32),
+                    "x" => format!("{:x}", arg as u32),
+                    "X" => format!("{:X}", arg as u32),
+                    "" | "s" | "S" | "hs" | "ls" | "ws" => {
+                        let utf16 = match spec.as_str() {
+                            "ls" | "ws" => true, "hs" => false, "S" => !unicode, _ => unicode,
+                        };
+                        (if utf16 { wide(arg) } else { ansi(arg) }).ok_or(87u32)?
+                    }
+                    _ => return Err(87),
+                };
+                out.push_str(&value);
+                if out.len() > 131072 { return Err(234); }
+            }
+            other => out.push(other),
+        }
+    }
+    Ok(out)
+}
+
+fn format_message(unicode: bool, flags: u32, src: u64, id: u32, dst: u64, size: u32, args: u64) -> u32 {
+    let allocate = flags & 0x100 != 0;
+    if dst == 0 { return fail(87); }
+    if allocate { put(dst, 0u64); }
+    let text = if flags & 0x400 != 0 {
+        if flags & 0x1800 != 0 { return fail(87); }
+        let Some(template) = (if unicode { wide(src) } else { ansi(src) }) else { return fail(87) };
+        if flags & 0x200 != 0 { template } else {
+            match message_string(&template, unicode, args) {
+                Ok(text) => text, Err(e) => return fail(e),
+            }
+        }
+    } else if flags & 0x1000 != 0 {
+        let Some(msg) = system_message(id) else { return fail(317) };
+        if flags & 0xff == 0 { format!("{msg}\r\n") } else { String::from(msg) }
+    } else { return fail(87); };
+    let units = if unicode { text.encode_utf16().count() } else { text.len() };
+    let width = if unicode { 2 } else { 1 };
+    if (units + 1) * width > 65536 { return fail(234); }
+    let count = units as u32 + 1;
+    let buf = if allocate {
+        let cap = size.max(count) as usize;
+        if cap * width > 65536 { return fail(234); }
+        let ptr = rt::alloc(cap * width, false);
+        if ptr == 0 { return fail(8); }
+        put(dst, ptr);
+        ptr
+    } else {
+        if size < count { return fail(122); }
+        dst
+    };
+    if unicode { write_text(&text, buf, count); } else { write_ansi(&text, buf, count); }
+    count - 1
+}
+
 win64_fn! {
+pub(crate) fn FindFirstChangeNotificationW(path: u64, subtree: u32, filter: u32) -> u64 {
+    kernel(|_| first_change(wide(path), subtree, filter)).unwrap_or_else(|e| { fail(e); u64::MAX })
+}
+pub(crate) fn FindFirstChangeNotificationA(path: u64, subtree: u32, filter: u32) -> u64 {
+    kernel(|_| first_change(ansi(path), subtree, filter)).unwrap_or_else(|e| { fail(e); u64::MAX })
+}
+pub(crate) fn FindNextChangeNotification(handle: u64) -> u32 {
+    kernel(|_| {
+        let watches = WATCHES.lock();
+        if watches.iter().any(|w| w.handle == handle && w.request.is_none())
+            && rt::reset_event(handle) { 1 } else { fail(6) }
+    })
+}
+pub(crate) fn FindCloseChangeNotification(handle: u64) -> u32 {
+    kernel(|_| {
+        let mut watches = WATCHES.lock();
+        let Some(pos) = watches.iter().position(|w| w.handle == handle && w.request.is_none()) else { return fail(6) };
+        watches.swap_remove(pos);
+        drop(watches);
+        if rt::close_handle(handle) { 1 } else { fail(6) }
+    })
+}
+pub(crate) fn ReadDirectoryChangesW(dir: u64, buf: u64, len: u32, subtree: u32, filter: u32, bytes: u64, over: u64, callback: u64) -> u32 {
+    kernel(|_| read_changes(dir, buf, len, subtree, filter, bytes, over, callback)).unwrap_or_else(fail)
+}
+
+pub(crate) fn FormatMessageW(flags: u32, src: u64, id: u32, _lang: u32, dst: u64, size: u32, args: u64) -> u32 {
+    kernel(|_| format_message(true, flags, src, id, dst, size, args))
+}
+pub(crate) fn FormatMessageA(flags: u32, src: u64, id: u32, _lang: u32, dst: u64, size: u32, args: u64) -> u32 {
+    kernel(|_| format_message(false, flags, src, id, dst, size, args))
+}
+
 pub(crate) fn GetLogicalProcessorInformation(buf: u64, len_ptr: u64) -> u32 {
     let Some(cap) = get::<u32>(len_ptr) else { return fail(87) };
     let n = cpu_count().min(64);
@@ -699,6 +1185,7 @@ pub(crate) fn SetFileInformationByHandle(handle: u64, class: u32, info: u64, siz
                     return Err(ERROR_INVALID_PARAMETER);
                 }
                 rt::resize_file(handle, new_len as u64)?;
+                notify_file_write(handle);
                 Ok(1)
             }
             FILE_IO_PRIORITY_HINT_INFO => {
@@ -1054,22 +1541,24 @@ pub(crate) fn ReadFileEx(
     buf: u64,
     len: u32,
     overlapped: u64,
-    _completion_routine: u64,
+    completion_routine: u64,
 ) -> u32 {
-    let offset = if overlapped != 0 {
-        match (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20)) {
-            (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
-            _ => None,
-        }
-    } else {
-        None
+    if overlapped == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let offset = match (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20)) {
+        (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
+        _ => return fail(ERROR_INVALID_PARAMETER),
     };
     match rt::read_file_raw(handle, buf, len, offset) {
         Ok(read) => {
-            if overlapped != 0 {
-                put(overlapped, 0u64);
-                put(overlapped + 8, u64::from(read));
+            let (error, status) = read_file_ex_completion_status(len, read);
+            put(overlapped, status);
+            put(overlapped + 8, u64::from(read));
+            if completion_routine != 0 {
+                kernel(|_| queue_io_apc(rt::tid(), completion_routine, error, u64::from(read), overlapped));
             }
+            rt::error(0);
             1
         }
         Err(err) => fail(err),
@@ -1081,22 +1570,23 @@ pub(crate) fn WriteFileEx(
     buf: u64,
     len: u32,
     overlapped: u64,
-    _completion_routine: u64,
+    completion_routine: u64,
 ) -> u32 {
-    let offset = if overlapped != 0 {
-        match (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20)) {
-            (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
-            _ => None,
-        }
-    } else {
-        None
+    if overlapped == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let offset = match (get::<u32>(overlapped + 16), get::<u32>(overlapped + 20)) {
+        (Some(lo), Some(hi)) => Some(u64::from(lo) | (u64::from(hi) << 32)),
+        _ => return fail(ERROR_INVALID_PARAMETER),
     };
     match rt::write_file_raw(handle, buf, len, offset) {
         Ok(written) => {
-            if overlapped != 0 {
-                put(overlapped, 0u64);
-                put(overlapped + 8, u64::from(written));
+            put(overlapped, 0u64);
+            put(overlapped + 8, u64::from(written));
+            if completion_routine != 0 {
+                kernel(|_| queue_io_apc(rt::tid(), completion_routine, 0, u64::from(written), overlapped));
             }
+            rt::error(0);
             1
         }
         Err(err) => fail(err),
@@ -1175,6 +1665,50 @@ pub(crate) fn NtWriteFile(
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn chromium_hosts_watch_accepts_signal_only_buffer_and_reports_overflow() {
+        let mut word = 0x12345678u32;
+        let ptr = &raw mut word as u64;
+        assert!(valid_change_buffer(ptr, 4));
+        assert!(!valid_change_buffer(ptr, 0));
+        assert!(!valid_change_buffer(ptr + 1, 4));
+        assert!(valid_filter(0x11f));
+        assert!(valid_filter(0x140));
+        assert!(!valid_filter(0x80));
+        let path = canonical_lock_key(HOSTS);
+        let name = relative_change(&canonical_lock_key(HOSTS_DIR), &path, true).unwrap();
+        assert_eq!(name, "hosts");
+        assert_eq!(write_change(ptr, 4, 3, name), 0);
+        assert_eq!(word, 0x12345678);
+    }
+
+    #[test]
+    fn directory_changes_match_components_and_preserve_utf16_names() {
+        assert_eq!(relative_change("/etc", "/etc2/hosts", true), None);
+        assert_eq!(relative_change("/etc", "/etc/sub/hosts", false), None);
+        assert_eq!(relative_change("/etc", "/etc/sub/hosts", true), Some("sub/hosts"));
+        let mut data = [0u32; 10];
+        let ptr = data.as_mut_ptr() as u64;
+        assert_eq!(write_change(ptr, 12, 3, "Dir/名"), 0);
+        assert_eq!(write_change(ptr, 40, 3, "Dir/名"), 24);
+        assert_eq!(data[..3], [0, 3, 10]);
+        assert_eq!(get::<[u16; 5]>(ptr + 12).unwrap(), [68, 105, 114, 92, 0x540d]);
+    }
+
+    #[test]
+    fn format_message_lengths_inserts_and_system_codes() {
+        let mut buf = [0u16; 32];
+        let ptr = buf.as_mut_ptr() as u64;
+        let msg = "Access is denied.\r\n";
+        assert_eq!(format_message(true, 0x1200, 0, 5, ptr, 32, 0), msg.len() as u32);
+        assert_eq!(String::from_utf16(&buf[..msg.len()]).unwrap(), msg);
+        assert_eq!(buf[msg.len()], 0);
+        let args = [42u64];
+        assert_eq!(message_string("%1!u!%%%n%0end", false, args.as_ptr() as u64).unwrap(), "42%\r\n");
+        assert_eq!(system_message(0x80070005), system_message(5));
+        assert_eq!(system_message(0xffff), None);
+    }
 
     #[test]
     fn windows_directory_counts_terminator_only_for_sizing() {
@@ -1484,5 +2018,33 @@ mod tests {
         assert_eq!(LockFileEx(1, 0, 0, 10, 0, 0), 0);
         assert_eq!(UnlockFileEx(1, 1, 10, 0, 0x1000), 0);
         assert_eq!(UnlockFileEx(1, 0, 10, 0, 0), 0);
+    }
+
+    #[test]
+    fn io_apc_queue_drains_per_thread_in_fifo_order_and_handles_eof() {
+        DIRECTORY_APCS.lock().clear();
+        assert_eq!(read_file_ex_completion_status(4096, 4096), (0, 0));
+        assert_eq!(read_file_ex_completion_status(0, 0), (0, 0));
+        assert_eq!(read_file_ex_completion_status(4096, 0), (38, 0xc000_0011));
+
+        queue_io_apc(10, 0x1111, 0, 1024, 0xa000);
+        queue_io_apc(20, 0x2222, 0, 2048, 0xb000);
+        queue_io_apc(10, 0x1111, 38, 0, 0xa100);
+        queue_io_apc(10, 0, 0, 128, 0xa200); // null routine ignored
+
+        let t10 = take_ready_apcs(10);
+        assert_eq!(t10.len(), 2);
+        assert_eq!((t10[0].routine, t10[0].args), (0x1111, [0, 1024, 0xa000]));
+        assert_eq!((t10[1].routine, t10[1].args), (0x1111, [38, 0, 0xa100]));
+        assert!(take_ready_apcs(10).is_empty());
+
+        // Thread 20's APC remains untouched until drained or retired.
+        let t20 = take_ready_apcs(20);
+        assert_eq!(t20.len(), 1);
+        assert_eq!((t20[0].routine, t20[0].args), (0x2222, [0, 2048, 0xb000]));
+
+        queue_io_apc(30, 0x3333, 0, 64, 0xc000);
+        retire_directory_thread(30);
+        assert!(take_ready_apcs(30).is_empty());
     }
 }

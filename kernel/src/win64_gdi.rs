@@ -15,7 +15,7 @@ use aluminos_win64::gdi::{
     ASPECTX, ASPECTXY, ASPECTY, BI_BITFIELDS, BI_RGB, BITMAP, BITMAPINFOHEADER, BITSPIXEL,
     CLR_INVALID, COLORRES, DESKTOPHORZRES, DESKTOPVERTRES, DIBSECTION, DRIVERVERSION,
     DT_RASDISPLAY, DeleteObjectOutcome, DibSectionMeta, GdiObjectInfo, GdiState, HORZRES,
-    HORZSIZE, LOGBRUSH, LOGPEN, LOGPIXELSX, LOGPIXELSY, MAX_SURFACE_DIM, NUMCOLORS, PLANES,
+    HORZSIZE, LOGBRUSH, LOGFONTA, LOGFONTW, LOGPEN, LOGPIXELSX, LOGPIXELSY, MAX_SURFACE_DIM, NUMCOLORS, PLANES,
     PAINTSTRUCT, RASTERCAPS, RECT, RGBQUAD, SIZEPALETTE, SurfaceTarget, TECHNOLOGY, VERTRES,
     VERTSIZE, VREFRESH, WM_PAINT, WindowSurfaceSnapshot, default_bitfields_for_bpp,
     dib_row_stride, get_dibits_from_surface, set_dibits_to_surface, stretch_dibits_to_surface,
@@ -42,7 +42,7 @@ pub(crate) fn update_window(hwnd: u64, teb: u64) -> i32 {
     if rt::update_rect(hwnd, false).is_some() && rt::window_visible(hwnd) {
         let proc = rt::wndproc(hwnd);
         if proc != 0 && owner == rt::tid() && teb != 0 {
-            callback(proc, [hwnd, u64::from(WM_PAINT), 0, 0], teb);
+            crate::win64_runtime::call_wndproc(proc, hwnd, WM_PAINT, 0, 0, teb);
         }
     }
     1
@@ -81,6 +81,13 @@ pub(crate) fn present_window_surface(hwnd: u64) {
         return;
     }
     let Some((native_id, pos)) = rt::visible_native_window(hwnd) else { return };
+    if rt::has_gpu_surface(native_id) {
+        return;
+    }
+    let drawn = GDI_STATE.lock().as_ref().is_some_and(|g| g.window_surface_drawn(hwnd));
+    if !drawn {
+        return;
+    }
     if let Some(snap) = snapshot_window_surface(hwnd) {
         crate::desktop_window::publish_software_frame(
             native_id,
@@ -191,7 +198,7 @@ fn sync_bitmap(gdi:&mut GdiState,hbm:u64,alpha:bool) {
         && let Some(entry) = gdi.bitmaps.get_mut(&hbm)
     {
         let _ = entry.surface.sync_from_dib_bytes(&buf);
-        if alpha && meta.bpp==32 {
+        if alpha && meta.bpp==32 && meta.compression != BI_RGB {
             let surface=&mut entry.surface;
             for (y,row) in surface.pixels.chunks_exact_mut(surface.width as usize).enumerate() {
                 let index=if meta.top_down {y} else {surface.height as usize-1-y};
@@ -231,6 +238,151 @@ fn sync_dc_dib_to_guest(gdi: &GdiState, hdc: u64) {
     }
 }
 
+pub(crate) fn draw_dc(hdc: u64, draw: impl FnOnce(&mut GdiState) -> bool) -> i32 {
+        let (ok, present) = with_gdi(|gdi| {
+        sync_dc_dib_from_guest(gdi, hdc);
+        if !draw(gdi) {
+            return (false, None);
+        }
+        sync_dc_dib_to_guest(gdi, hdc);
+        let window = match gdi.dc_target(hdc) {
+            Some(SurfaceTarget::Window(w)) if w != 0 && !gdi.dcs[&hdc].for_paint => Some(w),
+            _ => None,
+        };
+        (true, window)
+    });
+    if let Some(hwnd) = present {
+        present_window_surface(hwnd);
+    }
+    i32::from(ok)
+}
+
+pub(crate) fn move_to(hdc: u64, x: i32, y: i32, previous: u64) -> u32 {
+    with_gdi(|gdi| {
+        let Some((a, b)) = gdi.move_to(hdc, x, y) else {
+            return 0;
+        };
+        u32::from(previous == 0 || put(previous, [a, b]))
+    })
+}
+
+pub(crate) fn bitmap(w: i32, h: i32, planes: u32, depth: u32, bits: u64) -> u64 {
+    if planes != 1 || validate_surface_dims(w as u32, h as u32).is_none() {
+        return 0;
+    }
+    let Ok(bpp) = u16::try_from(depth) else {
+        return 0;
+    };
+    let Some(stride) = GdiState::bitmap_stride(w, bpp) else {
+        return 0;
+    };
+    let mut raw = Vec::new();
+    if bits != 0 {
+        let len = stride * h as usize;
+        if len > MAX_DIB_TRANSFER_BYTES {
+            return 0;
+        }
+        raw.resize(len, 0);
+        if !read_guest_bytes(bits, &mut raw) {
+            return 0;
+        }
+    }
+    with_gdi(|gdi| gdi.create_bitmap(w, h, bpp, (bits != 0).then_some(raw.as_slice())))
+}
+
+pub(crate) fn dibitmap(hdc: u64, header: u64, init: u32, bits: u64, info: u64, usage: u32) -> u64 {
+    let Some(hdr) = get::<BITMAPINFOHEADER>(header) else {
+        return 0;
+    };
+    let w = hdr.biWidth;
+    let h = hdr.biHeight.unsigned_abs();
+    if hdr.biSize < 40 || hdr.biPlanes != 1 || validate_surface_dims(w as u32, h).is_none() {
+        return 0;
+    }
+    if init & 4 == 0 {
+        return with_gdi(|gdi| gdi.create_compatible_bitmap(hdc, w, h as i32));
+    }
+    let Some((src, masks, palette)) = read_bitmap_info(info) else {
+        return 0;
+    };
+    if usage != 0
+        || src.biWidth != w
+        || src.biHeight.unsigned_abs() != h
+        || !matches!(src.biCompression, BI_RGB | BI_BITFIELDS)
+        || !matches!(src.biBitCount, 1 | 4 | 8 | 16 | 24 | 32)
+    {
+        return 0;
+    }
+    let Some(stride) = dib_row_stride(w as u32, src.biBitCount) else {
+        return 0;
+    };
+    let len = stride * h as usize;
+    if len > MAX_DIB_TRANSFER_BYTES {
+        return 0;
+    }
+    let mut raw = vec![0; len];
+    if !read_guest_bytes(bits, &mut raw) {
+        return 0;
+    }
+    with_gdi(|gdi| {
+        let handle = gdi.create_compatible_bitmap(hdc, w, h as i32);
+        let Some(entry) = gdi.bitmaps.get_mut(&handle) else {
+            return 0;
+        };
+        if set_dibits_to_surface(
+            &mut entry.surface,
+            0,
+            0,
+            w as u32,
+            h,
+            0,
+            0,
+            0,
+            h,
+            &raw,
+            &src,
+            masks,
+            &palette,
+        ) != h as i32
+        {
+            gdi.delete_object(handle);
+            return 0;
+        }
+        handle
+    })
+}
+
+pub(crate) fn copy_bitmap(h: u64, cx: i32, cy: i32) -> u64 {
+    with_gdi(|gdi| {
+        sync_bitmap_dib_from_guest(gdi, h);
+        let Some(src) = gdi.bitmaps.get(&h) else {
+            return 0;
+        };
+        let sw = src.surface.width;
+        let sh = src.surface.height;
+        let dw = if cx > 0 { cx as u32 } else { sw };
+        let dh = if cy > 0 { cy as u32 } else { sh };
+        if validate_surface_dims(dw, dh).is_none() || sw == 0 || sh == 0 {
+            return 0;
+        }
+        let src_pixels = src.surface.pixels.clone();
+        let handle = gdi.create_bitmap(dw as i32, dh as i32, 32, None);
+        let Some(dst) = gdi.bitmaps.get_mut(&handle) else {
+            return 0;
+        };
+        for y in 0..dh {
+            let sy = ((u64::from(y) * u64::from(sh)) / u64::from(dh)).min(u64::from(sh - 1)) as usize;
+            let dst_row = y as usize * dw as usize;
+            let src_row = sy * sw as usize;
+            for x in 0..dw {
+                let sx = ((u64::from(x) * u64::from(sw)) / u64::from(dw)).min(u64::from(sw - 1)) as usize;
+                dst.surface.pixels[dst_row + x as usize] = src_pixels[src_row + sx];
+            }
+        }
+        handle
+    })
+}
+
 pub(crate) fn transfer(hdc:u64,d:[i32;4],source:u64,s:[i32;4],op:aluminos_win64::gdi::Transfer)->i32 {
     use aluminos_win64::gdi::Transfer;
     let (ok,present)=with_gdi(|gdi|{
@@ -250,7 +402,7 @@ pub(crate) fn transfer(hdc:u64,d:[i32;4],source:u64,s:[i32;4],op:aluminos_win64:
     i32::from(ok)
 }
 
-fn get_object_impl(h: u64, c: i32, pv: u64) -> i32 {
+fn get_object_impl(h: u64, c: i32, pv: u64, wide: bool) -> i32 {
     kernel(|_| {
         let want_dib = pv != 0 && c >= size_of::<DIBSECTION>() as i32;
         let info = with_gdi(|gdi| gdi.get_object_info(h, want_dib));
@@ -258,6 +410,17 @@ fn get_object_impl(h: u64, c: i32, pv: u64) -> i32 {
             return 0;
         };
         match info {
+            GdiObjectInfo::Font(font) => {
+                let sz = if wide { size_of::<LOGFONTW>() } else { size_of::<LOGFONTA>() } as i32;
+                if pv == 0 {
+                    return sz;
+                }
+                if c < sz {
+                    return 0;
+                }
+                let written = if wide { put(pv, font) } else { put(pv, font.ansi()) };
+                if written { sz } else { 0 }
+            }
             GdiObjectInfo::Bitmap(bm) => {
                 let sz = size_of::<BITMAP>() as i32;
                 if pv == 0 {
@@ -403,11 +566,11 @@ pub(crate) fn DeleteObject(ho: u64) -> i32 {
 }
 
 pub(crate) fn GetObjectA(h: u64, c: i32, pv: u64) -> i32 {
-    get_object_impl(h, c, pv)
+    get_object_impl(h, c, pv, false)
 }
 
 pub(crate) fn GetObjectW(h: u64, c: i32, pv: u64) -> i32 {
-    get_object_impl(h, c, pv)
+    get_object_impl(h, c, pv, true)
 }
 
 pub(crate) fn GetCurrentObject(hdc: u64, obj_type: u32) -> u64 {
@@ -622,7 +785,7 @@ pub(crate) fn GetDIBits(
             // Query mode (lpvBits == NULL): populate BITMAPINFOHEADER and return non-zero.
             if lpvBits == 0 {
                 let bpp = if hdr.biBitCount == 0 {
-                    entry.bpp.max(32)
+                    entry.bpp
                 } else {
                     hdr.biBitCount
                 };
@@ -822,7 +985,7 @@ pub(crate) fn GetDeviceCaps(hdc: u64, index: i32) -> i32 {
             RASTERCAPS => 0x7E99,
             ASPECTX | ASPECTY => 36,
             ASPECTXY => 51,
-            LOGPIXELSX | LOGPIXELSY => 96,
+            LOGPIXELSX | LOGPIXELSY => crate::win64_runtime::effective_process_dpi() as i32,
             SIZEPALETTE => 0,
             COLORRES => 24,
             VREFRESH => 60,

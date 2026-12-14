@@ -8,6 +8,9 @@ use crate::{
     win64_sync_once::*,
     win64_sysinfo_fs::*,
 };
+pub(crate) use crate::win64_registry::reg_notify_change_key_value as RegNotifyChangeKeyValue;
+pub(crate) use crate::win64_sysinfo_fs::{FormatMessageA, FormatMessageW};
+pub(crate) use crate::win64_user_gdi_ext::{GetWindow, MonitorFromPoint, MonitorFromWindow};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
@@ -69,8 +72,8 @@ pub(crate) fn kernel<R>(f: impl FnOnce(u64) -> R) -> R {
 }
 #[allow(unused_unsafe)]
 pub(crate) fn callback<const N: usize>(proc: u64, args: [u64; N], teb: u64) -> u64 {
-    const { assert!(N <= 5); }
-    let mut call = [0; 5];
+    const { assert!(N <= 8); }
+    let mut call = [0; 8];
     call[..N].copy_from_slice(&args);
     unsafe { call_win64_entry(proc, call, teb) }
 }
@@ -367,6 +370,9 @@ pub(crate) fn retire_allocator(pid: u32) {
 }
 
 fn cancel_io(handle: u64, over: u64, current_thread: bool) -> Result<(), u32> {
+    if crate::win64_sysinfo_fs::cancel_directory_io(handle, over, current_thread) {
+        return Ok(());
+    }
     if crate::win64_multiprocess::is_named_pipe_handle_range(handle) {
         crate::win64_multiprocess::cancel_io(handle, over, current_thread)
     } else {
@@ -702,6 +708,13 @@ fn SetThreadAffinityMask(thread: u64, mask: u64) -> u64 {
     kernel(|_| rt::affinity(key, mask, active))
 }
 fn SleepEx(ms: u32, _alert: u32) -> u32 {
+    if _alert != 0 {
+        let result = crate::win64_sysinfo_fs::alertable_wait(ms, |slice| {
+            rt::sleep(slice);
+            258
+        });
+        return if result == 258 { 0 } else { result };
+    }
     rt::sleep(ms);
     0
 }
@@ -1960,6 +1973,43 @@ fn NtQuerySystemInformation(class: u32, buf: u64, len: u32, ret_len: u64) -> u32
 fn CryptMsgClose(_msg: u64) -> u32 {
     1
 }
+fn DwmExtendFrameIntoClientArea(hwnd: u64, margins: u64) -> u32 {
+    if margins == 0 {
+        return 0x8007_0057;
+    }
+    let Some(m) = get::<[i32; 4]>(margins) else {
+        return 0x8007_0057;
+    };
+    let extended = m.iter().any(|&v| v != 0);
+    kernel(|_| crate::win64_runtime::set_dwm_frame_extended(hwnd, extended));
+    0
+}
+fn DwmGetWindowAttribute(hwnd: u64, attr: u32, out: u64, size: u32) -> u32 {
+    if out == 0 {
+        return 0x8007_0057;
+    }
+    match attr {
+        1 => {
+            // DWMWA_NCRENDERING_ENABLED
+            if size < 4 { return 0x8007_0057; }
+            if put(out, 1u32) { 0 } else { 0x8007_0057 }
+        }
+        9 => {
+            // DWMWA_EXTENDED_FRAME_BOUNDS
+            if size < 16 { return 0x8007_0057; }
+            let Some(rect) = kernel(|_| crate::win64_runtime::window_screen_rect(hwnd)) else {
+                return 0x8007_0006;
+            };
+            if put(out, rect) { 0 } else { 0x8007_0057 }
+        }
+        14 => {
+            // DWMWA_CLOAKED
+            if size < 4 { return 0x8007_0057; }
+            if put(out, 0u32) { 0 } else { 0x8007_0057 }
+        }
+        _ => 0x8007_0057,
+    }
+}
 fn DwmIsCompositionEnabled(enabled: u64) -> u32 {
     if enabled == 0 {
         return 0x8007_0057;
@@ -1968,11 +2018,12 @@ fn DwmIsCompositionEnabled(enabled: u64) -> u32 {
     0
 }
 fn GetDpiForMonitor(_monitor: u64, _dpi_type: u32, dpi_x: u64, dpi_y: u64) -> u32 {
+    let dpi = crate::desktop_window::desktop_dpi();
     if dpi_x != 0 {
-        put(dpi_x, 96u32);
+        put(dpi_x, dpi);
     }
     if dpi_y != 0 {
-        put(dpi_y, 96u32);
+        put(dpi_y, dpi);
     }
     0
 }
@@ -1994,7 +2045,7 @@ fn GetScaleFactorForMonitor(_monitor: u64, scale: u64) -> u32 {
     if scale == 0 {
         return 0x8007_0057;
     }
-    put(scale, 100u32); // DEVICE_SCALE_FACTOR = 100%
+    put(scale, crate::desktop_window::ui_scale_percent());
     0
 }
 fn AvSetMmThreadCharacteristicsW(_task_name: u64, task_index: u64) -> u64 {
@@ -2008,8 +2059,8 @@ fn AvSetMmThreadCharacteristicsA(task_name: u64, task_index: u64) -> u64 {
 }
 fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32 {
     match action {
-        0x30 => kernel(|_| {
-            let (width, height) = crate::win64_runtime::primary_output_size();
+        0x30 => kernel(|teb| {
+            let (width, height) = crate::win64_runtime::thread_output_size(teb);
             put(out, [0, 0, width as i32, height as i32]) as u32
         }),
         0x1000 | 0x100a | 0x1042 => put(out, 0u32) as u32,
@@ -2123,13 +2174,20 @@ fn GetAclInformation(acl: u64, info: u64, len: u32, class: u32) -> u32 {
     }
 }
 fn CreateHardLinkA(dst: u64, src: u64, _sec: u64) -> u32 {
-    let ok = kernel(|teb| {
+    kernel(|teb| {
         let (Some(s), Some(d)) = (ansi(src), ansi(dst)) else {
-            return false;
+            return fail(87);
         };
-        rt::copy_file(teb, &s, &d, true) != 0
-    });
-    if ok { 1 } else { fail(5) }
+        rt::create_hard_link(teb, &d, &s)
+    })
+}
+fn CreateHardLinkW(dst: u64, src: u64, _sec: u64) -> u32 {
+    kernel(|teb| {
+        let (Some(s), Some(d)) = (wide(src), wide(dst)) else {
+            return fail(87);
+        };
+        rt::create_hard_link(teb, &d, &s)
+    })
 }
 fn LookupAccountSidA(
     _sys: u64,
@@ -2279,11 +2337,19 @@ impl LoopbackSockets {
 }
 
 static LOOPBACK: spin::Mutex<LoopbackSockets> = spin::Mutex::new(LoopbackSockets::new(0));
+static SCM: spin::Once<spin::Mutex<aluminos_win64::scm::ScmState>> = spin::Once::new();
+
+pub(crate) fn scm() -> &'static spin::Mutex<aluminos_win64::scm::ScmState> {
+    SCM.call_once(|| spin::Mutex::new(aluminos_win64::scm::ScmState::new()))
+}
 
 pub(crate) fn reset_process_state() {
     TASK_ALLOCATORS.lock().clear();
     *LOOPBACK.lock() = LoopbackSockets::new(0);
     *CLIPBOARD.lock() = ClipboardState::new();
+    if let Some(scm) = SCM.get() {
+        *scm.lock() = aluminos_win64::scm::ScmState::new();
+    }
 }
 
 fn with_sockets<R>(f: impl FnOnce(&mut LoopbackSockets) -> R) -> R {
@@ -2907,7 +2973,9 @@ fn create_process_common(
         return fail(87);
     }
     // Child startup only supports the interactive default desktop.
-    if si != 0 && get::<u64>(si + 16).unwrap_or(0) != 0 { return fail(50); }
+    if si != 0 && get::<u64>(si + 16).unwrap_or(0) != 0 {
+        return fail(50);
+    }
     let std_handles = if si != 0 {
         let si_flags = get::<u32>(si + 60).unwrap_or(0);
         if (si_flags & STARTF_USESTDHANDLES) != 0 {
@@ -3137,6 +3205,58 @@ fn RegisterClipboardFormatW(name: u64) -> u64 {
         u64::from(id)
     })
 }
+fn OpenSCManagerA(_machine: u64, _database: u64, _access: u32) -> u64 {
+    kernel(|_| scm().lock().open_sc_manager())
+}
+fn OpenServiceA(manager: u64, name: u64, _access: u32) -> u64 {
+    let result = kernel(|_| {
+        let name = ansi(name).ok_or(aluminos_win64::scm::ERROR_INVALID_PARAMETER)?;
+        scm().lock().open_service(manager, &name)
+    });
+    match result {
+        Ok(handle) => handle,
+        Err(code) => {
+            fail(code);
+            0
+        }
+    }
+}
+fn CloseServiceHandle(handle: u64) -> u32 {
+    match kernel(|_| scm().lock().close_service_handle(handle)) {
+        Ok(()) => 1,
+        Err(code) => fail(code),
+    }
+}
+fn ControlService(handle: u64, control: u32, status_ptr: u64) -> u32 {
+    if status_ptr == 0 {
+        return fail(aluminos_win64::scm::ERROR_INVALID_PARAMETER);
+    }
+    match kernel(|_| scm().lock().control_service(handle, control)) {
+        Ok(status) => {
+            put(status_ptr, status);
+            1
+        }
+        Err(code) => fail(code),
+    }
+}
+fn QueryServiceStatus(handle: u64, status_ptr: u64) -> u32 {
+    if status_ptr == 0 {
+        return fail(aluminos_win64::scm::ERROR_INVALID_PARAMETER);
+    }
+    match kernel(|_| scm().lock().query_service_status(handle)) {
+        Ok(status) => {
+            put(status_ptr, status);
+            1
+        }
+        Err(code) => fail(code),
+    }
+}
+fn StartServiceA(handle: u64, _argc: u32, _argv: u64) -> u32 {
+    match kernel(|_| scm().lock().start_service(handle)) {
+        Ok(()) => 1,
+        Err(code) => fail(code),
+    }
+}
 }
 
 pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
@@ -3269,7 +3389,11 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::DeleteFiber => DeleteFiber as *const (),
         ExtendedWin32Api::DisableThreadLibraryCalls => DisableThreadLibraryCalls as *const (),
         ExtendedWin32Api::ExpandEnvironmentStringsA => ExpandEnvironmentStringsA as *const (),
+        ExtendedWin32Api::FindCloseChangeNotification => FindCloseChangeNotification as *const (),
+        ExtendedWin32Api::FindFirstChangeNotificationA => FindFirstChangeNotificationA as *const (),
+        ExtendedWin32Api::FindFirstChangeNotificationW => FindFirstChangeNotificationW as *const (),
         ExtendedWin32Api::FindFirstFileW => FindFirstFileW as *const (),
+        ExtendedWin32Api::FindNextChangeNotification => FindNextChangeNotification as *const (),
         ExtendedWin32Api::FlsFree => FlsFree as *const (),
         ExtendedWin32Api::FlsGetValue | ExtendedWin32Api::FlsGetValue2 => FlsGetValue as *const (),
         ExtendedWin32Api::FlushInstructionCache => FlushInstructionCache as *const (),

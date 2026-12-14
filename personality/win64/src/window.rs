@@ -45,9 +45,16 @@ pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_NCCREATE: u32 = 0x0081;
+pub const WM_NCCALCSIZE: u32 = 0x0083;
+pub const WM_NCHITTEST: u32 = 0x0084;
+pub const WM_NCLBUTTONDOWN: u32 = 0x00A1;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_CHAR: u32 = 0x0102;
+pub const WM_SYSCOMMAND: u32 = 0x0112;
+pub const HTCLIENT: i64 = 1;
+pub const HTCAPTION: i64 = 2;
+pub const SC_MOVE: u64 = 0xF010;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
@@ -296,6 +303,10 @@ pub struct WindowState {
     pub user_data: u64,
     pub owner_tid: u64,
     pub dpi_context: i32,
+    pub client_decorated: bool,
+    pub dwm_extended: bool,
+    pub nc_probed: bool,
+    pub nc_frame: Option<WinRect>,
 }
 pub enum ClassId<'a> {
     Name(&'a str),
@@ -359,8 +370,10 @@ impl UpdateRegion {
 pub struct WindowManager {
     updates: BTreeMap<u64, UpdateRegion>,
     classes: Vec<WindowClass>,
+    next_atom: u16,
     queues: alloc::collections::BTreeSet<u64>,
     windows: BTreeMap<u64, WindowState>,
+    z_order: Vec<u64>,
     next_hwnd: u64,
     messages: VecDeque<(u64, WinMsg)>,
     raw_delta: (i32, i32),
@@ -386,8 +399,10 @@ impl WindowManager {
         Self {
             updates: BTreeMap::new(),
             classes: Vec::new(),
+            next_atom: 1,
             queues: alloc::collections::BTreeSet::new(),
             windows: BTreeMap::new(),
+            z_order: Vec::new(),
             next_hwnd: 0x0001_0000,
             messages: VecDeque::new(),
             raw_delta: (0, 0),
@@ -408,9 +423,11 @@ impl WindowManager {
         if name.is_empty() || self.class_by_name(pid, name).is_some() {
             return 0;
         }
-        let Ok(atom) = u16::try_from(self.classes.len() + 1) else {
+        let atom = self.next_atom;
+        if atom == 0 {
             return 0;
-        };
+        }
+        self.next_atom = atom.wrapping_add(1);
         self.classes.push(WindowClass {
             pid,
             atom,
@@ -427,7 +444,44 @@ impl WindowManager {
             .find(|c| c.pid == pid && c.name.eq_ignore_ascii_case(name))
     }
     pub fn class_by_atom(&self, pid: u32, atom: u16) -> Option<&WindowClass> {
-        self.classes.get(usize::from(atom.checked_sub(1)?)).filter(|c| c.pid == pid)
+        if atom == 0 {
+            return None;
+        }
+        self.classes.iter().find(|c| c.pid == pid && c.atom == atom)
+    }
+    pub fn get_class<'a>(&self, pid: u32, class: impl Into<ClassId<'a>>) -> Option<&WindowClass> {
+        match class.into() {
+            ClassId::Name(name) => self.class_by_name(pid, name),
+            ClassId::Atom(atom) => self.class_by_atom(pid, atom),
+        }
+    }
+    pub fn unregister_class<'a>(
+        &mut self,
+        pid: u32,
+        class: impl Into<ClassId<'a>>,
+    ) -> Result<(), u32> {
+        let idx = match class.into() {
+            ClassId::Name(name) => self
+                .classes
+                .iter()
+                .position(|c| c.pid == pid && c.name.eq_ignore_ascii_case(name)),
+            ClassId::Atom(atom) if atom != 0 => self
+                .classes
+                .iter()
+                .position(|c| c.pid == pid && c.atom == atom),
+            ClassId::Atom(_) => None,
+        }
+        .ok_or(1411u32)?;
+        let class_name = &self.classes[idx].name;
+        if self
+            .windows
+            .values()
+            .any(|w| w.owner_pid == pid && w.class_name.eq_ignore_ascii_case(class_name))
+        {
+            return Err(1412);
+        }
+        self.classes.remove(idx);
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub fn create_window<'a>(
@@ -522,10 +576,54 @@ impl WindowManager {
             user_data: 0,
             owner_tid: 0,
             dpi_context: -1,
+            client_decorated: style & 0x4000_0000 == 0 && style & 0x00C0_0000 != 0x00C0_0000,
+            dwm_extended: false,
+            nc_probed: false,
+            nc_frame: None,
         };
         self.next_hwnd = hwnd.checked_add(16)?;
         self.windows.insert(hwnd, window);
+        self.z_order.insert(0, hwnd);
         Some(hwnd)
+    }
+    pub fn raise_window(&mut self, hwnd: u64) {
+        if let Some(pos) = self.z_order.iter().position(|&h| h == hwnd) {
+            if pos != 0 {
+                self.z_order.remove(pos);
+                self.z_order.insert(0, hwnd);
+            }
+        }
+    }
+    pub fn set_z_order(&mut self, hwnd: u64, insert_after: u64) {
+        let Some(pos) = self.z_order.iter().position(|&h| h == hwnd) else { return };
+        match insert_after {
+            0 | 0xFFFF_FFFF_FFFF_FFFF | 0xFFFF_FFFF_FFFF_FFFE => {
+                // HWND_TOP, HWND_TOPMOST, HWND_NOTOPMOST -> move to front
+                if pos != 0 {
+                    self.z_order.remove(pos);
+                    self.z_order.insert(0, hwnd);
+                }
+            }
+            1 => {
+                // HWND_BOTTOM -> move to back
+                let last = self.z_order.len().saturating_sub(1);
+                if pos != last {
+                    self.z_order.remove(pos);
+                    self.z_order.push(hwnd);
+                }
+            }
+            target if target != hwnd => {
+                if self.z_order.contains(&target) {
+                    self.z_order.remove(pos);
+                    if let Some(tpos) = self.z_order.iter().position(|&h| h == target) {
+                        self.z_order.insert(tpos + 1, hwnd);
+                    } else {
+                        self.z_order.push(hwnd);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     pub fn get(&self, hwnd: u64) -> Option<&WindowState> {
         self.windows.get(&hwnd)
@@ -589,6 +687,52 @@ impl WindowManager {
         None
     }
 
+    /// Computes the presentation anchor for a non-coextensive child window
+    /// (such as an embedded Chromium `<webview>` HWND). Returns the owning
+    /// top-level native window ID, the child's client-relative rectangle inside
+    /// that root clipped by every intermediate child container, the child's own
+    /// pixel dimensions, and whether the entire ancestor chain is visible.
+    pub fn subsurface_layout(&self, hwnd: u64) -> Option<(u64, WinRect, (u32, u32), bool)> {
+        let leaf = self.get(hwnd)?;
+        if leaf.native_id != 0 || leaf.style & 0x4000_0000 == 0 {
+            return None;
+        }
+        let own_size = (leaf.width, leaf.height);
+        let mut cur = hwnd;
+        let mut rect = WinRect {
+            left: 0,
+            top: 0,
+            right: leaf.width as i32,
+            bottom: leaf.height as i32,
+        };
+        for _ in 0..self.windows.len() {
+            let w = self.get(cur)?;
+            if w.native_id != 0 {
+                let visible = self.is_visible(hwnd);
+                return Some((w.native_id, rect, own_size, visible));
+            }
+            if w.style & 0x4000_0000 == 0 {
+                return None;
+            }
+            let parent = self.get(w.parent)?;
+            let pc = parent.client_rect();
+            let shifted = WinRect {
+                left: rect.left.saturating_add(w.x),
+                top: rect.top.saturating_add(w.y),
+                right: rect.right.saturating_add(w.x),
+                bottom: rect.bottom.saturating_add(w.y),
+            };
+            rect = WinRect {
+                left: shifted.left.max(0),
+                top: shifted.top.max(0),
+                right: shifted.right.min(pc.right).max(shifted.left.max(0)),
+                bottom: shifted.bottom.min(pc.bottom).max(shifted.top.max(0)),
+            };
+            cur = w.parent;
+        }
+        None
+    }
+
     pub fn keyboard_target(&self, root: u64) -> u64 {
         let focused = self.focus_hwnd;
         if self.is_child(root, focused) && self.is_visible(focused) { focused } else { root }
@@ -625,7 +769,7 @@ impl WindowManager {
     pub fn window_from_point(&self, pt: WinPoint) -> Option<u64> {
         let accepts = |w: &&WindowState| w.native_id != 0 && self.hit(w, pt);
         let root = self.get(self.foreground_hwnd).filter(accepts)
-            .or_else(|| self.windows.values().rev().find(accepts))?;
+            .or_else(|| self.z_order.iter().filter_map(|&h| self.windows.get(&h)).find(accepts))?;
         Some(self.hit_child(root.hwnd, pt))
     }
 
@@ -641,6 +785,7 @@ impl WindowManager {
     }
     pub fn destroy_window(&mut self, hwnd: u64) -> Option<u64> {
         let window = self.windows.remove(&hwnd)?;
+        self.z_order.retain(|&h| h != hwnd);
         self.updates.remove(&hwnd);
         if self.foreground_hwnd == hwnd {
             self.foreground_hwnd = 0;
@@ -1040,16 +1185,31 @@ pub fn adjust_rect(mut r: WinRect, style: u32, menu: bool, ex: u32, dpi: u32) ->
 }
 
 impl WindowManager {
+    /// Enumerates top-level windows in Win32 top-to-bottom Z-order.
     pub fn top_level(&self) -> impl Iterator<Item=u64> + '_ {
-        self.windows.values().filter(|w| w.search_parent() == 0).map(|w| w.hwnd)
+        self.z_order
+            .iter()
+            .filter_map(|&h| self.windows.get(&h))
+            .filter(|w| w.search_parent() == 0)
+            .map(|w| w.hwnd)
     }
 
+    /// Searches child or top-level siblings in top-to-bottom Z-order after `after`.
     pub fn find(&self, parent:u64, after:u64, atom:Option<u16>, class:Option<&str>, title:Option<&str>) -> Option<u64> {
-        if after != 0 && self.get(after)?.search_parent() != parent { return None; }
-        self.windows.values().find(|w|w.search_parent() == parent && w.hwnd > after
-            && atom.is_none_or(|a| a == w.class_atom)
-            && class.is_none_or(|c| c.eq_ignore_ascii_case(&w.class_name))
-            && title.is_none_or(|t| t.eq_ignore_ascii_case(&w.title))).map(|w|w.hwnd)
+        let start = if after != 0 {
+            if self.get(after)?.search_parent() != parent { return None; }
+            self.z_order.iter().position(|&h| h == after)? + 1
+        } else {
+            0
+        };
+        self.z_order[start..]
+            .iter()
+            .filter_map(|&h| self.windows.get(&h))
+            .find(|w| w.search_parent() == parent
+                && atom.is_none_or(|a| a == w.class_atom)
+                && class.is_none_or(|c| c.eq_ignore_ascii_case(&w.class_name))
+                && title.is_none_or(|t| t.eq_ignore_ascii_case(&w.title)))
+            .map(|w| w.hwnd)
     }
 
     pub fn is_visible(&self, mut hwnd: u64) -> bool {
@@ -1121,8 +1281,46 @@ impl WindowState {
         if self.style & 0x4000_0000 != 0 || self.parent == (-3i64) as u64 { self.parent } else { 0 }
     }
 
+    pub fn uses_client_decorations(&self) -> bool {
+        if self.style & 0x4000_0000 != 0 {
+            return false;
+        }
+        if self.nc_probed {
+            self.client_decorated
+        } else {
+            self.client_decorated
+                || self.dwm_extended
+                || self.style & 0x00C0_0000 != 0x00C0_0000
+        }
+    }
+
+    pub fn default_frame(&self, dpi: u32) -> WinRect {
+        adjust_rect(WinRect::default(), self.style, self.has_menu, self.ex_style, dpi).unwrap()
+    }
+
+    pub fn apply_nc_calcsize(&mut self, proposed: WinRect, returned: WinRect) {
+        let left_in = (returned.left - proposed.left).max(0);
+        let top_in = (returned.top - proposed.top).max(0);
+        let right_in = (proposed.right - returned.right).max(0);
+        let bottom_in = (proposed.bottom - returned.bottom).max(0);
+        self.nc_frame = Some(WinRect {
+            left: -left_in,
+            top: -top_in,
+            right: right_in,
+            bottom: bottom_in,
+        });
+        self.nc_probed = true;
+        self.client_decorated = top_in == 0;
+    }
+
     fn frame(&self) -> WinRect {
-        adjust_rect(WinRect::default(), self.style, self.has_menu, self.ex_style, 96).unwrap()
+        if let Some(frame) = self.nc_frame {
+            frame
+        } else if self.uses_client_decorations() {
+            WinRect::default()
+        } else {
+            self.default_frame(96)
+        }
     }
     pub fn client_rect(&self) -> WinRect {
         let frame = self.frame();
@@ -1144,6 +1342,7 @@ fn nested_window_coordinates_agree_with_dpi_and_nonclient_insets() {
         (r.bottom-r.top) as u32, style, 0, 0).unwrap();
     wm.get_mut(parent).unwrap().has_menu = true;
     assert_eq!(wm.get(parent).unwrap().client_rect(), client);
+    assert!(!wm.get(parent).unwrap().uses_client_decorations());
     let child = wm.create_window(1, "EDIT", "", 4, 5, 80, 14, 0x40000000, 0, 0).unwrap();
     wm.get_mut(child).unwrap().parent = parent;
     assert_eq!(wm.find(0,0,Some(1234),None,None),None);
@@ -1161,6 +1360,37 @@ fn nested_window_coordinates_agree_with_dpi_and_nonclient_insets() {
     assert_eq!(adjust_rect(client, 0x80000000, false, 0, 144), Some(client));
     wm.get_mut(child).unwrap().parent = child;
     assert!(wm.screen_rect(child).is_none());
+}
+
+#[test]
+fn client_decorated_and_nc_calcsize_detection() {
+    let mut wm = WindowManager::new();
+    let style = 0x00CF_0000;
+    let outer = adjust_rect(WinRect { left: 0, top: 0, right: 1280, bottom: 720 }, style, false, 0, 96).unwrap();
+    let ow = (outer.right - outer.left) as u32;
+    let oh = (outer.bottom - outer.top) as u32;
+    let proposed = WinRect { left: 100, top: 100, right: 100 + ow as i32, bottom: 100 + oh as i32 };
+    let ssd = wm.create_window(1, "#32770", "game", 100, 100, ow, oh, style, 0, 1).unwrap();
+    let frame = wm.get(ssd).unwrap().default_frame(96);
+    let def_returned = WinRect {
+        left: proposed.left - frame.left,
+        top: proposed.top - frame.top,
+        right: proposed.right - frame.right,
+        bottom: proposed.bottom - frame.bottom,
+    };
+    wm.get_mut(ssd).unwrap().apply_nc_calcsize(proposed, def_returned);
+    assert!(!wm.get(ssd).unwrap().uses_client_decorations());
+    assert_eq!(wm.get(ssd).unwrap().client_rect(), WinRect { left: 0, top: 0, right: 1280, bottom: 720 });
+    // CSD window (e.g. Steam/CEF) returns unchanged rgrc[0] from WM_NCCALCSIZE -> zero top inset.
+    let csd_rect = WinRect { left: 200, top: 150, right: 900, bottom: 590 };
+    let csd = wm.create_window(1, "#32770", "steam", 200, 150, 700, 440, 0x86CA_0000, 0, 2).unwrap();
+    wm.get_mut(csd).unwrap().apply_nc_calcsize(csd_rect, csd_rect);
+    assert!(wm.get(csd).unwrap().uses_client_decorations());
+    assert_eq!(wm.get(csd).unwrap().client_rect(), WinRect { left: 0, top: 0, right: 700, bottom: 440 });
+    // Borderless popup without WS_CAPTION is CSD immediately.
+    let borderless = wm.create_window(1, "#32770", "splash", 0, 0, 640, 360, 0x8000_0000, 0, 3).unwrap();
+    assert!(wm.get(borderless).unwrap().uses_client_decorations());
+    assert_eq!(wm.get(borderless).unwrap().client_rect(), WinRect { left: 0, top: 0, right: 640, bottom: 360 });
 }
 
 #[test]
@@ -1220,8 +1450,8 @@ fn owned_popup_paint_survives_peek_until_validation() {
     let w = wm.get_mut(h).unwrap();
     w.parent = owner;
     w.wnd_proc = 123;
-    assert_eq!(wm.top_level().collect::<Vec<_>>(), [owner, h]);
-    assert_eq!(wm.find(0, owner, None, None, None), Some(h));
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [h, owner]);
+    assert_eq!(wm.find(0, h, None, None, None), Some(owner));
     assert_eq!(wm.find(owner, 0, None, None, None), None);
     let area = WinRect { left: -5, top: 3, right: 90, bottom: 17 };
     assert!(wm.invalidate_rect(h, Some(area), true));
@@ -1283,4 +1513,83 @@ fn nested_input_and_presentation_share_only_the_matching_client() {
     wm.set_capture(child);
     wm.destroy_window(child);
     assert_eq!(wm.capture_hwnd, 0);
+}
+
+#[test]
+fn unregister_and_reregister_class_preserves_other_atoms() {
+    let mut wm = WindowManager::new();
+    let a1 = wm.register_class(10, "Valve001", 0x1111, 0x2222, 0x33);
+    let a2 = wm.register_class(10, "SDL_app", 0x4444, 0x5555, 0x66);
+    assert_ne!(a1, 0);
+    assert_ne!(a2, 0);
+    assert_ne!(a1, a2);
+    assert_eq!(wm.register_class(10, "valve001", 0x9999, 0, 0), 0);
+    assert_eq!(wm.get_class(10, ClassId::Name("VALVE001")).map(|c| c.atom), Some(a1));
+    assert_eq!(wm.get_class(10, ClassId::Atom(a2)).map(|c| c.wnd_proc), Some(0x4444));
+    let hwnd = wm.create_window(10, ClassId::Atom(a1), "Steam", 0, 0, 100, 100, 0, 0, 1).unwrap();
+    assert_eq!(wm.unregister_class(10, ClassId::Name("Valve001")), Err(1412));
+    wm.destroy_window(hwnd);
+    assert_eq!(wm.unregister_class(10, ClassId::Name("Valve001")), Ok(()));
+    assert_eq!(wm.unregister_class(10, ClassId::Name("Valve001")), Err(1411));
+    assert_eq!(wm.get_class(10, ClassId::Atom(a2)).map(|c| c.name.as_str()), Some("SDL_app"));
+    let a3 = wm.register_class(10, "Valve001", 0x7777, 0x8888, 0x99);
+    assert_ne!(a3, 0);
+    assert_ne!(a3, a2);
+    assert_eq!(wm.get_class(10, ClassId::Atom(a3)).map(|c| c.wnd_proc), Some(0x7777));
+}
+
+#[test]
+fn subsurface_layout_clips_nested_child_to_ancestors() {
+    let mut wm = WindowManager::new();
+    let atom = wm.register_class(1, "CefHost", 0x1000, 0, 0);
+    let root = wm.create_window(1, ClassId::Atom(atom), "Steam", 0, 0, 2560, 1600, 0x1000_0000, 0, 19).unwrap();
+    let container = wm.create_window(1, ClassId::Atom(atom), "", 0, 0, 1, 1, 0x5001_0000, 0, 0).unwrap();
+    let render = wm.create_window(1, ClassId::Atom(atom), "", 0, 0, 1280, 720, 0x5600_0000, 0, 0).unwrap();
+    wm.get_mut(container).unwrap().parent = root;
+    wm.get_mut(render).unwrap().parent = container;
+    assert_eq!(wm.presentation_id(render), None);
+    let (nid, clipped, own, vis) = wm.subsurface_layout(render).unwrap();
+    assert_eq!((nid, own, vis), (19, (1280, 720), true));
+    assert_eq!(clipped, WinRect { left: 0, top: 0, right: 1, bottom: 1 });
+    {
+        let c = wm.get_mut(container).unwrap();
+        c.x = 1;
+        c.y = 184;
+        c.width = 2558;
+        c.height = 1315;
+    }
+    {
+        let r = wm.get_mut(render).unwrap();
+        r.width = 2558;
+        r.height = 1315;
+    }
+    let (nid, clipped, own, vis) = wm.subsurface_layout(render).unwrap();
+    assert_eq!((nid, own, vis), (19, (2558, 1315), true));
+    assert_eq!(clipped, WinRect { left: 1, top: 184, right: 2559, bottom: 1499 });
+    wm.get_mut(container).unwrap().set_visible(false);
+    assert!(!wm.subsurface_layout(render).unwrap().3);
+}
+
+#[test]
+fn z_order_top_to_bottom_tracks_creation_raise_and_set_window_pos() {
+    let mut wm = WindowManager::new();
+    let atom = wm.register_class(1, "Steam", 0x1000, 0, 0);
+    let main_w = wm.create_window(1, ClassId::Atom(atom), "Steam", 0, 0, 2560, 1600, 0x1000_0000, 0, 1).unwrap();
+    let survey = wm.create_window(1, ClassId::Atom(atom), "Survey", 100, 100, 1200, 1000, 0x1000_0000, 0, 2).unwrap();
+    let friends = wm.create_window(1, ClassId::Atom(atom), "Friends", 200, 200, 600, 1300, 0x1000_0000, 0, 3).unwrap();
+    // Newest popup must appear FIRST in top-to-bottom Z-order so Chromium's
+    // NativeWindowOcclusionTrackerWin does not consider popups occluded by main_w.
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [friends, survey, main_w]);
+    assert_eq!(wm.find(0, 0, None, None, None), Some(friends));
+    assert_eq!(wm.find(0, friends, None, None, None), Some(survey));
+    assert_eq!(wm.find(0, survey, None, None, None), Some(main_w));
+    assert_eq!(wm.find(0, main_w, None, None, None), None);
+    wm.raise_window(main_w);
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [main_w, friends, survey]);
+    wm.set_z_order(main_w, 1); // HWND_BOTTOM
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [friends, survey, main_w]);
+    wm.set_z_order(survey, 0); // HWND_TOP
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [survey, friends, main_w]);
+    wm.destroy_window(friends);
+    assert_eq!(wm.top_level().collect::<Vec<_>>(), [survey, main_w]);
 }

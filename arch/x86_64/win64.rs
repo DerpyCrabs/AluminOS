@@ -320,12 +320,9 @@ aluminos_win64_invoke:
     push r14
     push r15
     sub rsp,24
-    mov r12,r9
     mov r13,rdi
-    mov r14,rdx
-    mov r15,rcx
-    mov rbp,r8
-    mov rbx,rsi
+    mov r14,rsi
+    mov r12,rdx
     stmxcsr [rsp]
     fnstcw [rsp+4]
     pushfq
@@ -337,25 +334,34 @@ aluminos_win64_invoke:
 .Lbridge_enter:
     mov rdi,r12
     call aluminos_win64_set_gs
-    mov rcx,rbx
-    mov rdx,r14
-    mov r8,r15
-    mov r9,rbp
-    // 32 bytes of Win64 home space, one stack argument and alignment.
-    // SysV argument 7 is at entry RSP+8, above six saves and 24 local bytes.
-    sub rsp,48
-    mov rax,[rsp+128]
+    // 32 bytes of Win64 home space + 4 stack arguments (64 bytes keeps 16-byte alignment).
+    sub rsp,64
+    mov rax,[r14+32]
     mov [rsp+32],rax
+    mov rax,[r14+40]
+    mov [rsp+40],rax
+    mov rax,[r14+48]
+    mov [rsp+48],rax
+    mov rax,[r14+56]
+    mov [rsp+56],rax
+    mov rcx,[r14]
+    mov rdx,[r14+8]
+    mov r8,[r14+16]
+    mov r9,[r14+24]
     .if {privileged}
     call aluminos_win64_leave
     .endif
+    movq xmm0,rcx
+    movq xmm1,rdx
+    movq xmm2,r8
+    movq xmm3,r9
     call r13
     .if {privileged}
     push rax
     call aluminos_win64_enter
     pop rax
     .endif
-    add rsp,48
+    add rsp,64
     mov rbx,rax
     jmp .Lbridge_return
 .global aluminos_win64_exit
@@ -392,12 +398,8 @@ aluminos_win64_exit:
 unsafe extern "C" {
     fn aluminos_win64_invoke(
         entry: u64,
-        arg0: u64,
-        arg1: u64,
-        arg2: u64,
-        arg3: u64,
+        args: *const [u64; 8],
         teb_va: u64,
-        arg4: u64,
     ) -> u64;
     fn aluminos_win64_exit(code: u32) -> !;
 }
@@ -447,9 +449,8 @@ pub fn processor_feature_present(feature: u32) -> bool {
 /// # Safety
 /// Enter with kernel GS, a valid Win64 target and an exclusive initialized TEB.
 /// The target must preserve the bridge slot at offset 0x38.
-pub unsafe fn call_win64_entry(entry: u64, args: [u64; 5], teb_va: u64) -> u64 {
-    let [a,b,c,d,e] = args;
-    unsafe { aluminos_win64_invoke(entry, a, b, c, d, teb_va, e) }
+pub unsafe fn call_win64_entry(entry: u64, args: [u64; 8], teb_va: u64) -> u64 {
+    unsafe { aluminos_win64_invoke(entry, &args, teb_va) }
 }
 
 /// # Safety
@@ -462,7 +463,7 @@ pub unsafe fn call_win64_callback(
     arg3: u64,
     teb_va: u64,
 ) -> u64 {
-    unsafe { call_win64_entry(func, [arg0, arg1, arg2, arg3, 0], teb_va) }
+    unsafe { call_win64_entry(func, [arg0, arg1, arg2, arg3, 0, 0, 0, 0], teb_va) }
 }
 
 /// # Safety
@@ -475,7 +476,7 @@ pub unsafe fn call_win64_with_exit(
     arg3: u64,
     teb_va: u64,
 ) -> u32 {
-    unsafe { call_win64_entry(entry, [arg0, arg1, arg2, arg3, 0], teb_va) as u32 }
+    unsafe { call_win64_entry(entry, [arg0, arg1, arg2, arg3, 0, 0, 0, 0], teb_va) as u32 }
 }
 
 /// # Safety
@@ -713,15 +714,28 @@ fn bridge_returns_or_exits_from_nested_callback() {
             })
         }
     }
+    extern "win64" fn mixed8(a: u64, b: u64, fx: f32, fy: f32, e: u64, f: u64, g: u64, h: u64) -> u64 {
+        a + b * 10 + (fx as u64) * 100 + (fy as u64) * 1000 + e * 10_000 + f * 100_000 + g * 1_000_000 + h * 10_000_000
+    }
     let mut teb = [0u64; 8];
     let base = teb.as_mut_ptr() as u64;
     let original = current_teb_raw();
     let restore = RestoreGs(original);
-    let sum = unsafe { call_win64_entry(sum as *const () as u64, [1, 2, 3, 4, 5], base) };
+    let (sum, mix) = unsafe {
+        (
+            call_win64_entry(sum as *const () as u64, [1, 2, 3, 4, 5, 0, 0, 0], base),
+            call_win64_entry(
+                mixed8 as *const () as u64,
+                [1, 2, 3.0f32.to_bits() as u64, 4.0f32.to_bits() as u64, 5, 6, 7, 8],
+                base,
+            ),
+        )
+    };
     let code = unsafe { call_win64_with_exit(nested as *const () as u64, base, 0, 0, 0, base) };
     assert_eq!(current_teb_raw(), 0);
     drop(restore);
     assert_eq!(sum, 54321);
+    assert_eq!(mix, 87654321);
     assert_eq!(code, 37);
     assert_eq!(teb[7], 0);
     assert_eq!(ALUMINOS_WIN64_GS_ACTIVE.load(Ordering::Acquire), 0);

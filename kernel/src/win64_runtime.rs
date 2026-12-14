@@ -178,18 +178,22 @@ static OBJECT_WAITS: spin::Mutex<BTreeMap<u64, ObjectWait>> = spin::Mutex::new(B
 static WAIT_SAMPLE: spin::Mutex<BTreeMap<u64, u64>> = spin::Mutex::new(BTreeMap::new());
 impl WaitDetail {
     fn record(tid: u64, handles: &[u64], timeout: u32) -> Self {
-        let now = HOST_ENV.get().map_or(0, |e| Host::now_ns(e.host));
-        let sample = {
-            let mut last = WAIT_SAMPLE.lock();
-            let next = last.entry(tid).or_default();
-            if now >= *next {
-                *next = now.saturating_add(500_000_000);
-                true
-            } else {
-                false
-            }
+        let frames = if crate::browser_guest::wait_tracing::enabled() {
+            let now = HOST_ENV.get().map_or(0, |e| Host::now_ns(e.host));
+            let sample = {
+                let mut last = WAIT_SAMPLE.lock();
+                let next = last.entry(tid).or_default();
+                if now >= *next {
+                    *next = now.saturating_add(500_000_000);
+                    true
+                } else {
+                    false
+                }
+            };
+            if sample { guest_frames(timeout >= 5000) } else { [0; 12] }
+        } else {
+            [0; 12]
         };
-        let frames = if sample { guest_frames(timeout >= 5000) } else { [0; 12] };
         OBJECT_WAITS.lock().insert(tid, (handles.first().copied().unwrap_or(0), timeout, frames));
         Self(tid)
     }
@@ -228,9 +232,10 @@ pub(crate) fn describe_pumps(out: &mut impl core::fmt::Write) {
     crate::win64_multiprocess::describe_children(out);
     crate::win64_multiprocess::describe_pipes(out);
     crate::win64_winsock::describe_local_sockets(out);
+    crate::win64_overlapped::describe(out);
     crate::win64_sync_once::describe_ports(out);
     if let Some(waits) = OBJECT_WAITS.try_lock() {
-        for (tid, (first, timeout, frames)) in waits.iter().take(128) {
+        for (tid, (first, timeout, frames)) in waits.iter().take(512) {
             let _ = write!(out, "win64-object tid={tid} first={first:#x} ms={timeout} pc={:#x}", frames[0]);
             if frames[1] != 0 {
                 for pc in frames[1..].iter().take_while(|&&pc| pc != 0) {
@@ -240,6 +245,35 @@ pub(crate) fn describe_pumps(out: &mut impl core::fmt::Write) {
             let _ = writeln!(out);
         }
     }
+    for shard in &CV_WAIT_SHARDS {
+        if let Some(map) = shard.0.try_lock() {
+            for (&va, tids) in map.iter() {
+                if !tids.is_empty() {
+                    let _ = writeln!(out, "win64-cv-wait va={va:#x} tids={tids:?}");
+                }
+            }
+        }
+    }
+    for shard in &SRW_WAIT_SHARDS {
+        if let Some(map) = shard.0.try_lock() {
+            for (&va, tids) in map.iter() {
+                if !tids.is_empty() {
+                    let _ = writeln!(out, "win64-srw-wait va={va:#x} tids={tids:?}");
+                }
+            }
+        }
+    }
+    for shard in &ADDR_WAIT_SHARDS {
+        if let Some(map) = shard.0.try_lock() {
+            for (&va, tids) in map.iter() {
+                if !tids.is_empty() {
+                    let _ = writeln!(out, "win64-addr-wait va={va:#x} tids={tids:?}");
+                }
+            }
+        }
+    }
+    let (dirty_files, dirty_bytes, flushing_files) = crate::win64_page_cache::dirty_stats();
+    let _ = writeln!(out, "win64-page-cache dirty_files={dirty_files} dirty_bytes={dirty_bytes} flushing={flushing_files}");
     if let Some(engine) = SYNC_ENGINE.try_lock()
         && let Some(sync) = engine.as_ref()
     {
@@ -295,7 +329,7 @@ const SRW_LOCKED: u64 = 1;
 const SRW_WAITERS: u64 = 2;
 const SRW_SHARED_UNIT: u64 = 4;
 const WIN64_MAIN_STACK_BYTES: usize = 16 * 1024 * 1024;
-const WIN64_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
+const WIN64_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TLS_MODULES: usize = 128;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const FILETIME_AT_BOOT: u64 = 134_118_720_000_000_000;
@@ -1415,7 +1449,7 @@ const VA_CACHE_MAX_REGION: u64 = 256 * 1024 * 1024;
 /// 2 MiB commits so giant sparsely-touched virtual arenas never pay eager
 /// allocation or eager zeroing while <=256 MiB regions stay in `va_cache_huge`
 /// with zero page faults and zero eviction shootdowns.
-const VA_LAZY_THRESHOLD: u64 = VA_CACHE_MAX_REGION + 1;
+const VA_LAZY_THRESHOLD: u64 = 16 * 1024 * 1024;
 const VA_CACHE_LAZY_MAX_REGIONS: usize = 16;
 const VA_CACHE_LAZY_MAX_COMMITTED_BYTES: usize = 512 * 1024 * 1024;
 
@@ -1529,6 +1563,99 @@ fn zero_raw_bytes(addr: u64, len: usize) {
     }
 }
 
+static WIN64_RECLAIMING: AtomicBool = AtomicBool::new(false);
+
+/// Dynamic memory-pressure check matching `linux_runtime`: keep freed Win64
+/// VA / large-heap blocks cached only while physical free RAM stays above a
+/// 25% low watermark.
+#[inline]
+fn va_cache_has_headroom(env: &HostEnv, extra_bytes: u64) -> bool {
+    let (total, free) = env.frames.memory_budget();
+    let low_watermark = total / 4;
+    free.saturating_sub(extra_bytes) > low_watermark
+}
+
+/// Non-blocking shrinker invoked under physical frame pressure (`VirtualAlloc`,
+/// `HeapAlloc`, PE commit, or native thread stack allocation). Uses `try_lock`
+/// everywhere so callers holding any Win64 or scheduler lock can never deadlock.
+pub(crate) fn reclaim_memory_on_pressure() -> u64 {
+    let Some(env) = HOST_ENV.get() else {
+        return 0;
+    };
+    if WIN64_RECLAIMING.swap(true, Ordering::AcqRel) {
+        return 0;
+    }
+    let mut reclaimed = 0u64;
+    Frames::drain_prezero_pool();
+    crate::win64_page_cache::clear_clean_cache();
+    reclaimed = reclaimed.saturating_add(crate::file_cache::reclaim_clean_pages(usize::MAX) as u64);
+    reclaimed = reclaimed.saturating_add((crate::folio_pool::try_drain() as u64).saturating_mul(PAGE_BYTES));
+    crate::personality_threads::flush_recycled_stacks(env.host);
+
+    for cpu_cache in &HEAP_LARGE_CPU_CACHE {
+        let drained = if let Some(mut cache) = cpu_cache.0.try_lock() {
+            let bytes = cache.1 as u64;
+            cache.1 = 0;
+            reclaimed = reclaimed.saturating_add(bytes);
+            core::mem::take(&mut cache.0)
+        } else {
+            Vec::new()
+        };
+        for block in drained {
+            block.release(env.host);
+        }
+    }
+    let cached_large = if let Some(mut cache) = HEAP_LARGE_CACHE.try_lock() {
+        let bytes = cache.1 as u64;
+        cache.1 = 0;
+        reclaimed = reclaimed.saturating_add(bytes);
+        core::mem::take(&mut cache.0)
+    } else {
+        Vec::new()
+    };
+    for block in cached_large {
+        block.release(env.host);
+    }
+
+    let (small, huge, lazy) = if let Some(mut guard) = ACTIVE.try_lock() {
+        if let Some(proc_state) = guard.as_mut() {
+            reclaimed = reclaimed
+                .saturating_add(proc_state.va_cache_small_bytes as u64)
+                .saturating_add(proc_state.va_cache_huge_bytes as u64)
+                .saturating_add(proc_state.va_cache_lazy_committed_bytes as u64);
+            proc_state.va_cache_small_bytes = 0;
+            proc_state.va_cache_huge_bytes = 0;
+            proc_state.va_cache_lazy_committed_bytes = 0;
+            (
+                core::mem::take(&mut proc_state.va_cache_small),
+                core::mem::take(&mut proc_state.va_cache_huge),
+                core::mem::take(&mut proc_state.va_cache_lazy),
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        }
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    for region in small {
+        region.backing.release(env.host);
+    }
+    for region in huge {
+        region.backing.release(env.host);
+    }
+    for region in lazy {
+        region.backing.release(env.host);
+    }
+    if let Ok(flushed) = env.host.flush_deferred_retires() {
+        for r in flushed {
+            reclaimed = reclaimed.saturating_add(PAGE_BYTES);
+            r.release();
+        }
+    }
+    WIN64_RECLAIMING.store(false, Ordering::Release);
+    reclaimed
+}
+
 /// Allocate a 2 MiB-aligned `OwnedReservation` backed by native 2 MiB PDEs,
 /// popping each 2 MiB chunk from `PREZERO_2M_POOL` (fast pre-zeroed frames)
 /// instead of requiring large contiguous physical runs or hot-core zeroing.
@@ -1543,12 +1670,27 @@ fn alloc_huge_reservation(env: &HostEnv, huge_bytes: u64) -> Option<OwnedReserva
     };
     let mut res = env.host.reserve_owned(huge_bytes, align).ok()?;
     let mut off = 0u64;
+    let mut reclaimed_once = false;
     while off < huge_bytes {
-        let Ok(phys) = env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES) else {
-            if let Ok(retired) = env.host.retire_reserved(res) {
-                retired.release();
+        let phys = match env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES) {
+            Ok(phys) => phys,
+            Err(_) if !reclaimed_once => {
+                reclaimed_once = true;
+                let _ = reclaim_memory_on_pressure();
+                let Ok(phys) = env.frames.allocate(HUGEPAGE_PAGES, HUGEPAGE_PAGES) else {
+                    if let Ok(retired) = env.host.retire_reserved(res) {
+                        retired.release();
+                    }
+                    return None;
+                };
+                phys
             }
-            return None;
+            Err(_) => {
+                if let Ok(retired) = env.host.retire_reserved(res) {
+                    retired.release();
+                }
+                return None;
+            }
         };
         if env.host.commit_owned_huge(&mut res, off, phys).is_err() {
             if let Ok(retired) = env.host.retire_reserved(res) {
@@ -1857,10 +1999,15 @@ impl Ext4FileBuf {
             {
                 (owner, true)
             } else {
-                let res = env
-                    .host
-                    .reserve_owned(total_bytes, PAGE_BYTES)
-                    .map_err(|_| "reserve-file-buffer-failed")?;
+                let res = match env.host.reserve_owned(total_bytes, PAGE_BYTES) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let _ = reclaim_memory_on_pressure();
+                        env.host
+                            .reserve_owned(total_bytes, PAGE_BYTES)
+                            .map_err(|_| "reserve-file-buffer-failed")?
+                    }
+                };
                 (res, false)
             };
             // Install the owner before committing so Drop retires partial backing on error.
@@ -2040,6 +2187,7 @@ impl WinFileState {
         let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(src.len())?;
         if end > data.len() {
+            data.try_reserve(end - data.len()).ok()?;
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(src);
@@ -2054,6 +2202,9 @@ impl WinFileState {
         let Ok(target) = usize::try_from(new_size) else {
             return false;
         };
+        if target > data.len() && data.try_reserve(target - data.len()).is_err() {
+            return false;
+        }
         data.resize(target, 0);
         self.size = new_size;
         true
@@ -2271,33 +2422,47 @@ fn flush_mapped_view_entry(data: &MappingData, backing: &MappedViewBacking, rel_
         return true;
     }
     let abs_start = (backing.file_offset as usize).saturating_add(rel_off);
-    let snapshot: Vec<u8> = {
-        let guard = buf.lock();
-        if abs_start >= guard.len() {
-            return true;
+    const VIEW_FLUSH_CHUNK: usize = 1024 * 1024;
+    let mut done = 0usize;
+    while done < len {
+        let mut chunk = Vec::new();
+        {
+            let guard = buf.lock();
+            let pos = abs_start.saturating_add(done);
+            if pos >= guard.len() {
+                break;
+            }
+            let end = pos.saturating_add((len - done).min(VIEW_FLUSH_CHUNK)).min(guard.len());
+            let take = end - pos;
+            if chunk.try_reserve_exact(take).is_err() {
+                return false;
+            }
+            chunk.extend_from_slice(&guard[pos..end]);
         }
-        let end = abs_start.saturating_add(len).min(guard.len());
-        guard[abs_start..end].to_vec()
-    };
-    if snapshot.is_empty() {
-        return true;
-    }
-    let target_off = backing.file_offset.saturating_add(rel_off as u64);
-    const LARGE_DIRECT_WRITE_THRESHOLD: usize = 4 * 1024 * 1024;
-    if snapshot.len() > LARGE_DIRECT_WRITE_THRESHOLD {
-        write_large_direct(&backing.path, target_off, &snapshot)
-    } else {
-        let over_limit = crate::win64_page_cache::stage_write(
+        if chunk.is_empty() {
+            break;
+        }
+        let target_off = backing.file_offset.saturating_add((rel_off + done) as u64);
+        match crate::win64_page_cache::try_stage_write(
             &backing.path,
             target_off,
-            &snapshot,
+            &chunk,
             backing.file_size,
-        );
-        if over_limit {
-            flush_page_cache_lru();
+        ) {
+            Some(over_limit) => {
+                if over_limit {
+                    flush_page_cache_lru();
+                }
+            }
+            None => {
+                if !write_large_direct(&backing.path, target_off, &chunk) {
+                    return false;
+                }
+            }
         }
-        true
+        done += chunk.len();
     }
+    true
 }
 
 fn flush_mapped_view_range(addr: u64, bytes: usize) -> bool {
@@ -2513,10 +2678,11 @@ struct Win64Process {
     last_vk_instance: u64,
     vk_instance_refs: u32,
     vk_devices: Vec<(u64, u64, u32)>,
-    vk_surfaces: Vec<(u64, u64)>,
+    vk_surfaces: Vec<(u64, u64, u64)>,
     vk_swapchains: Vec<(u64, u64)>,
     windows: WindowManager,
     native_window_ids: Vec<u64>,
+    subsurface_native_ids: BTreeMap<u64, u64>,
     modules: Vec<LoadedModule>,
     module_index: ModuleIndex,
     stacks: BTreeMap<u64, core::ops::Range<u64>>,
@@ -2984,6 +3150,54 @@ pub(crate) fn reap_finished_on_home(scheduler: &'static Scheduler<'static, Clock
     WORKER_HANDLES_COUNT.store(handles.len(), Ordering::Release);
 }
 
+fn retire_child_images(pid: u32) {
+    let Some(env) = HOST_ENV.get() else { return };
+    let target = u64::from(pid);
+    let retired_regions = {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else { return };
+        if p.pid == target {
+            return;
+        }
+        let mut bases = Vec::new();
+        p.modules.retain(|m| {
+            if m.pid == target {
+                bases.push(m.base);
+                false
+            } else {
+                true
+            }
+        });
+        p.module_index.retire_pid(target);
+        if bases.is_empty() {
+            return;
+        }
+        p.module_tls.retain(|m| m.pid != target);
+        let mut drained = Vec::new();
+        let mut idx = 0usize;
+        while idx < p.regions.len() {
+            if bases.contains(&p.regions[idx].base()) {
+                drained.push(p.regions.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        drained
+    };
+    if retired_regions.is_empty() {
+        return;
+    }
+    let mut total_bytes = 0u64;
+    let count = retired_regions.len();
+    for region in retired_regions {
+        total_bytes = total_bytes.saturating_add(region.len());
+        region.backing.release(env.host);
+    }
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: win64-child-reclaimed pid={pid} images={count} bytes={total_bytes}"
+    ));
+}
+
 fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
     WAIT_SAMPLE.lock().remove(&tid);
     crate::win64_jobs::release_thread(pid, tid);
@@ -3006,6 +3220,7 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
         .unwrap_or_default();
     wake_tids(&woken);
     if let Some((pid, event)) = crate::win64_multiprocess::retire_thread(tid) {
+        crate::win64_multiprocess::retire_pipes(pid);
         crate::win64_user_gdi_ext::USER_OBJECTS.lock().retire(pid);
         if let Some(sync) = SYNC_ENGINE.lock().as_mut() { sync.release_named_handles(pid); }
         release_mappings(pid);
@@ -3016,7 +3231,7 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
         crate::win64_security::retire(pid);
         crate::win64_multiprocess::info::retire(pid);
         crate::win64_jobs::retire(pid);
-        crate::win64_multiprocess::retire_pipes(pid);
+        retire_child_images(pid);
         win64_event(format_args!("retired-child pid={pid}"));
         if event != 0 { let _ = win32_set_event(event); }
     }
@@ -3101,7 +3316,7 @@ struct PthreadWorkerJob {
     is_child_main: bool,
 }
 
-const WORKER_POOL_MAX: usize = 64;
+const WORKER_POOL_MAX: usize = 24;
 const WORKER_POOL_SPIN_ITERS: u32 = 0;
 
 struct PooledWorkerSlot {
@@ -3334,6 +3549,7 @@ fn execute_win64_pthread_job(
     };
     crate::win64_heap::flush_teb(teb_va);
     crate::win64_extended::clear_fls_for_thread(job.tid as u32, teb_va);
+    crate::win64_sysinfo_fs::retire_directory_thread(job.tid as u32);
     if let Some(p) = ACTIVE.lock().as_mut() {
         p.worker_tls.remove(&teb_va);
         p.seh_dispatch_stacks.remove(&teb_va);
@@ -4065,6 +4281,7 @@ fn run_win64_worker(job: PendingWorker) {
     };
     crate::win64_heap::flush_teb(teb_va);
     crate::win64_extended::clear_fls_for_thread(job.tid as u32, teb_va);
+    crate::win64_sysinfo_fs::retire_directory_thread(job.tid as u32);
     drop(tls_pointers);
     drop(tls_data);
     drop(teb);
@@ -4511,10 +4728,15 @@ fn commit_base_chunk(
     pages: usize,
 ) -> Result<usize, &'static str> {
     let mut count = pages.min(511);
+    let mut reclaimed = false;
     let backing = loop {
         match env.frames.allocate(count as u64, 1) {
             Ok(backing) => break backing,
             Err(_) if count > 1 => count /= 2,
+            Err(_) if !reclaimed => {
+                reclaimed = true;
+                let _ = reclaim_memory_on_pressure();
+            }
             Err(_) => return Err("frame-alloc-failed"),
         }
     };
@@ -4532,19 +4754,15 @@ fn commit_huge_range(
     let mut done = 0usize;
     while done < total_pages {
         let remain = total_pages - done;
-        let chunk = if remain >= HUGEPAGE_PAGES as usize {
-            HUGEPAGE_PAGES as usize
+        let chunk = remain.min(HUGEPAGE_PAGES as usize);
+        if let Ok(pages) = env.frames.allocate_view(chunk as u64) {
+            env.host
+                .commit_owned(res, offset + (done as u64) * PAGE_BYTES, pages)
+                .map_err(|_| "huge-commit-owned-failed")?;
+            done += chunk;
         } else {
-            remain
-        };
-        let pages = env
-            .frames
-            .allocate_view(chunk as u64)
-            .map_err(|_| "huge-frame-alloc-failed")?;
-        env.host
-            .commit_owned(res, offset + (done as u64) * PAGE_BYTES, pages)
-            .map_err(|_| "huge-commit-owned-failed")?;
-        done += chunk;
+            done += commit_base_chunk(env, res, offset + (done as u64) * PAGE_BYTES, remain)?;
+        }
     }
     Ok(())
 }
@@ -4668,8 +4886,13 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileB
         if stat.kind == crate::win64_page_cache::CachedFileKind::Directory {
             continue;
         }
-        if let Ok(bytes) = read_ext4_file_mapped(&resolved) {
-            return Some((String::from(&*resolved), bytes));
+        match read_ext4_file_mapped(&resolved) {
+            Ok(bytes) => return Some((String::from(&*resolved), bytes)),
+            Err(err) => {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dll-read-err path={resolved} err={err}"
+                ));
+            }
         }
     }
     None
@@ -5277,7 +5500,9 @@ fn spawn_child_process_impl(
     let mut isolated = if let Some(token) = identity.clone() {
         let child = crate::win64_isolated::Child::prepare(&pe, &full_cmd, &child_exe_dir, token)?;
         // The isolated worker has no handle broker yet.
-        if inherit || std_handles_opt.is_some() { return Err(50); }
+        if inherit || std_handles_opt.is_some() {
+            return Err(50);
+        }
         Some(Box::new(child))
     } else {
         None
@@ -5594,6 +5819,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         vk_swapchains: Vec::new(),
         windows: WindowManager::new(),
         native_window_ids: Vec::new(),
+        subsurface_native_ids: BTreeMap::new(),
         modules: Vec::new(),
         module_index: ModuleIndex::default(),
         suspended_starts: SuspendedStarts::default(),
@@ -5657,6 +5883,18 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     flush_stdout_batch(true);
     if let Some(reg_bytes) = read_ext4_file_opt("/native/win64/registry.bin") {
         let _ = crate::win64_registry::restore_snapshot(&reg_bytes);
+    }
+    let _ = crate::win64_sysinfo_fs::ensure_hosts_file();
+    let dpapi_key = read_ext4_file_opt("/native/win64/dpapi.key")
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .or_else(|| {
+            let mut key = [0u8; 32];
+            crate::arch::entropy::fill(&mut key).ok()?;
+            let _ = write_ext4_file_opt("/native/win64/dpapi.key", &key);
+            Some(key)
+        });
+    if let Some(key) = dpapi_key {
+        let _ = crate::win64_crypto::install_dpapi_key(key);
     }
     set_current_dir_shared(alloc::format!("C:{}", exe_dir.replace('/', "\\")));
     let mut sync = NtSyncEngine::new();
@@ -5881,7 +6119,7 @@ fn retire_process(env: &HostEnv) {
             for &(inst, _, _) in &leftover_vk_devices {
                 if inst != 0 && !instances.contains(&inst) { instances.push(inst); }
             }
-            for &(inst, _) in &leftover_vk_surfaces {
+            for &(inst, _, _) in &leftover_vk_surfaces {
                 if inst != 0 && !instances.contains(&inst) { instances.push(inst); }
             }
             let primary_inst = instances.first().copied().unwrap_or(0) as *mut c_void;
@@ -5914,7 +6152,7 @@ fn retire_process(env: &HostEnv) {
                     destroy(device, ptr::null());
                 }
             }
-            for &(inst_u64, surface) in &leftover_vk_surfaces {
+            for &(inst_u64, surface, _) in &leftover_vk_surfaces {
                 let inst = if inst_u64 != 0 { inst_u64 as *mut c_void } else { primary_inst };
                 if !inst.is_null() {
                     if let Some(raw) = aluminos_window_v1_vulkan_proc(inst, c"vkDestroySurfaceKHR".as_ptr()) {
@@ -6890,7 +7128,7 @@ fn wait_multiple_with_fast(handles: &[u64], wait_all: bool, timeout_ms: u32, tid
 }
 
 fn wait_objects_impl(handles: &[u64], wait_all: bool, timeout_ms: u32, tid: u64) -> u32 {
-    let _detail = if timeout_ms >= 500 && crate::browser_guest::wait_tracing::enabled() {
+    let _detail = if timeout_ms >= 500 {
         Some(WaitDetail::record(tid, handles, timeout_ms))
     } else { None };
     win64_event(format_args!("wait tid={tid} handles={handles:x?} all={wait_all} ms={timeout_ms}"));
@@ -8304,8 +8542,8 @@ fn resolve_native_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::RegisterClassW => win32_register_class_w as *const () as u64,
         Win32Api::RegisterClassExA => win32_register_class_ex_a as *const () as u64,
         Win32Api::RegisterClassExW => win32_register_class_ex_w as *const () as u64,
-        Win32Api::UnregisterClassA => crate::win64_extended::UnregisterClassA as *const () as u64,
-        Win32Api::UnregisterClassW => crate::win64_extended::UnregisterClassW as *const () as u64,
+        Win32Api::UnregisterClassA => crate::win64_user_gdi_ext::UnregisterClassA as *const () as u64,
+        Win32Api::UnregisterClassW => crate::win64_user_gdi_ext::UnregisterClassW as *const () as u64,
         Win32Api::CreateWindowExA => win32_create_window_ex_a as *const () as u64,
         Win32Api::CreateWindowExW => win32_create_window_ex_w as *const () as u64,
         Win32Api::DestroyWindow => win32_destroy_window as *const () as u64,
@@ -8360,9 +8598,8 @@ fn resolve_native_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::RegisterRawInputDevices => win32_register_raw_input_devices as *const () as u64,
         Win32Api::GetRawInputData => win32_get_raw_input_data as *const () as u64,
         Win32Api::MonitorFromWindow => crate::win64_extended::MonitorFromWindow as *const () as u64,
-        Win32Api::GetMonitorInfoA | Win32Api::GetMonitorInfoW => {
-            win32_get_monitor_info as *const () as u64
-        }
+        Win32Api::GetMonitorInfoA => crate::win64_user_gdi_ext::GetMonitorInfoA as *const () as u64,
+        Win32Api::GetMonitorInfoW => crate::win64_user_gdi_ext::GetMonitorInfoW as *const () as u64,
         Win32Api::EnumDisplaySettingsA => {
             crate::win64_extended::EnumDisplaySettingsA as *const () as u64
         }
@@ -8906,8 +9143,14 @@ fn win32_write_file(
                     win32_set_last_error_teb(teb, 8);
                     return 0;
                 }
+                let mut pipe_buf = Vec::new();
+                if pipe_buf.try_reserve_exact(slice.len()).is_err() {
+                    win32_set_last_error_teb(teb, 8);
+                    return 0;
+                }
+                pipe_buf.extend_from_slice(slice);
                 return match crate::win64_multiprocess::submit_io(
-                    handle, overlapped as u64, 0, aluminos_win64::pipe_io::Operation::Write(slice.to_vec()),
+                    handle, overlapped as u64, 0, aluminos_win64::pipe_io::Operation::Write(pipe_buf),
                 ) {
                     Ok(n) => {
                         if !written.is_null() { written.write(n as u32); }
@@ -8992,22 +9235,26 @@ fn win32_write_file(
                     let base_size = f.size;
                     // Stage under `file_arc` lock so concurrent `SetEndOfFile` on this
                     // handle cannot reorder truncate before our staged write.
-                    let over_limit = crate::win64_page_cache::stage_write(
+                    match crate::win64_page_cache::try_stage_write(
                         &f.path,
                         target_offset,
                         slice,
                         base_size,
-                    );
-                    if explicit_offset.is_none() {
-                        f.offset = end_pos;
-                    }
-                    if end_pos > f.size {
-                        f.size = end_pos;
-                    }
-                    if over_limit {
-                        WriteAction::LruFlush
-                    } else {
-                        WriteAction::Done
+                    ) {
+                        Some(over_limit) => {
+                            if explicit_offset.is_none() {
+                                f.offset = end_pos;
+                            }
+                            if end_pos > f.size {
+                                f.size = end_pos;
+                            }
+                            if over_limit {
+                                WriteAction::LruFlush
+                            } else {
+                                WriteAction::Done
+                            }
+                        }
+                        None => WriteAction::LargeDirect(Arc::clone(&f.path), target_offset, end_pos),
                     }
                 }
             };
@@ -9037,6 +9284,7 @@ fn win32_write_file(
             if !overlapped.is_null() && (*overlapped).event != 0 {
                 win32_set_event((*overlapped).event);
             }
+            crate::win64_sysinfo_fs::notify_file_write(handle);
             1
         })
     }
@@ -9055,10 +9303,17 @@ fn win32_set_end_of_file(handle: u64) -> i32 {
         f.cached_folio = None;
         let cur = f.offset;
         if f.is_ram_backed() {
-            return i32::from(f.ram_truncate(cur));
+            let ok = f.ram_truncate(cur);
+            drop(f);
+            if ok {
+                crate::win64_sysinfo_fs::notify_file_write(handle);
+            }
+            return i32::from(ok);
         }
         crate::win64_page_cache::truncate(&f.path, cur);
         f.size = cur;
+        drop(f);
+        crate::win64_sysinfo_fs::notify_file_write(handle);
         1
     })
 }
@@ -9631,10 +9886,21 @@ fn virtual_alloc_inner(
                     };
                     res
                 } else {
-                    let Ok(r) = env.host.reserve_owned(reserve_bytes, align) else {
-                        return 0;
-                    };
-                    r
+                    match env.host.reserve_owned(reserve_bytes, align) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            let _ = reclaim_memory_on_pressure();
+                            let Ok(r) = env.host.reserve_owned(reserve_bytes, align) else {
+                                let (_, free) = env.frames.memory_budget();
+                                crate::application_runtime::log_line(format_args!(
+                                    "AluminOS: win64-va-fail stage=reserve bytes={reserve_bytes} align={align} free_mb={}",
+                                    free / (1024 * 1024)
+                                ));
+                                return 0;
+                            };
+                            r
+                        }
+                    }
                 };
                 if want_commit {
                     let res_commit = if use_huge {
@@ -9642,7 +9908,12 @@ fn virtual_alloc_inner(
                     } else {
                         commit_pe_backing(env, &mut res, reserve_pages)
                     };
-                    if res_commit.is_err() {
+                    if let Err(err) = res_commit {
+                        let (_, free) = env.frames.memory_budget();
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: win64-va-fail stage=commit err={err} bytes={reserve_bytes} free_mb={}",
+                            free / (1024 * 1024)
+                        ));
                         if let Ok(r) = env.host.retire_reserved(res) {
                             r.release();
                         }
@@ -9862,7 +10133,9 @@ fn virtual_free_inner(address: u64, size: usize, free_type: u32) -> i32 {
                         .lazy_chunks
                         .as_deref()
                         .map_or(0, lazy_committed_bytes);
-                    if committed <= VA_CACHE_LAZY_MAX_COMMITTED_BYTES {
+                    if committed <= VA_CACHE_LAZY_MAX_COMMITTED_BYTES
+                        && va_cache_has_headroom(env, committed as u64)
+                    {
                         let mut evicted = Vec::new();
                         while (proc_state.va_cache_lazy.len() >= VA_CACHE_LAZY_MAX_REGIONS
                             || proc_state.va_cache_lazy_committed_bytes + committed
@@ -9897,7 +10170,8 @@ fn virtual_free_inner(address: u64, size: usize, free_type: u32) -> i32 {
                 }
                 let reusable = region.all_backed
                     && region.rw_only
-                    && region.len() <= VA_CACHE_MAX_REGION;
+                    && region.len() <= VA_CACHE_MAX_REGION
+                    && va_cache_has_headroom(env, region.len());
                 if reusable {
                     let rbytes = region.len() as usize;
                     let (cache, cache_bytes, max_bytes) = if region.len() >= HUGEPAGE_BYTES {
@@ -10421,6 +10695,11 @@ fn win32_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
 }
 
 fn win32_wait_for_single_object_ex(handle: u64, timeout_ms: u32, _alertable: i32) -> u32 {
+    if _alertable != 0 {
+        return crate::win64_sysinfo_fs::alertable_wait(timeout_ms, |ms| {
+            win32_wait_for_single_object(handle, ms)
+        });
+    }
     win32_wait_for_single_object(handle, timeout_ms)
 }
 
@@ -10446,6 +10725,11 @@ fn win32_wait_for_multiple_objects_ex(
     timeout_ms: u32,
     _alertable: i32,
 ) -> u32 {
+    if _alertable != 0 {
+        return crate::win64_sysinfo_fs::alertable_wait(timeout_ms, |ms| {
+            win32_wait_for_multiple_objects(count, handles_ptr, wait_all, ms)
+        });
+    }
     win32_wait_for_multiple_objects(count, handles_ptr, wait_all, timeout_ms)
 }
 
@@ -11410,7 +11694,12 @@ fn win32_read_file(
                 && !crate::win64_page_cache::has_pending_write(&path)
             {
                 let folio_hit = crate::file_cache::try_read(key, offset, dst);
-                if folio_hit.hit {
+                if folio_hit.hit
+                    && (folio_hit.bytes == dst.len()
+                        || folio_hit
+                            .logical_size
+                            .is_some_and(|sz| offset.saturating_add(folio_hit.bytes as u64) >= sz))
+                {
                     let avail = folio_hit.bytes;
                     if overlapped.is_null() {
                         file_arc.state.lock().offset = offset.saturating_add(avail as u64);
@@ -11602,6 +11891,7 @@ fn win32_read_file(
             if !overlapped.is_null() && (*overlapped).event != 0 {
                 win32_set_event((*overlapped).event);
             }
+            crate::win64_sysinfo_fs::notify_file_write(handle);
             1
         })
     }
@@ -11969,9 +12259,12 @@ fn win32_get_proc_address(module: u64, name: *const u8) -> u64 {
                 let res = resolve_win32_symbol(dll, &sym).unwrap_or(0);
                 if res == 0 { win32_set_last_error_teb(teb_va, 127); }
                 if res == 0 && !sym.starts_with("wine_") {
-                    crate::application_runtime::log_line(format_args!(
-                        "AluminOS: win64-gpa-miss dll={dll} sym={sym}"
-                    ));
+                    static GPA_MISS_LOG_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if GPA_MISS_LOG_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: win64-gpa-miss dll={dll} sym={sym}"
+                        ));
+                    }
                 }
                 return res;
             }
@@ -12100,7 +12393,13 @@ fn alloc_mapped_heap_block(env: &HostEnv, size: usize) -> Option<(HeapBlock, boo
             }
         }
     }
-    let mut res = env.host.reserve_owned(bucket as u64, PAGE_BYTES).ok()?;
+    let mut res = match env.host.reserve_owned(bucket as u64, PAGE_BYTES) {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = reclaim_memory_on_pressure();
+            env.host.reserve_owned(bucket as u64, PAGE_BYTES).ok()?
+        }
+    };
     // The frame owner zeroes every page before publication.
     if commit_pe_backing(env, &mut res, bucket / PAGE_BYTES as usize).is_err() {
         if let Ok(retired) = env.host.retire_reserved(res) {
@@ -12250,6 +12549,7 @@ fn heap_free_inner(_heap: u64, _flags: u32, ptr_val: u64) -> i32 {
                     HEAP_LARGE_COUNT.fetch_sub(1, Ordering::Release);
                     if !matches!(b.backing, HeapBacking::Slab)
                         && b.capacity <= HEAP_LARGE_CACHE_MAX_BLOCK
+                        && va_cache_has_headroom(env, b.capacity as u64)
                     {
                         if b.capacity <= HEAP_LARGE_CPU_MAX_BLOCK {
                             if let Some(cpu) = crate::arch::runtime::current_cpu_index().filter(|&c| c < 64) {
@@ -13102,6 +13402,7 @@ fn win32_register_class_a(wc: *const u8) -> u16 {
     unsafe {
         with_kernel_gs(|_| {
             if wc.is_null() {
+                cp2077::error(87);
                 return 0;
             }
             let style = (wc as *const u32).read();
@@ -13109,12 +13410,10 @@ fn win32_register_class_a(wc: *const u8) -> u16 {
             let instance = (wc.add(0x18) as *const u64).read();
             let name_ptr = (wc.add(0x40) as *const *const u8).read();
             let Some(name) = read_ansi_string(name_ptr, 256) else {
+                cp2077::error(87);
                 return 0;
             };
-            ACTIVE
-                .lock()
-                .as_mut()
-                .map_or(0, |p| p.windows.register_class(win32_get_current_process_id(), &name, wnd_proc, instance, style))
+            cp2077::register_class(&name, wnd_proc, instance, style)
         })
     }
 }
@@ -13123,6 +13422,7 @@ fn win32_register_class_w(wc: *const u8) -> u16 {
     unsafe {
         with_kernel_gs(|_| {
             if wc.is_null() {
+                cp2077::error(87);
                 return 0;
             }
             let style = (wc as *const u32).read();
@@ -13130,12 +13430,10 @@ fn win32_register_class_w(wc: *const u8) -> u16 {
             let instance = (wc.add(0x18) as *const u64).read();
             let name_ptr = (wc.add(0x40) as *const *const u16).read();
             let Some(name) = read_wide_string(name_ptr, 256) else {
+                cp2077::error(87);
                 return 0;
             };
-            ACTIVE
-                .lock()
-                .as_mut()
-                .map_or(0, |p| p.windows.register_class(win32_get_current_process_id(), &name, wnd_proc, instance, style))
+            cp2077::register_class(&name, wnd_proc, instance, style)
         })
     }
 }
@@ -13144,6 +13442,7 @@ fn win32_register_class_ex_a(wc: *const u8) -> u16 {
     unsafe {
         with_kernel_gs(|_| {
             if wc.is_null() {
+                cp2077::error(87);
                 return 0;
             }
             let style = (wc.add(0x04) as *const u32).read();
@@ -13151,12 +13450,10 @@ fn win32_register_class_ex_a(wc: *const u8) -> u16 {
             let instance = (wc.add(0x18) as *const u64).read();
             let name_ptr = (wc.add(0x40) as *const *const u8).read();
             let Some(name) = read_ansi_string(name_ptr, 256) else {
+                cp2077::error(87);
                 return 0;
             };
-            ACTIVE
-                .lock()
-                .as_mut()
-                .map_or(0, |p| p.windows.register_class(win32_get_current_process_id(), &name, wnd_proc, instance, style))
+            cp2077::register_class(&name, wnd_proc, instance, style)
         })
     }
 }
@@ -13165,6 +13462,7 @@ fn win32_register_class_ex_w(wc: *const u8) -> u16 {
     unsafe {
         with_kernel_gs(|_| {
             if wc.is_null() {
+                cp2077::error(87);
                 return 0;
             }
             let style = (wc.add(0x04) as *const u32).read();
@@ -13172,12 +13470,10 @@ fn win32_register_class_ex_w(wc: *const u8) -> u16 {
             let instance = (wc.add(0x18) as *const u64).read();
             let name_ptr = (wc.add(0x40) as *const *const u16).read();
             let Some(name) = read_wide_string(name_ptr, 256) else {
+                cp2077::error(87);
                 return 0;
             };
-            ACTIVE
-                .lock()
-                .as_mut()
-                .map_or(0, |p| p.windows.register_class(win32_get_current_process_id(), &name, wnd_proc, instance, style))
+            cp2077::register_class(&name, wnd_proc, instance, style)
         })
     }
 }
@@ -13286,6 +13582,7 @@ fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
             if visible && id != 0 && !matches!(cmd, 4 | 7 | 8) {
                 p.windows.foreground_hwnd = hwnd;
                 p.windows.focus_hwnd = hwnd;
+                p.windows.raise_window(hwnd);
             } else if !visible {
                 if p.windows.foreground_hwnd == hwnd { p.windows.foreground_hwnd = 0; }
                 if p.windows.focus_hwnd == hwnd { p.windows.focus_hwnd = 0; }
@@ -13294,15 +13591,51 @@ fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
         };
         if old != visible {
             if id != 0 { sync_window_presentation(hwnd, id, true); }
+            sync_subsurfaces_for(hwnd);
             window_changed(teb, hwnd, true, false, visible);
         }
         i32::from(old)
     })
 }
 
-fn win32_def_window_proc(hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> i64 {
+fn win32_def_window_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> i64 {
+    use aluminos_win64::window::{HTCAPTION, HTCLIENT, SC_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SYSCOMMAND};
     if msg == WM_NCCREATE {
         return 1;
+    }
+    if msg == WM_NCCALCSIZE && lparam != 0 {
+        crate::win64_extended::kernel(|_| {
+            let frame = ACTIVE
+                .lock()
+                .as_ref()
+                .and_then(|p| p.windows.get(hwnd).map(|w| w.default_frame(96)));
+            if let (Some(frame), Some(mut r)) = (frame, crate::win64_extended::get::<WinRect>(lparam)) {
+                r.left = r.left.saturating_sub(frame.left);
+                r.top = r.top.saturating_sub(frame.top);
+                r.right = r.right.saturating_sub(frame.right);
+                r.bottom = r.bottom.saturating_sub(frame.bottom);
+                crate::win64_extended::put(lparam, r);
+            }
+        });
+        return 0;
+    }
+    if msg == WM_NCHITTEST {
+        return HTCLIENT;
+    }
+    if (msg == WM_NCLBUTTONDOWN && wparam == HTCAPTION as u64)
+        || (msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_MOVE)
+    {
+        crate::win64_extended::kernel(|_| {
+            let nid = ACTIVE
+                .lock()
+                .as_ref()
+                .and_then(|p| p.windows.get(hwnd).map(|w| w.native_id))
+                .unwrap_or(0);
+            if nid != 0 {
+                crate::native_application::begin_window_move(nid);
+            }
+        });
+        return 0;
     }
     if msg == aluminos_win64::window::WM_PAINT {
         crate::win64_extended::kernel(|_| cp2077::validate(hwnd, None));
@@ -13451,16 +13784,58 @@ fn win32_dispatch_message(msg_ptr: *const WinMsg) -> i64 {
                     teb_va,
                 ) as i64;
             }
-            let wnd_proc = ACTIVE
-                .lock()
-                .as_ref()
-                .and_then(|p| p.windows.get(msg.hwnd).map(|w| w.wnd_proc))
-                .unwrap_or(0);
+            let (wnd_proc, csd_drag) = {
+                let guard = ACTIVE.lock();
+                let Some(p) = guard.as_ref() else { return 0 };
+                let proc = p.windows.get(msg.hwnd).map(|w| w.wnd_proc).unwrap_or(0);
+                let drag = if msg.message == WM_LBUTTONDOWN {
+                    let mut cur = msg.hwnd;
+                    let mut depth = 0usize;
+                    let mut found = None;
+                    while cur != 0 && depth < 16 {
+                        depth += 1;
+                        let Some(w) = p.windows.get(cur) else { break };
+                        if w.native_id != 0 {
+                            if w.uses_client_decorations() && w.wnd_proc != 0 {
+                                found = Some((cur, w.wnd_proc, w.native_id));
+                            }
+                            break;
+                        }
+                        cur = w.parent;
+                    }
+                    found
+                } else {
+                    None
+                };
+                (proc, drag)
+            };
+            if let Some((top_hwnd, top_proc, native_id)) = csd_drag {
+                let screen_lp = ((msg.pt.y as u16 as u64) << 16) | (msg.pt.x as u16 as u64);
+                let hit = call_wndproc(
+                    top_proc,
+                    top_hwnd,
+                    aluminos_win64::window::WM_NCHITTEST,
+                    0,
+                    screen_lp,
+                    teb_va,
+                ) as i64;
+                if hit == aluminos_win64::window::HTCAPTION {
+                    crate::native_application::begin_window_move(native_id);
+                    return call_wndproc(
+                        top_proc,
+                        top_hwnd,
+                        aluminos_win64::window::WM_NCLBUTTONDOWN,
+                        aluminos_win64::window::HTCAPTION as u64,
+                        screen_lp,
+                        teb_va,
+                    ) as i64;
+                }
+            }
             if wnd_proc != 0 {
-                call_win64_callback(
+                call_wndproc(
                     wnd_proc,
                     msg.hwnd,
-                    u64::from(msg.message),
+                    msg.message,
                     msg.wparam,
                     msg.lparam,
                     teb_va,
@@ -13523,21 +13898,21 @@ fn win32_post_message(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> i32 
 
 fn win32_get_client_rect(hwnd:u64, out:u64) -> i32 {
     if hwnd == DESKTOP_WINDOW { return win32_get_window_rect(hwnd, out); }
-    crate::win64_extended::kernel(|_| {
-        let rect=ACTIVE.lock().as_ref().and_then(|p|p.windows.get(hwnd).map(|w|w.client_rect()));
-        i32::from(rect.is_some_and(|r|crate::win64_extended::put(out,r)))
+    crate::win64_extended::kernel(|teb| {
+        let rect = ACTIVE.lock().as_ref().and_then(|p| p.windows.get(hwnd).map(|w| w.client_rect()));
+        i32::from(rect.is_some_and(|r| crate::win64_extended::put(out, scale_rect_to_thread(r, teb))))
     })
 }
 
 fn win32_get_window_rect(hwnd:u64,out:u64)->i32 {
-    crate::win64_extended::kernel(|_| {
+    crate::win64_extended::kernel(|teb| {
         let rect = if hwnd == DESKTOP_WINDOW {
             let (w, h) = physical_output_size();
             Some(WinRect { left: 0, top: 0, right: w as i32, bottom: h as i32 })
         } else {
             ACTIVE.lock().as_ref().and_then(|p|p.windows.screen_rect(hwnd))
         };
-        i32::from(rect.is_some_and(|r|crate::win64_extended::put(out,r)))
+        i32::from(rect.is_some_and(|r| crate::win64_extended::put(out, scale_rect_to_thread(r, teb))))
     })
 }
 
@@ -13617,7 +13992,7 @@ fn win32_set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
                     -16 => {
                         let new_style = value as u32;
                         let old = core::mem::replace(&mut w.style, new_style);
-                        let update = (w.native_id != 0 && old != new_style)
+                        let update = (old != new_style)
                             .then_some((w.native_id, (old ^ new_style) & 0x1000_0000 != 0));
                         (i64::from(old), update)
                     }
@@ -13627,7 +14002,12 @@ fn win32_set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
                 }
             };
             if let Some((native_id, changed)) = presentation {
-                sync_window_presentation(hwnd, native_id, changed);
+                if native_id != 0 {
+                    sync_window_presentation(hwnd, native_id, changed);
+                }
+                if changed {
+                    sync_subsurfaces_for(hwnd);
+                }
             }
             prev
         })
@@ -13635,12 +14015,12 @@ fn win32_set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
 }
 
 fn win32_get_system_metrics(index:i32)->i32 {
-    crate::win64_extended::kernel(|_|aluminos_win64::window::metric(index,96,primary_output_size()))
+    crate::win64_extended::kernel(|teb| aluminos_win64::window::metric(index, 96, thread_output_size(teb)))
 }
 
 fn win32_get_cursor_pos(out: *mut WinPoint) -> i32 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             if out.is_null() {
                 return 0;
             }
@@ -13648,7 +14028,10 @@ fn win32_get_cursor_pos(out: *mut WinPoint) -> i32 {
                 .lock()
                 .as_ref()
                 .map_or(WinPoint::default(), |p| p.windows.cursor_pos);
-            out.write(pt);
+            out.write(WinPoint {
+                x: scale_physical_to_thread(pt.x, teb),
+                y: scale_physical_to_thread(pt.y, teb),
+            });
             1
         })
     }
@@ -13656,9 +14039,12 @@ fn win32_get_cursor_pos(out: *mut WinPoint) -> i32 {
 
 fn win32_set_cursor_pos(x: i32, y: i32) -> i32 {
     unsafe {
-        with_kernel_gs(|_| {
+        with_kernel_gs(|teb| {
             if let Some(p) = ACTIVE.lock().as_mut() {
-                p.windows.cursor_pos = WinPoint { x, y };
+                p.windows.cursor_pos = WinPoint {
+                    x: scale_thread_to_physical(x, teb),
+                    y: scale_thread_to_physical(y, teb),
+                };
             }
             1
         })
@@ -13846,40 +14232,6 @@ fn win32_get_key_state(vk: i32) -> i16 {
     }
 }
 
-fn win32_get_monitor_info(_mon: u64, info: *mut u8) -> i32 {
-    unsafe {
-        with_kernel_gs(|_| {
-            if info.is_null() {
-                return 0;
-            }
-            let cb_size = (info as *const u32).read();
-            let (w, h) = primary_output_size();
-            let rect = WinRect {
-                left: 0,
-                top: 0,
-                right: w as i32,
-                bottom: h as i32,
-            };
-            (info.add(4) as *mut WinRect).write(rect);
-            (info.add(20) as *mut WinRect).write(rect);
-            (info.add(36) as *mut u32).write(1); // MONITORINFOF_PRIMARY
-            if cb_size >= 104 {
-                // MONITORINFOEXW: write "\\.\DISPLAY1\0" at offset +40
-                let dev: [u16; 13] = [
-                    b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16,
-                    b'D' as u16, b'I' as u16, b'S' as u16, b'P' as u16,
-                    b'L' as u16, b'A' as u16, b'Y' as u16, b'1' as u16, 0,
-                ];
-                ptr::copy_nonoverlapping(dev.as_ptr(), info.add(40) as *mut u16, dev.len());
-            } else if cb_size >= 72 {
-                let dev = b"\\\\.\\DISPLAY1\0";
-                ptr::copy_nonoverlapping(dev.as_ptr(), info.add(40), dev.len());
-            }
-            1
-        })
-    }
-}
-
 fn win32_get_device_caps(_hdc: u64, index: i32) -> i32 {
     unsafe {
         with_kernel_gs(|_| {
@@ -13888,7 +14240,7 @@ fn win32_get_device_caps(_hdc: u64, index: i32) -> i32 {
                 8 => w as i32,   // HORZRES
                 10 => h as i32,  // VERTRES
                 12 => 32,        // BITSPIXEL
-                88 | 90 => 96,   // LOGPIXELSX / LOGPIXELSY
+                88 | 90 => effective_process_dpi() as i32, // LOGPIXELSX / LOGPIXELSY
                 116 => 60,       // VREFRESH
                 _ => 0,
             }
@@ -14320,11 +14672,44 @@ fn win32_vk_create_win32_surface(
                 return -3;
             }
             let info = info_ptr.read();
-            let native_id = ACTIVE
+            let mut native_id = ACTIVE
                 .lock()
                 .as_ref()
-                .and_then(|p| p.windows.presentation_id(info.hwnd))
+                .and_then(|p| {
+                    p.windows
+                        .presentation_id(info.hwnd)
+                        .or_else(|| p.subsurface_native_ids.get(&info.hwnd).copied())
+                })
                 .unwrap_or(0);
+            if native_id == 0 {
+                let sub = ACTIVE
+                    .lock()
+                    .as_ref()
+                    .and_then(|p| p.windows.subsurface_layout(info.hwnd));
+                if let Some((parent_nid, clipped, (own_w, own_h), visible)) = sub {
+                    let mut geom = Geometry {
+                        x: 0,
+                        y: 0,
+                        width: own_w.max(1),
+                        height: own_h.max(1),
+                    };
+                    let created = aluminos_window_v1_create(c"subsurface".as_ptr(), &mut geom);
+                    if created != 0 {
+                        let rect = aluminos_scene::Rect {
+                            x: clipped.left,
+                            y: clipped.top,
+                            width: clipped.right.saturating_sub(clipped.left).max(0) as u32,
+                            height: clipped.bottom.saturating_sub(clipped.top).max(0) as u32,
+                        };
+                        crate::desktop_window::set_subsurface(created, parent_nid, rect, visible);
+                        if let Some(p) = ACTIVE.lock().as_mut() {
+                            p.subsurface_native_ids.insert(info.hwnd, created);
+                            p.native_window_ids.push(created);
+                        }
+                        native_id = created;
+                    }
+                }
+            }
             if native_id == 0 {
                 crate::application_runtime::log_line(format_args!(
                     "AluminOS: win64-vk-surface hwnd={:#x} native_id=0 rc=-1000000000",
@@ -14336,7 +14721,7 @@ fn win32_vk_create_win32_surface(
             if rc == 0 {
                 let surface = p_surface.read();
                 if let Some(p) = ACTIVE.lock().as_mut() {
-                    p.vk_surfaces.push((instance as u64, surface));
+                    p.vk_surfaces.push((instance as u64, surface, native_id));
                 }
             }
             crate::application_runtime::log_line(format_args!(
@@ -14364,14 +14749,14 @@ fn win32_vk_destroy_surface(instance: *mut c_void, surface: u64, _allocator: *co
                     .map_or(0, |p| {
                         p.vk_surfaces
                             .iter()
-                            .find(|&&(_, s)| s == surface)
-                            .map(|&(i, _)| i)
+                            .find(|&&(_, s, _)| s == surface)
+                            .map(|&(i, _, _)| i)
                             .filter(|&i| i != 0)
                             .unwrap_or(p.last_vk_instance)
                     }) as *mut c_void
             };
             if let Some(p) = ACTIVE.lock().as_mut() {
-                p.vk_surfaces.retain(|&(_, s)| s != surface);
+                p.vk_surfaces.retain(|&(_, s, _)| s != surface);
             }
             if !inst.is_null() {
                 if let Some(raw) = aluminos_window_v1_vulkan_proc(inst, c"vkDestroySurfaceKHR".as_ptr()) {
@@ -15678,7 +16063,7 @@ fn win32_enum_display_monitors(_hdc: u64, _clip: u64, callback: u64, data: u64) 
     }
     unsafe {
         with_kernel_gs(|teb_va| {
-            let (w, h) = primary_output_size();
+            let (w, h) = thread_output_size(teb_va);
             let mut rect = WinRect {
                 left: 0,
                 top: 0,
@@ -15781,29 +16166,93 @@ fn win32_set_window_pos(
 ) -> i32 {
     unsafe {
         with_kernel_gs(|teb| {
-            let sync = if let Some(w) = ACTIVE.lock().as_mut().and_then(|p| p.windows.get_mut(hwnd)) {
-                let old_size = (w.width, w.height);
-                if (flags & 0x0002) == 0 {
-                    // !SWP_NOMOVE
-                    w.x = x;
-                    w.y = y;
+            let sx = scale_thread_to_physical(x, teb);
+            let sy = scale_thread_to_physical(y, teb);
+            let scx = scale_thread_to_physical(cx, teb);
+            let scy = scale_thread_to_physical(cy, teb);
+            let sync = if let Some(p) = ACTIVE.lock().as_mut() {
+                if (flags & 0x0004) == 0 {
+                    // !SWP_NOZORDER
+                    p.windows.set_z_order(hwnd, _insert_after);
                 }
-                if (flags & 0x0001) == 0 && cx > 0 && cy > 0 {
-                    // !SWP_NOSIZE
-                    w.width = cx as u32;
-                    w.height = cy as u32;
+                if let Some(w) = p.windows.get_mut(hwnd) {
+                    let old_pos = (w.x, w.y);
+                    let old_size = (w.width, w.height);
+                    if (flags & 0x0002) == 0 {
+                        // !SWP_NOMOVE
+                        w.x = sx;
+                        w.y = sy;
+                    }
+                    if (flags & 0x0001) == 0 && scx > 0 && scy > 0 {
+                        // !SWP_NOSIZE
+                        w.width = scx as u32;
+                        w.height = scy as u32;
+                    }
+                    let was_visible = w.visible();
+                    if flags & 0x0080 != 0 { w.set_visible(false); }
+                    else if flags & 0x0040 != 0 { w.set_visible(true); }
+                    let moved = old_pos != (w.x, w.y);
+                    let resized = old_size != (w.width, w.height);
+                    let vis_changed = was_visible != w.visible();
+                    let mut wp_flags = flags & !0x0003;
+                    if !resized { wp_flags |= 0x0001; }
+                    if !moved { wp_flags |= 0x0002; }
+                    if vis_changed { wp_flags |= 0x8000; }
+                    Some((
+                        w.native_id,
+                        vis_changed,
+                        resized,
+                        moved,
+                        (w.x, w.y, w.width as i32, w.height as i32, wp_flags, w.wnd_proc, w.owner_tid),
+                        native_client_geometry(w),
+                    ))
+                } else {
+                    None
                 }
-                let was_visible = w.visible();
-                if flags & 0x0080 != 0 { w.set_visible(false); }
-                else if flags & 0x0040 != 0 { w.set_visible(true); }
-                Some((w.native_id, was_visible != w.visible(), old_size != (w.width, w.height), Geometry { x: w.x, y: w.y, width: w.width, height: w.height }))
             } else {
                 None
             };
-            if let Some((native_id, changed, resized, mut geom)) = sync {
+            if let Some((native_id, changed, resized, moved, (wx, wy, ww, wh, wp_flags, wnd_proc, owner), geom)) = sync {
+                if native_id != 0 && (resized || (flags & 0x0020) != 0) {
+                    probe_nc_calcsize(teb, hwnd);
+                }
                 if native_id != 0 && geom.width > 0 && geom.height > 0 {
-                    aluminos_window_v1_geometry(native_id, &mut geom);
                     sync_window_presentation(hwnd, native_id, changed);
+                }
+                if changed || resized || moved {
+                    sync_subsurfaces_for(hwnd);
+                }
+                if (changed || resized || moved) && wnd_proc != 0 && teb != 0 && current_win64_tid(teb) == owner {
+                    #[repr(C)]
+                    #[derive(Clone, Copy)]
+                    struct WindowPos {
+                        hwnd: u64,
+                        insert_after: u64,
+                        x: i32,
+                        y: i32,
+                        cx: i32,
+                        cy: i32,
+                        flags: u32,
+                        _pad: u32,
+                    }
+                    let wp = cp2077::alloc(core::mem::size_of::<WindowPos>(), false);
+                    if wp != 0 {
+                        let _ = crate::win64_extended::put(
+                            wp,
+                            WindowPos {
+                                hwnd,
+                                insert_after: _insert_after,
+                                x: wx,
+                                y: wy,
+                                cx: ww,
+                                cy: wh,
+                                flags: wp_flags,
+                                _pad: 0,
+                            },
+                        );
+                        call_wndproc(wnd_proc, hwnd, 0x0047, 0, wp, teb);
+                        let _ = cp2077::free(wp);
+                    }
                 }
                 if changed || resized {
                     window_changed(teb, hwnd, changed, resized, flags & 8 == 0);
@@ -15972,16 +16421,34 @@ const _: () = {
 
 // Called with kernel GS and without the process or GDI locks.
 fn remove_window(hwnd: u64) -> bool {
-    let nid = {
+    let nids = {
         let mut guard = ACTIVE.lock();
         let Some(p) = guard.as_mut() else { return false };
+        let affected: Vec<u64> = p
+            .subsurface_native_ids
+            .keys()
+            .copied()
+            .filter(|&sub| sub == hwnd || p.windows.is_child(hwnd, sub))
+            .collect();
         let Some(id) = p.windows.destroy_window(hwnd) else { return false };
-        p.native_window_ids.retain(|&x| x != id);
-        id
+        let mut nids = Vec::new();
+        if id != 0 {
+            p.native_window_ids.retain(|&x| x != id);
+            nids.push(id);
+        }
+        for sub in affected {
+            if let Some(sub_nid) = p.subsurface_native_ids.remove(&sub) {
+                p.native_window_ids.retain(|&x| x != sub_nid);
+                nids.push(sub_nid);
+            }
+        }
+        nids
     };
     crate::win64_user_gdi_ext::retire_timers(Some(hwnd), 0);
     crate::win64_gdi::forget_window(hwnd);
-    if nid != 0 { unsafe { aluminos_window_v1_destroy(nid) }; }
+    for nid in nids {
+        unsafe { aluminos_window_v1_destroy(nid) };
+    }
     true
 }
 
@@ -16004,7 +16471,7 @@ fn window_changed(teb: u64, hwnd: u64, show: bool, size: bool, repaint: bool) {
             (w.wnd_proc, w.owner_tid, wp, lp)
         };
         if teb != 0 && current_win64_tid(teb) == owner {
-            crate::win64_extended::callback(proc, [hwnd, u64::from(msg), wparam, lparam], teb);
+            call_wndproc(proc, hwnd, msg, wparam, lparam, teb);
         } else {
             win32_post_message(hwnd, msg, wparam, lparam);
         }
@@ -16012,17 +16479,220 @@ fn window_changed(teb: u64, hwnd: u64, show: bool, size: bool, repaint: bool) {
     if repaint && cp2077::window_visible(hwnd) { cp2077::invalidate(hwnd, None, true); }
 }
 
-fn sync_window_presentation(hwnd: u64, id: u64, visibility_changed: bool) {
-    let output = primary_output_size();
-    let (visible, fullscreen) = {
+pub(crate) fn thread_dpi_unaware_scale(teb: u64) -> Option<u32> {
+    let local = if teb != 0 {
+        crate::win64_extended::get::<i32>(teb + aluminos_win64::teb::TEB_DPI_CONTEXT).unwrap_or(0)
+    } else {
+        0
+    };
+    let ctx = aluminos_win64::teb::effective_dpi_context(
+        local,
+        crate::win64_shell_net::process_dpi_context(),
+    );
+    let dpi = crate::desktop_window::desktop_dpi();
+    (dpi > 96 && aluminos_win64::teb::dpi_awareness(ctx) == Some(0)).then_some(dpi)
+}
+
+pub(crate) fn scale_thread_to_physical(v: i32, teb: u64) -> i32 {
+    match thread_dpi_unaware_scale(teb) {
+        Some(dpi) => (i64::from(v) * i64::from(dpi) / 96) as i32,
+        None => v,
+    }
+}
+
+pub(crate) fn scale_physical_to_thread(v: i32, teb: u64) -> i32 {
+    match thread_dpi_unaware_scale(teb) {
+        Some(dpi) => (i64::from(v) * 96 / i64::from(dpi)) as i32,
+        None => v,
+    }
+}
+
+fn scale_rect_to_thread(r: WinRect, teb: u64) -> WinRect {
+    WinRect {
+        left: scale_physical_to_thread(r.left, teb),
+        top: scale_physical_to_thread(r.top, teb),
+        right: scale_physical_to_thread(r.right, teb),
+        bottom: scale_physical_to_thread(r.bottom, teb),
+    }
+}
+
+pub(crate) fn thread_output_size(teb: u64) -> (u32, u32) {
+    let (w, h) = primary_output_size();
+    match thread_dpi_unaware_scale(teb) {
+        Some(dpi) => ((w * 96 / dpi).max(1), (h * 96 / dpi).max(1)),
+        None => (w, h),
+    }
+}
+
+pub(crate) fn call_wndproc(
+    wnd_proc: u64,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+    teb: u64,
+) -> u64 {
+    if wnd_proc == 0 || teb == 0 {
+        return 0;
+    }
+    let prev = crate::win64_extended::get::<i32>(teb + aluminos_win64::teb::TEB_DPI_CONTEXT).unwrap_or(0);
+    let win_ctx = ACTIVE.lock().as_ref().and_then(|p| p.windows.get(hwnd).map(|w| w.dpi_context));
+    if let Some(ctx) = win_ctx && ctx != 0 {
+        let _ = crate::win64_extended::put(teb + aluminos_win64::teb::TEB_DPI_CONTEXT, ctx);
+    }
+    let result = crate::win64_extended::callback(wnd_proc, [hwnd, u64::from(msg), wparam, lparam], teb);
+    if win_ctx.is_some() {
+        let _ = crate::win64_extended::put(teb + aluminos_win64::teb::TEB_DPI_CONTEXT, prev);
+    }
+    result
+}
+
+pub(crate) fn effective_process_dpi() -> u32 {
+    let ctx = crate::win64_shell_net::process_dpi_context();
+    if aluminos_win64::teb::dpi_awareness(ctx).unwrap_or(0) == 0 {
+        96
+    } else {
+        crate::desktop_window::desktop_dpi()
+    }
+}
+
+pub(crate) fn window_effective_dpi(hwnd: u64) -> u32 {
+    let ctx = ACTIVE
+        .lock()
+        .as_ref()
+        .and_then(|p| p.windows.get(hwnd).map(|w| w.dpi_context))
+        .unwrap_or_else(crate::win64_shell_net::process_dpi_context);
+    if aluminos_win64::teb::dpi_awareness(ctx).unwrap_or(0) == 0 {
+        96
+    } else {
+        crate::desktop_window::desktop_dpi()
+    }
+}
+
+pub(crate) fn set_dwm_frame_extended(hwnd: u64, extended: bool) {
+    let native_id = {
+        let mut guard = ACTIVE.lock();
+        let Some(w) = guard.as_mut().and_then(|p| p.windows.get_mut(hwnd)) else { return };
+        w.dwm_extended = extended;
+        w.native_id
+    };
+    if native_id != 0 {
+        sync_window_presentation(hwnd, native_id, false);
+    }
+}
+
+pub(crate) fn window_screen_rect(hwnd: u64) -> Option<WinRect> {
+    ACTIVE.lock().as_ref()?.windows.screen_rect(hwnd)
+}
+
+fn probe_nc_calcsize(teb: u64, hwnd: u64) {
+    if teb == 0 {
+        return;
+    }
+    let (wnd_proc, owner, proposed) = {
         let guard = ACTIVE.lock();
         let Some(w) = guard.as_ref().and_then(|p| p.windows.get(hwnd)) else { return };
-        (w.visible(), w.borderless_fullscreen(output))
+        if w.native_id == 0 || w.wnd_proc == 0 || w.width == 0 || w.height == 0 {
+            return;
+        }
+        let proposed = WinRect {
+            left: w.x,
+            top: w.y,
+            right: w.x.saturating_add(w.width as i32),
+            bottom: w.y.saturating_add(w.height as i32),
+        };
+        (w.wnd_proc, w.owner_tid, proposed)
     };
+    if current_win64_tid(teb) != owner {
+        return;
+    }
+    let params = cp2077::alloc(64, true);
+    if params == 0 {
+        return;
+    }
+    crate::win64_extended::put(params, [proposed, proposed, proposed]);
+    crate::win64_extended::put(params + 48, 0u64);
+    crate::win64_extended::callback(
+        wnd_proc,
+        [hwnd, u64::from(aluminos_win64::window::WM_NCCALCSIZE), 1, params],
+        teb,
+    );
+    let returned = crate::win64_extended::get::<WinRect>(params).unwrap_or(proposed);
+    cp2077::free(params);
+    let native_id = {
+        let mut guard = ACTIVE.lock();
+        let Some(w) = guard.as_mut().and_then(|p| p.windows.get_mut(hwnd)) else { return };
+        w.apply_nc_calcsize(proposed, returned);
+        w.native_id
+    };
+    if native_id != 0 {
+        sync_window_presentation(hwnd, native_id, false);
+    }
+}
+
+fn native_client_geometry(w: &aluminos_win64::window::WindowState) -> Geometry {
+    let client = w.client_rect();
+    let width = if client.right > 0 { client.right as u32 } else { w.width };
+    let height = if client.bottom > 0 { client.bottom as u32 } else { w.height };
+    Geometry { x: w.x, y: w.y, width, height }
+}
+
+fn set_native_geometry(id: u64, geom: &mut Geometry) {
+    unsafe { aluminos_window_v1_geometry(id, geom) };
+}
+
+fn sync_subsurfaces_for(hwnd: u64) {
+    let updates: Vec<(u64, u64, aluminos_scene::Rect, (u32, u32), bool)> = {
+        let guard = ACTIVE.lock();
+        let Some(p) = guard.as_ref() else { return };
+        if p.subsurface_native_ids.is_empty() {
+            return;
+        }
+        p.subsurface_native_ids
+            .iter()
+            .filter(|&(&sub, _)| sub == hwnd || p.windows.is_child(hwnd, sub))
+            .filter_map(|(&sub, &sub_nid)| {
+                let (parent_nid, clipped, own, visible) = p.windows.subsurface_layout(sub)?;
+                let rect = aluminos_scene::Rect {
+                    x: clipped.left,
+                    y: clipped.top,
+                    width: clipped.right.saturating_sub(clipped.left).max(0) as u32,
+                    height: clipped.bottom.saturating_sub(clipped.top).max(0) as u32,
+                };
+                Some((sub_nid, parent_nid, rect, own, visible))
+            })
+            .collect()
+    };
+    for (sub_nid, parent_nid, rect, (own_w, own_h), visible) in updates {
+        let mut geom = Geometry {
+            x: 0,
+            y: 0,
+            width: own_w.max(1),
+            height: own_h.max(1),
+        };
+        set_native_geometry(sub_nid, &mut geom);
+        crate::desktop_window::set_subsurface(sub_nid, parent_nid, rect, visible);
+    }
+}
+
+fn sync_window_presentation(hwnd: u64, id: u64, visibility_changed: bool) {
+    let output = primary_output_size();
+    let (visible, fullscreen, csd, mut geom) = {
+        let guard = ACTIVE.lock();
+        let Some(w) = guard.as_ref().and_then(|p| p.windows.get(hwnd)) else { return };
+        (w.visible(), w.borderless_fullscreen(output), w.uses_client_decorations(), native_client_geometry(w))
+    };
+    crate::native_application::set_client_decorated(id, csd);
+    if geom.width > 0 && geom.height > 0 {
+        set_native_geometry(id, &mut geom);
+        if geom.x.abs() <= 100_000 && geom.y.abs() <= 100_000 {
+            crate::desktop_window::set_position(id, geom.x, geom.y);
+        }
+    }
     if visibility_changed {
         unsafe { aluminos_window_v1_visible(id, i32::from(visible)) };
+        crate::desktop_window::set_visible(id, visible);
         if !visible {
-            crate::desktop_window::unmap(id);
             return;
         }
     }
@@ -16053,8 +16723,6 @@ fn create_win32_window_common(
     instance: u64,
     param: u64,
 ) -> u64 {
-    let wx = if x == CW_USEDEFAULT { 0 } else { x };
-    let wy = if y == CW_USEDEFAULT { 0 } else { y };
     let ww = if width == CW_USEDEFAULT || width <= 0 {
         1280u32
     } else {
@@ -16068,6 +16736,17 @@ fn create_win32_window_common(
     let is_child_or_msg = (style & 0x4000_0000) != 0
         || parent == 0xFFFF_FFFF_FFFF_FFFD
         || (parent != 0 && (style & 0x8000_0000) == 0);
+    let (out_w, out_h) = primary_output_size();
+    let wx = if x == CW_USEDEFAULT || (!is_child_or_msg && x.abs() > 100_000) {
+        (out_w.saturating_sub(ww) / 2) as i32
+    } else {
+        x
+    };
+    let wy = if y == CW_USEDEFAULT || (!is_child_or_msg && y.abs() > 100_000) {
+        (out_h.saturating_sub(wh) / 2) as i32
+    } else {
+        y
+    };
     let mut native_id = 0u64;
     if !is_child_or_msg && ensure_desktop_started() {
         let mut geom = Geometry {
@@ -16125,7 +16804,7 @@ fn create_win32_window_common(
         }
         return 0;
     };
-    if native_id != 0 && style & 0x1000_0000 != 0 {
+    if native_id != 0 {
         sync_window_presentation(hwnd, native_id, true);
     }
     crate::application_runtime::log_line(format_args!(
@@ -16161,6 +16840,9 @@ fn create_win32_window_common(
         if !ok {
             remove_window(hwnd);
             return 0;
+        }
+        if native_id != 0 {
+            probe_nc_calcsize(teb, hwnd);
         }
         let visible = style & 0x1000_0000 != 0;
         window_changed(teb, hwnd, visible, true, visible);
@@ -17388,6 +18070,20 @@ pub(crate) mod cp2077 {
     pub fn last_error() -> u32 {
         win32_get_last_error()
     }
+    pub fn security_sync_id(handle: u64) -> Option<u64> {
+        if let Some((index, _)) = fast_sync_lookup(handle) {
+            return Some((1u64 << 63) | index as u64);
+        }
+        let mut guard = SYNC_ENGINE.lock();
+        let sync = guard.as_mut()?;
+        if let Some(entry) = sync
+            .named_activity()
+            .find(|entry| entry.handle == handle)
+        {
+            return Some(entry.object as u64);
+        }
+        sync_handle_exists(sync, handle).then_some((1u64 << 62) | handle)
+    }
     pub fn close_handle(handle: u64) -> bool {
         win32_close_handle(handle) != 0
     }
@@ -17540,6 +18236,77 @@ pub(crate) mod cp2077 {
     }
     pub fn virtual_query(addr: u64, out: u64, len: usize) -> usize {
         win32_virtual_query(addr, out as *mut u8, len)
+    }
+    pub fn is_overlapped_writable(pid: u32, addr: u64, len: usize) -> bool {
+        if !crate::win64_multiprocess::is_process_alive(pid) || addr < 0x10000 || len == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(len as u64) else {
+            return false;
+        };
+        if let Some((base, committed)) = crate::win64_va_slab::try_query(addr) {
+            return end <= base.saturating_add(committed);
+        }
+        if crate::win64_heap::contains_range(addr, len) {
+            return true;
+        }
+        if let Some(stack) = native_stack_bounds()
+            && addr >= stack.start
+            && end <= stack.end
+        {
+            return true;
+        }
+        {
+            let guard = ACTIVE.lock();
+            let Some(p) = guard.as_ref() else {
+                return false;
+            };
+            let pos = p.regions.partition_point(|r| r.base() <= addr);
+            if let Some(region) = pos.checked_sub(1).map(|i| &p.regions[i]).filter(|r| r.contains(addr)) {
+                let mut page = addr & !(PAGE_BYTES - 1);
+                while page < end {
+                    if !region.contains(page) {
+                        return false;
+                    }
+                    let idx = ((page - region.base()) / PAGE_BYTES) as usize;
+                    let state = region.pages.get(idx);
+                    let prot = state.protection();
+                    let writable = matches!(
+                        prot & 0xff,
+                        PAGE_READWRITE | PAGE_EXECUTE_READWRITE | 0x08 | 0x80
+                    ) && (prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+                    if !state.committed || !writable {
+                        return false;
+                    }
+                    let Some(next) = page.checked_add(PAGE_BYTES) else {
+                        break;
+                    };
+                    page = next;
+                }
+                return true;
+            }
+            if p.stacks.values().any(|s| addr >= s.start && end <= s.end) {
+                return true;
+            }
+            if p.modules.iter().any(|m| addr >= m.base && end <= m.end) {
+                return true;
+            }
+        }
+        if HEAP_LARGE_COUNT.load(Ordering::Acquire) > 0 {
+            for shard in &HEAP_LARGE {
+                let map = shard.lock();
+                if let Some((&base, block)) = map.range(..=addr).next_back()
+                    && end <= base.saturating_add(block.capacity as u64)
+                {
+                    return true;
+                }
+            }
+        }
+        // Any address in the Win64 reservation/image/heap VA band that is absent
+        // from va_slab, win64_heap, HEAP_LARGE, stacks, modules, and ACTIVE.regions
+        // has been unmapped (VirtualFree or child retirement) and must not be
+        // dereferenced from kernel mode.
+        addr < 0x0000_0c00_0000_0000
     }
     #[allow(dead_code)]
     pub fn close_sync_handle(handle: u64) {
@@ -17791,6 +18558,7 @@ pub(crate) mod cp2077 {
         }
         if ensure_dir_tree(backend, norm.as_str()) {
             let norm_str = norm.as_str();
+            crate::win64_sysinfo_fs::notify_directory_change(norm_str, 1, 0x0002);
             if norm_str.contains("benchmark") || norm_str.contains("Benchmark") || norm_str.contains("Cyberpunk") {
                 crate::application_runtime::log_line(format_args!(
                     "AluminOS: win64-mkdir path={norm_str}"
@@ -17835,6 +18603,7 @@ pub(crate) mod cp2077 {
         match backend.remove(norm.as_bytes(), false) {
             Ok(()) => {
                 crate::win64_page_cache::discard(&norm);
+                crate::win64_sysinfo_fs::notify_directory_change(&norm, 2, 0x0001);
                 win32_set_last_error_teb(teb, 0);
                 1
             }
@@ -17878,6 +18647,9 @@ pub(crate) mod cp2077 {
         match backend.rename(None, src.as_bytes(), None, dst.as_bytes()) {
             Ok(()) => {
                 crate::win64_page_cache::rename_entry(&src, &dst, is_dir);
+                let mask = if is_dir { 0x0002 } else { 0x0001 };
+                crate::win64_sysinfo_fs::notify_directory_change(&src, 4, mask);
+                crate::win64_sysinfo_fs::notify_directory_change(&dst, 5, mask);
                 if dst.contains("summary.json")
                     || dst.contains("frames.csv")
                     || dst.contains("UserSettings.json")
@@ -18292,6 +19064,66 @@ pub(crate) mod cp2077 {
     pub fn window_class(hwnd: u64) -> Option<String> {
         Some(ACTIVE.lock().as_ref()?.windows.get(hwnd)?.class_name.clone())
     }
+    pub fn register_class(name: &str, wnd_proc: u64, instance: u64, style: u32) -> u16 {
+        if name.is_empty() {
+            error(87);
+            return 0;
+        }
+        let pid = win32_get_current_process_id();
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            error(8);
+            return 0;
+        };
+        if p.windows.class_by_name(pid, name).is_some() {
+            error(1410); // ERROR_CLASS_ALREADY_EXISTS
+            return 0;
+        }
+        let atom = p.windows.register_class(pid, name, wnd_proc, instance, style);
+        if atom == 0 {
+            error(8);
+        }
+        atom
+    }
+    pub fn class_info(class_arg: u64, wide: bool) -> Option<(u16, u32, u64, u64)> {
+        let pid = win32_get_current_process_id();
+        let name = if class_arg > 0xffff {
+            Some(if wide {
+                crate::win64_extended::wide(class_arg)?
+            } else {
+                crate::win64_extended::ansi(class_arg)?
+            })
+        } else {
+            None
+        };
+        let guard = ACTIVE.lock();
+        let class = match &name {
+            Some(text) => guard.as_ref()?.windows.get_class(pid, ClassId::Name(text))?,
+            None => guard.as_ref()?.windows.get_class(pid, ClassId::Atom(class_arg as u16))?,
+        };
+        Some((class.atom, class.style, class.wnd_proc, class.instance))
+    }
+    pub fn unregister_class(class_arg: u64, wide: bool) -> Result<(), u32> {
+        let pid = win32_get_current_process_id();
+        let name = if class_arg > 0xffff {
+            let text = if wide {
+                crate::win64_extended::wide(class_arg)
+            } else {
+                crate::win64_extended::ansi(class_arg)
+            };
+            Some(text.ok_or(87u32)?)
+        } else {
+            None
+        };
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else {
+            return Err(1411);
+        };
+        match &name {
+            Some(text) => p.windows.unregister_class(pid, ClassId::Name(text)),
+            None => p.windows.unregister_class(pid, ClassId::Atom(class_arg as u16)),
+        }
+    }
     pub fn window_process(hwnd:u64) -> Option<(u32,u32)> {
         let guard=ACTIVE.lock();
         let w=guard.as_ref()?.windows.get(hwnd)?;
@@ -18353,6 +19185,14 @@ pub(crate) mod cp2077 {
         if p.windows.get(hwnd).is_none() { return 0; }
         p.windows.foreground_hwnd = hwnd;
         p.windows.focus_hwnd = hwnd;
+        p.windows.raise_window(hwnd);
+        1
+    }
+    pub fn raise_window(hwnd: u64) -> u32 {
+        let mut guard = ACTIVE.lock();
+        let Some(p) = guard.as_mut() else { return 0; };
+        if p.windows.get(hwnd).is_none() { return 0; }
+        p.windows.raise_window(hwnd);
         1
     }
     pub fn window_exists(hwnd: u64) -> i32 {
@@ -18381,8 +19221,44 @@ pub(crate) mod cp2077 {
         if w.native_id == 0 || !windows.is_visible(hwnd) { return None; }
         Some((w.native_id, windows.translation(hwnd, 0)?))
     }
+    pub fn has_gpu_surface(native_id: u64) -> bool {
+        native_id != 0
+            && ACTIVE
+                .lock()
+                .as_ref()
+                .is_some_and(|p| p.vk_surfaces.iter().any(|&(_, _, id)| id == native_id))
+    }
+    pub fn set_parent(child: u64, new_parent: u64) -> Option<u64> {
+        let prev = {
+            let mut guard = ACTIVE.lock();
+            let p = guard.as_mut()?;
+            if child == 0 || child == new_parent || p.windows.is_child(child, new_parent) {
+                return None;
+            }
+            if new_parent != 0
+                && new_parent != DESKTOP_WINDOW
+                && new_parent != (-3i64) as u64
+                && p.windows.get(new_parent).is_none()
+            {
+                return None;
+            }
+            let w = p.windows.get_mut(child)?;
+            let old = w.parent;
+            w.parent = if new_parent == DESKTOP_WINDOW { 0 } else { new_parent };
+            old
+        };
+        sync_subsurfaces_for(child);
+        Some(prev)
+    }
     pub fn rect(hwnd: u64, out: *mut WinRect) -> i32 {
-        win32_get_client_rect(hwnd, out as u64)
+        if out.is_null() { return 0; }
+        let r = if hwnd == DESKTOP_WINDOW {
+            let (w, h) = physical_output_size();
+            Some(WinRect { left: 0, top: 0, right: w as i32, bottom: h as i32 })
+        } else {
+            ACTIVE.lock().as_ref().and_then(|p| p.windows.get(hwnd).map(|w| w.client_rect()))
+        };
+        i32::from(r.is_some_and(|rect| crate::win64_extended::put(out as u64, rect)))
     }
     pub fn cursor() -> WinPoint {
         let mut point = WinPoint::default();
@@ -18437,16 +19313,130 @@ pub(crate) mod cp2077 {
             win32_set_last_error_teb(teb, 80); // ERROR_FILE_EXISTS
             return 0;
         }
-        let Some(bytes) = read_ext4_file_coherent(&src) else {
+        if crate::win64_page_cache::has_pending_write(&src) && !flush_page_cache_path(&src, false) {
+            win32_set_last_error_teb(teb, 5);
+            return 0;
+        }
+        let read_opts = OpenOptions {
+            access: FileAccess::Read,
+            create: false,
+            exclusive: false,
+            truncate: false,
+            directory: false,
+            follow_links: true,
+            permissions: CreationPermissions::from(NativePermissions {
+                read: true,
+                write: false,
+                execute: false,
+            }),
+        };
+        let Ok(src_owned) = backend.open(src.as_bytes(), read_opts) else {
             win32_set_last_error_teb(teb, 2);
             return 0;
         };
-        if write_ext4_resolved_path(backend, &dst, &bytes) {
-            win32_set_last_error_teb(teb, 0);
-            1
-        } else {
+        let total = backend.metadata(&src_owned).map_or(0, |m| m.length);
+        crate::win64_page_cache::discard(&dst);
+        evict_open_read_files_for_path(&dst);
+        let write_opts = OpenOptions {
+            access: FileAccess::ReadWrite,
+            create: true,
+            exclusive: false,
+            truncate: true,
+            directory: false,
+            follow_links: true,
+            permissions: CreationPermissions::from(NativePermissions {
+                read: true,
+                write: true,
+                execute: false,
+            }),
+        };
+        let dst_owned = match backend.open(dst.as_bytes(), write_opts) {
+            Ok(f) => f,
+            Err(_) => {
+                ensure_parent_dirs(backend, &dst);
+                let Ok(f) = backend.open(dst.as_bytes(), write_opts) else {
+                    win32_set_last_error_teb(teb, 5);
+                    return 0;
+                };
+                f
+            }
+        };
+        const COPY_CHUNK: usize = 1024 * 1024;
+        let mut buf = Vec::new();
+        let buf_len = (total as usize).min(COPY_CHUNK);
+        if buf_len > 0 {
+            if buf.try_reserve_exact(buf_len).is_err() {
+                win32_set_last_error_teb(teb, 8);
+                return 0;
+            }
+            buf.resize(buf_len, 0);
+        }
+        let mut off = 0u64;
+        while off < total {
+            let want = ((total - off) as usize).min(buf.len());
+            let Ok(got) = backend.read_at(&src_owned, off, &mut buf[..want]) else {
+                win32_set_last_error_teb(teb, 5);
+                return 0;
+            };
+            if got == 0 {
+                break;
+            }
+            let mut written = 0usize;
+            while written < got {
+                let pos = aluminos_native_services::WritePosition::At(off + written as u64);
+                match backend.write(&dst_owned, pos, &buf[written..got]) {
+                    Ok(res) if res.bytes > 0 => written += res.bytes,
+                    _ => {
+                        win32_set_last_error_teb(teb, 5);
+                        return 0;
+                    }
+                }
+            }
+            off += got as u64;
+        }
+        crate::win64_page_cache::on_file_flushed(&dst);
+        crate::win64_sysinfo_fs::notify_directory_change(&dst, 1, 0x0001);
+        win32_set_last_error_teb(teb, 0);
+        1
+    }
+    pub fn create_hard_link(teb: u64, dst_win: &str, src_win: &str) -> u32 {
+        let Ok(backend) = get_backend() else {
+            win32_set_last_error_teb(teb, 2);
+            return 0;
+        };
+        let src_norm = normalize_win_path_fast(src_win);
+        let dst_norm = normalize_win_path_fast(dst_win);
+        let src = resolve_ext4_for_open(backend, src_norm.as_str(), false);
+        let dst = resolve_ext4_for_open(backend, dst_norm.as_str(), true);
+        if crate::win64_page_cache::has_pending_write(&src) && !flush_page_cache_path(&src, false) {
             win32_set_last_error_teb(teb, 5);
-            0
+            return 0;
+        }
+        if backend.path_metadata(dst.as_bytes(), true).is_ok() {
+            win32_set_last_error_teb(teb, 183); // ERROR_ALREADY_EXISTS
+            return 0;
+        }
+        ensure_parent_dirs(backend, &dst);
+        match backend.link_path(src.as_bytes(), dst.as_bytes()) {
+            Ok(()) => {
+                crate::win64_page_cache::on_file_flushed(&dst);
+                crate::win64_sysinfo_fs::notify_directory_change(&dst, 1, 0x0001);
+                win32_set_last_error_teb(teb, 0);
+                1
+            }
+            Err(aluminos_native_services::Error::Unsupported) => {
+                copy_file(teb, src_win, dst_win, true)
+            }
+            Err(err) => {
+                let code = match err {
+                    aluminos_native_services::Error::Missing => 2,
+                    aluminos_native_services::Error::AlreadyExists => 183,
+                    aluminos_native_services::Error::NoSpace => 112,
+                    _ => 5,
+                };
+                win32_set_last_error_teb(teb, code);
+                0
+            }
         }
     }
     pub fn current_dir() -> String {

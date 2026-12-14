@@ -126,6 +126,7 @@ struct RequestHandle {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     timeout_ms: u32,
+    redirect: Option<PreparedRequest>,
     sent: bool,
     response: Option<StoredResponse>,
 }
@@ -232,6 +233,7 @@ impl WinHttpHandleTable {
             headers: Vec::new(),
             body: Vec::new(),
             timeout_ms,
+            redirect: None,
             sent: false,
             response: None,
         }))
@@ -253,6 +255,7 @@ impl WinHttpHandleTable {
         total_len: u32,
     ) -> Result<Option<PreparedRequest>, u32> {
         let req = self.request_mut(request)?;
+        req.redirect = None;
         req.sent = false;
         req.response = None;
         req.body.clear();
@@ -286,6 +289,26 @@ impl WinHttpHandleTable {
         }
     }
 
+    /// Keep the original URL and headers intact for a subsequent SendRequest.
+    pub fn redirect_download(
+        &mut self,
+        request: u64,
+        status: u16,
+        headers: &[(String, String)],
+        hops: usize,
+    ) -> Result<Option<PreparedRequest>, u32> {
+        let req = self.request_mut(request)?;
+        if !matches!(req.method.as_str(), "GET" | "HEAD") || !req.body.is_empty() {
+            return Ok(None);
+        }
+        let mut next = req.redirect.take().unwrap_or_else(|| req.prepare());
+        if !next.follow_redirect(status, headers, hops)? {
+            return Ok(None);
+        }
+        req.redirect = Some(next.clone());
+        Ok(Some(next))
+    }
+
     pub fn complete_send(
         &mut self,
         request: u64,
@@ -294,6 +317,7 @@ impl WinHttpHandleTable {
         body: Vec<u8>,
     ) -> Result<(), u32> {
         let req = self.request_mut(request)?;
+        req.redirect = None;
         req.sent = true;
         req.response = Some(StoredResponse {
             status,
@@ -312,6 +336,47 @@ impl WinHttpHandleTable {
         };
         resp.received = true;
         Ok(())
+    }
+
+    /// WinHttpQueryHeaders iterates individual fields, including Set-Cookie
+    /// values containing a comma in the Expires attribute.
+    pub fn query_headers_at(
+        &self,
+        request: u64,
+        level: u32,
+        custom: Option<&str>,
+        index: u32,
+    ) -> Result<HeaderQueryResult, u32> {
+        let id = level & 0xffff;
+        let name = if id == WINHTTP_QUERY_CUSTOM {
+            Some(custom.map(str::trim).filter(|n| !n.is_empty()).ok_or(ERROR_INVALID_PARAMETER)?)
+        } else {
+            header_name_for_query_id(id)
+        };
+        if let Some(name) = name {
+            let req = self.request_ref(request)?;
+            let merged;
+            let fields = if level & WINHTTP_QUERY_FLAG_REQUEST_HEADERS != 0 {
+                merged = merge_request_headers(Some(&req.user_agent), &req.headers, &[]);
+                &merged
+            } else {
+                &req.response.as_ref().ok_or(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)?.headers
+            };
+            if let Some((_, value)) = fields.iter().filter(|(k,_)| k.eq_ignore_ascii_case(name)).nth(index as usize) {
+                return if level & WINHTTP_QUERY_FLAG_NUMBER != 0 {
+                    value.trim().parse().map(HeaderQueryResult::Number).map_err(|_| ERROR_INVALID_PARAMETER)
+                } else {
+                    Ok(HeaderQueryResult::Text(value.clone()))
+                };
+            }
+            if id != WINHTTP_QUERY_CONTENT_LENGTH {
+                return Err(ERROR_WINHTTP_HEADER_NOT_FOUND);
+            }
+        }
+        if index != 0 {
+            return Err(ERROR_WINHTTP_HEADER_NOT_FOUND);
+        }
+        self.query_headers(request, level, custom)
     }
 
     pub fn query_headers(
@@ -751,4 +816,162 @@ pub fn crack_url(url: &str) -> Result<CrackedUrl, u32> {
         path: path.to_string(),
         extra: extra.to_string(),
     })
+}
+
+impl PreparedRequest {
+    /// Follow download redirects without forwarding caller-specific headers to another origin.
+    pub fn follow_redirect(
+        &mut self,
+        status: u16,
+        headers: &[(String, String)],
+        hops: usize,
+    ) -> Result<bool, u32> {
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(false);
+        }
+        let Some((_, raw)) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        else {
+            return Ok(false);
+        };
+        let location = raw.trim().split('#').next().unwrap_or("");
+        if location.is_empty() {
+            return Ok(false);
+        }
+        if hops >= 10 || location.contains(['\r', '\n', '\\', '\0']) {
+            return Err(12156); // ERROR_WINHTTP_REDIRECT_FAILED
+        }
+        let scheme = if self.secure { "https" } else { "http" };
+        let path = self.path.split('?').next().unwrap_or("/");
+        let url = if location.starts_with("//") {
+            format!("{scheme}:{location}")
+        } else if location
+            .split(['/', '?'])
+            .next()
+            .unwrap_or("")
+            .contains(':')
+        {
+            location.to_string()
+        } else {
+            let prefix = if location.starts_with('/') {
+                ""
+            } else if location.starts_with('?') {
+                path
+            } else {
+                &path[..path.rfind('/').map_or(0, |i| i + 1)]
+            };
+            format!("{scheme}://{}{prefix}{location}", self.authority)
+        };
+        let target = crack_url(&url)?;
+        let secure = target.scheme_id == INTERNET_SCHEME_HTTPS;
+        if (self.secure && !secure)
+            || target.host.contains('@')
+            || target.host.bytes().any(|b| b <= 32)
+        {
+            return Err(12156);
+        }
+        if secure != self.secure
+            || target.port != self.port
+            || !target.host.eq_ignore_ascii_case(&self.host)
+        {
+            self.headers.retain(|(k, _)| {
+                ["accept", "user-agent", "range", "if-range"]
+                    .iter()
+                    .any(|h| k.eq_ignore_ascii_case(h))
+            });
+        }
+        let mut parts = Vec::new();
+        for part in target.path[1..].split('/') {
+            match part {
+                "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part),
+            }
+        }
+        if target.path.ends_with("/.") || target.path.ends_with("/..") {
+            parts.push("");
+        }
+        self.path = normalize_object_path(Some(&format!("/{}{}", parts.join("/"), target.extra)));
+        self.host = target.host;
+        self.secure = secure;
+        self.port = target.port;
+        self.authority = normalize_authority(&self.host, self.port, secure);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    #[test]
+    fn download_redirects_preserve_queries_and_strip_private_headers_across_origins() {
+        let mut table = WinHttpHandleTable::new();
+        let session = table.open_session(None).unwrap();
+        let connection = table.connect(session, "update.example", 443).unwrap();
+        let req = table
+            .open_request(connection, None, Some("/a/b/file?old"), WINHTTP_FLAG_SECURE)
+            .unwrap();
+        table
+            .stage_send(
+                req,
+                Some("Cookie: private\r\nAuthorization: private"),
+                &[],
+                0,
+            )
+            .unwrap();
+        let location = |s: &str| [(String::from("Location"), String::from(s))];
+        let first = table
+            .redirect_download(req, 302, &location("../pkg?x=1#fragment"), 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.path, "/a/pkg?x=1");
+        assert!(first.headers.iter().any(|(k, _)| k == "Cookie"));
+        let mut next = table
+            .redirect_download(req, 307, &location("//cdn.example:8443/pkg"), 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.authority, "cdn.example:8443");
+        assert!(next.headers.iter().all(|(_, v)| v != "private"));
+        assert!(next.follow_redirect(308, &location("?new=2"), 2).unwrap());
+        assert_eq!(next.path, "/pkg?new=2");
+        assert_eq!(
+            next.follow_redirect(301, &location("http://cdn.example/"), 3),
+            Err(12156)
+        );
+        assert_eq!(
+            next.follow_redirect(302, &location("/loop"), 10),
+            Err(12156)
+        );
+        assert_eq!(
+            table.stage_send(req, None, &[], 0).unwrap().unwrap().path,
+            "/a/b/file?old"
+        );
+    }
+
+    #[test]
+    fn cookie_enumeration_ends_after_last_field() {
+        let mut table = WinHttpHandleTable::new();
+        let s = table.open_session(None).unwrap();
+        let c = table.connect(s, "example.com", 443).unwrap();
+        let r = table
+            .open_request(c, None, None, WINHTTP_FLAG_SECURE)
+            .unwrap();
+        let fields = alloc::vec![
+            ("Set-Cookie".into(), "a=1; Expires=Wed, 01 Jan 2031".into()),
+            ("set-cookie".into(), "b=2".into())
+        ];
+        table.complete_send(r, 200, fields, Vec::new()).unwrap();
+        assert_eq!(
+            table.query_headers_at(r, WINHTTP_QUERY_SET_COOKIE, None, 1),
+            Ok(HeaderQueryResult::Text("b=2".into()))
+        );
+        assert_eq!(
+            table.query_headers_at(r, WINHTTP_QUERY_CUSTOM, Some("SET-cookie"), 2),
+            Err(ERROR_WINHTTP_HEADER_NOT_FOUND)
+        );
+    }
 }

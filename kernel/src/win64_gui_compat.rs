@@ -10,6 +10,11 @@ use crate::win64_extended::{get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 
+fn guest_array<T: Copy>(ptr: u64, count: u32) -> Option<alloc::vec::Vec<T>> {
+    if ptr == 0 || count == 0 || count > 65536 { return None; }
+    (0..u64::from(count)).map(|i| get(ptr.checked_add(i * core::mem::size_of::<T>() as u64)?)).collect()
+}
+
 win64_fn! {
 // --- kernel32 ---
 fn Wow64DisableWow64FsRedirection(old_value: u64) -> i32 {
@@ -34,7 +39,10 @@ fn QueryDepthSList(header: u64) -> u16 {
 
 // --- user32 ---
 fn CopyIcon(hicon: u64) -> u64 { hicon }
-fn CopyImage(h: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { h }
+fn CopyImage(h: u64, ty: u32, cx: i32, cy: i32, _flags: u32) -> u64 {
+    if ty != 0 { return h; }
+    kernel(|_| crate::win64_gdi::copy_bitmap(h, cx, cy))
+}
 fn DrawIconEx(
     _hdc: u64, _x: i32, _y: i32, _hicon: u64, _cx: i32, _cy: i32,
     _step: u32, _flicker: u64, _flags: u32,
@@ -65,7 +73,14 @@ fn CreateFontA(
     _h: i32, _w: i32, _esc: i32, _ori: i32, _weight: i32, _italic: u32,
     _under: u32, _strike: u32, _charset: u32, _out: u32, _clip: u32,
     _qual: u32, _pitch: u32, _face: u64,
-) -> u64 { kernel(|_| crate::win64_gdi::text::create(_h)) }
+) -> u64 {
+    kernel(|_| {
+        let face = crate::win64_extended::ansi(_face).unwrap_or_default();
+        crate::win64_gdi::text::create_font_info(
+            _h, _weight, _italic != 0, _under != 0, _strike != 0, _charset as u8, &face,
+        )
+    })
+}
 fn EnumFontFamiliesExA(hdc: u64, lf: u64, proc: u64, param: u64, flags: u32) -> i32 {
     kernel(|teb| crate::win64_gdi::text::enumerate(hdc, lf, proc, param, flags, teb))
 }
@@ -75,7 +90,12 @@ fn ExtTextOutA(hdc: u64, x: i32, y: i32, opts: u32, rc: u64, text: u64, count: u
 fn GetCharABCWidthsW(hdc: u64, first: u32, last: u32, out: u64) -> i32 {
     kernel(|_| crate::win64_gdi::text::widths(hdc, first, last, out))
 }
-fn Polyline(_hdc: u64, _pts: u64, _cnt: i32) -> i32 { 1 }
+fn Polyline(hdc: u64, pts: u64, count: i32) -> i32 {
+    kernel(|_| {
+        let Some(points) = guest_array(pts, count as u32) else { return 0 };
+        crate::win64_gdi::draw_dc(hdc, |gdi| gdi.polyline(hdc, &points))
+    })
+}
 
 // --- msimg32 ---
 fn AlphaBlend(
@@ -92,7 +112,15 @@ fn TransparentBlt(
     let op=aluminos_win64::gdi::Transfer::ColorKey(transparent);
     kernel(|_| crate::win64_gdi::transfer(dst,[dx,dy,dw,dh],src,[sx,sy,sw,sh],op))
 }
-fn GradientFill(_hdc: u64, _vert: u64, _nvert: u32, _mesh: u64, _nmesh: u32, _mode: u32) -> i32 { 1 }
+fn GradientFill(hdc: u64, vert: u64, nvert: u32, mesh: u64, nmesh: u32, mode: u32) -> i32 {
+    kernel(|_| {
+        if mode > 2 { return 0; }
+        let Some(vertices) = guest_array(vert, nvert) else { return 0 };
+        let count = nmesh.saturating_mul(if mode == 2 { 3 } else { 2 });
+        let Some(indices) = guest_array(mesh, count) else { return 0 };
+        crate::win64_gdi::draw_dc(hdc, |gdi| gdi.gradient_fill(hdc, &vertices, &indices, mode))
+    })
+}
 
 // --- imm32 ---
 fn ImmCreateContext() -> u64 { 0x4700_0001 }

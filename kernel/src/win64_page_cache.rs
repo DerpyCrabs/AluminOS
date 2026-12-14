@@ -258,9 +258,14 @@ impl CachedFile {
         !self.dirty_extents.is_empty() || self.pending_truncate.is_some()
     }
 
+    #[cfg(test)]
     fn stage_write(&mut self, offset: u64, data: &[u8]) -> isize {
+        self.try_stage_write(offset, data).unwrap_or(0)
+    }
+
+    fn try_stage_write(&mut self, offset: u64, data: &[u8]) -> Option<isize> {
         if data.is_empty() {
-            return 0;
+            return Some(0);
         }
         let end = offset.saturating_add(data.len() as u64);
         let prev_total = self.dirty_bytes;
@@ -279,14 +284,15 @@ impl CachedFile {
             {
                 let prev_end = prev_start.saturating_add(prev_buf.len() as u64);
                 if prev_end == offset && prev_buf.len().saturating_add(data.len()) <= MAX_EAGER_EXTENT {
+                    prev_buf.try_reserve(data.len()).ok()?;
                     prev_buf.extend_from_slice(data);
                     self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
-                    return self.dirty_bytes as isize - prev_total as isize;
+                    return Some(self.dirty_bytes as isize - prev_total as isize);
                 }
                 if end <= prev_end {
                     let rel = (offset - prev_start) as usize;
                     prev_buf[rel..rel + data.len()].copy_from_slice(data);
-                    return 0;
+                    return Some(0);
                 }
             }
         }
@@ -304,28 +310,33 @@ impl CachedFile {
             keys.push(k);
         }
         if keys.is_empty() {
-            self.dirty_extents.insert(offset, data.to_vec());
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(data.len()).ok()?;
+            copy.extend_from_slice(data);
+            self.dirty_extents.insert(offset, copy);
             self.dirty_bytes = self.dirty_bytes.saturating_add(data.len());
-            return self.dirty_bytes as isize - prev_total as isize;
+            return Some(self.dirty_bytes as isize - prev_total as isize);
         }
 
         let mut merged_start = offset;
         let mut merged_end = end;
-        let mut removed = Vec::with_capacity(keys.len());
+        for &k in &keys {
+            if let Some(buf) = self.dirty_extents.get(&k) {
+                merged_start = merged_start.min(k);
+                merged_end = merged_end.max(k.saturating_add(buf.len() as u64));
+            }
+        }
+        let merged_len = usize::try_from(merged_end.saturating_sub(merged_start)).ok()?;
+        let mut merged = Vec::new();
+        merged.try_reserve_exact(merged_len).ok()?;
+        merged.resize(merged_len, 0);
         let mut removed_bytes = 0usize;
         for k in keys {
             if let Some(buf) = self.dirty_extents.remove(&k) {
-                merged_start = merged_start.min(k);
-                merged_end = merged_end.max(k.saturating_add(buf.len() as u64));
+                let rel = (k - merged_start) as usize;
+                merged[rel..rel + buf.len()].copy_from_slice(&buf);
                 removed_bytes = removed_bytes.saturating_add(buf.len());
-                removed.push((k, buf));
             }
-        }
-        let merged_len = (merged_end - merged_start) as usize;
-        let mut merged = alloc::vec![0u8; merged_len];
-        for (k, buf) in removed {
-            let rel = (k - merged_start) as usize;
-            merged[rel..rel + buf.len()].copy_from_slice(&buf);
         }
         let rel = (offset - merged_start) as usize;
         merged[rel..rel + data.len()].copy_from_slice(data);
@@ -334,7 +345,7 @@ impl CachedFile {
             .saturating_sub(removed_bytes)
             .saturating_add(merged_len);
         self.dirty_extents.insert(merged_start, merged);
-        self.dirty_bytes as isize - prev_total as isize
+        Some(self.dirty_bytes as isize - prev_total as isize)
     }
 
     fn try_read_exact(&self, offset: u64, dst: &mut [u8]) -> bool {
@@ -470,16 +481,27 @@ impl PageCacheInner {
         }
     }
 
+    #[cfg(test)]
     fn stage_write(&mut self, path: &str, offset: u64, data: &[u8], base_size: u64) -> bool {
+        self.try_stage_write(path, offset, data, base_size).unwrap_or(true)
+    }
+
+    fn try_stage_write(&mut self, path: &str, offset: u64, data: &[u8], base_size: u64) -> Option<bool> {
         let tick = self.next_tick();
         let end = offset.saturating_add(data.len() as u64);
+        let existed = self.files.contains_key(path);
         let entry = self.files.entry(String::from(path)).or_default();
-        let delta = entry.stage_write(offset, data);
+        let Some(delta) = entry.try_stage_write(offset, data) else {
+            if !existed && !entry.is_dirty() {
+                self.files.remove(path);
+            }
+            return None;
+        };
         let cur_sz = entry.logical_size.unwrap_or(base_size);
         entry.logical_size = Some(cur_sz.max(end));
         entry.lru_tick = tick;
         self.apply_delta(delta);
-        self.total_dirty_bytes >= PAGE_CACHE_DIRTY_LIMIT
+        Some(self.total_dirty_bytes >= PAGE_CACHE_DIRTY_LIMIT)
     }
 
     fn try_read_exact(&mut self, path: &str, offset: u64, dst: &mut [u8]) -> bool {
@@ -580,11 +602,20 @@ fn coalesce_dirty_runs(extents: BTreeMap<u64, Vec<u8>>) -> Vec<(u64, Vec<u8>)> {
             total = total.saturating_add(buf.len());
             group.push(buf);
         }
-        let mut merged = Vec::with_capacity(total);
-        for buf in group {
-            merged.extend_from_slice(&buf);
+        let mut merged = Vec::new();
+        if merged.try_reserve_exact(total).is_ok() {
+            for buf in group {
+                merged.extend_from_slice(&buf);
+            }
+            runs.push((start, merged));
+        } else {
+            let mut cur = start;
+            for buf in group {
+                let next = cur.saturating_add(buf.len() as u64);
+                runs.push((cur, buf));
+                cur = next;
+            }
         }
-        runs.push((start, merged));
     }
     runs
 }
@@ -710,6 +741,15 @@ pub fn is_flushing_path(path: &str) -> bool {
 #[inline]
 pub fn has_dirty_files() -> bool {
     DIRTY_FILE_COUNT.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub fn dirty_stats() -> (usize, usize, usize) {
+    (
+        DIRTY_FILE_COUNT.load(Ordering::Acquire),
+        DIRTY_TOTAL_BYTES.load(Ordering::Acquire),
+        FLUSHING_COUNT.load(Ordering::Acquire),
+    )
 }
 
 #[inline]
@@ -1419,15 +1459,20 @@ pub fn put_stat_not_found(query: &str, expected_meta_gen: u64) {
 // Unified Public API (Coherent across Dirty, Clean, Stat, and Dir Caches)
 // ============================================================================
 
+#[cfg(test)]
 pub fn stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> bool {
+    try_stage_write(path, offset, data, base_size).unwrap_or(true)
+}
+
+pub fn try_stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> Option<bool> {
     let over_limit = {
         let mut shard = DIRTY_SHARDS[shard_index(path)].lock();
         let bf = shard.inner.files.len();
         let bb = shard.inner.total_dirty_bytes;
-        let _ = shard.inner.stage_write(path, offset, data, base_size);
+        let res = shard.inner.try_stage_write(path, offset, data, base_size)?;
         apply_count_delta(&DIRTY_FILE_COUNT, bf, shard.inner.files.len());
         apply_count_delta(&DIRTY_TOTAL_BYTES, bb, shard.inner.total_dirty_bytes);
-        DIRTY_TOTAL_BYTES.load(Ordering::Relaxed) >= PAGE_CACHE_DIRTY_LIMIT
+        res || DIRTY_TOTAL_BYTES.load(Ordering::Relaxed) >= PAGE_CACHE_DIRTY_LIMIT
     };
     CLEAN_GEN.fetch_add(1, Ordering::Release);
     STAT_NEG_GEN.fetch_add(1, Ordering::Release);
@@ -1437,7 +1482,7 @@ pub fn stage_write(path: &str, offset: u64, data: &[u8], base_size: u64) -> bool
     // `DIRTY_SHARDS`, so clean readers can never see stale data.
     remove_stat_path(path);
     remove_dir_path(parent_dir(path));
-    over_limit
+    Some(over_limit)
 }
 
 /// Serves a coherent read of a dirty file entirely from RAM when its clean
@@ -1521,7 +1566,17 @@ pub fn on_file_flushed_with_plan(
     } else if let Some(old) = existing
         && old.all_gen == CLEAN_ALL_GEN.load(Ordering::Acquire)
     {
-        let mut buf = Arc::try_unwrap(old.bytes).unwrap_or_else(|arc| (*arc).clone());
+        let mut buf = match Arc::try_unwrap(old.bytes) {
+            Ok(v) => v,
+            Err(arc) => {
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(arc.len().max(target_len)).is_err() {
+                    return;
+                }
+                copy.extend_from_slice(&arc);
+                copy
+            }
+        };
         if let Some(trunc) = plan.pre_truncate {
             let t = (trunc as usize).min(target_len);
             if buf.len() > t {

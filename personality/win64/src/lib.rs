@@ -15,6 +15,7 @@ pub mod pe;
 pub mod pipe_io;
 pub mod process;
 pub mod registry;
+pub mod scm;
 pub mod seh;
 pub mod sid;
 pub mod security;

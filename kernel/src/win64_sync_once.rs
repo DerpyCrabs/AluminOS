@@ -110,6 +110,11 @@ fn complete_once(once: u64, flags: u32, context: u64) -> Result<(), u32> {
 struct Port {
     consumer: u32,
     delivered: u64,
+    posted: u64,
+    io_ok: u64,
+    io_zero: u64,
+    io_err: u64,
+    last: (u32, u64, u64, u32),
     wake: u64,
     queue: VecDeque<(u32, u64, u64, u32)>,
     keys: BTreeMap<(u32,u64), u64>,
@@ -166,8 +171,12 @@ mod port_events {
 pub(crate) fn describe_ports(out: &mut impl core::fmt::Write) {
     let Some(ports) = PORTS.try_lock() else { return };
     for (id, port) in ports.iter().rev().filter(|(_, port)| !port.keys.is_empty()).take(32) {
-        let _ = write!(out, "win64-port h={id:#x} wake={:#x} delivered={} queued={} consumer={} files=",
-            port.wake, port.delivered, port.queue.len(), port.consumer);
+        let (lb, lk, lo, le) = port.last;
+        let _ = write!(
+            out,
+            "win64-port h={id:#x} wake={:#x} delivered={} posted={} io_ok={} io_zero={} io_err={} last=({lb},{lk:#x},{lo:#x},{le}) queued={} consumer={} files=",
+            port.wake, port.delivered, port.posted, port.io_ok, port.io_zero, port.io_err, port.queue.len(), port.consumer
+        );
         for (pid, handle) in port.keys.keys().take(12) {
             let _ = write!(out, "{pid}/{handle:#x},");
         }
@@ -183,11 +192,25 @@ pub(crate) fn forget_association(pid:u32,handle: u64) {
     for port in PORTS.lock().values_mut() {port.keys.remove(&(pid,handle));}
 }
 
-pub(crate) fn enqueue(port: u64, bytes: u32, key: u64, over: u64, error: u32) -> Option<u64> {
+fn enqueue_kind(port: u64, bytes: u32, key: u64, over: u64, error: u32, posted: bool) -> Option<u64> {
     let mut ports = PORTS.lock();
     let port = ports.get_mut(&port)?;
+    if posted {
+        port.posted = port.posted.wrapping_add(1);
+    } else if error != 0 {
+        port.io_err = port.io_err.wrapping_add(1);
+    } else if bytes == 0 {
+        port.io_zero = port.io_zero.wrapping_add(1);
+    } else {
+        port.io_ok = port.io_ok.wrapping_add(1);
+    }
+    port.last = (bytes, key, over, error);
     port.queue.push_back((bytes,key,over,error));
     Some(port.wake)
+}
+
+pub(crate) fn enqueue(port: u64, bytes: u32, key: u64, over: u64, error: u32) -> Option<u64> {
+    enqueue_kind(port, bytes, key, over, error, false)
 }
 
 pub(crate) fn is_iocp_handle(handle: u64) -> bool {
@@ -682,7 +705,10 @@ win64_fn! {
             }
             kernel(|_| {
                 let id = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-                PORTS.lock().insert(id, Port { consumer: 0, delivered: 0, wake, queue: VecDeque::new(), keys: BTreeMap::new() });
+                PORTS.lock().insert(id, Port {
+                    consumer: 0, delivered: 0, posted: 0, io_ok: 0, io_zero: 0, io_err: 0,
+                    last: (0, 0, 0, 0), wake, queue: VecDeque::new(), keys: BTreeMap::new(),
+                });
                 id
             })
         } else {
@@ -706,7 +732,7 @@ win64_fn! {
     }
 
     pub(crate) fn PostQueuedCompletionStatus(port: u64, bytes: u32, key: u64, overlapped: u64) -> u32 {
-        let wake = kernel(|_| enqueue(port,bytes,key,overlapped,0));
+        let wake = kernel(|_| enqueue_kind(port,bytes,key,overlapped,0,true));
         let Some(wake) = wake else { return fail(ERROR_INVALID_HANDLE) };
         port_events::signal(wake);
         1

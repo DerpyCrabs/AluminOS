@@ -173,6 +173,28 @@ impl ModuleIndex {
             _ => None,
         }
     }
+
+    pub fn retire_pid(&mut self, pid: u64) {
+        self.executables.remove(&pid);
+        self.names.remove(&pid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_index_retire_pid_removes_only_target_process() {
+        let mut idx = ModuleIndex::default();
+        idx.publish_executable(100, "steam.exe", 0x1000);
+        idx.publish_executable(102, "steamwebhelper.exe", 0x2000);
+        idx.publish(102, "libcef.dll", Some(0x3000));
+        idx.retire_pid(102);
+        assert_eq!(idx.executable(100), Some(0x1000));
+        assert_eq!(idx.executable(102), None);
+        assert_eq!(idx.address(102, "libcef.dll", 0), None);
+    }
 }
 
 #[test]

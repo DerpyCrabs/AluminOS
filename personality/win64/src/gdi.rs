@@ -232,6 +232,126 @@ pub struct LOGPEN {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LOGFONT<T> {
+    pub lfHeight: i32,
+    pub lfWidth: i32,
+    pub lfEscapement: i32,
+    pub lfOrientation: i32,
+    pub lfWeight: i32,
+    pub lfItalic: u8,
+    pub lfUnderline: u8,
+    pub lfStrikeOut: u8,
+    pub lfCharSet: u8,
+    pub lfOutPrecision: u8,
+    pub lfClipPrecision: u8,
+    pub lfQuality: u8,
+    pub lfPitchAndFamily: u8,
+    pub lfFaceName: [T; 32],
+}
+
+pub type LOGFONTA = LOGFONT<u8>;
+pub type LOGFONTW = LOGFONT<u16>;
+const _: () = assert!(size_of::<LOGFONTA>() == 60);
+const _: () = assert!(size_of::<LOGFONTW>() == 92);
+
+impl LOGFONTW {
+    pub fn ansi(&self) -> LOGFONTA {
+        // Match the runtime's UTF-8 ANSI string decoder. Reserve the final NUL.
+        let mut name = [0; 32];
+        let mut len = 0;
+        for unit in char::decode_utf16(self.lfFaceName.iter().copied().take_while(|&c| c != 0)) {
+            let ch = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
+            if len + ch.len_utf8() >= name.len() {
+                break;
+            }
+            len += ch.encode_utf8(&mut name[len..]).len();
+        }
+        LOGFONTA {
+            lfHeight: self.lfHeight,
+            lfWidth: self.lfWidth,
+            lfEscapement: self.lfEscapement,
+            lfOrientation: self.lfOrientation,
+            lfWeight: self.lfWeight,
+            lfItalic: self.lfItalic,
+            lfUnderline: self.lfUnderline,
+            lfStrikeOut: self.lfStrikeOut,
+            lfCharSet: self.lfCharSet,
+            lfOutPrecision: self.lfOutPrecision,
+            lfClipPrecision: self.lfClipPrecision,
+            lfQuality: self.lfQuality,
+            lfPitchAndFamily: self.lfPitchAndFamily,
+            lfFaceName: name,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FontInfo {
+    pub height: i32,
+    pub px: u16,
+    pub weight: i32,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    pub charset: u8,
+    pub face_name: [u16; 32],
+}
+
+impl FontInfo {
+    pub fn new(height: i32, face: &str) -> Self {
+        // Positive cell heights include internal leading. Negative heights specify em size.
+        let px = match height {
+            0 => 13,
+            1.. => height.saturating_mul(100).saturating_add(58) / 116,
+            _ => height.saturating_abs(),
+        };
+        let mut face_name = [0; 32];
+        let mut len = 0;
+        for ch in face.chars() {
+            if ch == '\0' || len + ch.len_utf16() >= face_name.len() {
+                break;
+            }
+            len += ch.encode_utf16(&mut face_name[len..]).len();
+        }
+        Self {
+            height,
+            px: u16::try_from(px).unwrap_or(0),
+            weight: 400,
+            face_name,
+            ..Self::default()
+        }
+    }
+
+    fn logfont(&self) -> LOGFONTW {
+        LOGFONTW {
+            lfHeight: self.height,
+            lfWeight: self.weight,
+            lfItalic: self.italic.into(),
+            lfUnderline: self.underline.into(),
+            lfStrikeOut: self.strikeout.into(),
+            lfCharSet: self.charset,
+            lfFaceName: self.face_name,
+            ..LOGFONTW::default()
+        }
+    }
+}
+
+/// Return the logical text anchor and advance the current position only for TA_UPDATECP.
+pub fn text_anchor(align: u32, pos: &mut (i32, i32), xy: (i32, i32), width: i32) -> (i32, i32) {
+    if align & 1 == 0 {
+        return xy;
+    }
+    let anchor = *pos;
+    pos.0 = match align & 6 {
+        2 => anchor.0.saturating_sub(width), // TA_RIGHT
+        6 => anchor.0,                       // TA_CENTER
+        _ => anchor.0.saturating_add(width), // TA_LEFT
+    };
+    anchor
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DIBSECTION {
     pub dsBm: BITMAP,
     pub dsBmih: BITMAPINFOHEADER,
@@ -531,6 +651,15 @@ pub fn convert_bgra32_row_to_dib(
             }
             true
         }
+        1 => {
+            dst_row.fill(0);
+            for (x, &px) in src_row.iter().enumerate() {
+                let Some(byte) = dst_row.get_mut(x / 8) else { return false };
+                let luma = ((px >> 16) & 255) * 77 + ((px >> 8) & 255) * 150 + (px & 255) * 29;
+                if luma >= 128 * 256 { *byte |= 0x80 >> (x % 8); }
+            }
+            true
+        }
         8 => {
             for (x, &px) in src_row.iter().enumerate() {
                 let Some(slot) = dst_row.get_mut(x) else {
@@ -581,6 +710,12 @@ fn palette_entry_to_bgra32(palette: &[RGBQUAD], idx: usize) -> u32 {
 // ---------------------------------------------------------------------------
 // GdiSurface
 // ---------------------------------------------------------------------------
+
+fn decode_bgra_row(src: &[u8], dst: &mut [u32]) {
+    for (pixel, bytes) in dst.iter_mut().zip(src.chunks_exact(4)) {
+        *pixel = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
+}
 
 /// External guest memory metadata for a `CreateDIBSection` surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -724,6 +859,12 @@ impl GdiSurface {
             };
             let dst_off = y * w;
             let dst_row = &mut self.pixels[dst_off..dst_off + w];
+            // The fourth byte belongs to the guest, including untouched pixels
+            // in a premultiplied AlphaBlend source.
+            if meta.bpp == 32 && meta.compression == BI_RGB {
+                decode_bgra_row(src_row, dst_row);
+                continue;
+            }
             convert_dib_row_to_bgra32(
                 src_row,
                 dst_row,
@@ -1459,6 +1600,23 @@ fn normalize_extent(origin: i32, extent: i32) -> (i64, i64, bool) {
 // GDI Handle Manager (`GdiState`)
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TriVertex {
+    pub x: i32,
+    pub y: i32,
+    pub red: u16,
+    pub green: u16,
+    pub blue: u16,
+    pub alpha: u16,
+}
+
+impl TriVertex {
+    fn rgb(self) -> [i128; 3] {
+        [self.red, self.green, self.blue].map(|c| i128::from(c >> 8))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DcKind {
     Window { hwnd: u64 },
@@ -1479,6 +1637,7 @@ pub struct HdcEntry {
     pub dc_brush_color: u32,
     pub dc_pen_color: u32,
     pub for_paint: bool,
+    pub current_pos: (i32, i32),
     pub origin: (i32,i32),
     pub clip: Option<Region>,
     saved: Vec<HdcEntry>,
@@ -1511,6 +1670,7 @@ pub struct HpenEntry {
 pub struct WindowSurfaceRecord {
     pub surface: GdiSurface,
     pub generation: u64,
+    pub drawn: bool,
 }
 
 /// Snapshot returned by `snapshot_window_surface` for presentation hooks.
@@ -1541,6 +1701,7 @@ pub enum GdiObjectInfo {
     DibSection(DIBSECTION),
     Brush(LOGBRUSH),
     Pen(LOGPEN),
+    Font(LOGFONTW),
 }
 
 /// Complete per-process GDI32 handle and surface state.
@@ -1550,7 +1711,7 @@ pub struct GdiState {
     pub brushes: BTreeMap<u64, HbrushEntry>,
     pub pens: BTreeMap<u64, HpenEntry>,
     pub stock_fonts: BTreeMap<u64, i32>,
-    font_sizes: BTreeMap<u64, u16>,
+    fonts: BTreeMap<u64, FontInfo>,
     next_font: u64,
     pub regions: BTreeMap<u64, Region>,
     next_region: u64,
@@ -1575,7 +1736,7 @@ impl GdiState {
             brushes: BTreeMap::new(),
             pens: BTreeMap::new(),
             stock_fonts: BTreeMap::new(),
-            font_sizes: BTreeMap::new(),
+            fonts: BTreeMap::new(),
             next_font: 0x4950_0001,
             regions: BTreeMap::new(),
             next_region: 0x4960_0001,
@@ -1638,7 +1799,10 @@ impl GdiState {
             SYSTEM_FIXED_FONT,
             DEFAULT_GUI_FONT,
         ] {
+            let fixed = matches!(idx, OEM_FIXED_FONT | ANSI_FIXED_FONT | SYSTEM_FIXED_FONT);
+            let face = if fixed { "Courier New" } else { "Arial" };
             self.stock_fonts.insert(stock_handle(idx), idx);
+            self.fonts.insert(stock_handle(idx), FontInfo::new(-13, face));
         }
 
         if let Some(default_bmp) = GdiSurface::new(1, 1, true) {
@@ -1714,6 +1878,7 @@ impl GdiState {
             WindowSurfaceRecord {
                 surface,
                 generation: 0,
+                drawn: false,
             },
         );
         true
@@ -1775,6 +1940,7 @@ impl GdiState {
                 bk_mode: OPAQUE,
                 dc_brush_color: 0x00FF_FFFF,
                 dc_pen_color: 0x0000_0000,
+                current_pos: (0, 0),
                 origin: (0,0),
                 clip: None,
                 saved: Vec::new(),
@@ -1835,6 +2001,7 @@ impl GdiState {
                 bk_mode: OPAQUE,
                 dc_brush_color: 0x00FF_FFFF,
                 dc_pen_color: 0x0000_0000,
+                current_pos: (0, 0),
                 origin: (0,0),
                 clip: None,
                 saved: Vec::new(),
@@ -1878,6 +2045,7 @@ impl GdiState {
                 bk_mode: OPAQUE,
                 dc_brush_color: 0x00FF_FFFF,
                 dc_pen_color: 0x0000_0000,
+                current_pos: (0, 0),
                 origin: (0,0),
                 clip: None,
                 saved: Vec::new(),
@@ -1894,18 +2062,49 @@ impl GdiState {
 
     /// Creates a compatible 32bpp BGRA bitmap (`CreateCompatibleBitmap`).
     pub fn create_compatible_bitmap(&mut self, _hdc: u64, cx: i32, cy: i32) -> u64 {
-        if cx <= 0 || cy <= 0 {
-            return 0;
+        self.create_bitmap(cx, cy, 32, None)
+    }
+
+    pub fn bitmap_stride(width: i32, bpp: u16) -> Option<usize> {
+        if width <= 0 || !matches!(bpp, 1 | 8 | 16 | 24 | 32) {
+            return None;
         }
-        let Some(surface) = GdiSurface::new(cx as u32, cy as u32, true) else {
+        Some((width as usize * bpp as usize).div_ceil(16) * 2)
+    }
+
+    pub fn create_bitmap(&mut self, width: i32, height: i32, bpp: u16, bits: Option<&[u8]>) -> u64 {
+        let Some(stride) = Self::bitmap_stride(width, bpp) else {
             return 0;
         };
+        let Some(mut surface) = GdiSurface::new(width as u32, height as u32, true) else {
+            return 0;
+        };
+        if let Some(bits) = bits {
+            if bits.len() < stride * height as usize {
+                return 0;
+            }
+            for (row, src) in surface
+                .pixels
+                .chunks_exact_mut(width as usize)
+                .zip(bits.chunks_exact(stride))
+            {
+                if bpp == 32 {
+                    decode_bgra_row(src, row);
+                } else if bpp == 8 {
+                    for (dst, &value) in row.iter_mut().zip(src) {
+                        *dst = 0xff00_0000 | u32::from(value) * 0x010101;
+                    }
+                } else {
+                    convert_dib_row_to_bgra32(src, row, bpp, BI_RGB, [0; 3], &[]);
+                }
+            }
+        }
         let hbm = self.alloc_bitmap_handle();
         self.bitmaps.insert(
             hbm,
             HbitmapEntry {
                 surface,
-                bpp: 32,
+                bpp,
                 is_stock: false,
             },
         );
@@ -1961,23 +2160,22 @@ impl GdiState {
     }
 
     pub fn create_font(&mut self, height: i32) -> u64 {
-        // Negative height specifies em size. Positive height includes the
-        // internal leading of the system typeface.
-        let px = match height {
-            0 => 13,
-            1.. => height.saturating_mul(100).saturating_add(58) / 116,
-            _ => height.saturating_abs(),
-        };
-        if !(1..=512).contains(&px) || self.next_font >= 0x4960_0000 { return 0; }
+        self.create_font_with_info(FontInfo::new(height, "Arial"))
+    }
+
+    pub fn create_font_with_info(&mut self, info: FontInfo) -> u64 {
+        if !(1..=512).contains(&info.px) || self.next_font >= 0x4960_0000 {
+            return 0;
+        }
         let font = self.next_font;
         self.next_font += 1;
-        self.font_sizes.insert(font, px as u16);
+        self.fonts.insert(font, info);
         font
     }
 
     pub fn font_size(&self, hdc: u64) -> Option<u16> {
         let handle = self.dcs.get(&hdc)?.selected_font;
-        Some(self.font_sizes.get(&handle).copied().unwrap_or(13))
+        self.fonts.get(&handle).map(|font| font.px)
     }
 
     /// Selects a GDI object into `hdc` (`SelectObject`), returning the previously selected handle.
@@ -1991,7 +2189,7 @@ impl GdiState {
         let is_bitmap = self.bitmaps.contains_key(&obj);
         let is_brush = self.brushes.contains_key(&obj);
         let is_pen = self.pens.contains_key(&obj);
-        let is_font = self.stock_fonts.contains_key(&obj) || self.font_sizes.contains_key(&obj);
+        let is_font = self.fonts.contains_key(&obj);
 
         let Some(dc) = self.dcs.get_mut(&hdc) else {
             return 0;
@@ -2031,7 +2229,7 @@ impl GdiState {
         if self.regions.remove(&obj).is_some() {
             return DeleteObjectOutcome::Deleted { dib_bits_ptr:None };
         }
-        if self.font_sizes.remove(&obj).is_some() {
+        if self.fonts.remove(&obj).is_some() {
             for dc in self.dcs.values_mut() {
                 if dc.selected_font == obj { dc.selected_font = stock_handle(SYSTEM_FONT); }
             }
@@ -2098,7 +2296,7 @@ impl GdiState {
         if self.pens.contains_key(&handle) {
             return OBJ_PEN;
         }
-        if self.stock_fonts.contains_key(&handle) || self.font_sizes.contains_key(&handle) {
+        if self.fonts.contains_key(&handle) {
             return OBJ_FONT;
         }
         if handle == stock_handle(DEFAULT_PALETTE) {
@@ -2109,10 +2307,16 @@ impl GdiState {
 
     /// Retrieves ABI struct info for `GetObjectA` / `GetObjectW`.
     pub fn get_object_info(&self, handle: u64, want_dibsection: bool) -> Option<GdiObjectInfo> {
+        if let Some(font) = self.fonts.get(&handle) {
+            return Some(GdiObjectInfo::Font(font.logfont()));
+        }
         if let Some(bmp) = self.bitmaps.get(&handle) {
             let width = bmp.surface.width as i32;
             let height = bmp.surface.height as i32;
-            let width_bytes = dib_row_stride(bmp.surface.width, bmp.bpp).unwrap_or(0) as i32;
+            let width_bytes = bmp.surface.dib_meta.as_ref().map_or_else(
+                || Self::bitmap_stride(width, bmp.bpp).unwrap_or(0),
+                |meta| meta.stride,
+            ) as i32;
             let bm = BITMAP {
                 bmType: 0,
                 bmWidth: width,
@@ -2221,7 +2425,10 @@ impl GdiState {
     /// Returns a mutable reference to a surface by `SurfaceTarget`.
     pub fn surface_mut(&mut self, target: SurfaceTarget) -> Option<&mut GdiSurface> {
         match target {
-            SurfaceTarget::Window(hwnd) => self.window_surfaces.get_mut(&hwnd).map(|r| &mut r.surface),
+            SurfaceTarget::Window(hwnd) => self.window_surfaces.get_mut(&hwnd).map(|r| {
+                r.drawn = true;
+                &mut r.surface
+            }),
             SurfaceTarget::Bitmap(hbm) => self.bitmaps.get_mut(&hbm).map(|b| &mut b.surface),
         }
     }
@@ -2271,6 +2478,186 @@ impl GdiState {
         if let Some(rec) = self.window_surfaces.get_mut(&hwnd) {
             rec.generation = rec.generation.wrapping_add(1);
         }
+    }
+
+    pub fn move_to(&mut self, hdc: u64, x: i32, y: i32) -> Option<(i32, i32)> {
+        Some(core::mem::replace(
+            &mut self.dcs.get_mut(&hdc)?.current_pos,
+            (x, y),
+        ))
+    }
+
+    pub fn line_to(&mut self, hdc: u64, x: i32, y: i32) -> bool {
+        let Some(&(sx, sy)) = self.dcs.get(&hdc).map(|dc| &dc.current_pos) else {
+            return false;
+        };
+        if !self.polyline(hdc, &[POINT { x: sx, y: sy }, POINT { x, y }]) {
+            return false;
+        }
+        self.move_to(hdc, x, y);
+        true
+    }
+
+    pub fn polyline(&mut self, hdc: u64, points: &[POINT]) -> bool {
+        let Some(target) = self.dc_target(hdc) else {
+            return false;
+        };
+        let dc = &self.dcs[&hdc];
+        let Some(&pen) = self.pens.get(&dc.selected_pen) else {
+            return false;
+        };
+        if points.len() < 2 {
+            return false;
+        }
+        if pen.style & 15 == PS_NULL {
+            return true;
+        }
+        let color = colorref_to_bgra32(if dc.selected_pen == stock_handle(DC_PEN) {
+            dc.dc_pen_color
+        } else {
+            pen.color
+        });
+        let width = i64::from(pen.width.max(1));
+        let (ox, oy) = dc.origin;
+        let clip = dc.clip.clone();
+        let Some(dst) = self.surface_mut(target) else {
+            return false;
+        };
+        for segment in points.windows(2) {
+            let (a, b) = (segment[0], segment[1]);
+            let (mut u, mut v) = (
+                i64::from(a.x) + i64::from(ox),
+                i64::from(a.y) + i64::from(oy),
+            );
+            let (mut du, mut dv) = (
+                i64::from(b.x) - i64::from(a.x),
+                i64::from(b.y) - i64::from(a.y),
+            );
+            let (mut limit, mut across) = (i64::from(dst.width), i64::from(dst.height));
+            let steep = dv.abs() > du.abs();
+            if steep {
+                core::mem::swap(&mut u, &mut v);
+                core::mem::swap(&mut du, &mut dv);
+                core::mem::swap(&mut limit, &mut across);
+            }
+            if du == 0 {
+                continue;
+            }
+            // Advance Bresenham's error directly to the first visible column.
+            // Exclude the end point even when walking backwards.
+            let (first, end) = if du > 0 {
+                (-u, limit - u)
+            } else {
+                (u - limit + 1, u + 1)
+            };
+            let first = first.max(0);
+            let end = end.min(du.abs());
+            if first >= end {
+                continue;
+            }
+            let initial = i128::from(first) * i128::from(dv.abs()) + i128::from(du.abs() / 2);
+            v += dv.signum() * (initial / i128::from(du.abs())) as i64;
+            let mut error = (initial % i128::from(du.abs())) as i64;
+            for step in first..end {
+                let col = u + step * du.signum();
+                let start = v - width / 2;
+                for row in start.max(0)..(start + width).min(across) {
+                    let (x, y) = if steep {
+                        (row as i32, col as i32)
+                    } else {
+                        (col as i32, row as i32)
+                    };
+                    if clip.as_ref().is_none_or(|r| r.contains(x, y)) {
+                        dst.set_pixel(x, y, color);
+                    }
+                }
+                error += dv.abs();
+                if error >= du.abs() {
+                    error -= du.abs();
+                    v += dv.signum();
+                }
+            }
+        }
+        if let SurfaceTarget::Window(w) = target {
+            self.bump_window_generation(w);
+        }
+        true
+    }
+
+    pub fn gradient_fill(
+        &mut self,
+        hdc: u64,
+        vertices: &[TriVertex],
+        mesh: &[u32],
+        mode: u32,
+    ) -> bool {
+        let size = if mode == 2 { 3 } else { 2 };
+        if mode > 2
+            || mesh.is_empty()
+            || mesh.len() % size != 0
+            || mesh.iter().any(|&i| i as usize >= vertices.len())
+        {
+            return false;
+        }
+        let Some(target) = self.dc_target(hdc) else {
+            return false;
+        };
+        let dc = &self.dcs[&hdc];
+        let (ox, oy) = (i128::from(dc.origin.0), i128::from(dc.origin.1));
+        let clip = dc.clip.clone();
+        let Some(dst) = self.surface_mut(target) else {
+            return false;
+        };
+        for item in mesh.chunks_exact(size) {
+            let a = vertices[item[0] as usize];
+            let b = vertices[item[1] as usize];
+            let c = vertices[item[size - 1] as usize];
+            let [ax, bx, cx] = [a, b, c].map(|p| i128::from(p.x) + ox);
+            let [ay, by, cy] = [a, b, c].map(|p| i128::from(p.y) + oy);
+            let [ra, rb, rc] = [a, b, c].map(TriVertex::rgb);
+            // i32 coordinates can span 2^32 pixels. Keep signed edge products
+            // and color numerators wide enough for either winding.
+            let area = match mode {
+                0 => bx - ax,
+                1 => by - ay,
+                _ => (bx - ax) * (cy - ay) - (by - ay) * (cx - ax),
+            };
+            if area == 0 {
+                continue;
+            }
+            for y in ay.min(by).min(cy).max(0)..ay.max(by).max(cy).min(dst.height.into()) {
+                for x in ax.min(bx).min(cx).max(0)..ax.max(bx).max(cx).min(dst.width.into()) {
+                    if clip
+                        .as_ref()
+                        .is_some_and(|r| !r.contains(x as i32, y as i32))
+                    {
+                        continue;
+                    }
+                    let (wb, wc) = match mode {
+                        0 => (x - ax, 0),
+                        1 => (y - ay, 0),
+                        _ => (
+                            (x - ax) * (cy - ay) - (y - ay) * (cx - ax),
+                            (bx - ax) * (y - ay) - (by - ay) * (x - ax),
+                        ),
+                    };
+                    let wa = area - wb - wc;
+                    if mode == 2 && [wa, wb, wc].iter().any(|w| *w * area.signum() < 0) {
+                        continue;
+                    }
+                    let channel = |i: usize| ((ra[i] * wa + rb[i] * wb + rc[i] * wc) / area) as u32;
+                    dst.set_pixel(
+                        x as i32,
+                        y as i32,
+                        (channel(0) << 16) | (channel(1) << 8) | channel(2),
+                    );
+                }
+            }
+        }
+        if let SurfaceTarget::Window(w) = target {
+            self.bump_window_generation(w);
+        }
+        true
     }
 
     /// Performs `BitBlt` between two DCs in `GdiState`, handling self-blit overlap safely.
@@ -2378,6 +2765,10 @@ impl GdiState {
             .map_or(CLR_INVALID, bgra32_to_colorref)
     }
 
+    pub fn window_surface_drawn(&self, hwnd: u64) -> bool {
+        self.window_surfaces.get(&hwnd).is_some_and(|r| r.drawn)
+    }
+
     /// Returns a cloned BGRA32 snapshot of `hwnd`'s window surface for compositor presentation.
     pub fn snapshot_window_surface(&self, hwnd: u64) -> Option<WindowSurfaceSnapshot> {
         let rec = self.window_surfaces.get(&hwnd)?;
@@ -2385,7 +2776,7 @@ impl GdiState {
             hwnd,
             width: rec.surface.width,
             height: rec.surface.height,
-            bgra: rec.surface.pixels.iter().map(|px| px.to_le_bytes())
+            bgra: rec.surface.pixels.iter().map(|px| (px | 0xff00_0000).to_le_bytes())
                 .collect::<Vec<_>>().into_flattened(),
             generation: rec.generation,
         })
@@ -2797,6 +3188,88 @@ mod tests {
     }
 
     #[test]
+    fn logfont_abi_layout() {
+        assert_eq!(size_of::<LOGFONTA>(), 60);
+        assert_eq!(size_of::<LOGFONTW>(), 92);
+        assert_eq!(offset_of!(LOGFONTA, lfWeight), 16);
+        assert_eq!(offset_of!(LOGFONTW, lfItalic), 20);
+        assert_eq!(offset_of!(LOGFONTW, lfCharSet), 23);
+        assert_eq!(offset_of!(LOGFONTA, lfFaceName), 28);
+        assert_eq!(offset_of!(LOGFONTW, lfFaceName), 28);
+    }
+
+    #[test]
+    fn get_object_font_preserves_logical_attributes() {
+        let mut gdi = GdiState::new();
+        let dc = gdi.get_dc(1, 8, 8);
+        let font = gdi.create_font_with_info(FontInfo {
+            weight: 700,
+            italic: true,
+            underline: true,
+            strikeout: true,
+            charset: 204,
+            ..FontInfo::new(-19, "Arial")
+        });
+        assert_eq!(gdi.get_object_type(font), OBJ_FONT);
+        assert_eq!(gdi.select_object(dc, font), stock_handle(SYSTEM_FONT));
+        assert_eq!(gdi.get_current_object(dc, OBJ_FONT), font);
+        assert_eq!(gdi.font_size(dc), Some(19));
+        let Some(GdiObjectInfo::Font(lf)) = gdi.get_object_info(font, false) else {
+            panic!("missing LOGFONTW");
+        };
+        assert_eq!((lf.lfHeight, lf.lfWeight, lf.lfCharSet), (-19, 700, 204));
+        assert_eq!((lf.lfItalic, lf.lfUnderline, lf.lfStrikeOut), (1, 1, 1));
+        assert_eq!(&lf.lfFaceName[..6], &[65, 114, 105, 97, 108, 0]);
+        let ansi = lf.ansi();
+        assert_eq!(&ansi.lfFaceName[..6], b"Arial\0");
+        assert_eq!((ansi.lfHeight, ansi.lfWeight, ansi.lfItalic, ansi.lfCharSet), (-19, 700, 1, 204));
+        assert_eq!(gdi.delete_object(font), DeleteObjectOutcome::Deleted { dib_bits_ptr: None });
+        assert_eq!(gdi.get_current_object(dc, OBJ_FONT), stock_handle(SYSTEM_FONT));
+        assert_eq!(gdi.get_object_type(font), 0);
+        assert_eq!(gdi.get_object_info(font, false), None);
+    }
+
+    #[test]
+    fn stock_fonts_have_protected_logfonts() {
+        let mut gdi = GdiState::new();
+        for (index, name) in [
+            (DEFAULT_GUI_FONT, "Arial"),
+            (SYSTEM_FONT, "Arial"),
+            (ANSI_VAR_FONT, "Arial"),
+            (DEVICE_DEFAULT_FONT, "Arial"),
+            (ANSI_FIXED_FONT, "Courier New"),
+            (OEM_FIXED_FONT, "Courier New"),
+            (SYSTEM_FIXED_FONT, "Courier New"),
+        ] {
+            let font = gdi.get_stock_object(index);
+            assert_eq!(gdi.get_object_type(font), OBJ_FONT);
+            assert_eq!(gdi.delete_object(font), DeleteObjectOutcome::StockProtected);
+            let Some(GdiObjectInfo::Font(lf)) = gdi.get_object_info(font, true) else {
+                panic!("missing stock font {index}");
+            };
+            assert_eq!((lf.lfHeight, lf.lfWeight, lf.lfItalic), (-13, 400, 0));
+            assert!(lf.lfFaceName.iter().copied().eq(name.encode_utf16().chain(core::iter::repeat(0)).take(32)));
+        }
+    }
+
+    #[test]
+    fn updatecp_uses_logical_position_and_horizontal_alignment() {
+        const TA_UPDATECP: u32 = 1;
+        const TA_LEFT: u32 = 0;
+        const TA_RIGHT: u32 = 2;
+        const TA_CENTER: u32 = 6;
+        for (align, x) in [(TA_LEFT, 47), (TA_RIGHT, 33), (TA_CENTER, 40)] {
+            let mut pos = (40, 5);
+            assert_eq!(text_anchor(align, &mut pos, (3, 9), 7), (3, 9));
+            assert_eq!(pos, (40, 5));
+            let flags = align | TA_UPDATECP | 24; // TA_BASELINE
+            assert_eq!(text_anchor(flags, &mut pos, (3, 9), 7), (40, 5));
+            assert_eq!(pos, (x, 5));
+            assert_eq!(text_anchor(flags, &mut pos, (0, 0), 7), (x, 5));
+        }
+    }
+
+    #[test]
     fn font_selection_and_deletion_are_dc_local() {
         let mut gdi = GdiState::new();
         let a = gdi.get_dc(1, 8, 8);
@@ -2848,5 +3321,162 @@ mod tests {
             }
             other => panic!("expected Pen, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gradient_axes_triangle_and_clip() {
+        assert_eq!(size_of::<TriVertex>(), 16);
+        let mut g = GdiState::new();
+        let dc = g.get_dc(1, 6, 6);
+        let vertices = [
+            TriVertex::default(),
+            TriVertex {
+                x: 4,
+                y: 4,
+                red: 0xff00,
+                ..Default::default()
+            },
+            TriVertex {
+                x: 0,
+                y: 4,
+                green: 0xff00,
+                ..Default::default()
+            },
+        ];
+        let d = g.dcs.get_mut(&dc).unwrap();
+        d.origin = (1, 1);
+        d.clip = Region::rect(RECT {
+            left: 2,
+            top: 1,
+            right: 5,
+            bottom: 5,
+        });
+        assert!(g.gradient_fill(dc, &vertices, &[0, 1], 0));
+        assert_eq!(g.get_pixel_dc(dc, 2, 1), 127);
+        assert!(g.gradient_fill(dc, &vertices, &[0, 1], 1));
+        assert_eq!(g.get_pixel_dc(dc, 2, 1), 63);
+        assert!(g.gradient_fill(dc, &vertices, &[0, 1, 2], 2));
+        assert_eq!(g.get_pixel_dc(dc, 1, 2), 0x3f3f);
+        assert_eq!(g.get_pixel_dc(dc, 3, 1), 63);
+        assert_eq!(
+            g.window_surfaces[&1].surface.get_pixel(1, 3),
+            Some(0xff000000)
+        );
+        assert!(!g.gradient_fill(dc, &vertices, &[0, 1, 3], 2));
+    }
+
+    #[test]
+    fn pen_position_clip_and_saved_dc() {
+        let mut g = GdiState::new();
+        let dc = g.get_dc(1, 6, 6);
+        g.select_object(dc, g.get_stock_object(DC_PEN));
+        assert_eq!(g.move_to(dc, -2, 1), Some((0, 0)));
+        let d = g.dcs.get_mut(&dc).unwrap();
+        d.origin = (1, 1);
+        d.dc_pen_color = 0xff;
+        d.clip = Region::rect(RECT {
+            left: 2,
+            top: 1,
+            right: 6,
+            bottom: 6,
+        });
+        assert_eq!(d.save(), 1);
+        assert!(g.line_to(dc, 3, 1));
+        assert_eq!(g.get_pixel_dc(dc, 2, 1), 0xff);
+        assert_eq!(g.get_pixel_dc(dc, 3, 1), 0);
+        assert_eq!(
+            g.window_surfaces[&1].surface.get_pixel(1, 2),
+            Some(0xff000000)
+        );
+        assert!(g.polyline(
+            dc,
+            &[
+                POINT { x: 3, y: 1 },
+                POINT { x: 3, y: 3 },
+                POINT { x: 1, y: 3 }
+            ]
+        ));
+        assert_eq!(g.get_pixel_dc(dc, 3, 2), 0xff);
+        assert_eq!(g.get_pixel_dc(dc, 2, 3), 0xff);
+        assert_eq!(g.dcs[&dc].current_pos, (3, 1));
+        assert!(g.dcs.get_mut(&dc).unwrap().restore(-1));
+        assert_eq!(g.dcs[&dc].current_pos, (-2, 1));
+        g.select_object(dc, g.get_stock_object(NULL_PEN));
+        assert!(g.line_to(dc, 4, 4));
+        assert_eq!(g.get_pixel_dc(dc, 1, 2), 0);
+        let pen = g.create_pen(PS_SOLID, 3, 0xff00);
+        g.select_object(dc, pen);
+        g.move_to(dc, i32::MIN, 2);
+        assert!(g.line_to(dc, i32::MAX, 2));
+        assert_eq!(g.get_pixel_dc(dc, 2, 3), 0xff00);
+    }
+
+    #[test]
+    fn device_bitmap_word_alignment_and_transfer() {
+        let mut g = GdiState::new();
+        let mem = g.create_compatible_dc(0);
+        let dc = g.get_dc(1, 3, 2);
+        for (depth, bytes) in [
+            (1, &[0x80, 0, 0x40, 0][..]),
+            (8, &[255, 0, 0, 255]),
+            (16, &[255, 127, 0, 0, 0, 0, 255, 127]),
+            (24, &[255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255]),
+            (
+                32,
+                &[255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 0],
+            ),
+        ] {
+            let bitmap = g.create_bitmap(2, 2, depth, Some(bytes));
+            assert_ne!(bitmap, 0);
+            g.select_object(mem, bitmap);
+            assert!(g.bit_blt(dc, 0, 0, 2, 2, mem, 0, 0, SRCCOPY));
+            assert_eq!(g.get_pixel_dc(dc, 0, 0), 0xffffff);
+            assert_eq!(g.get_pixel_dc(dc, 0, 1), 0);
+            assert_eq!(g.get_pixel_dc(dc, 1, 1), 0xffffff);
+        }
+        assert_eq!(g.create_bitmap(2, 2, 1, Some(&[1])), 0);
+        assert_ne!(g.create_bitmap(2, 2, 1, None), 0);
+    }
+
+    #[test]
+    fn bitmap_alpha_survives_selection_and_blending() {
+        let mut g = GdiState::new();
+        let mem = g.create_compatible_dc(0);
+        let dc = g.get_dc(1, 1, 1);
+        let bitmap = g.create_bitmap(1, 1, 32, Some(&[0, 0, 128, 128]));
+        g.select_object(mem, bitmap);
+        g.set_pixel_dc(dc, 0, 0, 0xff0000);
+        let area = [0, 0, 1, 1];
+        let blend = Transfer::Alpha { constant: 255, per_pixel: true };
+        assert!(g.transfer(dc, area, mem, area, blend));
+        assert_eq!(g.get_pixel_dc(dc, 0, 0), 0x7f0080);
+    }
+
+    #[test]
+    fn dib_preserves_alpha_but_window_snapshot_is_opaque() {
+        let meta = DibSectionMeta {
+            bits_ptr: 1,
+            byte_len: 8,
+            stride: 4,
+            bpp: 32,
+            compression: BI_RGB,
+            bitfields: [0; 3],
+            palette: Vec::new(),
+            top_down: false,
+        };
+        let mut surface = GdiSurface::new_dib_section(1, 2, meta).unwrap();
+        let raw = [1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(surface.sync_from_dib_bytes(&raw));
+        assert_eq!(surface.pixels[0], 0x08070605);
+        let mut out = [0; 8];
+        assert!(surface.sync_to_dib_bytes(&mut out));
+        assert_eq!(out, raw);
+        let mut g = GdiState::new();
+        g.get_dc(1, 1, 1);
+        assert!(!g.window_surface_drawn(1));
+        g.window_surfaces.get_mut(&1).unwrap().surface.pixels[0] = 0x01020304;
+        assert_eq!(g.snapshot_window_surface(1).unwrap().bgra, [4, 3, 2, 255]);
+        assert!(g.surface_mut(SurfaceTarget::Window(1)).is_some());
+        assert!(g.window_surface_drawn(1));
     }
 }

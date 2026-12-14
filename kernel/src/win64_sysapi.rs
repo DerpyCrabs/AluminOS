@@ -924,19 +924,6 @@ fn CancelSynchronousIo(_thread: u64) -> u32 {
     fail(1168) // ERROR_NOT_FOUND
 }
 
-fn ReadDirectoryChangesW(
-    _dir: u64,
-    _buf: u64,
-    _len: u32,
-    _watch_subtree: u32,
-    _filter: u32,
-    _bytes: u64,
-    _overlapped: u64,
-    _completion: u64,
-) -> u32 {
-    fail(50)
-}
-
 // --- Console ---
 fn GetConsoleScreenBufferInfo(h: u64, info: u64) -> u32 {
     if info == 0 {
@@ -1408,6 +1395,13 @@ fn GetSecurityInfo(
     dacl: u64, sacl: u64, sd: u64,
 ) -> u32 {
     for out in [owner, group, dacl, sacl, sd] { put(out, 0u64); }
+    if matches!(obj_type, 1 | 6) {
+        let id = kernel(|_| rt::security_sync_id(handle));
+        return crate::win64_security::get_security(
+            crate::win64_security::Target::Handle(handle, id),
+            obj_type, fields, owner, group, dacl, sacl, sd,
+        );
+    }
     if obj_type != 7 {
         kernel(|_| {
             if crate::browser_guest::wait_tracing::enabled() {
@@ -1456,6 +1450,13 @@ fn IsValidAcl(acl: u64) -> u32 {
 fn SetSecurityInfo(
     handle: u64, obj_type: u32, fields: u32, owner: u64, _group: u64, dacl: u64, _sacl: u64,
 ) -> u32 {
+    if matches!(obj_type, 1 | 6) {
+        let id = kernel(|_| rt::security_sync_id(handle));
+        return crate::win64_security::set_security(
+            crate::win64_security::Target::Handle(handle, id),
+            obj_type, fields, owner, _group, dacl, _sacl,
+        );
+    }
     if obj_type != 7 {
         kernel(|_| {
             if crate::browser_guest::wait_tracing::enabled() {
@@ -1480,17 +1481,6 @@ fn SetSecurityInfo(
 
 fn SetEntriesInAclA(count:u32, list:u64, old:u64, out:u64) -> u32 {
     crate::win64_security::merge_acl(count,list,old,out)
-}
-
-fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-    _str: u64,
-    _rev: u32,
-    sd_out: u64,
-    size_out: u64,
-) -> u32 {
-    put(sd_out, 0u64);
-    put(size_out, 0u32);
-    fail(50)
 }
 
 // --- POWRPROF.dll ---
@@ -1904,11 +1894,6 @@ fn CreateDCA(_driver: u64, _device: u64, _port: u64, _devmode: u64) -> u64 {
 
 fn GetIfEntry(_row: u64) -> u32 {
     1168 // ERROR_NOT_FOUND
-}
-
-fn GetAdaptersInfo(_info: u64, size_ptr: u64) -> u32 {
-    put(size_ptr, 0u32);
-    232 // ERROR_NO_DATA
 }
 
 fn CM_Get_Child(_child: u64, _devinst: u32, _flags: u32) -> u32 {
@@ -2344,7 +2329,7 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
         SystemWin32Api::PssQuerySnapshot => PssQuerySnapshot as *const (),
         SystemWin32Api::QueueUserWorkItem => QueueUserWorkItem as *const (),
         SystemWin32Api::ReOpenFile => ReOpenFile as *const (),
-        SystemWin32Api::ReadDirectoryChangesW => ReadDirectoryChangesW as *const (),
+        SystemWin32Api::ReadDirectoryChangesW => crate::win64_sysinfo_fs::ReadDirectoryChangesW as *const (),
         SystemWin32Api::RegisterWaitForSingleObject => RegisterWaitForSingleObject as *const (),
         SystemWin32Api::SearchPathA => SearchPathA as *const (),
         SystemWin32Api::SearchPathW => SearchPathW as *const (),
@@ -2370,9 +2355,12 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
         SystemWin32Api::RtlGetVersion => RtlGetVersion as *const (),
         SystemWin32Api::RtlNtStatusToDosError => RtlNtStatusToDosError as *const (),
         SystemWin32Api::AdjustTokenPrivileges => AdjustTokenPrivileges as *const (),
+        SystemWin32Api::CertControlStore => {
+            crate::win64_desktop_ext::CertControlStore as *const ()
+        }
         SystemWin32Api::AllocateAndInitializeSid => AllocateAndInitializeSid as *const (),
         SystemWin32Api::ConvertStringSecurityDescriptorToSecurityDescriptorW => {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW as *const ()
+            crate::win64_security::ConvertStringSecurityDescriptorToSecurityDescriptorW as *const ()
         }
         SystemWin32Api::FreeSid => FreeSid as *const (),
         SystemWin32Api::GetSecurityDescriptorControl => GetSecurityDescriptorControl as *const (),
@@ -2472,7 +2460,7 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
         SystemWin32Api::SetSecurityDescriptorGroup => SetSecurityDescriptorGroup as *const (),
         SystemWin32Api::SetSecurityDescriptorOwner => SetSecurityDescriptorOwner as *const (),
         SystemWin32Api::CreateDCA => CreateDCA as *const (),
-        SystemWin32Api::GetAdaptersInfo => GetAdaptersInfo as *const (),
+        SystemWin32Api::GetAdaptersInfo => crate::win64_winsock::GetAdaptersInfo as *const (),
         SystemWin32Api::GetIfEntry => GetIfEntry as *const (),
         SystemWin32Api::CM_Get_Child => CM_Get_Child as *const (),
         SystemWin32Api::CM_Get_DevNode_Registry_PropertyW => {

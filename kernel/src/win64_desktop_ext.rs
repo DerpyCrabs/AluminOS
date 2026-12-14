@@ -27,11 +27,11 @@ static NEXT_TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
 static CLASS_LONG_PTRS: Mutex<BTreeMap<(u64, i32), u64>> = Mutex::new(BTreeMap::new());
 
 struct CertContextRecord {
+    der: Vec<u8>,
     der_ptr: u64,
     der_len: u32,
     enc_type: u32,
     info_ptr: u64,
-    valid_der: bool,
     refs: u32,
 }
 
@@ -41,6 +41,8 @@ struct CertChainRecord {
     rgp_elem_ptr: u64,
     elem_ptrs: Vec<u64>,
     cert_ctxs: Vec<u64>,
+    status: u32,
+    leaf_der: Vec<u8>,
 }
 
 struct CertState {
@@ -94,15 +96,14 @@ fn cert_alloc_context(enc_type: u32, der: &[u8], store: u64) -> u64 {
     put(ctx + 16, der.len() as u32);
     put(ctx + 24, info_ptr);
     put(ctx + 32, store);
-    let valid_der = der.len() >= 4 && der[0] == 0x30;
     CERT_STATE.lock().contexts.insert(
         ctx,
         CertContextRecord {
+            der: der.to_vec(),
             der_ptr: copy_buf,
             der_len: der.len() as u32,
             enc_type,
             info_ptr,
-            valid_der,
             refs: 1,
         },
     );
@@ -602,27 +603,74 @@ fn IsValidSid(sid_ptr: u64) -> i32 {
     kernel(|_| i32::from(crate::win64_security::read_sid(sid_ptr).is_ok()))
 }
 
-fn QueryServiceConfigW(_svc: u64, _cfg: u64, _size: u32, needed: u64) -> i32 {
-    if needed != 0 { put(needed, 0u32); }
-    fail(ERROR_INVALID_HANDLE);
-    0
+fn QueryServiceConfigW(svc: u64, cfg: u64, size: u32, needed: u64) -> i32 {
+    if needed == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match kernel(|_| {
+        crate::win64_extended::scm()
+            .lock()
+            .query_service_config_w(svc, cfg, size)
+    }) {
+        Ok(bytes) => {
+            copy(cfg, &bytes);
+            put(needed, bytes.len() as u32);
+            1
+        }
+        Err((code, req)) => {
+            put(needed, req);
+            fail(code);
+            0
+        }
+    }
 }
 
 fn QueryServiceStatusEx(
-    _svc: u64,
-    _level: u32,
-    _buf: u64,
-    _size: u32,
+    svc: u64,
+    level: u32,
+    buf: u64,
+    size: u32,
     needed: u64,
 ) -> i32 {
-    if needed != 0 { put(needed, 0u32); }
-    fail(ERROR_INVALID_HANDLE);
-    0
+    if needed == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match kernel(|_| {
+        crate::win64_extended::scm()
+            .lock()
+            .query_service_status_ex(svc, level, size)
+    }) {
+        Ok(status) => {
+            if buf == 0 {
+                put(needed, 0u32);
+                fail(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            put(buf, status);
+            put(
+                needed,
+                core::mem::size_of::<aluminos_win64::scm::ServiceStatusProcess>() as u32,
+            );
+            1
+        }
+        Err((code, req)) => {
+            put(needed, req);
+            fail(code);
+            0
+        }
+    }
 }
 
-fn StartServiceW(_svc: u64, _argc: u32, _argv: u64) -> i32 {
-    fail(ERROR_INVALID_HANDLE);
-    0
+fn StartServiceW(svc: u64, _argc: u32, _argv: u64) -> i32 {
+    match kernel(|_| crate::win64_extended::scm().lock().start_service(svc)) {
+        Ok(()) => 1,
+        Err(code) => {
+            fail(code);
+            0
+        }
+    }
 }
 
 fn CompleteAuthToken(_ctx: u64, _buf: u64) -> i32 {
@@ -665,16 +713,43 @@ fn CertFreeCertificateContext(ctx: u64) -> i32 {
 }
 
 fn CertOpenStore(
-    _provider: u64,
+    provider: u64,
     _enc_type: u32,
     _crypt_prov: u64,
     _flags: u32,
-    _para: u64,
+    para: u64,
 ) -> u64 {
+    let roots = match crate::win64_crypto::system_store_roots(provider, para) {
+        Ok(roots) => roots,
+        Err(code) => {
+            fail(code);
+            return 0;
+        }
+    };
     let handle = NEXT_CERT_STORE.fetch_add(1, Ordering::Relaxed);
     CERT_STATE.lock().stores.insert(handle, Vec::new());
+    if !roots.is_empty() {
+        let mut ctxs = Vec::with_capacity(roots.len());
+        for der in roots {
+            let ctx = cert_alloc_context(1, der, handle);
+            if ctx != 0 {
+                ctxs.push(ctx);
+            }
+        }
+        if let Some(list) = CERT_STATE.lock().stores.get_mut(&handle) {
+            list.extend(ctxs);
+        }
+    }
     rt::error(0);
     handle
+}
+
+fn CertOpenSystemStoreA(_prov: u64, subsystem: u64) -> u64 {
+    CertOpenStore(9, 0, 0, 0, subsystem)
+}
+
+fn CertOpenSystemStoreW(_prov: u64, subsystem: u64) -> u64 {
+    CertOpenStore(10, 0, 0, 0, subsystem)
 }
 
 fn CertCloseStore(store: u64, _flags: u32) -> i32 {
@@ -683,12 +758,25 @@ fn CertCloseStore(store: u64, _flags: u32) -> i32 {
     }
     let removed = CERT_STATE.lock().stores.remove(&store);
     if let Some(ctxs) = removed {
+        crate::win64_crypto::cert_store_closed(store);
         for ctx in ctxs {
             cert_release_context(ctx);
         }
     }
     rt::error(0);
     1
+}
+
+pub(crate) fn CertControlStore(
+    store: u64,
+    _flags: u32,
+    control: u32,
+    parameter: u64,
+) -> u32 {
+    kernel(|_| {
+        let valid = CERT_STATE.lock().stores.contains_key(&store);
+        crate::win64_crypto::cert_control_store(store, valid, control, parameter)
+    })
 }
 
 fn CertAddCertificateContextToStore(
@@ -744,6 +832,7 @@ fn CertAddCertificateContextToStore(
             }
         }
     }
+    crate::win64_crypto::cert_store_changed(store);
     if out_store_ctx != 0 {
         put(out_store_ctx, stored_ctx);
     }
@@ -802,13 +891,15 @@ fn CertGetCertificateChain(
         fail(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let (valid_leaf, chain_ctxs) = {
+    let (leaf_der, issuers, chain_ctxs) = {
         let mut state = CERT_STATE.lock();
-        let valid = state
+        let leaf = state
             .contexts
             .get(&leaf_ctx)
-            .map_or(true, |rec| rec.valid_der);
+            .map(|rec| rec.der.clone())
+            .unwrap_or_default();
         let mut list = vec![leaf_ctx];
+        let mut extra_ders = Vec::new();
         if additional_store != 0
             && let Some(extra) = state.stores.get(&additional_store)
         {
@@ -818,16 +909,25 @@ fn CertGetCertificateChain(
                 }
             }
         }
+        for &c in &list[1..] {
+            if let Some(rec) = state.contexts.get(&c) {
+                extra_ders.push(rec.der.clone());
+            }
+        }
         for &c in &list {
             if let Some(rec) = state.contexts.get_mut(&c) {
                 rec.refs = rec.refs.saturating_add(1);
             }
         }
-        (valid, list)
+        (leaf, extra_ders, list)
     };
-    // CERT_TRUST_NO_ERROR (0) for structurally valid DER chains; otherwise
-    // CERT_TRUST_IS_NOT_SIGNATURE_VALID (0x8).
-    let err_status: u32 = if valid_leaf { 0 } else { 0x8 };
+    let unix_seconds = rt::clock().saturating_sub(116_444_736_000_000_000) / 10_000_000;
+    let err_status: u32 = crate::win64_crypto::server_chain_status(
+        &leaf_der,
+        &issuers,
+        unix_seconds,
+        aluminos_tls::verification_algorithms(),
+    );
     let n = chain_ctxs.len();
     let chain_ptr = rt::alloc(72, true);
     let rgp_chain_ptr = rt::alloc(8, true);
@@ -890,9 +990,49 @@ fn CertGetCertificateChain(
             rgp_elem_ptr,
             elem_ptrs,
             cert_ctxs: chain_ctxs,
+            status: err_status,
+            leaf_der,
         },
     );
     put(out_chain, chain_ptr);
+    rt::error(0);
+    1
+}
+
+fn CertVerifyCertificateChainPolicy(
+    policy_oid: u64,
+    chain_ctx: u64,
+    policy_para: u64,
+    policy_status: u64,
+) -> i32 {
+    if chain_ctx == 0 || policy_status == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some((status, leaf_der)) = CERT_STATE
+        .lock()
+        .chains
+        .get(&chain_ctx)
+        .map(|rec| (rec.status, rec.leaf_der.clone()))
+    else {
+        fail(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    // CERT_CHAIN_POLICY_SSL = 4: pvExtraPolicyPara (+8 in CERT_CHAIN_POLICY_PARA) points to
+    // SSL_EXTRA_CERT_CHAIN_POLICY_PARA whose pwszServerName is at +16 on x64.
+    let hostname = if policy_oid == 4 && policy_para != 0 {
+        get::<u64>(policy_para + 8)
+            .filter(|&extra| extra != 0)
+            .and_then(|extra| get::<u64>(extra + 16))
+            .filter(|&name_ptr| name_ptr != 0)
+            .and_then(wide)
+    } else {
+        None
+    };
+    let err = crate::win64_crypto::chain_policy_error(status, &leaf_der, hostname.as_deref());
+    put(policy_status + 4, err);
+    put(policy_status + 8, if err == 0 { -1i32 } else { 0i32 });
+    put(policy_status + 12, if err == 0 { -1i32 } else { 0i32 });
     rt::error(0);
     1
 }
@@ -1067,11 +1207,6 @@ fn GetIfEntry2(row_ptr: u64) -> u32 {
     ERROR_FILE_NOT_FOUND
 }
 
-fn NotifyAddrChange(handle_out: u64, _overlapped: u64) -> u32 {
-    if handle_out != 0 { put(handle_out, 0u64); }
-    ERROR_NOT_SUPPORTED
-}
-
 fn CM_Locate_DevNodeA(devinst_out: u64, _id: u64, _flags: u32) -> u32 {
     if devinst_out != 0 { put(devinst_out, 0u32); }
     13 // CR_NO_SUCH_DEVNODE
@@ -1134,26 +1269,8 @@ fn DialogBoxIndirectParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _pa
 fn DialogBoxParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> i64 { -1 }
 fn DisplayConfigSetDeviceInfo(_pkt: u64) -> i32 { ERROR_NOT_SUPPORTED as i32 }
 
-fn DrawTextW(_hdc: u64, text_ptr: u64, count: i32, rect_ptr: u64, format: u32) -> i32 {
-    if rect_ptr == 0 {
-        return 0;
-    }
-    let len = if text_ptr == 0 {
-        0usize
-    } else if count < 0 {
-        kernel(|_| wide(text_ptr).map_or(0, |s| s.encode_utf16().count()))
-    } else {
-        count as usize
-    };
-    const DT_CALCRECT: u32 = 0x0400;
-    let height = 16i32;
-    if (format & DT_CALCRECT) != 0 {
-        let left = get::<i32>(rect_ptr).unwrap_or(0);
-        let top = get::<i32>(rect_ptr + 4).unwrap_or(0);
-        put(rect_ptr + 8, left.saturating_add((len as i32).saturating_mul(8)));
-        put(rect_ptr + 12, top.saturating_add(height));
-    }
-    height
+fn DrawTextW(hdc: u64, text: u64, count: i32, rect: u64, format: u32) -> i32 {
+    kernel(|_| crate::win64_gdi::text::draw_text(hdc, text, count, rect, format))
 }
 
 fn EnableMenuItem(_menu: u64, _id: u32, _enable: u32) -> i32 { 0 }
@@ -1162,12 +1279,22 @@ fn EnumClipboardFormats(_fmt: u32) -> u32 { 0 }
 fn EnumDesktopWindows(_desk: u64, _cb: u64, _lparam: u64) -> i32 { 1 }
 fn ExitWindowsEx(_flags: u32, _reason: u32) -> i32 { 0 }
 
-fn GetClassInfoExW(_inst: u64, _class_name: u64, out_wc: u64) -> i32 {
+fn GetClassInfoExW(_inst: u64, class_name: u64, out_wc: u64) -> i32 {
     if out_wc == 0 {
+        fail(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    fail(1411); // ERROR_CLASS_DOES_NOT_EXIST
-    0
+    let Some((atom, style, wnd_proc, instance)) = kernel(|_| rt::class_info(class_name, true)) else {
+        fail(1411); // ERROR_CLASS_DOES_NOT_EXIST
+        return 0;
+    };
+    copy(out_wc, &[0u8; 80]);
+    put(out_wc, 80u32);
+    put(out_wc + 0x04, style);
+    put(out_wc + 0x08, wnd_proc);
+    put(out_wc + 0x18, instance);
+    put(out_wc + 0x40, class_name);
+    i32::from(atom)
 }
 
 fn GetClassLongPtrA(hwnd: u64, idx: i32) -> u64 {
@@ -1348,22 +1475,37 @@ fn AddFontMemResourceEx(_pb: u64, _cb: u32, _res: u64, num_fonts: u64) -> u64 {
 fn RemoveFontMemResourceEx(_fh: u64) -> i32 { 1 }
 
 fn CreateFontW(
-    _h: i32,
+    h: i32,
     _w: i32,
     _esc: i32,
     _ori: i32,
-    _weight: i32,
-    _italic: u32,
-    _underline: u32,
-    _strike: u32,
-    _charset: u32,
+    weight: i32,
+    italic: u32,
+    underline: u32,
+    strike: u32,
+    charset: u32,
     _out_prec: u32,
     _clip_prec: u32,
     _quality: u32,
     _pitch: u32,
-    _face: u64,
+    face: u64,
 ) -> u64 {
-    kernel(|_| crate::win64_gdi::text::create(_h))
+    kernel(|_| {
+        let name = if face != 0 {
+            crate::win64_extended::wide(face).unwrap_or_default()
+        } else {
+            alloc::string::String::new()
+        };
+        crate::win64_gdi::text::create_font_info(
+            h,
+            weight,
+            italic != 0,
+            underline != 0,
+            strike != 0,
+            charset as u8,
+            &name,
+        )
+    })
 }
 
 fn DescribePixelFormat(_hdc: u64, _idx: i32, bytes: u32, pfd: u64) -> i32 {
@@ -1472,6 +1614,9 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CertDuplicateCertificateContext => CertDuplicateCertificateContext as *const (),
         ExtendedWin32Api::CertFreeCertificateContext => CertFreeCertificateContext as *const (),
         ExtendedWin32Api::CertOpenStore => CertOpenStore as *const (),
+        ExtendedWin32Api::CertOpenSystemStoreA => CertOpenSystemStoreA as *const (),
+        ExtendedWin32Api::CertOpenSystemStoreW => CertOpenSystemStoreW as *const (),
+        ExtendedWin32Api::CertVerifyCertificateChainPolicy => CertVerifyCertificateChainPolicy as *const (),
         ExtendedWin32Api::CertCloseStore => CertCloseStore as *const (),
         ExtendedWin32Api::CertAddCertificateContextToStore => CertAddCertificateContextToStore as *const (),
         ExtendedWin32Api::CertEnumCertificatesInStore => CertEnumCertificatesInStore as *const (),
@@ -1496,7 +1641,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetBestInterface => GetBestInterface as *const (),
         ExtendedWin32Api::GetExtendedTcpTable => GetExtendedTcpTable as *const (),
         ExtendedWin32Api::GetIfEntry2 => GetIfEntry2 as *const (),
-        ExtendedWin32Api::NotifyAddrChange => NotifyAddrChange as *const (),
+        ExtendedWin32Api::NotifyAddrChange => crate::win64_winsock::NotifyAddrChange as *const (),
         ExtendedWin32Api::CM_Locate_DevNodeA => CM_Locate_DevNodeA as *const (),
         ExtendedWin32Api::SetupDiClassGuidsFromNameA => SetupDiClassGuidsFromNameA as *const (),
         ExtendedWin32Api::SetupDiGetDeviceInstanceIdA => SetupDiGetDeviceInstanceIdA as *const (),

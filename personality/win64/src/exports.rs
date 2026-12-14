@@ -164,6 +164,16 @@ macro_rules! win64_winsock_exports {
                 "WSAAccept" => WSAAccept,
                 "getservbyname" => getservbyname,
                 "getservbyport" => getservbyport,
+                "WSALookupServiceBeginW" => WSALookupServiceBeginW,
+                "WSALookupServiceNextW" => WSALookupServiceNextW,
+                "WSALookupServiceEnd" => WSALookupServiceEnd,
+                "WSANSPIoctl" => WSANSPIoctl,
+            },
+            "iphlpapi" => {
+                "GetAdaptersInfo" => GetAdaptersInfo,
+                "GetNetworkParams" => GetNetworkParams,
+                "NotifyAddrChange" => NotifyAddrChange,
+                "CancelIPChangeNotify" => CancelIPChangeNotify,
             },
         )
     };
@@ -207,15 +217,11 @@ macro_rules! win64_fixed_exports {
                 IsValidCodePage(_a),
                 SetConsoleMode(_a, _b),
                 HeapDestroy(_a),
-                UnregisterClassA(_a, _b),
-                UnregisterClassW(_a, _b),
                 LoadCursorA(_a, _b),
                 LoadCursorW(_a, _b),
                 LoadIconA(_a, _b),
                 LoadIconW(_a, _b),
                 ShowCursor(_a),
-                MonitorFromWindow(_a, _b),
-                MonitorFromPoint(_a, _b),
                 MessageBoxA(_a, _b, _c, _d),
                 MessageBoxW(_a, _b, _c, _d),
                 GetDC(_a),
@@ -228,8 +234,6 @@ macro_rules! win64_fixed_exports {
                 RtlDllShutdownInProgress(),
                 SetThreadDescription(_a, _b),
                 SuspendThread(_a),
-                FormatMessageA(_a, _b, _c, _d, _e, _f, _g),
-                FormatMessageW(_a, _b, _c, _d, _e, _f, _g),
                 DeviceIoControl(_a, _b, _c, _d, _e, _f, _g, _h),
                 FindResourceW(_a, _b, _c),
                 LoadResource(_a, _b),
@@ -244,7 +248,6 @@ macro_rules! win64_fixed_exports {
                 GetMenu(_a),
                 TimeBeginPeriod(_a),
                 TimeEndPeriod(_a),
-                RegNotifyChangeKeyValue(_a, _b, _c, _d, _e),
             )
             (1;
                 SetConsoleCtrlHandler(_a, _b),
@@ -288,7 +291,6 @@ macro_rules! win64_fixed_exports {
                 HidD_GetProductString(_a, _b, _c),
                 HidD_GetSerialNumberString(_a, _b, _c),
                 HidD_SetFeature(_a, _b, _c),
-                DwmExtendFrameIntoClientArea(_a, _b),
                 DwmFlush(),
                 DwmSetWindowAttribute(_a, _b, _c, _d),
                 ImmAssociateContext(_a, _b),
@@ -312,9 +314,6 @@ macro_rules! win64_fixed_exports {
                 WTSUnRegisterSessionNotification(_a),
                 AvRevertMmThreadCharacteristics(_a),
                 AvSetMmThreadPriority(_a, _b),
-            )
-            (0x8000_4001;
-                DwmGetWindowAttribute(_a, _b, _c, _d),
             )
             (0x8000_4002;
                 DXCoreCreateAdapterFactory(_a, _b),
@@ -370,8 +369,6 @@ macro_rules! win64_fixed_exports {
                 getprotobynumber(_a),
             )
             (fail(50) as u64;
-                CloseServiceHandle(_a),
-                ControlService(_a, _b, _c),
                 CryptDecrypt(_a, _b, _c, _d, _e, _f),
                 CryptDestroyKey(_a),
                 CryptEncrypt(_a, _b, _c, _d, _e, _f, _g),
@@ -383,12 +380,8 @@ macro_rules! win64_fixed_exports {
                 CryptSetHashParam(_a, _b, _c, _d),
                 CryptSignHashW(_a, _b, _c, _d, _e, _f),
                 DeregisterEventSource(_a),
-                OpenSCManagerA(_a, _b, _c),
-                OpenServiceA(_a, _b, _c),
-                QueryServiceStatus(_a, _b),
                 RegisterEventSourceW(_a, _b),
                 ReportEventW(_a, _b, _c, _d, _e, _f, _g, _h, _i),
-                StartServiceA(_a, _b, _c),
                 ImpersonateSelf(_a),
                 RevertToSelf(),
                 GetFileSecurityW(_a, _b, _c, _d, _e),
@@ -420,7 +413,6 @@ macro_rules! win64_fixed_exports {
                 ConvertFiberToThread(),
                 ConvertThreadToFiber(_a),
                 CreateFiber(_a, _b, _c),
-                CreateHardLinkW(_a, _b, _c),
                 CreateSymbolicLinkW(_a, _b, _c),
                 HeapWalk(_a, _b),
                 PeekConsoleInputA(_a, _b, _c, _d),
@@ -433,7 +425,6 @@ macro_rules! win64_fixed_exports {
                 SetLocalTime(_a),
                 IdnToAscii(_a, _b, _c, _d, _e),
                 SetupGetInfDriverStoreLocationW(_a, _b, _c, _d, _e, _f),
-                GetWindow(_a, _b),
                 LoadStringA(_a, _b, _c, _d),
                 MessageBoxIndirectA(_a),
             )
