@@ -245,8 +245,15 @@ mod owned {
             match self.allocate_from(&self.pool, pages, alignment_pages, true) {
                 Ok(p) => Ok(p),
                 Err(Error::Allocation(FrameError::OutOfMemory)) => {
-                    Self::reclaim_for_oom(pages);
-                    self.allocate_from(&self.pool, pages, alignment_pages, true)
+                    Self::reclaim_for_oom(pages, false);
+                    match self.allocate_from(&self.pool, pages, alignment_pages, true) {
+                        Ok(p) => Ok(p),
+                        Err(Error::Allocation(FrameError::OutOfMemory)) => {
+                            Self::reclaim_for_oom(pages, true);
+                            self.allocate_from(&self.pool, pages, alignment_pages, true)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -258,20 +265,31 @@ mod owned {
             match self.allocate_from(&self.pool, pages, alignment_pages, false) {
                 Ok(p) => Ok(p),
                 Err(Error::Allocation(FrameError::OutOfMemory)) => {
-                    Self::reclaim_for_oom(pages);
-                    self.allocate_from(&self.pool, pages, alignment_pages, false)
+                    Self::reclaim_for_oom(pages, false);
+                    match self.allocate_from(&self.pool, pages, alignment_pages, false) {
+                        Ok(p) => Ok(p),
+                        Err(Error::Allocation(FrameError::OutOfMemory)) => {
+                            Self::reclaim_for_oom(pages, true);
+                            self.allocate_from(&self.pool, pages, alignment_pages, false)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             }
         }
-        fn reclaim_for_oom(pages: u64) {
+        fn reclaim_for_oom(pages: u64, full: bool) {
             Self::drain_prezero_pool();
             if RECLAIMING
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                let needed_bytes = (pages as usize).saturating_mul(PAGE_SIZE as usize);
-                let target_bytes = needed_bytes.saturating_mul(4).max(32 * 1024 * 1024);
+                let target_bytes = if full {
+                    usize::MAX
+                } else {
+                    let needed_bytes = (pages as usize).saturating_mul(PAGE_SIZE as usize);
+                    needed_bytes.saturating_mul(4).max(32 * 1024 * 1024)
+                };
                 let _ = crate::file_cache::reclaim_clean_pages(target_bytes);
                 let _ = crate::folio_pool::try_drain();
                 RECLAIMING.store(false, Ordering::Release);

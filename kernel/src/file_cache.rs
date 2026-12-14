@@ -765,7 +765,17 @@ pub fn try_get_clean_folios_batch(
     count
 }
 
+#[inline]
+fn heap_clean_budget_allows(add_bytes: usize) -> bool {
+    let cap = crate::HEAP.capacity_bytes();
+    let used = crate::HEAP.used_bytes();
+    used.saturating_add(add_bytes) <= (cap / 8).saturating_mul(5)
+}
+
 pub fn put_whole_clean_if_gen(key: InodeKey, bytes: Arc<Vec<u8>>, expected_gen: u64) {
+    if !heap_clean_budget_allows(bytes.len()) {
+        return;
+    }
     let (key, mut shard) = write_shard_resolved(key);
     let cd = shard.put_whole_clean_if_gen(key, bytes, expected_gen);
     drop(shard);
@@ -783,6 +793,9 @@ pub fn put_clean_folio_if_gen(
     bytes: Arc<Vec<u8>>,
     expected_gen: u64,
 ) {
+    if !heap_clean_budget_allows(bytes.len()) {
+        return;
+    }
     put_clean_folio_bytes_if_gen(key, folio_idx, FolioBytes::Heap(bytes), expected_gen);
 }
 

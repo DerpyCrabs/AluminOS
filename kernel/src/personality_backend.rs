@@ -429,6 +429,7 @@ mod production {
     enum PageBacking {
         Frames(ManuallyDrop<Pages<'static>>),
         Owned(ManuallyDrop<arch::memory::owned::OwnedMapping>, VmAdmission, fn()->!),
+        Segmented(Option<arch::memory::owned::OwnedReservation>, VmAdmission, fn()->!),
     }
     pub struct NativePages { host: &'static BootstrapHost, backing: PageBacking, bytes: usize }
     pub struct NativeReservation(arch::memory::owned::OwnedReservation);
@@ -447,6 +448,7 @@ mod production {
             let address = match &self.backing {
                 PageBacking::Frames(pages) => pages.address(),
                 PageBacking::Owned(owner, _, _) => owner.address() as usize,
+                PageBacking::Segmented(res, _, _) => res.as_ref().expect("live segmented pages").address() as usize,
             };
             NonNull::new(address as *mut u8).expect("admitted page address")
         }
@@ -462,6 +464,15 @@ mod production {
                     // Exact owned view is consumed only after foreign quiescence.
                     let owner=unsafe{ManuallyDrop::take(owner)};
                     match self.host.unmap_owned(owner){Ok(pages)=>drop(pages),Err(_)=>backend_failure!(fatal)}
+                }
+                PageBacking::Segmented(res, admission, fatal) => {
+                    if !(admission.current_stack)() { backend_failure!(fatal); }
+                    if let Some(res) = res.take() {
+                        match self.host.retire_reserved(res) {
+                            Ok(retired) => retired.release(),
+                            Err(_) => backend_failure!(fatal),
+                        }
+                    }
                 }
             }
         }
@@ -751,6 +762,51 @@ mod production {
             }
             Err(Error::Unsupported)
         }
+        fn allocate_segmented_pages(
+            &self,
+            count: usize,
+            alignment: usize,
+            admission: VmAdmission,
+        ) -> Result<NativePages> {
+            let bytes = count.checked_mul(4096).ok_or(Error::Overflow)?;
+            let mut res = self
+                .host
+                .reserve_owned(bytes as u64, alignment as u64)
+                .map_err(|_| Error::Exhausted)?;
+            let mut committed = 0usize;
+            while committed < count {
+                let mut chunk = (count - committed).min(512);
+                let pages = loop {
+                    match self.frames.allocate(chunk as u64, 1) {
+                        Ok(p) => break p,
+                        Err(_) if chunk > 1 => chunk /= 2,
+                        Err(error) => {
+                            if let Ok(retired) = self.host.retire_reserved(res) {
+                                retired.release();
+                            }
+                            crate::browser_guest::native_failure(format_args!(
+                                "segmented-frame-allocation pages={count} alignment={alignment} committed={committed} error={error:?} availability={:?}",
+                                self.frames.availability()
+                            ));
+                            return Err(Error::Exhausted);
+                        }
+                    }
+                };
+                let offset = (committed as u64) * 4096;
+                if self.host.commit_owned(&mut res, offset, pages).is_err() {
+                    if let Ok(retired) = self.host.retire_reserved(res) {
+                        retired.release();
+                    }
+                    return Err(Error::Exhausted);
+                }
+                committed += chunk;
+            }
+            Ok(NativePages {
+                host: self.host,
+                backing: PageBacking::Segmented(Some(res), admission, self.hooks.fatal),
+                bytes,
+            })
+        }
     }
     impl Drop for Backend {
         fn drop(&mut self) {
@@ -818,7 +874,7 @@ mod production {
                 // SAFETY: consumed prepared owner, destructor disabled before
                 // extraction. The native reservation takes sole backing ownership.
                 PageBacking::Frames(backing) => unsafe { ManuallyDrop::take(backing) },
-                PageBacking::Owned(..) => backend_failure!(self.hooks.fatal),
+                PageBacking::Owned(..) | PageBacking::Segmented(..) => backend_failure!(self.hooks.fatal),
             };
             self.host.commit_owned(&mut owner.0, offset as u64, backing).unwrap_or_else(|_| backend_failure!(self.hooks.fatal));
             Ok(())
@@ -929,8 +985,14 @@ mod production {
             let bytes = count.checked_mul(4096).filter(|n| *n != 0 && *n <= isize::MAX as usize).ok_or(Error::Invalid)?;
             if self.vm.is_some_and(|v|v.anonymous){
                 let admission=self.vm_admitted()?;
-                let mapping=self.map_zeroed(count,MappingAccess::ReadWrite)?;
-                return Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),bytes});
+                if let Ok(mapping)=self.map_zeroed(count,MappingAccess::ReadWrite) {
+                    return Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),bytes});
+                }
+                let _ = crate::win64_runtime::reclaim_memory_on_pressure();
+                if let Ok(mapping)=self.map_zeroed(count,MappingAccess::ReadWrite) {
+                    return Ok(NativePages{host:self.host,backing:PageBacking::Owned(mapping.owner,admission,self.hooks.fatal),bytes});
+                }
+                return self.allocate_segmented_pages(count, 4096, admission);
             }
             let pages = self.frames.allocate(count as u64, 1).map_err(|_| Error::Exhausted)?;
             Ok(NativePages { host: self.host, backing: PageBacking::Frames(ManuallyDrop::new(pages)), bytes })
@@ -947,10 +1009,16 @@ mod production {
                 let alignment=alignment_pages.checked_mul(4096).ok_or(Error::Overflow)?;
                 let layout=arch::memory::owned::Layout::aligned(alignment as u64).map_err(|_|Error::Unsupported)?;
                 let _mask=IrqMask::new(self.host);
-                let pages=self.frames.allocate_view(count as u64).map_err(|error|{
-                    crate::browser_guest::native_failure(format_args!("aligned-frame-allocation pages={count} alignment={alignment} error={error:?} availability={:?}",self.frames.availability()));
-                    let _=error;Error::Exhausted
-                })?;
+                let pages = match self.frames.allocate_view(count as u64) {
+                    Ok(pages) => pages,
+                    Err(_) => {
+                        let _ = crate::win64_runtime::reclaim_memory_on_pressure();
+                        match self.frames.allocate_view(count as u64) {
+                            Ok(pages) => pages,
+                            Err(_) => return self.allocate_segmented_pages(count, alignment, admission),
+                        }
+                    }
+                };
                 // Frames::allocate already initializes every byte to zero.
                 let mapping=self.publish_view_layout(pages,MappingAccess::ReadWrite,layout)?;
                 let base=mapping.base();

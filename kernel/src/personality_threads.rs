@@ -10,7 +10,7 @@ use aluminos_native_services::{TaskId, Result as RuntimeResult};
 use aluminos_scheduler::{context, JoinHandle, PreparedThread, Stack, Task, Thread, ThreadId, Tls};
 use crate::{acpi_host::BootstrapHost, arch, frame_owner::Frames, personality_backend::{Backend as Services, NativeScheduler, NativeSchedulerAccess}};
 use aluminos_acpi::host::{Host, InterruptState};
-use arch::{memory::owned::{OwnedMapping, Layout}, personality_tls::{Owner, InitialThread, TcbLayoutV1, TlsMetadata}};
+use arch::{memory::owned::{OwnedMapping, OwnedReservation, Layout}, personality_tls::{Owner, InitialThread, TcbLayoutV1, TlsMetadata}};
 
 // Child TLS remains owned until both libc releases its joined TCB and the
 // scheduler retires its saved context. Unreleased handles stay quarantined.
@@ -31,7 +31,7 @@ pub struct Hooks {
 struct Mask { host:&'static BootstrapHost, saved:Option<InterruptState> }
 impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(host.disable_interrupts())} } }
 impl Drop for Mask { fn drop(&mut self) { if let Some(s)=self.saved.take(){self.host.restore_interrupts(s);} } }
-const NATIVE_STACK_FLOOR: usize = 4 * 1024 * 1024;
+const NATIVE_STACK_FLOOR: usize = 2 * 1024 * 1024;
 const RECYCLED_STACK_CAP: usize = 32;
 struct RecycledStacks {
     slots: [Option<OwnedMapping>; RECYCLED_STACK_CAP],
@@ -57,7 +57,9 @@ static RECYCLED_STACKS: spin::Mutex<RecycledStacks> = spin::Mutex::new(RecycledS
 
 pub(crate) fn flush_recycled_stacks(host: &BootstrapHost) {
     loop {
-        let next = crate::arch::runtime::with_local_interrupts_masked(|| RECYCLED_STACKS.lock().pop());
+        let next = crate::arch::runtime::with_local_interrupts_masked(|| {
+            RECYCLED_STACKS.try_lock().and_then(|mut g| g.pop())
+        });
         let Some(mapping) = next else { break };
         let _ = host.unmap_owned(mapping);
     }
@@ -75,8 +77,19 @@ fn admit_mapping(stack:fn()->Option<StackInfo>)->Result<()> {
     let sp = context::stack_pointer();
     if admits_current_mapping_stack(bounds,sp){Ok(())}else{Err(Error::Denied)}
 }
-struct OwnedStack { mapping_stack:fn()->Option<StackInfo>, host:&'static BootstrapHost, mapping:Option<OwnedMapping>, fatal:fn()->! }
-impl OwnedStack { fn info(&self)->StackInfo { let m=self.mapping.as_ref().unwrap(); StackInfo{base:m.address() as usize,size:m.bytes() as usize} } }
+enum StackBacking {
+    Contiguous(OwnedMapping),
+    Segmented { reservation: OwnedReservation, base: usize, size: usize },
+}
+struct OwnedStack { mapping_stack:fn()->Option<StackInfo>, host:&'static BootstrapHost, backing:Option<StackBacking>, fatal:fn()->! }
+impl OwnedStack {
+    fn info(&self)->StackInfo {
+        match self.backing.as_ref().unwrap() {
+            StackBacking::Contiguous(m) => StackInfo { base: m.address() as usize, size: m.bytes() as usize },
+            StackBacking::Segmented { base, size, .. } => StackInfo { base: *base, size: *size },
+        }
+    }
+}
 // SAFETY: exclusive real owned virtual mapping, alive until off-stack destruction.
 unsafe impl Stack for OwnedStack { fn bounds(&self)->(usize,usize) { let s=self.info();(s.base,s.base+s.size) } }
 impl Drop for OwnedStack {
@@ -85,16 +98,24 @@ impl Drop for OwnedStack {
         // Every caller releases registry borrows before any potential stack drop.
         admit_mapping(self.mapping_stack).unwrap_or_else(|_|(self.fatal)());
         let _mask=Mask::new(self.host);
-        if let Some(m)=self.mapping.take(){
-            let m = if m.bytes() == NATIVE_STACK_FLOOR as u64 {
-                match RECYCLED_STACKS.lock().push(m) {
-                    Ok(()) => return,
-                    Err(m) => m,
+        if let Some(backing)=self.backing.take(){
+            match backing {
+                StackBacking::Contiguous(m) => {
+                    let m = if m.bytes() == NATIVE_STACK_FLOOR as u64 {
+                        match RECYCLED_STACKS.lock().push(m) {
+                            Ok(()) => return,
+                            Err(m) => m,
+                        }
+                    } else {
+                        m
+                    };
+                    drop(mapping_result(self.host.unmap_owned(m),self.fatal));
                 }
-            } else {
-                m
-            };
-            drop(mapping_result(self.host.unmap_owned(m),self.fatal));
+                StackBacking::Segmented { reservation, .. } => {
+                    let retired = mapping_result(self.host.retire_reserved(reservation), self.fatal);
+                    retired.release();
+                }
+            }
         }
     }
 }
@@ -339,6 +360,56 @@ impl Backend {
         lease.update(view);
         result
     }
+    fn allocate_segmented_stack(&self, bytes: usize) -> core::result::Result<OwnedStack, Error> {
+        let total_bytes = (bytes as u64).checked_add(4096).ok_or(Error::Unsupported)?;
+        let mut res = self.host.reserve_owned(total_bytes, 4096).map_err(|error| {
+            self.tcb_diagnostic("stack-seg-reserve", false, format_args!("bytes={bytes} error={error:?}"));
+            Error::Exhausted
+        })?;
+        let total_pages = bytes / 4096;
+        let mut committed = 0usize;
+        while committed < total_pages {
+            let mut chunk = (total_pages - committed).min(512);
+            let pages = loop {
+                match self.frames.allocate(chunk as u64, 1) {
+                    Ok(p) => break p,
+                    Err(_) if chunk > 1 => chunk /= 2,
+                    Err(error) => {
+                        if let Ok(retired) = self.host.retire_reserved(res) {
+                            retired.release();
+                        }
+                        self.tcb_diagnostic(
+                            "stack-seg-frames",
+                            false,
+                            format_args!("bytes={bytes} committed={committed}/{total_pages} error={error:?}"),
+                        );
+                        return Err(Error::Exhausted);
+                    }
+                }
+            };
+            // Leave the leading 4 KiB page uncommitted as a hardware guard page.
+            let offset = ((committed + 1) as u64) * 4096;
+            if let Err(error) = self.host.commit_owned(&mut res, offset, pages) {
+                if let Ok(retired) = self.host.retire_reserved(res) {
+                    retired.release();
+                }
+                self.tcb_diagnostic(
+                    "stack-seg-commit",
+                    false,
+                    format_args!("bytes={bytes} committed={committed}/{total_pages} error={error:?}"),
+                );
+                return Err(Error::Exhausted);
+            }
+            committed += chunk;
+        }
+        let base = (res.address() + 4096) as usize;
+        Ok(OwnedStack {
+            mapping_stack: self.hooks.mapping_stack,
+            host: self.host,
+            backing: Some(StackBacking::Segmented { reservation: res, base, size: bytes }),
+            fatal: self.hooks.fatal,
+        })
+    }
     fn stack(&self,bytes:usize)->Result<OwnedStack> {
         let bytes=stack_bytes(bytes);
         admit_mapping(self.hooks.mapping_stack).map_err(|error|{
@@ -346,20 +417,28 @@ impl Backend {
         })?;
         if bytes == NATIVE_STACK_FLOOR {
             if let Some(mapping) = crate::arch::runtime::with_local_interrupts_masked(|| RECYCLED_STACKS.lock().pop()) {
-                return Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,mapping:Some(mapping),fatal:self.hooks.fatal});
+                return Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,backing:Some(StackBacking::Contiguous(mapping)),fatal:self.hooks.fatal});
             }
         }
         if bytes/4096 > arch::memory::owned::MAX_PAGES as usize {
             self.tcb_diagnostic("stack-size",false,format_args!("bytes={bytes} error=Unsupported"));
             return Err(Error::Unsupported);
         }
-        let pages=self.frames.allocate((bytes/4096) as u64,1).map_err(|error|{
-            self.tcb_diagnostic("stack-frames",false,format_args!("bytes={bytes} error={error:?}"));Error::Exhausted
-        })?;
+        let pages = match self.frames.allocate((bytes/4096) as u64,1) {
+            Ok(pages) => pages,
+            Err(_) => {
+                flush_recycled_stacks(self.host);
+                let _ = crate::win64_runtime::reclaim_memory_on_pressure();
+                match self.frames.allocate((bytes/4096) as u64,1) {
+                    Ok(pages) => pages,
+                    Err(_) => return self.allocate_segmented_stack(bytes),
+                }
+            }
+        };
         let mapping=mapping_result(self.host.map_owned(pages,Layout::Guarded).inspect_err(|error|{
             self.tcb_diagnostic("stack-map",false,format_args!("bytes={bytes} error={error:?}"));
         }),self.hooks.fatal);
-        Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,mapping:Some(mapping),fatal:self.hooks.fatal})
+        Ok(OwnedStack{mapping_stack:self.hooks.mapping_stack,host:self.host,backing:Some(StackBacking::Contiguous(mapping)),fatal:self.hooks.fatal})
     }
     /// Nonblocking supervisor reap; never runs destructors itself. try_join only
     /// drops the departed scheduler stack after upstream ThreadExit switched out.

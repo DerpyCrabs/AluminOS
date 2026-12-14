@@ -318,15 +318,29 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
 unsafe extern "C" fn window_output(index:u32,out:*mut Output)->i32 {
  with_state(|s|{let Some(screen)=s.screens.get(index as usize)else{return 0;};unsafe{out.write(screen.mode)};1})
 }
-unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {
+unsafe fn copy_c_title(ptr:*const c_char)->Option<alloc::string::String> {
+ if ptr.is_null() { return None; }
+ let bytes = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
+ let end = bytes.len().min(256);
+ let text = alloc::string::String::from_utf8_lossy(&bytes[..end]);
+ let trimmed = text.trim();
+ (!trimmed.is_empty()).then(|| alloc::string::String::from(trimmed))
+}
+unsafe extern "C" fn window_create(title: *const c_char,g:*mut Geometry)->u64 {
  let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}
- with_state(|s|{
-  let Some(index)=geometry.initial_output(s.screens.iter().map(|screen|screen.mode.geometry)) else{return 0;};
+ let title = unsafe { copy_c_title(title) };
+ let (id, is_desktop) = with_state(|s|{
+  let Some(index)=geometry.initial_output(s.screens.iter().map(|screen|screen.mode.geometry)) else{return (0, false);};
   let screen=s.screens[index].clone();
   static NEXT_WINDOW:AtomicU64=AtomicU64::new(1);
   let id=NEXT_WINDOW.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("window identity exhausted");
-  s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(crate::native_window::WindowBounds{windowed:geometry,output:None}),closed:AtomicBool::new(false),relative:AtomicBool::new(false),direct_fullscreen:AtomicBool::new(false)}));id
- })
+  s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(crate::native_window::WindowBounds{windowed:geometry,output:None}),closed:AtomicBool::new(false),relative:AtomicBool::new(false),direct_fullscreen:AtomicBool::new(false)}));
+  (id, s.gpu.as_ref().is_some_and(Graphics::desktop))
+ });
+ if id != 0 && is_desktop && let Some(text) = title {
+  crate::desktop_window::set_title(id, text);
+ }
+ id
 }
 pub(crate) fn set_scaled_fullscreen(id:u64,enabled:bool) {
  let is_desktop=with_state(|s|{
@@ -334,6 +348,14 @@ pub(crate) fn set_scaled_fullscreen(id:u64,enabled:bool) {
   s.gpu.as_ref().is_some_and(Graphics::desktop)
  });
  if is_desktop {crate::desktop_window::fullscreen(id,enabled);}
+}
+pub(crate) fn set_client_decorated(id:u64,enabled:bool) {
+ let is_desktop=with_state(|s| s.gpu.as_ref().is_some_and(Graphics::desktop));
+ if is_desktop {crate::desktop_window::client_decorated(id,enabled);}
+}
+pub(crate) fn begin_window_move(id:u64) {
+ let is_desktop=with_state(|s| s.gpu.as_ref().is_some_and(Graphics::desktop));
+ if is_desktop {crate::desktop_window::begin_move(id);}
 }
 unsafe extern "C" fn window_geometry(id:u64,g:*mut Geometry)->i32 {
  let Some(w)=with_state(|s|window(s,id))else{return 0;};let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}crate::arch::runtime::with_local_interrupts_masked(||{let mut bounds=w.geometry.lock();bounds.windowed=geometry;unsafe{g.write(bounds.current())};});1
@@ -359,7 +381,15 @@ extern "C" fn window_visible(id:u64,visible:i32)->i32 {
   s.events.push_back(Input{window:id,kind:5,flags:u32::from(visible!=0),..Default::default()});1
  })
 }
-extern "C" fn window_title(id:u64,_:*const c_char)->i32 {i32::from(with_state(|s|window(s,id).is_some()))}
+unsafe extern "C" fn window_title(id:u64,title:*const c_char)->i32 {
+ let (found, is_desktop) = with_state(|s| (window(s,id).is_some(), s.gpu.as_ref().is_some_and(Graphics::desktop)));
+ if !found { return 0; }
+ if is_desktop {
+  let text = unsafe { copy_c_title(title) }.unwrap_or_default();
+  crate::desktop_window::set_title(id, text);
+ }
+ 1
+}
 extern "C" fn window_relative(id:u64,enabled:i32)->i32 {
  let Some(w)=with_state(|s|window(s,id))else{return 0;};
  let on = enabled != 0;

@@ -208,6 +208,9 @@ pub fn drain() -> usize {
             STAT_LARGE_FRAME_RETURNS.fetch_add(count as u64, Ordering::Relaxed);
         }
     }
+    let mega = with_local_interrupts_masked(|| core::mem::take(&mut *MEGA_POOL.lock()));
+    returned += mega.len();
+    drop(mega);
     returned
 }
 
@@ -275,6 +278,14 @@ pub fn try_drain() -> usize {
             STAT_LARGE_FRAME_RETURNS.fetch_add(count as u64, Ordering::Relaxed);
         }
     }
+    let mega = with_local_interrupts_masked(|| {
+        MEGA_POOL
+            .try_lock()
+            .map(|mut guard| core::mem::take(&mut *guard))
+            .unwrap_or_default()
+    });
+    returned += mega.len();
+    drop(mega);
     returned
 }
 
@@ -698,9 +709,20 @@ impl CleanPageBacking for ReadBufferPages {
     }
 }
 
-/// Convert a `ReadBuffer` into `FolioBytes` with zero payload copy.
+/// Convert a `ReadBuffer` into `FolioBytes`. Page-backed DMA buffers (NVMe)
+/// transfer with zero copy; heap-backed buffers (e.g. VirtIO-blk) are promoted
+/// into `folio_pool` physical frames so `file_cache` never pins kernel heap.
 pub fn read_buffer_to_folio_bytes(buffer: ReadBuffer) -> FolioBytes {
     if !buffer.is_page_backed() {
+        let bytes = buffer.as_ref();
+        if !bytes.is_empty()
+            && let Some(class) = FolioClass::for_len(bytes.len())
+            && let Some(mut fb) = alloc_for_dma(class)
+            && fb.set_len(bytes.len())
+        {
+            fb.as_mut_slice().copy_from_slice(bytes);
+            return fb.into_folio_bytes();
+        }
         if let Some(shared) = buffer.shared_vec() {
             if buffer.backing_range() == (0..shared.len()) {
                 return FolioBytes::Heap(shared);

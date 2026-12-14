@@ -800,6 +800,21 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             // Drive periodic/pressure/shutdown deferred namespace materialization
             // and file_cache group writeback inside the owner task.
             let is_stopping = stopping();
+            // Keep kernel heap headroom even during pure-read bursts (such as
+            // Steam BVerifyInstalledFiles) so ext4 metadata/read lanes never hit Io(Resources).
+            {
+                let cap = crate::HEAP.capacity_bytes();
+                let used = crate::HEAP.used_bytes();
+                let low_headroom = cap.saturating_sub(used) < 96 * 1024 * 1024;
+                if low_headroom {
+                    crate::win64_page_cache::clear_clean_cache();
+                    if let Some(svc) = crate::application_runtime::services() {
+                        if crate::heap_growth::ensure_bytes(svc.frames, 128 * 1024 * 1024).is_err() {
+                            let _ = crate::heap_growth::ensure_bytes(svc.frames, 32 * 1024 * 1024);
+                        }
+                    }
+                }
+            }
             let has_pending_ns = crate::vfs_cache::has_linked_pending_nodes(Some(mount_id));
             if mat_job.is_some()
                 || wb_job.is_some()
