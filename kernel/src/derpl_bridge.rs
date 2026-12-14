@@ -99,6 +99,26 @@ mod usb_xhci_ffi {
 }
 
 #[allow(dead_code, non_camel_case_types)]
+mod ext4_extent_ffi {
+    include!(concat!(env!("OUT_DIR"), "/ext4_extent_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod tcp_state_ffi {
+    include!(concat!(env!("OUT_DIR"), "/tcp_state_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod smp_homes_ffi {
+    include!(concat!(env!("OUT_DIR"), "/smp_homes_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod nvidia_channel_ffi {
+    include!(concat!(env!("OUT_DIR"), "/nvidia_channel_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
 mod linux_proc_fds_ffi {
     include!(concat!(env!("OUT_DIR"), "/linux_proc_fds_ffi.rs"));
 }
@@ -2233,4 +2253,270 @@ pub(crate) fn lpf_thread_exit(pid: i32, tid: i32, code: u32) -> i32 {
 #[allow(dead_code)]
 pub(crate) fn lpf_wait4(parent: i32, target: i32, options: u32, status: &mut u32) -> i32 {
     linux_proc_fds_ffi::lpf_wait4(parent, target, options, status)
+}
+
+// ============================================================================
+// Wave 6: ext4_extent (ext4 bitmap, group counters & extent tree core)
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) type EeCounts = ext4_extent_ffi::Counts;
+#[allow(dead_code)]
+pub(crate) type EeExtent = ext4_extent_ffi::Extent;
+#[allow(dead_code)]
+pub(crate) type EeShape = ext4_extent_ffi::Shape;
+
+#[allow(dead_code)]
+pub(crate) fn ee_alloc_blocks(group: u32, first: u32, len: u32) -> u64 {
+    ext4_extent_ffi::ee_alloc_blocks(group, first, len)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_alloc_inode(group: u32, index: u32) -> u64 {
+    ext4_extent_ffi::ee_alloc_inode(group, index)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_free_blocks(ticket: u64) -> bool {
+    ext4_extent_ffi::ee_free_blocks(ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_free_inode(ticket: u64) -> bool {
+    ext4_extent_ffi::ee_free_inode(ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_counts(group: u32) -> EeCounts {
+    ext4_extent_ffi::ee_counts(group)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_lookup(logical: u64) -> EeExtent {
+    ext4_extent_ffi::ee_lookup(logical)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_insert_run(logical: u64, physical: u64, len: u64, unwritten: bool) -> bool {
+    ext4_extent_ffi::ee_insert_run(logical, physical, len, unwritten)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_split(cut: u64) -> bool {
+    ext4_extent_ffi::ee_split(cut)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_truncate(keep: u64) -> bool {
+    ext4_extent_ffi::ee_truncate(keep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_merge_adjacent(logical: u64) -> bool {
+    ext4_extent_ffi::ee_merge_adjacent(logical)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ee_validate_invariants() -> EeShape {
+    ext4_extent_ffi::ee_validate_invariants()
+}
+
+// ============================================================================
+// Wave 6: tcp_state (RFC 9293 TCP FSM, seq/window & RTO/congestion core)
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) type TcpInput = tcp_state_ffi::Input;
+#[allow(dead_code)]
+pub(crate) type TcpReport = tcp_state_ffi::Report;
+
+#[allow(dead_code)]
+pub(crate) fn tcp_open(iss: u32, capacity: u32, backlog: u32, keep_ms: u32, now: u64) -> u64 {
+    tcp_state_ffi::tcp_open(iss, capacity, backlog, keep_ms, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn tcp_syn(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 {
+    tcp_state_ffi::tcp_syn(listener, iss, seq, wnd, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn tcp_accept(listener: u64, child: u64) -> bool {
+    tcp_state_ffi::tcp_accept(listener, child)
+}
+
+#[allow(dead_code)]
+pub(crate) fn tcp_inspect(tag: u64) -> TcpReport {
+    tcp_state_ffi::tcp_inspect(tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn tcp_step(tag: u64, event: TcpInput) -> TcpReport {
+    tcp_state_ffi::tcp_step(tag, event)
+}
+
+#[allow(dead_code)]
+pub(crate) fn tcp_tick(tag: u64, now: u64) -> TcpReport {
+    tcp_state_ffi::tcp_tick(tag, now)
+}
+
+// ============================================================================
+// Wave 6: smp_homes (SMP home admission, wake epochs, IPI & timer core)
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) type SmphResult = smp_homes_ffi::HomeResult;
+
+#[allow(dead_code)]
+pub(crate) fn smph_admit(cpu: usize) -> SmphResult {
+    smp_homes_ffi::smph_admit(cpu)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_observe(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_observe(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_park(cpu: usize, generation: u64, seen: u64) -> SmphResult {
+    smp_homes_ffi::smph_park(cpu, generation, seen)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_resume(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_resume(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_wake(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_wake(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_quiesce(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_quiesce(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_retire(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_retire(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_task_begin(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_task_begin(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_finish(cpu: usize, generation: u64, ticket: u64) -> SmphResult {
+    smp_homes_ffi::smph_finish(cpu, generation, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_schedule(cpu: usize, generation: u64, now: u64, delay: u64) -> SmphResult {
+    smp_homes_ffi::smph_schedule(cpu, generation, now, delay)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_cancel(cpu: usize, generation: u64, ticket: u64) -> SmphResult {
+    smp_homes_ffi::smph_cancel(cpu, generation, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_next_deadline(cpu: usize, generation: u64) -> SmphResult {
+    smp_homes_ffi::smph_next_deadline(cpu, generation)
+}
+
+#[allow(dead_code)]
+pub(crate) fn smph_pop_expired(cpu: usize, generation: u64, now: u64) -> SmphResult {
+    smp_homes_ffi::smph_pop_expired(cpu, generation, now)
+}
+
+// ============================================================================
+// Wave 6: nvidia_channel (NVIDIA GPFIFO, timeline fences & scanout quarantine)
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) type NvcReservation = nvidia_channel_ffi::Reservation;
+#[allow(dead_code)]
+pub(crate) type NvcState = nvidia_channel_ffi::State;
+
+#[allow(dead_code)]
+pub(crate) fn nvc_open(capacity: u32) -> u64 {
+    nvidia_channel_ffi::nvc_open(capacity)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_reserve(epoch: u64, queue: usize, entries: u32) -> NvcReservation {
+    nvidia_channel_ffi::nvc_reserve(epoch, queue, entries)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_import(epoch: u64, tag: u64) -> bool {
+    nvidia_channel_ffi::nvc_import(epoch, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_attach(epoch: u64, queue: usize, ticket: u64, tag: u64) -> bool {
+    nvidia_channel_ffi::nvc_attach(epoch, queue, ticket, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_commit(epoch: u64, queue: usize, ticket: u64) -> u32 {
+    nvidia_channel_ffi::nvc_commit(epoch, queue, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_abort(epoch: u64, queue: usize, ticket: u64) -> bool {
+    nvidia_channel_ffi::nvc_abort(epoch, queue, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_complete(epoch: u64, queue: usize, sequence: u32, raw_get: u32) -> bool {
+    nvidia_channel_ffi::nvc_complete(epoch, queue, sequence, raw_get)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_scanout_pin(epoch: u64, tag: u64) -> u64 {
+    nvidia_channel_ffi::nvc_scanout_pin(epoch, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_scanout_release(
+    epoch: u64,
+    tag: u64,
+    cookie: u64,
+    acknowledged: bool,
+) -> bool {
+    nvidia_channel_ffi::nvc_scanout_release(epoch, tag, cookie, acknowledged)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_unpin(epoch: u64, tag: u64) -> bool {
+    nvidia_channel_ffi::nvc_unpin(epoch, tag)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_stop(epoch: u64) -> bool {
+    nvidia_channel_ffi::nvc_stop(epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_fault(epoch: u64, queue: usize) -> bool {
+    nvidia_channel_ffi::nvc_fault(epoch, queue)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_begin_retirement(epoch: u64) -> bool {
+    nvidia_channel_ffi::nvc_begin_retirement(epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_finish_reset(epoch: u64, dma_fenced: bool) -> bool {
+    nvidia_channel_ffi::nvc_finish_reset(epoch, dma_fenced)
+}
+
+#[allow(dead_code)]
+pub(crate) fn nvc_snapshot(epoch: u64, queue: usize) -> NvcState {
+    nvidia_channel_ffi::nvc_snapshot(epoch, queue)
 }

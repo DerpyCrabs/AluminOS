@@ -1,0 +1,4 @@
+import allocation.{ BlockRun };
+// DL3101. Even rollback must account for the whole run.
+@max_stack(4096)
+fn lose(own run: BlockRun) {}

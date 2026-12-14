@@ -1,0 +1,175 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import arithmetic.{ LIMIT };
+import machine.{ CLOSED, LISTEN, ESTABLISHED, CLOSE_WAIT, TIME_WAIT, FIN, ACTIVE };
+import control.{ Control, Report, Input, INVALID, OK, RETIRED, create, cleared, report, apply, tick };
+
+const SIZE: usize = 64usize;
+pub linear struct Lease { tag: u64 }
+enum Slot { Empty, Live(Lease) }
+
+// Split the small linear array from its copyable control blocks. The static
+// disposer only needs to destructure the array of leases.
+struct Table {
+    serial: u64,
+    slots: [Slot; SIZE],
+    controls: [Control; SIZE],
+}
+
+impl Table {
+    // Permanent SDK mutex payload. No stack annotation on this dead by-value
+    // disposer because clang 18 spills the full table on aarch64.
+    pub fn dispose(own self) requires(self.serial == 0u64) {
+        let Table { serial: _, slots, controls: _ } = move self;
+        for slot in move slots {
+            match move slot {
+                Slot.Live(live) => { let Lease { tag: _ } = move live; },
+                Slot.Empty => {},
+            }
+        }
+    }
+}
+
+static TCP: IrqLinearOrderedMutex[Table, 1] = IrqLinearOrderedMutex::[Table, 1].new(Table {
+        serial: 0u64, slots: [Slot.Empty; SIZE], controls: [Control { ..default }; SIZE],
+    });
+
+@max_stack(4096)
+fn issue(last: u64) -> u64
+ensures((result == 0u64) == (last == u64.MAX))
+ensures(result == 0u64 || result > last) {
+    if last == u64.MAX { return 0u64; }
+    return last + 1u64;
+}
+
+@max_stack(4096)
+fn lookup(t: Table, tag: u64) -> Option[usize]
+ensures(match result { Some(i) => i < SIZE && tag != 0u64, None => true }) {
+    if tag == 0u64 { return None; }
+    for i in 0usize..SIZE {
+        if let Slot.Live(l) = t.slots[i] {
+            if l.tag == tag { return Some(i); }
+        }
+    }
+    return None;
+}
+
+@max_stack(4096)
+fn insert(inout t: Table, c: Control) -> u64 {
+    let tag = issue(t.serial);
+    if tag == 0u64 { return 0u64; }
+    for i in 0usize..SIZE {
+        let slot = inout t.slots[i];
+        match move slot {
+            Slot.Live(l) => { slot = Slot.Live(move l); },
+            Slot.Empty => {
+                slot = Slot.Live(Lease { tag: tag });
+                t.serial = tag;
+                t.controls[i] = c;
+                return tag;
+            },
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+fn consume(inout slot: Slot)
+ensures(match slot { Slot.Empty => true, Slot.Live(_) => false }) {
+    match move slot {
+        Slot.Live(l) => { let Lease { tag: _ } = move l; slot = Slot.Empty; },
+        Slot.Empty => { slot = Slot.Empty; },
+    }
+}
+
+@max_stack(4096)
+fn release(inout t: Table, i: usize)
+requires(i < SIZE) {
+    let slot = inout t.slots[i];
+    consume(inout slot);
+    t.controls[i] = cleared();
+}
+
+@max_stack(4096)
+pub fn open(iss: u32, capacity: u32, backlog: u32, keep: u32, now: u64) -> u64 can(LockLevel <= 1) {
+    if capacity > LIMIT || capacity == 0u32 || backlog >= 64u32 { return 0u64; }
+    return TCP.with::[u64](|inout t| {
+            return insert(inout t, create(0u64, iss, capacity, backlog, keep, Input { now: now, ..default }));
+        });
+}
+
+@max_stack(4096)
+pub fn fork(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(LockLevel <= 1) {
+    if wnd > LIMIT { return 0u64; }
+    return TCP.with::[u64](|inout t| {
+            let Some(i) = lookup(t, listener) else { return 0u64; };
+            let c = t.controls[i];
+            if c.state != LISTEN || now < c.now { return 0u64; }
+            var pending = 0u32;
+            for j in 0usize..SIZE {
+                if t.controls[j].parent == listener {
+                    if pending >= c.backlog { return 0u64; }
+                    pending += 1u32;
+                }
+            }
+            if pending >= c.backlog { return 0u64; }
+            let start = Input { now: now, seq: seq, wnd: wnd, ..default };
+            let tag = insert(inout t, create(listener, iss, c.capacity, 0u32, c.keep, start));
+            if tag != 0u64 { t.controls[i].now = now; }
+            return tag;
+        });
+}
+
+@max_stack(4096)
+pub fn accept(listener: u64, child: u64) -> bool can(LockLevel <= 1) {
+    return TCP.with::[bool](|inout t| {
+            let Some(i) = lookup(t, listener) else { return false; };
+            let Some(j) = lookup(t, child) else { return false; };
+            let c = t.controls[j];
+            if t.controls[i].state != LISTEN || c.parent != listener ||
+            (c.state != ESTABLISHED && c.state != CLOSE_WAIT) { return false; }
+            t.controls[j].parent = 0u64;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn inspect(tag: u64) -> Report can(LockLevel <= 1) {
+    return TCP.with::[Report](|inout t| {
+            let Some(i) = lookup(t, tag) else { return Report { ..default }; };
+            let c = t.controls[i];
+            if c.state == TIME_WAIT { return Report { ..default }; }
+            return report(c, OK);
+        });
+}
+
+// A transaction on a private copy. TIME_WAIT admits only timer delivery and
+// duplicate FIN processing by the transport owner.
+@max_stack(4096)
+pub fn update(tag: u64, e: Input, timer: bool) -> Report can(LockLevel <= 1) {
+    return TCP.with::[Report](|inout t| {
+            let Some(i) = lookup(t, tag) else { return Report { ..default }; };
+            var c = t.controls[i];
+            let old = c.state;
+            if old == TIME_WAIT && !timer && e.kind != FIN { return Report { ..default }; }
+            if old == LISTEN && e.kind == ACTIVE {
+                for j in 0usize..SIZE {
+                    if t.controls[j].parent == tag { return Report { ..default }; }
+                }
+            }
+            let status = if timer { tick(inout c, e.now) } else { apply(inout c, e) };
+            if status == INVALID || c.state > TIME_WAIT { return Report { ..default }; }
+            if c.state == CLOSED {
+                if old == LISTEN {
+                    for j in 0usize..SIZE {
+                        if t.controls[j].parent == tag { release(inout t, j); }
+                    }
+                }
+                release(inout t, i);
+                return Report { status: RETIRED, ..default };
+            }
+            c.now = e.now;
+            t.controls[i] = c;
+            if c.state == TIME_WAIT { return Report { state: TIME_WAIT, status: status, due: c.due, ..default }; }
+            return report(c, status);
+        });
+}

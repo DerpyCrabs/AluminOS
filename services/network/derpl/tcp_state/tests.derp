@@ -1,0 +1,297 @@
+import std.linux.thread.{ ThreadGroup };
+import arithmetic.{ LIMIT, MSS, RTO_MAX, advance, distance, acknowledges, credit, fresh, grow, threshold, deadline };
+import machine.{ CLOSED, LISTEN, SYN_SENT, SYN_RECEIVED, ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT,
+    SYN, SYN_ACK, ACK, FIN, RESET, SEND, CLOSE, ABORT, DRAIN, ACTIVE };
+import control.{ Input, Report, INVALID, OK, BLOCKED, RETRANSMIT, PROBE, KEEPALIVE, RETIRED, IDLE, TWO_MSL };
+import c_abi.{ tcp_open, tcp_syn, tcp_accept, tcp_inspect, tcp_step, tcp_tick };
+
+@max_stack(4096)
+fn send_event(tag: u64, now: u64, kind: u32, bytes: u32) -> Report can(LockLevel <= 1) {
+    return tcp_step(tag, Input { now: now, kind: kind, bytes: bytes, ..default });
+}
+
+@max_stack(4096)
+fn segment(tag: u64, now: u64, kind: u32, seq: u32, ack: u32, wnd: u32, bytes: u32) -> Report can(LockLevel <= 1) {
+    return tcp_step(tag, Input { now: now, kind: kind, seq: seq, ack: ack, wnd: wnd, bytes: bytes });
+}
+
+@max_stack(4096)
+fn connect(wnd: u32, keep: u32) -> u64 can(Panic, LockLevel <= 1) {
+    let tag = tcp_open(u32.MAX, 16u32, 0u32, keep, 0u64);
+    assert(tag != 0u64);
+    let s = tcp_inspect(tag);
+    assert_eq(s.state, SYN_SENT);
+    assert_eq(s.flight, 1u32);
+    assert_eq(segment(tag, 1u64, SYN_ACK, u32.MAX, 1u32, wnd, 0u32).status, INVALID);
+    let r = segment(tag, 1u64, SYN_ACK, u32.MAX, 0u32, wnd, 0u32);
+    assert_eq(r.state, ESTABLISHED);
+    assert_eq(r.rcv_nxt, 0u32);
+    assert_eq(r.flight, 0u32);
+    return tag;
+}
+
+@max_stack(4096)
+fn check_sequence(initial: u32) can(Panic) {
+    var seed = initial;
+    for i in 0u32..256u32 {
+        seed = seed *% 1664525u32 +% 1013904223u32;
+        let n = seed % LIMIT;
+        let base = u32.MAX - i;
+        let end = advance(base, n);
+        assert_eq(distance(base, end), n);
+        assert(acknowledges(base, end, advance(base, n / 2u32)));
+        assert(!acknowledges(base, end, end +% 1u32));
+        assert(!acknowledges(base, end, base -% 1u32));
+        assert_eq(credit(n, n, LIMIT), 0u32);
+    }
+}
+
+@test
+@max_stack(4096)
+fn serial_properties() can(Panic) {
+    check_sequence(1u32);
+    check_sequence(7u32);
+    check_sequence(42u32);
+    assert(!acknowledges(0u32, 2147483648u32, 1u32));
+    assert(!fresh(0u32, 0u32, 2147483648u32, 0u32));
+    assert(!fresh(0u32, 0u32, 0u32, u32.MAX));
+    assert(fresh(u32.MAX, 0u32, 0u32, u32.MAX));
+    assert_eq(grow(LIMIT, LIMIT, 5u32), LIMIT);
+    assert_eq(grow(LIMIT - 1u32, MSS, 5u32), LIMIT);
+    assert_eq(grow(MSS, 2u32 * MSS, u32.MAX), 2u32 * MSS);
+    assert_eq(threshold(20000u32), 10000u32);
+    assert_eq(deadline(u64.MAX - 10u64, 11u32), u64.MAX);
+}
+
+@test
+@max_stack(4096)
+fn windows_and_half_close() can(Panic, LockLevel <= 1) {
+    let t = connect(10u32, 0u32);
+    assert_eq(send_event(t, 2u64, SEND, 10u32).flight, 10u32);
+    assert_eq(send_event(t, 3u64, SEND, 1u32).status, BLOCKED);
+    assert_eq(segment(t, 4u64, ACK, 0u32, 11u32, 2u32, 0u32).status, INVALID);
+    let r = segment(t, 4u64, ACK, 0u32, 3u32, 2u32, 16u32);
+    assert_eq(r.flight, 7u32);
+    assert_eq(r.rcv_wnd, 0u32);
+    assert_eq(send_event(t, 4u64, SEND, 1u32).status, BLOCKED);
+    assert_eq(segment(t, 4u64, FIN, 16u32, 10u32, 4u32, 0u32).status, INVALID);
+    assert_eq(tcp_inspect(t).una, 3u32);
+    assert_eq(send_event(t, 4u64, DRAIN, 17u32).status, INVALID);
+    assert_eq(send_event(t, 4u64, DRAIN, 16u32).rcv_wnd, 16u32);
+    assert_eq(segment(t, 4u64, FIN, 16u32, 10u32, 4u32, 0u32).state, CLOSE_WAIT);
+    assert_eq(send_event(t, 5u64, SEND, 1u32).status, OK);
+    assert_eq(send_event(t, 6u64, CLOSE, 0u32).state, LAST_ACK);
+    assert_eq(send_event(t, 6u64, CLOSE, 0u32).status, INVALID);
+    assert_eq(segment(t, 7u64, ACK, 17u32, 11u32, 4u32, 0u32).state, LAST_ACK);
+    assert_eq(segment(t, 7u64, ACK, 17u32, 12u32, 4u32, 0u32).status, RETIRED);
+    assert_eq(tcp_inspect(t).status, INVALID);
+}
+
+@test
+@max_stack(4096)
+fn time_wait_and_simultaneous_close() can(Panic, LockLevel <= 1) {
+    for mode in 0u32..3u32 {
+        let t = connect(16u32, 0u32);
+        assert_eq(send_event(t, 2u64, CLOSE, 0u32).state, FIN_WAIT_1);
+        var r = Report { ..default };
+        if mode == 0u32 {
+            assert_eq(segment(t, 3u64, FIN, 0u32, 0u32, 16u32, 0u32).state, CLOSING);
+            r = segment(t, 4u64, ACK, 1u32, 1u32, 16u32, 0u32);
+        } else {
+            if mode == 1u32 { assert_eq(segment(t, 3u64, ACK, 0u32, 1u32, 16u32, 0u32).state, FIN_WAIT_2); }
+            r = segment(t, 4u64, FIN, 0u32, 1u32, 16u32, 0u32);
+        }
+        assert_eq(r.state, TIME_WAIT);
+        assert_eq(r.due, 4u64 + (TWO_MSL as u64));
+        assert_eq(tcp_inspect(t).status, INVALID);
+        assert_eq(send_event(t, 5u64, ABORT, 0u32).status, INVALID);
+        assert_eq(send_event(t, 5u64, CLOSE, 0u32).status, INVALID);
+        assert_eq(segment(t, 5u64, RESET, 1u32, 1u32, 0u32, 0u32).status, INVALID);
+        assert_eq(segment(t, 5u64, FIN, 0u32, 1u32, 16u32, 0u32).due, r.due + 1u64);
+        assert_eq(tcp_tick(t, r.due).status, IDLE);
+        assert_eq(tcp_tick(t, r.due + 1u64).status, RETIRED);
+        assert_eq(tcp_tick(t, r.due + 1u64).status, INVALID);
+    }
+}
+
+@test
+@max_stack(4096)
+fn passive_backlog_and_reset() can(Panic, LockLevel <= 1) {
+    let l = tcp_open(0u32, 128u32, 1u32, 0u32, 0u64);
+    assert_eq(tcp_inspect(l).state, LISTEN);
+    let first = tcp_syn(l, 4u32, 9u32, 8u32, 0u64);
+    assert_eq(tcp_inspect(first).state, SYN_RECEIVED);
+    assert(!tcp_accept(l, first));
+    assert_eq(tcp_syn(l, 0u32, 0u32, 0u32, 1u64), 0u64);
+    assert_eq(segment(first, 1u64, SYN, 9u32, 0u32, 8u32, 0u32).status, RETRANSMIT);
+    assert_eq(segment(first, 1u64, RESET, 9u32, 0u32, 0u32, 0u32).status, INVALID);
+    assert_eq(segment(first, 1u64, RESET, 10u32, 0u32, 0u32, 0u32).status, RETIRED);
+    let second = tcp_syn(l, 4u32, 9u32, 8u32, 2u64);
+    assert(second > first);
+    assert_eq(segment(second, 2u64, ACK, 10u32, 4u32, 8u32, 0u32).status, INVALID);
+    assert_eq(segment(second, 2u64, ACK, 10u32, 5u32, 8u32, 0u32).state, ESTABLISHED);
+    assert_eq(send_event(second, 2u64, SEND, 1u32).status, INVALID);
+    assert_eq(tcp_syn(l, 4u32, 0u32, 8u32, 2u64), 0u64);
+    assert(tcp_accept(l, second));
+    assert(!tcp_accept(l, second));
+    let pending = tcp_syn(l, 0u32, 0u32, 8u32, 3u64);
+    assert(pending > second);
+    assert_eq(send_event(l, 3u64, ACTIVE, 0u32).status, INVALID);
+    assert_eq(send_event(l, 3u64, CLOSE, 0u32).status, RETIRED);
+    assert_eq(tcp_inspect(pending).status, INVALID);
+    assert_eq(tcp_inspect(second).state, ESTABLISHED);
+    assert_eq(send_event(second, 4u64, ABORT, 0u32).status, RETIRED);
+}
+
+@test
+@max_stack(4096)
+fn simultaneous_open_and_refusal() can(Panic, LockLevel <= 1) {
+    let t = tcp_open(0u32, 20u32, 4u32, 0u32, 0u64);
+    assert_eq(segment(t, 0u64, ACTIVE, 7u32, 0u32, 0u32, 0u32).state, SYN_SENT);
+    assert_eq(segment(t, 1u64, SYN, 99u32, 0u32, 16u32, 0u32).state, SYN_RECEIVED);
+    assert_eq(segment(t, 2u64, SYN_ACK, 99u32, 8u32, 16u32, 0u32).state, ESTABLISHED);
+    assert_eq(segment(t, 2u64, RESET, 100u32, 0u32, 0u32, 0u32).status, RETIRED);
+    let u = tcp_open(8u32, 20u32, 0u32, 0u32, 0u64);
+    assert_eq(segment(u, 1u64, RESET, 0u32, 8u32, 0u32, 0u32).status, INVALID);
+    assert_eq(segment(u, 1u64, RESET, 0u32, 9u32, 0u32, 0u32).status, RETIRED);
+}
+
+@test
+@max_stack(4096)
+fn persist_and_keepalive() can(Panic, LockLevel <= 1) {
+    let t = connect(0u32, 50u32);
+    assert_eq(tcp_tick(t, 50u64).status, IDLE);
+    assert_eq(tcp_tick(t, 49u64).status, INVALID);
+    let k = tcp_tick(t, 51u64);
+    assert_eq(k.status, KEEPALIVE);
+    assert_eq(k.probe_seq, u32.MAX);
+    assert_eq(k.probe_len, 0u32);
+    assert_eq(segment(t, 52u64, ACK, 0u32, 0u32, 0u32, 0u32).retries, 0u32);
+    let b = send_event(t, 53u64, SEND, 1u32);
+    assert_eq(b.status, BLOCKED);
+    assert_eq(send_event(t, 54u64, SEND, 1u32).due, b.due);
+    let p = tcp_tick(t, b.due);
+    assert_eq(p.status, PROBE);
+    assert_eq(p.nxt, 0u32);
+    assert_eq(p.probe_seq, u32.MAX);
+    assert_eq(p.probe_len, 0u32);
+    assert_eq(p.retries, 0u32);
+    assert_eq(segment(t, p.due, ACK, 0u32, 0u32, 8u32, 0u32).status, OK);
+    assert_eq(send_event(t, p.due, SEND, 3u32).flight, 3u32);
+    let z = segment(t, p.due, ACK, 0u32, 1u32, 0u32, 0u32);
+    let q = tcp_tick(t, z.due);
+    assert_eq(q.status, PROBE);
+    assert_eq(q.probe_seq, 1u32);
+    assert_eq(q.probe_len, 1u32);
+    assert_eq(q.flight, 2u32);
+    assert_eq(q.cwnd, z.cwnd);
+    assert_eq(send_event(t, q.due, ABORT, 0u32).status, RETIRED);
+}
+
+@test
+@max_stack(4096)
+fn retransmit_and_expire() can(Panic, LockLevel <= 1) {
+    let t = connect(10000u32, 0u32);
+    let a = send_event(t, 10u64, SEND, 100u32);
+    let b = send_event(t, 20u64, SEND, 100u32);
+    assert_eq(a.due, b.due);
+    assert_eq(tcp_tick(t, b.due - 1u64).status, IDLE);
+    let r = tcp_tick(t, b.due);
+    assert_eq(r.status, RETRANSMIT);
+    assert_eq(r.cwnd, MSS);
+    assert_eq(r.ssthresh, 2u32 * MSS);
+    assert_eq(r.rto, 2000u32);
+    assert_eq(r.flight, 200u32);
+    let dup = segment(t, r.due, ACK, 0u32, 0u32, 10000u32, 0u32);
+    assert_eq(dup.due, r.due);
+    assert_eq(dup.cwnd, r.cwnd);
+    let partial = segment(t, r.due, ACK, 0u32, 100u32, 10000u32, 0u32);
+    assert_eq(partial.retries, 0u32);
+    assert_eq(partial.flight, 100u32);
+    var now = partial.due;
+    for i in 0u32..8u32 {
+        let v = tcp_tick(t, now);
+        assert_eq(v.status, RETRANSMIT);
+        assert_eq(v.retries, i + 1u32);
+        assert_eq(v.ssthresh, 2u32 * MSS);
+        if i >= 5u32 { assert_eq(v.rto, RTO_MAX); }
+        now = v.due;
+    }
+    assert_eq(tcp_tick(t, now).status, RETIRED);
+    assert_eq(tcp_inspect(t).status, INVALID);
+}
+
+@test
+@max_stack(4096)
+fn capacity_and_generation() can(Panic, LockLevel <= 1) {
+    assert_eq(tcp_open(0u32, 0u32, 0u32, 0u32, 0u64), 0u64);
+    assert_eq(tcp_open(0u32, LIMIT, 64u32, 0u32, 0u64), 0u64);
+    var tags = [0u64; 64];
+    for i in 0usize..64usize {
+        tags[i] = tcp_open(1u32, LIMIT, 0u32, 0u32, 0u64);
+        assert(tags[i] != 0u64);
+    }
+    assert_eq(tcp_open(0u32, LIMIT, 0u32, 0u32, 0u64), 0u64);
+    for i in 0usize..64usize {
+        assert_eq(send_event(tags[i], 1u64, CLOSE, 0u32).status, RETIRED);
+    }
+    let t = connect(10u32, 0u32);
+    assert(t > tags[63]);
+    assert_eq(send_event(tags[0], 2u64, ABORT, 0u32).status, INVALID);
+    assert_eq(tcp_inspect(t).state, ESTABLISHED);
+    assert_eq(send_event(t, 3u64, ABORT, 0u32).state, CLOSED);
+}
+
+static CLAIMS: AtomicU32 = AtomicU32.new(0u32);
+static GO: AtomicBool = AtomicBool.new(false);
+
+@max_stack(4096)
+fn race_close(own tag: u64) can(LockLevel <= 1) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    if send_event(tag, 1u64, CLOSE, 0u32).status == RETIRED {
+        let _ = CLAIMS.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@test
+@max_stack(4096)
+fn exactly_one_closer() can(LockLevel <= 1, Alloc, Block, Panic) {
+    let t = tcp_open(4u32, 32u32, 0u32, 0u32, 0u64);
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        match group.start::[u64](t, race_close) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(CLAIMS.load(Ordering.Acquire), 1u32);
+    assert_eq(tcp_inspect(t).status, INVALID);
+}
+
+@test
+@max_stack(4096)
+fn handshake_expiry_frees_backlog_and_keepalive_expires() can(Panic, LockLevel <= 1) {
+    let l = tcp_open(0u32, 64u32, 1u32, 0u32, 0u64);
+    let child = tcp_syn(l, 4u32, 4u32, 8u32, 0u64);
+    var due = tcp_inspect(child).due;
+    for i in 0u32..8u32 {
+        let r = tcp_tick(child, due);
+        assert_eq(r.status, RETRANSMIT);
+        assert_eq(r.flight, 1u32);
+        due = r.due;
+    }
+    assert_eq(tcp_tick(child, due).status, RETIRED);
+    assert(tcp_syn(l, 0u32, 0u32, 8u32, due) > child);
+    assert_eq(send_event(l, due, CLOSE, 0u32).status, RETIRED);
+    let active = connect(1u32, 25u32);
+    due = 26u64;
+    for i in 0u32..8u32 {
+        let r = tcp_tick(active, due);
+        assert_eq(r.status, KEEPALIVE);
+        assert_eq(r.due, due + 25u64);
+        due = r.due;
+    }
+    assert_eq(tcp_tick(active, due).status, RETIRED);
+}

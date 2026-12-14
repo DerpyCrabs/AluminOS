@@ -1,0 +1,6 @@
+import tree.{ Extent, fits };
+// DL5001. An interval beginning before its predecessor ends cannot fit.
+@max_stack(4096)
+fn overlap() -> bool ensures(result) {
+    return fits(Extent { logical: 9, physical: 5, len: 2, unwritten: false }, 10, 20);
+}

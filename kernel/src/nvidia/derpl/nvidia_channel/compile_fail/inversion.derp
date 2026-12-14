@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ nvc_stop };
+
+static LOWER: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005
+@max_stack(4096)
+fn invert(epoch: u64) -> bool can(LockLevel <= 3) {
+    return LOWER.with::[bool](|inout n| nvc_stop(epoch));
+}

@@ -1,0 +1,341 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import transitions.{ CPUS, TASKS, TIMERS, WakeState, Key, generation, issue, may_park, publish, kick, deadline, minimum, withdraw, drained };
+
+pub const OK: u32 = 0u32;
+pub const STALE: u32 = 1u32;
+pub const BUSY: u32 = 2u32;
+pub const CLOSED: u32 = 3u32;
+pub const FULL: u32 = 4u32;
+pub const RANGE: u32 = 5u32;
+pub const EMPTY: u32 = 6u32;
+pub const RETRY: u32 = 7u32;
+
+@repr(C)
+pub struct HomeResult {
+    pub status: u32,
+    pub needs_ipi: bool = false,
+    pub cpu: usize,
+    pub generation: u64,
+    pub epoch: u64 = 0u64,
+    pub ticket: u64 = 0u64,
+    pub deadline_ns: u64 = 0u64,
+}
+
+pub linear struct HomeLease { generation: u64 }
+pub linear struct TimerLease { generation: u64, ticket: u64 }
+enum Owner { Offline, Online(HomeLease) }
+enum Slot { Free, Owned(TimerLease) }
+
+// The key is the ordered index. Its ticket becomes zero at selection,
+// while the lease remains live through callback/destructor return.
+struct Home {
+    owner: Owner,
+    last: u64,
+    closing: bool,
+    wake: WakeState,
+    serial: u64,
+    tasks: [u64; TASKS],
+    floor: u64,
+    keys: [Key; TIMERS],
+    timers: [Slot; TIMERS],
+}
+
+impl Home {
+    // Required by the generic mutex. Static homes are never moved out.
+    pub fn dispose(own self) requires(self.last == 0u64) {
+        let Home { owner, last: _, closing: _, wake: _, serial: _, tasks: _, floor: _, keys: _, timers } = move self;
+        if let Owner.Online(h) = move owner { let HomeLease { generation: _ } = move h; }
+        for item in move timers {
+            if let Slot.Owned(t) = move item { let TimerLease { generation: _, ticket: _ } = move t; }
+        }
+    }
+}
+
+struct Bank { lock: IrqLinearOrderedMutex[Home, 1] }
+@max_stack(4096)
+impl Bank {
+    fn new() -> Bank {
+        return Bank { lock: IrqLinearOrderedMutex::[Home, 1].new(Home {
+                    owner: Owner.Offline, last: 0u64, closing: false, wake: WakeState { ..default },
+                    serial: 0u64, tasks: [0u64; TASKS], floor: 0u64, keys: [Key { ..default }; TIMERS], timers: [Slot.Free; TIMERS]
+                }) };
+    }
+}
+
+// Repeat expressions cannot duplicate a linear mutex.
+static HOMES: [Bank; CPUS] = [
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+    Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(), Bank.new(),
+];
+
+@max_stack(4096)
+fn rejected(cpu: usize, gen: u64) -> HomeResult {
+    return HomeResult { cpu: cpu, generation: gen, status: STALE, ..default };
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_admit(cpu: usize) -> HomeResult can(LockLevel <= 1) {
+    if cpu >= CPUS { return rejected(cpu, 0u64); }
+    return HOMES[cpu].lock.with::[HomeResult](|inout h| {
+            var r = rejected(cpu, 0u64);
+            if cpu >= CPUS { return r; }
+            let gen = generation(h.last, cpu);
+            if gen == 0u64 { r.status = RANGE; return r; }
+            let owner = inout h.owner;
+            match move owner {
+                Owner.Online(old) => { owner = Owner.Online(move old); r.status = BUSY; },
+                Owner.Offline => {
+                    owner = Owner.Online(HomeLease { generation: gen });
+                    h.last = gen;
+                    h.closing = false;
+                    h.wake = WakeState { ..default };
+                    h.floor = 0u64;
+                    r.generation = gen;
+                    r.status = OK;
+                },
+            }
+            return r;
+        });
+}
+
+@max_stack(4096)
+fn signal(inout state: WakeState, inout r: HomeResult) {
+    let old = state;
+    let next = publish(old);
+    r.needs_ipi = kick(old, next);
+    r.epoch = next.epoch;
+    state = next;
+}
+
+@max_stack(4096)
+fn retire(inout h: Home) -> u32 {
+    var tasks = 0usize;
+    var timers = 0usize;
+    for i in 0usize..TASKS {
+        if h.tasks[i] != 0u64 { tasks = 1usize; break; }
+    }
+    for i in 0usize..TIMERS {
+        if let Slot.Owned(_) = h.timers[i] { timers = 1usize; break; }
+    }
+    if !drained(h.closing, h.wake.armed, tasks, timers) { return BUSY; }
+    let slot = inout h.owner;
+    match move slot {
+        Owner.Offline => { slot = Owner.Offline; return STALE; },
+        Owner.Online(lease) => {
+            let HomeLease { generation: _ } = move lease;
+            slot = Owner.Offline;
+            return OK;
+        },
+    }
+}
+
+@max_stack(4096)
+fn reserve(inout h: Home, inout r: HomeResult, timer: bool, now: u64, delay: u64) -> u32 {
+    if h.closing { return CLOSED; }
+    let id = issue(h.serial);
+    if id == 0u64 { return RANGE; }
+    if !timer {
+        for i in 0usize..TASKS {
+            if h.tasks[i] == 0u64 {
+                h.tasks[i] = id;
+                h.serial = id;
+                r.ticket = id;
+                return OK;
+            }
+        }
+        return FULL;
+    }
+    if delay > u64.MAX - now { return RANGE; }
+    let due = deadline(now, delay);
+    if due < h.floor { return RANGE; }
+    for i in 0usize..TIMERS {
+        let slot = inout h.timers[i];
+        match move slot {
+            Slot.Owned(old) => { slot = Slot.Owned(move old); },
+            Slot.Free => {
+                slot = Slot.Owned(TimerLease { generation: h.last, ticket: id });
+                h.keys[i] = Key { ticket: id, due: due };
+                h.serial = id;
+                r.ticket = id;
+                r.deadline_ns = due;
+                signal(inout h.wake, inout r);
+                return OK;
+            },
+        }
+    }
+    return FULL;
+}
+
+@max_stack(4096)
+fn select_timer(inout h: Home, inout r: HomeResult, cancel: bool, peek: bool, ticket: u64, now: u64) -> u32 {
+    var i = TIMERS;
+    if cancel {
+        if ticket == 0u64 { return STALE; }
+        for j in 0usize..TIMERS {
+            if h.keys[j].ticket == ticket { i = j; break; }
+        }
+        if i >= TIMERS { return STALE; }
+    } else {
+        i = minimum(h.keys, 0usize);
+        if i >= TIMERS { return EMPTY; }
+    }
+    let key = h.keys[i];
+    if !peek {
+        let id = if cancel { ticket } else { key.ticket };
+        if !withdraw(inout h.keys, i, id, cancel, h.floor, now) { return EMPTY; }
+        if cancel { signal(inout h.wake, inout r); }
+        else { h.floor = h.keys[i].due; }
+    }
+    r.ticket = key.ticket;
+    r.deadline_ns = key.due;
+    return OK;
+}
+
+// Unique serials across both kinds prevent a replay from releasing another
+// task or timer. A timer must have won cancel or pop before completion.
+@max_stack(4096)
+fn finish(inout h: Home, id: u64) -> u32 {
+    if id == 0u64 { return STALE; }
+    for i in 0usize..TASKS {
+        if h.tasks[i] == id { h.tasks[i] = 0u64; return OK; }
+    }
+    for i in 0usize..TIMERS {
+        if h.keys[i].ticket != 0u64 { continue; }
+        let slot = inout h.timers[i];
+        match move slot {
+            Slot.Free => { slot = Slot.Free; },
+            Slot.Owned(t) => {
+                if t.generation == h.last && t.ticket == id {
+                    let TimerLease { generation: _, ticket: _ } = move t;
+                    slot = Slot.Free;
+                    return OK;
+                }
+                slot = Slot.Owned(move t);
+            },
+        }
+    }
+    return STALE;
+}
+
+enum Op { Observe, Park, Resume, Wake, Quiesce, Retire, Task, Finish, Schedule, Cancel, Next, Pop }
+
+@max_stack(4096)
+fn apply(inout h: Home, inout r: HomeResult, op: Op, arg: u64, delay: u64) -> u32 {
+    match h.owner {
+        Owner.Offline => return STALE,
+        Owner.Online(lease) => { if lease.generation != r.generation { return STALE; } },
+    }
+    r.epoch = h.wake.epoch;
+    match op {
+        Op.Observe => {},
+        Op.Park => {
+            if !may_park(h.wake, arg, h.closing) { return RETRY; }
+            h.wake.armed = true;
+        },
+        Op.Resume => {
+            if !h.wake.armed { return STALE; }
+            h.wake.armed = false;
+            h.wake.pending = false;
+        },
+        Op.Wake => { signal(inout h.wake, inout r); },
+        Op.Quiesce => { h.closing = true; signal(inout h.wake, inout r); },
+        Op.Retire => return retire(inout h),
+        Op.Task => return reserve(inout h, inout r, false, 0u64, 0u64),
+        Op.Finish => return finish(inout h, arg),
+        Op.Schedule => return reserve(inout h, inout r, true, arg, delay),
+        Op.Cancel => return select_timer(inout h, inout r, true, false, arg, 0u64),
+        Op.Next => return select_timer(inout h, inout r, false, true, 0u64, 0u64),
+        Op.Pop => return select_timer(inout h, inout r, false, false, 0u64, arg),
+    }
+    return OK;
+}
+
+@max_stack(4096)
+fn dispatch(cpu: usize, gen: u64, op: Op, arg: u64, delay: u64) -> HomeResult can(LockLevel <= 1) {
+    if cpu >= CPUS { return rejected(cpu, gen); }
+    return HOMES[cpu].lock.with::[HomeResult](|inout h| {
+            var r = rejected(cpu, gen);
+            let status = apply(inout h, inout r, op, arg, delay);
+            r.status = status;
+            return r;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_observe(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Observe, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_park(cpu: usize, gen: u64, seen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Park, seen, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_resume(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Resume, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_wake(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Wake, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_quiesce(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Quiesce, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_retire(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Retire, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_task_begin(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Task, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_finish(cpu: usize, gen: u64, ticket: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Finish, ticket, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_schedule(cpu: usize, gen: u64, now: u64, delay: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Schedule, now, delay);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_cancel(cpu: usize, gen: u64, ticket: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Cancel, ticket, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_next_deadline(cpu: usize, gen: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Next, 0u64, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn smph_pop_expired(cpu: usize, gen: u64, now: u64) -> HomeResult can(LockLevel <= 1) {
+    return dispatch(cpu, gen, Op.Pop, now, 0u64);
+}

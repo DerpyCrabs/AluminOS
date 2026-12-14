@@ -1,0 +1,4 @@
+import allocation.{ InodeLease };
+// DL3102. Two transactions cannot each own the same lease.
+@max_stack(4096)
+fn twice(own lease: InodeLease) -> (InodeLease, InodeLease) { return (move lease, move lease); }

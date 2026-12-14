@@ -1,0 +1,231 @@
+import c_abi.{ smph_admit, smph_observe, smph_park, smph_resume, smph_wake, smph_quiesce, smph_retire,
+    smph_task_begin, smph_finish, smph_schedule, smph_cancel, smph_next_deadline, smph_pop_expired,
+    OK, STALE, BUSY, CLOSED, FULL, RANGE, EMPTY, RETRY };
+import transitions.{ CPUS, TIMERS, generation, issue, park_race, publish, may_park, WakeState, Key, ordered_pair, no_replay };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn start(cpu: usize) -> u64 can(Panic, LockLevel <= 1) {
+    let a = smph_admit(cpu);
+    assert_eq(a.status, OK);
+    assert_eq(a.cpu, cpu);
+    assert(a.generation != 0u64);
+    return a.generation;
+}
+
+@max_stack(4096)
+fn close(cpu: usize, g: u64) can(Panic, LockLevel <= 1) {
+    assert_eq(smph_quiesce(cpu, g).status, OK);
+    assert_eq(smph_retire(cpu, g).status, OK);
+}
+
+@test
+@max_stack(4096)
+fn admission_and_reuse() can(Panic, LockLevel <= 1) {
+    assert_eq(smph_admit(CPUS).status, STALE);
+    assert_eq(smph_wake(usize.MAX, 0u64).status, STALE);
+    let g = start(63usize);
+    let other = start(0usize);
+    assert_eq(smph_observe(0usize, g).status, STALE);
+    assert_eq(smph_admit(63usize).status, BUSY);
+    assert_eq(smph_retire(63usize, g).status, BUSY);
+    close(63usize, g);
+    assert_eq(smph_observe(63usize, g).status, STALE);
+    let fresh = start(63usize);
+    assert(fresh > g);
+    assert_eq(smph_quiesce(63usize, g).status, STALE);
+    assert_eq(smph_observe(63usize, fresh).epoch, 0u64);
+    close(63usize, fresh);
+    close(0usize, other);
+}
+
+@test
+@max_stack(4096)
+fn arithmetic_and_transition_limits() can(Panic) {
+    assert_eq(generation(u64.MAX - 64u64, 63usize), u64.MAX);
+    assert_eq(generation(u64.MAX, 0usize), 0u64);
+    assert_eq(issue(u64.MAX), 0u64);
+    assert(park_race(0u64, true) && park_race(0u64, false));
+    assert(park_race(u64.MAX, true) && park_race(u64.MAX, false));
+    let s = publish(WakeState { epoch: u64.MAX - 1u64, ..default });
+    assert_eq(s.epoch, u64.MAX);
+    assert(!may_park(s, s.epoch, false));
+    let k = Key { ticket: 1u64, due: 9u64 };
+    assert(no_replay(k, true, 0u64, u64.MAX));
+    assert(no_replay(k, false, 9u64, 9u64));
+    assert(ordered_pair(k, Key { ticket: 2u64, due: 8u64 }, 0u64, 9u64, 10u64));
+}
+
+@test
+@max_stack(4096)
+fn publication_in_both_windows() can(Panic, LockLevel <= 1) {
+    let c = 1usize;
+    let g = start(c);
+    let seen = smph_observe(c, g).epoch;
+    assert(!smph_wake(c, g).needs_ipi);
+    assert_eq(smph_park(c, g, seen).status, RETRY);
+    let snapshot = smph_observe(c, g);
+    assert_eq(smph_park(c, g, snapshot.epoch).status, OK);
+    assert_eq(smph_park(c, g, snapshot.epoch).status, RETRY);
+    let w = smph_wake(c, g);
+    assert(w.needs_ipi && w.cpu == c && w.epoch > snapshot.epoch);
+    let again = smph_wake(c, g);
+    assert(!again.needs_ipi && again.epoch > w.epoch);
+    assert_eq(smph_resume(c, g).epoch, again.epoch);
+    assert_eq(smph_resume(c, g).status, STALE);
+    assert_eq(smph_park(c, g, again.epoch).status, OK);
+    assert(smph_quiesce(c, g).needs_ipi);
+    assert_eq(smph_retire(c, g).status, BUSY);
+    assert_eq(smph_resume(c, g).status, OK);
+    assert_eq(smph_retire(c, g).status, OK);
+}
+
+@test
+@max_stack(4096)
+fn timers_and_watermark() can(Panic, LockLevel <= 1) {
+    let c = 2usize;
+    let g = start(c);
+    assert_eq(smph_schedule(c, g, u64.MAX, 1u64).status, RANGE);
+    let last = smph_schedule(c, g, u64.MAX - 1u64, 1u64);
+    let a = smph_schedule(c, g, 4u64, 1u64);
+    let b = smph_schedule(c, g, 3u64, 2u64);
+    assert_eq(smph_next_deadline(c, g).ticket, a.ticket);
+    assert_eq(smph_pop_expired(c, g, 4u64).status, EMPTY);
+    assert_eq(smph_pop_expired(c, g, 6u64).ticket, a.ticket);
+    assert_eq(smph_cancel(c, g, a.ticket).status, STALE);
+    assert_eq(smph_finish(c, g, a.ticket).status, OK);
+    assert_eq(smph_schedule(c, g, 0u64, 4u64).status, RANGE);
+    assert_eq(smph_pop_expired(c, g, 6u64).ticket, b.ticket);
+    assert_eq(smph_finish(c, g, b.ticket).status, OK);
+    assert_eq(smph_next_deadline(c, g).deadline_ns, u64.MAX);
+    assert_eq(smph_pop_expired(c, g, u64.MAX).ticket, last.ticket);
+    assert_eq(smph_pop_expired(c, g, u64.MAX).status, EMPTY);
+    assert_eq(smph_finish(c, g, last.ticket).status, OK);
+    close(c, g);
+}
+
+@test
+@max_stack(4096)
+fn cancellation_and_slot_reuse() can(Panic, LockLevel <= 1) {
+    let c = 3usize;
+    let g = start(c);
+    assert_eq(smph_park(c, g, 0u64).status, OK);
+    let t = smph_schedule(c, g, 0u64, 0u64);
+    assert(t.needs_ipi);
+    assert_eq(smph_resume(c, g).status, OK);
+    assert_eq(smph_finish(c, g, t.ticket).status, STALE);
+    assert_eq(smph_cancel(c, g, t.ticket).status, OK);
+    assert_eq(smph_cancel(c, g, t.ticket).status, STALE);
+    assert_eq(smph_pop_expired(c, g, u64.MAX).status, EMPTY);
+    assert_eq(smph_finish(c, g, t.ticket).status, OK);
+    let next = smph_schedule(c, g, 0u64, 0u64);
+    assert(next.ticket > t.ticket);
+    assert_eq(smph_cancel(c, g, t.ticket).status, STALE);
+    assert_eq(smph_pop_expired(c, g, 0u64).ticket, next.ticket);
+    assert_eq(smph_quiesce(c, g).status, OK);
+    assert_eq(smph_retire(c, g).status, BUSY);
+    assert_eq(smph_finish(c, g, next.ticket).status, OK);
+    assert_eq(smph_retire(c, g).status, OK);
+}
+
+@test
+@max_stack(4096)
+fn shutdown_counts_deliveries() can(Panic, LockLevel <= 1) {
+    let c = 4usize;
+    let g = start(c);
+    let a = smph_task_begin(c, g);
+    let b = smph_task_begin(c, g);
+    let t = smph_schedule(c, g, 100u64, 1u64);
+    let q = smph_quiesce(c, g);
+    assert_eq(smph_park(c, g, q.epoch).status, RETRY);
+    assert_eq(smph_task_begin(c, g).status, CLOSED);
+    assert_eq(smph_schedule(c, g, 0u64, 1u64).status, CLOSED);
+    assert_eq(smph_finish(c, g, a.ticket).status, OK);
+    assert_eq(smph_finish(c, g, a.ticket).status, STALE);
+    assert_eq(smph_retire(c, g).status, BUSY);
+    assert_eq(smph_finish(c, g, b.ticket).status, OK);
+    assert_eq(smph_retire(c, g).status, BUSY);
+    assert_eq(smph_cancel(c, g, t.ticket).status, OK);
+    assert_eq(smph_retire(c, g).status, BUSY);
+    assert_eq(smph_finish(c, g, t.ticket).status, OK);
+    assert_eq(smph_retire(c, g).status, OK);
+}
+
+@test
+@max_stack(4096)
+fn timer_capacity() can(Panic, LockLevel <= 1) {
+    let c = 5usize;
+    let g = start(c);
+    for i in 0usize..TIMERS {
+        assert_eq(smph_schedule(c, g, 0u64, (TIMERS - i) as u64).status, OK);
+    }
+    assert_eq(smph_schedule(c, g, 0u64, 0u64).status, FULL);
+    for i in 0usize..TIMERS {
+        let t = smph_pop_expired(c, g, u64.MAX);
+        assert_eq(t.deadline_ns, (i as u64) + 1u64);
+        assert_eq(smph_finish(c, g, t.ticket).status, OK);
+    }
+    close(c, g);
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static TASK: AtomicU64 = AtomicU64.new(0u64);
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+struct Request { cpu: usize, tag: u64, ticket: u64, action: u32 }
+
+@max_stack(4096)
+fn worker(own req: Request) can(LockLevel <= 1) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    let c = req.cpu;
+    let g = req.tag;
+    var won = false;
+    if req.action == 0u32 { won = smph_cancel(c, g, req.ticket).status == OK; }
+    if req.action == 1u32 { won = smph_pop_expired(c, g, u64.MAX).status == OK; }
+    if req.action == 2u32 { won = smph_wake(c, g).needs_ipi; }
+    if req.action == 3u32 { won = smph_park(c, g, req.ticket).status == RETRY; }
+    if req.action == 4u32 {
+        let t = smph_task_begin(c, g);
+        TASK.store(t.ticket, Ordering.Release);
+        won = t.status == OK || t.status == CLOSED;
+    }
+    if req.action == 5u32 { let _ = smph_quiesce(c, g); }
+    if won { let _ = WINS.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@max_stack(4096)
+fn race(c: usize, g: u64, ticket: u64, base: u32) can(Panic, Alloc, Block, LockLevel <= 1) {
+    GO.store(false, Ordering.Release);
+    WINS.store(0u32, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u32..2u32 {
+        match group.start::[Request](Request { cpu: c, tag: g, ticket: ticket, action: base + i }, worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Acquire), 1u32);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_park_cancel_and_shutdown() can(Panic, Alloc, Block, LockLevel <= 1) {
+    let c = 6usize;
+    let g = start(c);
+    race(c, g, smph_observe(c, g).epoch, 2u32);
+    let _ = smph_resume(c, g);
+    assert_eq(smph_observe(c, g).epoch, 1u64);
+    let t = smph_schedule(c, g, 0u64, 0u64);
+    race(c, g, t.ticket, 0u32);
+    assert_eq(smph_next_deadline(c, g).status, EMPTY);
+    assert_eq(smph_finish(c, g, t.ticket).status, OK);
+    race(c, g, 0u64, 4u32);
+    let id = TASK.load(Ordering.Acquire);
+    assert_eq(smph_task_begin(c, g).status, CLOSED);
+    if id != 0u64 {
+        assert_eq(smph_retire(c, g).status, BUSY);
+        assert_eq(smph_finish(c, g, id).status, OK);
+    }
+    assert_eq(smph_retire(c, g).status, OK);
+}

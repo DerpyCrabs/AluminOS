@@ -310,13 +310,14 @@ impl<D:BlockDevice> Reading<D> {
                         let chunk=(total_blocks-issued).min(max_xfer) as u32;
                         let phys=out[0].checked_add(issued).ok_or(Error::Corrupt)?;
                         let sectors=u32::try_from(u64::from(chunk)*8).map_err(|_|Error::Corrupt)?;
+                        if self.data_pipeline.try_reserve(1).is_err() {
+                            // Reserve completion tracking BEFORE submitting to the device
+                            // so a read can never be issued without a matching pipeline slot.
+                            if submitted==0 {return Err(Error::Io(aluminos_block::Error::Resources));}
+                            break;
+                        }
                         match self.device.try_read(phys*8,sectors) {
                             Ok(())=>{
-                                if self.data_pipeline.try_reserve(1).is_err() {
-                                    // Preserve already-submitted chunks; wait for completion.
-                                    if submitted==0 {return Err(Error::Io(aluminos_block::Error::Resources));}
-                                    break;
-                                }
                                 self.data_pipeline.push(PipelineChunk{block:phys,blocks:chunk,data:None});
                                 issued+=u64::from(chunk);
                                 submitted+=1;

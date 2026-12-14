@@ -1,0 +1,75 @@
+pub const CLOSED: u32 = 0u32;
+pub const LISTEN: u32 = 1u32;
+pub const SYN_SENT: u32 = 2u32;
+pub const SYN_RECEIVED: u32 = 3u32;
+pub const ESTABLISHED: u32 = 4u32;
+pub const FIN_WAIT_1: u32 = 5u32;
+pub const FIN_WAIT_2: u32 = 6u32;
+pub const CLOSE_WAIT: u32 = 7u32;
+pub const CLOSING: u32 = 8u32;
+pub const LAST_ACK: u32 = 9u32;
+pub const TIME_WAIT: u32 = 10u32;
+pub const REJECT: u32 = 11u32;
+
+// Owner inputs. ACK and FIN include SEG.ACK, SEG.WND and optional contiguous bytes.
+pub const SYN: u32 = 1u32;
+pub const SYN_ACK: u32 = 2u32;
+pub const ACK: u32 = 3u32;
+pub const FIN: u32 = 4u32;
+pub const RESET: u32 = 5u32;
+pub const SEND: u32 = 6u32;
+pub const CLOSE: u32 = 7u32;
+pub const ABORT: u32 = 8u32;
+pub const DRAIN: u32 = 9u32;
+
+// Internal events, available only after validation.
+pub const ACTIVE: u32 = 10u32;
+pub const PASSIVE: u32 = 11u32;
+pub const SYN_DONE: u32 = 12u32;
+pub const FIN_DONE: u32 = 13u32;
+pub const EXPIRE: u32 = 14u32;
+
+// A passive SYN forks a child. Reset releases the child back to the
+// still-live listener. A combined ACK + FIN is two ordered transitions.
+@max_stack(4096)
+pub fn next(s: u32, event: u32) -> u32
+ensures(result <= REJECT)
+ensures((result == LISTEN) == (s == CLOSED && event == PASSIVE))
+ensures((result == SYN_SENT) == ((s == CLOSED || s == LISTEN) && event == ACTIVE))
+ensures((result == SYN_RECEIVED) == ((s == LISTEN || s == SYN_SENT) && event == SYN))
+ensures((result == ESTABLISHED) == ((s == SYN_SENT && event == SYN_ACK) || (s == SYN_RECEIVED && event == SYN_DONE)))
+ensures((result == FIN_WAIT_1) == ((s == ESTABLISHED || s == SYN_RECEIVED) && event == CLOSE))
+ensures((result == FIN_WAIT_2) == (s == FIN_WAIT_1 && event == FIN_DONE))
+ensures((result == CLOSE_WAIT) == (s == ESTABLISHED && event == FIN))
+ensures((result == CLOSING) == (s == FIN_WAIT_1 && event == FIN))
+ensures((result == LAST_ACK) == (s == CLOSE_WAIT && event == CLOSE))
+ensures((result == TIME_WAIT) == ((s == FIN_WAIT_2 && event == FIN) ||
+    (s == CLOSING && event == FIN_DONE) || (s == TIME_WAIT && event == FIN)))
+ensures((result == CLOSED) == ((s == TIME_WAIT && event == EXPIRE) ||
+    (s == LAST_ACK && event == FIN_DONE) || (s >= SYN_SENT && s < TIME_WAIT && event == RESET) ||
+    (s >= LISTEN && s < TIME_WAIT && event == ABORT) || ((s == LISTEN || s == SYN_SENT) && event == CLOSE))) {
+    if event == PASSIVE && s == CLOSED { return LISTEN; }
+    if event == ACTIVE && (s == CLOSED || s == LISTEN) { return SYN_SENT; }
+    if event == SYN && (s == LISTEN || s == SYN_SENT) { return SYN_RECEIVED; }
+    if event == SYN_ACK && s == SYN_SENT { return ESTABLISHED; }
+    if event == SYN_DONE && s == SYN_RECEIVED { return ESTABLISHED; }
+    if event == RESET && s >= SYN_SENT && s < TIME_WAIT { return CLOSED; }
+    if event == ABORT && s >= LISTEN && s < TIME_WAIT { return CLOSED; }
+    if event == EXPIRE && s == TIME_WAIT { return CLOSED; }
+    if event == CLOSE {
+        if s == LISTEN || s == SYN_SENT { return CLOSED; }
+        if s == ESTABLISHED || s == SYN_RECEIVED { return FIN_WAIT_1; }
+        if s == CLOSE_WAIT { return LAST_ACK; }
+    }
+    if event == FIN {
+        if s == ESTABLISHED { return CLOSE_WAIT; }
+        if s == FIN_WAIT_1 { return CLOSING; }
+        if s == FIN_WAIT_2 || s == TIME_WAIT { return TIME_WAIT; }
+    }
+    if event == FIN_DONE {
+        if s == FIN_WAIT_1 { return FIN_WAIT_2; }
+        if s == CLOSING { return TIME_WAIT; }
+        if s == LAST_ACK { return CLOSED; }
+    }
+    return REJECT;
+}

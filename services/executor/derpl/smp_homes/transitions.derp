@@ -1,0 +1,151 @@
+pub const CPUS: usize = 64usize;
+pub const TIMERS: usize = 32usize;
+pub const TASKS: usize = 256usize;
+
+// Zero is invalid. The low six bits identify the CPU even when two homes
+// start concurrently. Never let a retired generation become valid again.
+@max_stack(4096)
+pub fn generation(previous: u64, cpu: usize) -> u64
+requires(cpu < CPUS)
+ensures(result == 0u64 || result > previous)
+ensures(result == 0u64 || (result & 63u64) == cpu as u64)
+ensures((result == 0u64) == (previous > u64.MAX - 64u64)) {
+    if previous > u64.MAX - 64u64 { return 0u64; }
+    return ((previous & ~63u64) + 64u64) | (cpu as u64);
+}
+
+pub struct WakeState {
+    pub epoch: u64 = 0u64,
+    pub armed: bool = false,
+    pub pending: bool = false,
+}
+
+@max_stack(4096)
+pub fn may_park(s: WakeState, seen: u64, closing: bool) -> bool
+ensures(result == (!closing && !s.armed && !s.pending && seen == s.epoch && seen != 18446744073709551615u64)) {
+    return !closing && !s.armed && !s.pending && seen == s.epoch && seen != 18446744073709551615u64;
+}
+
+// pending survives coalescing until the dispatcher actually returns.
+// At saturation every future park fails, even for a freshly read epoch.
+@max_stack(4096)
+pub fn publish(s: WakeState) -> WakeState
+ensures(result.epoch >= s.epoch && (s.epoch == 18446744073709551615u64 || result.epoch > s.epoch))
+ensures(result.armed == s.armed && result.pending == s.armed)
+ensures(result.epoch != s.epoch || result.epoch == 18446744073709551615u64) {
+    let n = if s.epoch == u64.MAX { s.epoch } else { s.epoch + 1u64 };
+    return WakeState { epoch: n, armed: s.armed, pending: s.armed };
+}
+
+@max_stack(4096)
+pub fn kick(before: WakeState, after: WakeState) -> bool
+ensures(result == (!before.pending && after.pending)) {
+    return !before.pending && after.pending;
+}
+
+// Exhaust the two orders of the mutex critical sections for one observation.
+@max_stack(4096)
+pub fn park_race(epoch: u64, park_first: bool) -> bool
+ensures(result) {
+    var s = WakeState { epoch: epoch, ..default };
+    if park_first && may_park(s, epoch, false) {
+        s.armed = true;
+        let w = publish(s);
+        return w.pending && w.epoch > epoch && kick(s, w);
+    }
+    return !may_park(publish(s), epoch, false);
+}
+
+@max_stack(4096)
+pub fn drained(closing: bool, armed: bool, tasks: usize, timers: usize) -> bool
+ensures(result == (closing && !armed && tasks == 0usize && timers == 0usize)) {
+    return closing && !armed && tasks == 0usize && timers == 0usize;
+}
+
+@max_stack(4096)
+pub fn deadline(now: u64, delay: u64) -> u64
+requires(delay <= u64.MAX - now)
+ensures(result >= now && result - now == delay) {
+    return now + delay;
+}
+
+pub struct Key { pub ticket: u64 = 0u64, pub due: u64 = 0u64 }
+
+// Arbitrary witness, used only in contracts. Prove the minimum over the
+// complete array including holes, with FIFO tie-breaking by ticket.
+@max_stack(4096)
+pub fn minimum(a: [Key; TIMERS], witness: usize) -> usize
+requires(witness < TIMERS)
+ensures(result <= TIMERS)
+ensures(result == TIMERS || a[result].ticket != 0u64)
+ensures(a[witness].ticket == 0u64 || (result < TIMERS && a[result].due <= a[witness].due))
+ensures(a[witness].ticket == 0u64 || result == TIMERS || a[result].due != a[witness].due || a[result].ticket <= a[witness].ticket) {
+    var best = TIMERS;
+    var i = 0usize;
+    while i < TIMERS
+    invariant(i <= TIMERS && best <= TIMERS)
+    invariant(best == TIMERS || (best < i && a[best].ticket != 0u64))
+    invariant(i <= witness || a[witness].ticket == 0u64 || (best < TIMERS && a[best].due <= a[witness].due))
+    invariant(i <= witness || a[witness].ticket == 0u64 || best == TIMERS || a[best].due != a[witness].due || a[best].ticket <= a[witness].ticket)
+    decreases(TIMERS - i) {
+        let v = a[i];
+        if v.ticket != 0u64 && (best == TIMERS || v.due < a[best].due ||
+            (v.due == a[best].due && v.ticket < a[best].ticket)) { best = i; }
+        i += 1usize;
+    }
+    return best;
+}
+
+// A successful claim returns a cleared ticket and the original deadline.
+// Zero stays zero until a fresh, strictly newer ticket is issued.
+@max_stack(4096)
+pub fn claim(k: Key, ticket: u64, cancel: bool, floor: u64, now: u64) -> Key
+ensures(result.due == k.due)
+ensures(result.ticket == 0u64 || result.ticket == k.ticket)
+ensures((result.ticket != k.ticket) == (ticket != 0u64 && ticket == k.ticket && (cancel || (floor <= k.due && k.due <= now))))
+ensures(cancel || result.ticket == k.ticket || (result.due >= floor && result.due <= now)) {
+    if ticket == 0u64 || k.ticket != ticket || (!cancel && (k.due < floor || k.due > now)) { return k; }
+    return Key { ticket: 0u64, due: k.due };
+}
+
+@max_stack(4096)
+pub fn no_replay(k: Key, cancel: bool, now: u64, later: u64) -> bool
+ensures(result) {
+    let won = claim(k, k.ticket, cancel, 0u64, now);
+    if won.ticket == k.ticket { return true; }
+    let retry = claim(won, k.ticket, false, 0u64, later);
+    return won.ticket == 0u64 && retry.ticket == won.ticket;
+}
+
+@max_stack(4096)
+pub fn issue(serial: u64) -> u64
+ensures(result == 0u64 || result > serial)
+ensures((result == 0u64) == (serial == 18446744073709551615u64)) {
+    if serial == u64.MAX { return 0u64; }
+    return serial + 1u64;
+}
+
+// A successful pop can only advance the per-generation watermark. The next
+// pop uses that new floor even when the caller's clock moved backwards.
+@max_stack(4096)
+pub fn ordered_pair(first: Key, second: Key, floor: u64, now: u64, later: u64) -> bool
+ensures(result) {
+    let a = claim(first, first.ticket, false, floor, now);
+    if a.ticket == first.ticket { return true; }
+    let b = claim(second, second.ticket, false, a.due, later);
+    return b.ticket == second.ticket || (floor <= a.due && a.due <= b.due && b.due <= later);
+}
+
+// Prove the writeback at the physical index used by both removal paths.
+// The minimum scan can never select a successful removal until reissue.
+@max_stack(4096)
+pub fn withdraw(inout table: [Key; TIMERS], i: usize, ticket: u64, cancel: bool, floor: u64, now: u64) -> bool
+requires(i < TIMERS)
+ensures(!result || (ticket != 0u64 && table[i].ticket == 0u64))
+ensures(!result || cancel || (floor <= table[i].due && table[i].due <= now)) {
+    let key = table[i];
+    let next = claim(key, ticket, cancel, floor, now);
+    if next.ticket == key.ticket { return false; }
+    table[i] = next;
+    return true;
+}

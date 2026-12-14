@@ -1,0 +1,5 @@
+import registry.{ Lease };
+
+// DL3101
+@max_stack(4096)
+fn abandon(own l: Lease) {}

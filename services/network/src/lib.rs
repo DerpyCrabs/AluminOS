@@ -492,6 +492,8 @@ impl Network {
 
     fn new_tcp_socket(&mut self) -> Result<tcp::Socket<'static>, Error> {
         if let Some(mut socket) = self.free_tcp_sockets.pop() {
+            socket.set_timeout(None);
+            socket.set_congestion_control(tcp::CongestionControl::Reno);
             socket.set_nagle_enabled(false);
             return Ok(socket);
         }
@@ -700,7 +702,7 @@ impl Network {
         if self.entries[i].failed {
             return Err(Error::Closed);
         }
-        if matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+        if matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
             return Ok(Received::Pending);
         }
         Ok(if s.may_recv() {
@@ -742,7 +744,7 @@ impl Network {
         if self.entries[i].failed {
             return Err(Error::Closed);
         }
-        if matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+        if matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
             return Ok(ReceiveStatus::Pending);
         }
         Ok(if s.may_recv() {

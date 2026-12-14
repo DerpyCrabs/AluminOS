@@ -1861,8 +1861,12 @@ impl<'a, H: Host> Scheduler<'a, H> {
             } else {
                 c.local_rq.remaining_slice_ns(now, solo_slice_ns)
             };
-            let slice_deadline = now.checked_add(slice_ns)?;
-            Some(earliest_waiter.map_or(slice_deadline, |d| d.min(slice_deadline)))
+            match (now.checked_add(slice_ns), earliest_waiter) {
+                (Some(slice_deadline), Some(waiter)) => Some(waiter.min(slice_deadline)),
+                (Some(slice_deadline), None) => Some(slice_deadline),
+                (None, Some(waiter)) => Some(waiter),
+                (None, None) => None,
+            }
         })
     }
     /// Admit a reschedule tail on the interrupted task's own stack, after IRQ

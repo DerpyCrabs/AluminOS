@@ -1,0 +1,5 @@
+import c_abi.{ ScanoutLease };
+
+// DL3101
+@max_stack(4096)
+fn abandon(own lease: ScanoutLease) {}

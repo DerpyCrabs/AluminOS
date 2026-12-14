@@ -1,0 +1,126 @@
+// Serial arithmetic uses a single arc shorter than half the sequence space.
+pub const LIMIT: u32 = 1073741824u32;
+pub const MSS: u32 = 1460u32;
+pub const RTO_MIN: u32 = 1000u32;
+pub const RTO_MAX: u32 = 60000u32;
+
+@max_stack(4096)
+pub fn distance(base: u32, end: u32) -> u32
+ensures(result == end -% base)
+ensures(end < base || result == end - base)
+ensures(end >= base || result == (u32.MAX - base) + end + 1u32)
+ensures((result == 0u32) == (base == end)) {
+    if end >= base { return end - base; }
+    return (u32.MAX - base) + end + 1u32;
+}
+
+@max_stack(4096)
+pub fn advance(base: u32, n: u32) -> u32
+ensures(n > u32.MAX - base || result == base + n)
+ensures(n <= u32.MAX - base || result == n - (u32.MAX - base) - 1u32)
+ensures((result -% base) == n) {
+    let tail = u32.MAX - base;
+    if n <= tail { return base + n; }
+    return n - tail - 1u32;
+}
+
+@max_stack(4096)
+pub fn acknowledges(una: u32, nxt: u32, ack: u32) -> bool
+ensures(result == ((nxt -% una) <= LIMIT && (ack -% una) <= (nxt -% una)))
+ensures(!result || (nxt -% ack) == (nxt -% una) - (ack -% una)) {
+    let flight = distance(una, nxt);
+    return flight <= LIMIT && distance(una, ack) <= flight;
+}
+
+// RFC 9293 SND.WL1 and SND.WL2 order window advertisements, including shrink.
+@max_stack(4096)
+pub fn fresh(wl1: u32, wl2: u32, seq: u32, ack: u32) -> bool
+ensures(result == ((seq -% wl1) < 2147483648u32 &&
+    (wl1 != seq || (ack -% wl2) < 2147483648u32))) {
+    if wl1 == seq { return distance(wl2, ack) < 2147483648u32; }
+    return distance(wl1, seq) < 2147483648u32;
+}
+
+@max_stack(4096)
+pub fn credit(flight: u32, wnd: u32, cwnd: u32) -> u32
+ensures(result == 0u32 || (flight <= LIMIT && result <= LIMIT - flight))
+ensures(result == 0u32 || (flight + result <= wnd && flight + result <= cwnd && flight + result <= LIMIT))
+ensures(wnd != 0u32 || result == 0u32)
+ensures(wnd > LIMIT || flight >= wnd || flight >= cwnd || flight + result == wnd || flight + result == cwnd) {
+    if wnd > LIMIT || flight >= wnd || flight >= cwnd { return 0u32; }
+    if cwnd < wnd { return cwnd - flight; }
+    return wnd - flight;
+}
+
+// Input has already been trimmed/reassembled. FIN occupies one sequence number.
+@max_stack(4096)
+pub fn fits(nxt: u32, wnd: u32, seq: u32, bytes: u32, fin: bool) -> bool
+ensures(result == (seq == nxt && wnd <= LIMIT && bytes <= wnd && (!fin || bytes < wnd)))
+ensures(!result || wnd != 0u32 || (bytes == 0u32 && !fin)) {
+    if seq != nxt || wnd > LIMIT || bytes > wnd { return false; }
+    return !fin || bytes < wnd;
+}
+
+@max_stack(4096)
+pub fn backoff(rto: u32) -> u32
+requires(rto >= RTO_MIN && rto <= RTO_MAX)
+ensures(result >= rto && result <= RTO_MAX)
+ensures(result == rto * 2u32 || (result == RTO_MAX && rto * 2u32 >= RTO_MAX)) {
+    if rto >= RTO_MAX / 2u32 { return RTO_MAX; }
+    return rto * 2u32;
+}
+
+@max_stack(4096)
+pub fn deadline(now: u64, delay: u32) -> u64
+ensures(result >= now)
+ensures(result == u64.MAX || result - now == delay as u64)
+ensures((delay as u64) > u64.MAX - now || result - now == delay as u64) {
+    let d = delay as u64;
+    if d > u64.MAX - now { return u64.MAX; }
+    return now + d;
+}
+
+@max_stack(4096)
+pub fn threshold(flight: u32) -> u32
+requires(flight <= LIMIT)
+ensures(result >= 2u32 * MSS && result <= LIMIT)
+ensures(result == flight / 2u32 || (result == 2u32 * MSS && flight / 2u32 <= result)) {
+    let half = flight / 2u32;
+    if half < 2u32 * MSS { return 2u32 * MSS; }
+    return half;
+}
+
+@max_stack(4096)
+pub fn grow(cwnd: u32, ssthresh: u32, acked: u32) -> u32
+requires(cwnd >= MSS && cwnd <= LIMIT)
+ensures(result >= cwnd && result <= LIMIT && result - cwnd <= MSS)
+ensures(acked != 0u32 || result == cwnd)
+ensures(acked == 0u32 || cwnd == LIMIT || result > cwnd) {
+    if acked == 0u32 { return cwnd; }
+    var inc = acked;
+    if cwnd >= ssthresh {
+        inc = (MSS * MSS) / cwnd;
+        if inc == 0u32 { inc = 1u32; }
+    }
+    if inc > MSS { inc = MSS; }
+    if inc >= LIMIT - cwnd { return LIMIT; }
+    return cwnd + inc;
+}
+
+// A persist probe may retransmit just the first outstanding byte. When
+// nothing is outstanding use the empty, one-before-UNA sequence instead.
+@max_stack(4096)
+pub fn probe_seq(una: u32, nxt: u32) -> u32
+ensures(una != nxt || result +% 1u32 == una)
+ensures(una == nxt || result == una) {
+    if una == nxt { return una -% 1u32; }
+    return una;
+}
+
+@max_stack(4096)
+pub fn probe_len(una: u32, nxt: u32) -> u32
+ensures(result <= 1u32 && result <= (nxt -% una))
+ensures((result == 0u32) == (una == nxt)) {
+    if una == nxt { return 0u32; }
+    return 1u32;
+}

@@ -1,0 +1,8 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+static LEAF: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4001. The home API does not grant Block.
+@max_stack(4096)
+fn blocked(sleep: fn() -> u64 can(Block)) -> u64 can(LockLevel <= 1) {
+    return LEAF.with::[u64](|inout tag| { return sleep(); });
+}

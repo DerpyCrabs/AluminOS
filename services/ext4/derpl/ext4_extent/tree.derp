@@ -1,0 +1,254 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+// Packed tree. A root leaf spills into four-entry leaves. The root keys
+// are the first records of the leaves, so they cannot go stale on rekey.
+@repr(C)
+pub struct Extent {
+    pub logical: u64, pub physical: u64, pub len: u64, pub unwritten: bool,
+}
+const HOLE: Extent = Extent { logical: 0, physical: 0, len: 0, unwritten: false };
+const LOGICAL_END: u64 = 4294967296u64;
+const PHYSICAL_END: u64 = 281474976710656u64;
+
+struct Tree { entries: [Extent; 16], count: usize }
+static TREE: IrqOrderedMutex[Tree, 1] = IrqOrderedMutex::[Tree, 1].new(Tree { entries: [HOLE; 16], count: 0usize });
+
+@repr(C)
+pub struct Shape { pub depth: u32, pub leaves: u32, pub count: u32, pub valid: bool }
+
+@max_stack(4096)
+fn shape(n: usize) -> Shape
+requires(n <= 16usize)
+ensures(result.valid)
+ensures(result.count == (n as u32) && result.depth <= 1u32 && result.leaves <= 4u32)
+ensures((result.depth == 0u32) == (n <= 4usize))
+ensures(result.count <= 4u32 * result.leaves && result.count + 4u32 > 4u32 * result.leaves) {
+    return Shape { depth: if n <= 4usize { 0u32 } else { 1u32 }, leaves: ((n + 3usize) / 4usize) as u32, count: n as u32, valid: true };
+}
+
+@max_stack(4096)
+pub fn fits(e: Extent, prev_end: u64, limit: u64) -> bool
+ensures(!result || (e.len > 0u64 && e.len <= 32768u64 && (!e.unwritten || e.len < 32768u64)))
+ensures(!result || (prev_end <= e.logical && e.logical < e.logical + e.len && e.logical + e.len <= limit && limit <= LOGICAL_END))
+ensures(!result || (e.physical > 0u64 && e.physical < e.physical + e.len && e.physical + e.len <= PHYSICAL_END)) {
+    if e.len == 0u64 || e.len > 32768u64 || (e.unwritten && e.len == 32768u64) { return false; }
+    if limit > LOGICAL_END || e.logical < prev_end || e.logical >= limit || e.len > limit - e.logical { return false; }
+    return e.physical > 0u64 && e.physical < PHYSICAL_END && e.len <= PHYSICAL_END - e.physical;
+}
+
+@max_stack(4096)
+fn disjoint(a: Extent, b: Extent) -> bool
+requires(a.physical <= PHYSICAL_END && b.physical <= PHYSICAL_END && a.len <= 32768u64 && b.len <= 32768u64)
+ensures(result == (a.physical + a.len <= b.physical || b.physical + b.len <= a.physical)) {
+    return a.physical + a.len <= b.physical || b.physical + b.len <= a.physical;
+}
+
+@max_stack(4096)
+fn ordered(t: Tree) -> bool
+ensures(!result || t.count <= 16usize) {
+    let n = t.count;
+    if n > 16usize { return false; }
+    var end = 0u64;
+    var k = 0usize;
+    while k < n invariant(k <= n && n <= 16usize && end <= LOGICAL_END) decreases(n - k) {
+        let e = t.entries[k];
+        if !fits(e, end, LOGICAL_END) { return false; }
+        var j = 0usize;
+        while j < k invariant(j <= k && k < n) decreases(k - j) {
+            let other = t.entries[j];
+            if !fits(other, 0, LOGICAL_END) || !disjoint(e, other) { return false; }
+            j += 1usize;
+        }
+        end = e.logical + e.len;
+        k += 1usize;
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn validate_invariants() -> Shape can(LockLevel <= 1) {
+    return TREE.with::[Shape](|inout t| {
+            if t.count > 16usize || !ordered(t) { return Shape { depth: 0, leaves: 0, count: 0, valid: false }; }
+            return shape(t.count);
+        });
+}
+
+// One publication point for all mutations, including cross-leaf shifts.
+@max_stack(4096)
+fn publish(inout tree: Tree, candidate: Tree) -> bool {
+    if !ordered(candidate) { return false; }
+    tree = candidate;
+    return true;
+}
+
+@max_stack(4096)
+fn locate(t: Tree, logical: u64) -> usize
+ensures(result == 16usize || (result < t.count && t.count <= 16usize && logical < LOGICAL_END)) {
+    let n = t.count;
+    if n == 0usize || n > 16usize || logical >= LOGICAL_END { return 16usize; }
+    var base = 0usize;
+    let bound = 16usize;
+    while base + 4usize < n invariant(base < n && n <= 16usize) decreases(bound - base) {
+        if t.entries[base + 4usize].logical > logical { break; }
+        base += 4usize;
+    }
+    let stop = base + 4usize;
+    var k = base;
+    while k < n && k < stop invariant(k <= n && n <= 16usize) decreases(n - k) {
+        let e = t.entries[k];
+        if logical < e.logical { break; }
+        if logical - e.logical < e.len { return k; }
+        k += 1usize;
+    }
+    return 16usize;
+}
+
+@max_stack(4096)
+fn lookup_in(t: Tree, logical: u64) -> Extent
+ensures(result.len == 0u64 || (result.logical <= logical && logical < result.logical + result.len && result.logical + result.len <= LOGICAL_END))
+ensures(result.len == 0u64 || (result.physical > 0u64 && result.physical + (logical - result.logical) < PHYSICAL_END)) {
+    let k = locate(t, logical);
+    if k < 16usize {
+        let e = t.entries[k];
+        if fits(e, 0, LOGICAL_END) && e.logical <= logical && logical - e.logical < e.len { return e; }
+    }
+    return Extent { logical: 0, physical: 0, len: 0, unwritten: false };
+}
+
+@max_stack(4096)
+pub fn lookup(logical: u64) -> Extent can(LockLevel <= 1) {
+    return TREE.with::[Extent](|inout t| lookup_in(t, logical));
+}
+
+@max_stack(4096)
+fn put(inout t: Tree, at: usize, e: Extent) -> bool
+ensures(!result || (t.count > at && t.count <= 16usize)) {
+    let n = t.count;
+    if n >= 16usize || at > n { return false; }
+    var k = n;
+    while k > at invariant(at <= k && k <= n && n < 16usize) decreases(k) {
+        t.entries[k] = t.entries[k - 1usize];
+        k -= 1usize;
+    }
+    t.entries[at] = e;
+    t.count = n + 1usize;
+    return true;
+}
+
+@max_stack(4096)
+pub fn insert_run(e: Extent) -> bool can(LockLevel <= 1) {
+    return TREE.with::[bool](|inout t| {
+            let n = t.count;
+            if n >= 16usize { return false; }
+            var k = 0usize;
+            var end = 0u64;
+            while k < n invariant(k <= n && n < 16usize && end <= LOGICAL_END) decreases(n - k) {
+                let old = t.entries[k];
+                if old.logical >= e.logical { break; }
+                if !fits(old, end, LOGICAL_END) { return false; }
+                end = old.logical + old.len;
+                k += 1usize;
+            }
+            let limit = if k < n { t.entries[k].logical } else { LOGICAL_END };
+            if !fits(e, end, limit) { return false; }
+            var next = t;
+            if !put(inout next, k, e) { return false; }
+            return publish(inout t, next);
+        });
+}
+
+struct Parts { left: Extent, right: Extent }
+
+@max_stack(4096)
+fn partition(e: Extent, cut: u64) -> Parts
+requires(e.len <= 32768u64 && e.logical < LOGICAL_END && e.physical < PHYSICAL_END && e.logical + e.len <= LOGICAL_END && e.physical + e.len <= PHYSICAL_END && e.logical < cut && cut < e.logical + e.len)
+ensures(result.left.logical == e.logical && result.left.physical == e.physical && result.right.logical == cut)
+ensures(result.left.len > 0u64 && result.right.len > 0u64 && result.left.len + result.right.len == e.len)
+ensures(result.left.logical + result.left.len == result.right.logical && result.right.logical + result.right.len == e.logical + e.len)
+ensures(result.left.physical + result.left.len == result.right.physical && result.right.physical + result.right.len == e.physical + e.len)
+ensures(result.right.physical + result.right.len <= PHYSICAL_END && result.right.logical + result.right.len <= LOGICAL_END)
+ensures(result.left.unwritten == e.unwritten && result.right.unwritten == e.unwritten) {
+    let len = cut - e.logical;
+    var l = e;
+    var r = e;
+    l.len = len;
+    r.logical = cut;
+    r.physical = e.physical + len;
+    r.len = e.len - len;
+    return Parts { left: l, right: r };
+}
+
+@max_stack(4096)
+pub fn split(cut: u64) -> bool can(LockLevel <= 1) {
+    return TREE.with::[bool](|inout t| {
+            let k = locate(t, cut);
+            if k >= 16usize || t.count >= 16usize { return false; }
+            let e = t.entries[k];
+            if !fits(e, 0, LOGICAL_END) || cut <= e.logical || cut >= e.logical + e.len { return false; }
+            let pair = partition(e, cut);
+            var next = t;
+            next.entries[k] = pair.left;
+            if !put(inout next, k + 1usize, pair.right) { return false; }
+            return publish(inout t, next);
+        });
+}
+
+@max_stack(4096)
+pub fn truncate(keep: u64) -> bool can(LockLevel <= 1) {
+    return TREE.with::[bool](|inout t| {
+            var next = t;
+            var n = t.count;
+            if n > 16usize || keep > LOGICAL_END { return false; }
+            while n > 0usize invariant(n <= 16usize) decreases(n) {
+                let e = t.entries[n - 1usize];
+                if !fits(e, 0, LOGICAL_END) { return false; }
+                if e.logical < keep {
+                    if e.logical + e.len > keep { next.entries[n - 1usize] = partition(e, keep).left; }
+                    break;
+                }
+                n -= 1usize;
+                next.entries[n] = HOLE;
+            }
+            next.count = n;
+            return publish(inout t, next);
+        });
+}
+
+@max_stack(4096)
+fn join(a: Extent, b: Extent) -> Extent
+requires(a.logical < LOGICAL_END && a.physical < PHYSICAL_END && a.len <= 32768u64 && b.len <= 32768u64)
+ensures(result.len == 0u64 || (result.logical == a.logical && result.physical == a.physical && result.len == a.len + b.len))
+ensures(result.len == 0u64 || (a.logical + a.len == b.logical && a.physical + a.len == b.physical && result.unwritten == a.unwritten && a.unwritten == b.unwritten))
+ensures(result.len == 0u64 || (result.logical + result.len == b.logical + b.len && result.physical + result.len == b.physical + b.len))
+ensures(result.len <= 32768u64 && (!result.unwritten || result.len < 32768u64)) {
+    var merged = a;
+    merged.len = 0u64;
+    if a.unwritten != b.unwritten || a.logical + a.len != b.logical || a.physical + a.len != b.physical { return merged; }
+    let len = a.len + b.len;
+    if len <= 32768u64 && (!a.unwritten || len < 32768u64) { merged.len = len; }
+    return merged;
+}
+
+@max_stack(4096)
+pub fn merge_adjacent(logical: u64) -> bool can(LockLevel <= 1) {
+    return TREE.with::[bool](|inout t| {
+            let k = locate(t, logical);
+            let n = t.count;
+            if n > 16usize || k >= 15usize || k + 1usize >= n { return false; }
+            let a = t.entries[k];
+            let b = t.entries[k + 1usize];
+            if a.logical != logical || !fits(a, 0, LOGICAL_END) || !fits(b, 0, LOGICAL_END) { return false; }
+            let merged = join(a, b);
+            if merged.len == 0u64 { return false; }
+            var next = t;
+            next.entries[k] = merged;
+            var j = k + 1usize;
+            while j + 1usize < n invariant(j < n && n <= 16usize) decreases(n - j) {
+                next.entries[j] = t.entries[j + 1usize];
+                j += 1usize;
+            }
+            next.count = n - 1usize;
+            next.entries[n - 1usize] = HOLE;
+            return publish(inout t, next);
+        });
+}

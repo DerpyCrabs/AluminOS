@@ -1,0 +1,84 @@
+// GET is the software reclaim cursor. Raw USERD GET can be ahead of it.
+pub const MAX: u32 = 512u32;
+
+@max_stack(4096)
+pub fn used(get: u32, put: u32, cap: u32) -> u32
+requires(get < cap && put < cap && cap <= MAX)
+ensures(result < cap && result <= cap - 1u32)
+ensures(get + result == put || get + result == put + cap)
+ensures((result == 0u32) == (get == put)) {
+    if put >= get { return put - get; }
+    return cap - get + put;
+}
+
+@max_stack(4096)
+pub fn room(get: u32, put: u32, cap: u32) -> u32
+requires(get < cap && put < cap && cap <= MAX)
+ensures(result < cap && (get + cap == put + result + 1u32 || get == put + result + 1u32))
+ensures(result + used(get, put, cap) + 1u32 == cap) {
+    if get > put { return get - put - 1u32; }
+    return cap - (put - get) - 1u32;
+}
+
+@max_stack(4096)
+pub fn step(pos: u32, n: u32, cap: u32) -> u32
+requires(pos < cap && n < cap && cap <= MAX)
+ensures(result < cap)
+ensures(used(pos, result, cap) == n)
+ensures(result == pos + n || result + cap == pos + n) {
+    let end = pos + n;
+    return if end < cap { end } else { end - cap };
+}
+
+@max_stack(4096)
+pub fn produce(get: u32, put: u32, n: u32, cap: u32) -> u32
+requires(get < cap && put < cap && cap <= MAX)
+requires(n > 0u32 && n <= room(get, put, cap))
+ensures(result < cap && result != get)
+ensures(result == put + n || result + cap == put + n)
+ensures(used(put, result, cap) == n)
+ensures(used(get, result, cap) == used(get, put, cap) + n)
+ensures(room(get, result, cap) + n == room(get, put, cap)) {
+    return step(put, n, cap);
+}
+
+// A fresh GET must be inside the live arc and past the whole head batch.
+@max_stack(4096)
+pub fn passed(get: u32, put: u32, n: u32, raw: u32, cap: u32) -> bool
+requires(get < cap && put < cap && cap <= MAX)
+ensures(result == (raw < cap && n > 0u32 && n <= used(get, raw, cap) &&
+    used(get, raw, cap) <= used(get, put, cap))) {
+    return raw < cap && n > 0u32 && n <= used(get, raw, cap) && used(get, raw, cap) <= used(get, put, cap);
+}
+
+@max_stack(4096)
+pub fn consume(get: u32, put: u32, n: u32, cap: u32) -> u32
+requires(get < cap && put < cap && cap <= MAX)
+requires(n > 0u32 && n <= used(get, put, cap))
+ensures(result < cap)
+ensures(result == get + n || result + cap == get + n)
+ensures(used(get, result, cap) == n)
+ensures(used(result, put, cap) + n == used(get, put, cap))
+ensures(room(result, put, cap) == room(get, put, cap) + n) {
+    return step(get, n, cap);
+}
+
+// GR has 32 distinct 256-byte completion ranges. CE and NVDEC each
+// reuse one private 4 KiB command page only after their previous drain.
+@max_stack(4096)
+pub fn slot(q: usize, prior: u32) -> usize
+requires(q < 3usize)
+ensures(result < 34usize)
+ensures((q == 0usize && result == (prior % 32u32) as usize) ||
+    (q != 0usize && result == 31usize + q)) {
+    if q == 0usize { return (prior % 32u32) as usize; }
+    return 31usize + q;
+}
+
+@max_stack(4096)
+pub fn admits(q: usize, retired: u32, submitted: u32) -> bool
+ensures(result == (q < 3usize && retired <= submitted && submitted < u32.MAX &&
+    (retired == submitted || (q == 0usize && submitted - retired < 32u32)))) {
+    if q >= 3usize || submitted == u32.MAX || retired > submitted { return false; }
+    return retired == submitted || (q == 0usize && submitted - retired < 32u32);
+}

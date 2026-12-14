@@ -115,7 +115,9 @@ impl RetainedDisplay {
         }
         render.channel.memory_publish(q.memory)?;
         q.next=next;
-        video_userd(self.copy.device,q.instance,0x8c,Some(next))?;
+        if video_userd(self.copy.device,q.instance,0x8c,Some(next))?!=next {
+            return Err(HostError::Denied.into());
+        }
         self.copy.device.bar_window(0,0xbb0000,4096)?.write32(0x90,q.token)?;
         q.pending=Some(ce::ValueCompletion::new(serial,self.copy.host.now_ns(),2_000_000_000,10_000_000));
         q.fenced=false;q.failed=false;Ok(())

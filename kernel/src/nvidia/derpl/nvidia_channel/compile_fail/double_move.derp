@@ -1,0 +1,7 @@
+import c_abi.{ EntryLease };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own e: EntryLease) -> (EntryLease, EntryLease) {
+    return (move e, move e);
+}

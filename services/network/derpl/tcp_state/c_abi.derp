@@ -1,0 +1,38 @@
+import registry.{ open, fork, accept, inspect, update };
+import control.{ Report, Input };
+
+@max_stack(4096)
+@export("C")
+pub fn tcp_open(iss: u32, capacity: u32, backlog: u32, keep_ms: u32, now: u64) -> u64 can(LockLevel <= 1) {
+    return open(iss, capacity, backlog, keep_ms, now);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn tcp_syn(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(LockLevel <= 1) {
+    return fork(listener, iss, seq, wnd, now);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn tcp_accept(listener: u64, child: u64) -> bool can(LockLevel <= 1) {
+    return accept(listener, child);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn tcp_inspect(tag: u64) -> Report can(LockLevel <= 1) {
+    return inspect(tag);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn tcp_step(tag: u64, event: Input) -> Report can(LockLevel <= 1) {
+    return update(tag, event, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn tcp_tick(tag: u64, now: u64) -> Report can(LockLevel <= 1) {
+    return update(tag, Input { now: now, ..default }, true);
+}

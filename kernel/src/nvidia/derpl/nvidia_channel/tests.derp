@@ -1,0 +1,318 @@
+import c_abi.{ nvc_open, nvc_reserve, nvc_attach, nvc_commit, nvc_abort, nvc_complete, nvc_import,
+    nvc_scanout_pin, nvc_scanout_release, nvc_unpin, nvc_stop, nvc_fault, nvc_begin_retirement, nvc_finish_reset, nvc_snapshot };
+import ring.{ admits, used, room, produce, consume, passed };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn start(cap: u32) -> u64 can(Panic, LockLevel <= 3) {
+    let e = nvc_open(cap);
+    assert(e != 0u64);
+    return e;
+}
+
+@max_stack(4096)
+fn close(e: u64) can(Panic, LockLevel <= 3) {
+    assert(nvc_stop(e));
+    assert(nvc_begin_retirement(e));
+    assert(nvc_finish_reset(e, true));
+}
+
+@test
+@max_stack(4096)
+fn exhaustive_small_arcs_and_wire_limit() can(Panic) {
+    assert(!admits(0usize, u32.MAX, u32.MAX));
+    assert(admits(0usize, u32.MAX - 1u32, u32.MAX - 1u32));
+    assert(!admits(0usize, 2u32, 1u32));
+    for size in 2usize..9usize {
+        let cap = size as u32;
+        for head in 0usize..size {
+            let g = head as u32;
+            for count in 0usize..size {
+                let n = count as u32;
+                let p = (g + n) % cap;
+                assert_eq(used(g, p, cap), n);
+                assert_eq(room(g, p, cap), cap - n - 1u32);
+                if n > 0u32 {
+                    assert_eq(produce(g, g, n, cap), p);
+                    assert_eq(consume(g, p, n, cap), p);
+                    for k in 0usize..size {
+                        let raw = (g + (k as u32)) % cap;
+                        assert_eq(passed(g, p, 1u32, raw, cap), k > 0usize && k <= count);
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+@max_stack(4096)
+fn wrap_get_and_fence_must_agree() can(Panic, LockLevel <= 3) {
+    assert_eq(nvc_open(1u32), 0u64);
+    assert_eq(nvc_open(513u32), 0u64);
+    let e = start(8u32);
+    assert_eq(nvc_open(8u32), 0u64);
+    assert_eq(nvc_reserve(e, 3usize, 1u32).ticket, 0u64);
+    assert_eq(nvc_reserve(e, 0usize, 0u32).ticket, 0u64);
+    assert_eq(nvc_reserve(e, 0usize, 8u32).ticket, 0u64);
+    let a = nvc_reserve(e, 0usize, 5u32);
+    assert_eq(nvc_commit(e, 0usize, a.ticket), 1u32);
+    let b = nvc_reserve(e, 0usize, 2u32);
+    assert_eq(nvc_commit(e, 0usize, b.ticket), 2u32);
+    assert_eq(nvc_reserve(e, 0usize, 1u32).ticket, 0u64);
+    assert(!nvc_complete(e, 0usize, 2u32, 7u32));
+    assert(!nvc_complete(e, 0usize, 1u32, 4u32));
+    assert(!nvc_complete(e, 0usize, 1u32, 8u32));
+    assert(nvc_complete(e, 0usize, 1u32, 7u32));
+    assert(!nvc_complete(e, 0usize, 1u32, 7u32));
+    assert(!nvc_complete(e, 0usize, 2u32, 0u32));
+    let c = nvc_reserve(e, 0usize, 4u32);
+    assert_eq(c.first, 7u32);
+    assert_eq(c.next, 3u32);
+    assert_eq(nvc_commit(e, 0usize, c.ticket), 3u32);
+    assert_eq(nvc_snapshot(e, 0usize).used, 6u32);
+    assert(nvc_complete(e, 0usize, 2u32, 1u32));
+    assert(!nvc_complete(e, 0usize, 3u32, 2u32));
+    assert(nvc_complete(e, 0usize, 3u32, 3u32));
+    assert_eq(nvc_snapshot(e, 0usize).used, 0u32);
+    close(e);
+}
+
+@test
+@max_stack(4096)
+fn completion_storage_is_bounded() can(Panic, LockLevel <= 3) {
+    let e = start(512u32);
+    for i in 0usize..32usize {
+        let p = nvc_reserve(e, 0usize, 1u32);
+        assert_eq(p.push_offset, (i as u32) * 256u32);
+        assert_eq(p.push_bytes, 256u32);
+        assert_eq(nvc_commit(e, 0usize, p.ticket), (i as u32) + 1u32);
+    }
+    assert_eq(nvc_reserve(e, 0usize, 1u32).ticket, 0u64);
+    assert(nvc_complete(e, 0usize, 1u32, 32u32));
+    let p = nvc_reserve(e, 0usize, 480u32);
+    assert_eq(p.push_offset, 0u32);
+    assert_eq(nvc_commit(e, 0usize, p.ticket), 33u32);
+    assert_eq(nvc_snapshot(e, 0usize).used, 511u32);
+    for i in 2usize..34usize { assert(nvc_complete(e, 0usize, i as u32, 0u32)); }
+    for q in 1usize..3usize {
+        let s = nvc_reserve(e, q, 1u32);
+        assert_eq(s.push_bytes, 4096u32);
+        assert_eq(nvc_commit(e, q, s.ticket), 1u32);
+        assert_eq(nvc_reserve(e, q, 1u32).ticket, 0u64);
+        assert(nvc_complete(e, q, 1u32, s.next));
+    }
+    close(e);
+}
+
+@test
+@max_stack(4096)
+fn abort_preserves_prior_and_other_queues() can(Panic, LockLevel <= 3) {
+    let e = start(512u32);
+    let tag = e * 256u64;
+    assert(nvc_import(e, tag));
+    assert(!nvc_import(e, tag + 128u64));
+    for q in 0usize..3usize {
+        let t = nvc_reserve(e, q, 3u32).ticket;
+        assert(nvc_attach(e, q, t, tag));
+        assert(nvc_attach(e, q, t, tag));
+        assert(!nvc_unpin(e, tag));
+        assert_eq(nvc_commit(e, q, t), 1u32);
+        assert(!nvc_abort(e, q, t));
+    }
+    let pending = nvc_reserve(e, 0usize, 20u32);
+    assert(nvc_attach(e, 0usize, pending.ticket, tag));
+    assert(!nvc_attach(e, 0usize, pending.ticket, tag + 1u64));
+    assert_eq(nvc_commit(e, 0usize, pending.ticket), 0u32);
+    assert(nvc_abort(e, 0usize, pending.ticket));
+    let next = nvc_reserve(e, 0usize, 20u32);
+    assert_eq(next.first, pending.first);
+    assert_eq(next.sequence, pending.sequence);
+    assert(!nvc_abort(e, 0usize, pending.ticket));
+    assert(nvc_abort(e, 0usize, next.ticket));
+    for q in 0usize..3usize {
+        assert_eq(nvc_scanout_pin(e, tag), 0u64);
+        assert(!nvc_unpin(e, tag));
+        assert(nvc_complete(e, q, 1u32, 3u32));
+    }
+    assert(nvc_unpin(e, tag));
+    assert(!nvc_import(e, tag));
+    assert(nvc_import(e, tag + 128u64));
+    assert(!nvc_unpin(e, tag));
+    assert(nvc_unpin(e, tag + 128u64));
+    close(e);
+}
+
+@test
+@max_stack(4096)
+fn scanout_holds_both_images_through_blank() can(Panic, LockLevel <= 3) {
+    let e = start(8u32);
+    let a = e * 256u64;
+    let b = a + 1u64;
+    assert(nvc_import(e, a));
+    assert(nvc_import(e, b));
+    let old = nvc_scanout_pin(e, a);
+    let next = nvc_scanout_pin(e, b);
+    assert(old != 0u64 && next != 0u64 && old != next);
+    assert_eq(nvc_scanout_pin(e, a), 0u64);
+    let t = nvc_reserve(e, 2usize, 1u32).ticket;
+    assert(!nvc_attach(e, 2usize, t, a));
+    assert_eq(nvc_commit(e, 2usize, t), 0u32);
+    assert(nvc_abort(e, 2usize, t));
+    assert(!nvc_scanout_release(e, a, next, true));
+    assert(!nvc_scanout_release(e, a, old, false));
+    assert(!nvc_unpin(e, a));
+    assert_eq(nvc_snapshot(e, 0usize).displayed, 2usize);
+    assert(nvc_scanout_release(e, a, old, true));
+    let again = nvc_scanout_pin(e, a);
+    assert(!nvc_scanout_release(e, a, old, true));
+    assert(nvc_scanout_release(e, a, again, true));
+    assert(nvc_stop(e));
+    assert_eq(nvc_scanout_pin(e, a), 0u64);
+    assert(nvc_unpin(e, a));
+    assert(!nvc_begin_retirement(e));
+    assert(nvc_scanout_release(e, b, next, true));
+    assert(nvc_begin_retirement(e));
+    assert(!nvc_unpin(e, b));
+    assert(nvc_finish_reset(e, true));
+    assert(nvc_unpin(e, b));
+}
+
+@test
+@max_stack(4096)
+fn fault_requires_join_drain_and_dma_fence() can(Panic, LockLevel <= 3) {
+    let e = start(4u32);
+    let tag = e * 256u64;
+    assert(nvc_import(e, tag));
+    let a = nvc_reserve(e, 0usize, 3u32);
+    assert(nvc_attach(e, 0usize, a.ticket, tag));
+    assert_eq(nvc_commit(e, 0usize, a.ticket), 1u32);
+    let b = nvc_reserve(e, 1usize, 2u32);
+    assert_eq(nvc_commit(e, 1usize, b.ticket), 1u32);
+    let t = nvc_reserve(e, 2usize, 1u32).ticket;
+    assert(nvc_attach(e, 2usize, t, tag));
+    assert(!nvc_begin_retirement(e));
+    assert(nvc_fault(e, 0usize));
+    assert(!nvc_import(e, tag + 1u64));
+    assert_eq(nvc_commit(e, 2usize, t), 0u32);
+    assert_eq(nvc_reserve(e, 0usize, 1u32).ticket, 0u64);
+    assert(!nvc_complete(e, 0usize, 1u32, a.next));
+    assert(!nvc_finish_reset(e, true));
+    assert(!nvc_begin_retirement(e));
+    assert(nvc_complete(e, 1usize, 1u32, b.next));
+    assert(!nvc_begin_retirement(e));
+    assert(nvc_abort(e, 2usize, t));
+    assert(!nvc_unpin(e, tag));
+    assert(nvc_begin_retirement(e));
+    assert(!nvc_finish_reset(e, false));
+    assert(!nvc_unpin(e, tag));
+    assert(nvc_finish_reset(e, true));
+    let lost = nvc_snapshot(e, 0usize);
+    assert(lost.fault && lost.submitted == 1u32 && lost.retired == 0u32);
+    assert_eq(nvc_open(4u32), 0u64);
+    assert(nvc_unpin(e, tag));
+    let fresh = start(4u32);
+    assert(fresh > e);
+    assert_eq(nvc_snapshot(e, 0usize).mode, 0u32);
+    assert_eq(nvc_snapshot(fresh, usize.MAX).mode, 0u32);
+    let p = nvc_reserve(fresh, 0usize, 3u32);
+    assert_eq(p.ticket, a.ticket);
+    assert_eq(nvc_commit(e, 0usize, p.ticket), 0u32);
+    assert_eq(nvc_commit(fresh, 0usize, p.ticket), 1u32);
+    assert(!nvc_complete(e, 0usize, 1u32, p.next));
+    assert(!nvc_fault(e, 0usize));
+    assert(nvc_stop(fresh));
+    assert(!nvc_begin_retirement(fresh));
+    assert(nvc_complete(fresh, 0usize, 1u32, p.next));
+    assert(nvc_begin_retirement(fresh));
+    assert(nvc_finish_reset(fresh, true));
+}
+
+@test
+@max_stack(4096)
+fn full_import_table() can(Panic, LockLevel <= 3) {
+    let e = start(2u32);
+    let base = e * 256u64;
+    let p = nvc_reserve(e, 2usize, 1u32);
+    for i in 0usize..128usize {
+        let tag = base + (i as u64);
+        assert(nvc_import(e, tag));
+        assert(nvc_attach(e, 2usize, p.ticket, tag));
+        assert_eq(nvc_scanout_pin(e, tag), 0u64);
+    }
+    assert_eq(nvc_snapshot(e, 2usize).objects, 128usize);
+    assert(!nvc_import(e, base + 128u64));
+    assert_eq(nvc_commit(e, 2usize, p.ticket), 1u32);
+    for i in 0usize..128usize { assert(!nvc_unpin(e, base + (i as u64))); }
+    assert(nvc_complete(e, 2usize, 1u32, p.next));
+    for i in 0usize..128usize { assert(nvc_unpin(e, base + (i as u64))); }
+    close(e);
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static WINNERS: AtomicU32 = AtomicU32.new(0u32);
+struct Racer { epoch: u64, ticket: u64, publish: bool }
+
+@max_stack(4096)
+fn race(own r: Racer) can(LockLevel <= 3) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    let won = if r.publish { nvc_commit(r.epoch, 0usize, r.ticket) == 1u32 } else { nvc_abort(r.epoch, 0usize, r.ticket) };
+    if won { let _ = WINNERS.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@test
+@max_stack(4096)
+fn commit_abort_race() can(Panic, LockLevel <= 3, Alloc, Block) {
+    let e = start(8u32);
+    let tag = e * 256u64;
+    assert(nvc_import(e, tag));
+    let p = nvc_reserve(e, 0usize, 3u32);
+    assert(nvc_attach(e, 0usize, p.ticket, tag));
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        match group.start::[Racer](Racer { epoch: e, ticket: p.ticket, publish: i < 2usize }, race) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINNERS.load(Ordering.Acquire), 1u32);
+    let s = nvc_snapshot(e, 0usize);
+    assert(!s.building);
+    if s.submitted == 1u32 {
+        assert_eq(s.used, 3u32);
+        assert(!nvc_unpin(e, tag));
+        assert(nvc_complete(e, 0usize, 1u32, p.next));
+    } else {
+        assert_eq(s.submitted, 0u32);
+        assert_eq(s.used, 0u32);
+    }
+    assert(nvc_unpin(e, tag));
+    close(e);
+}
+
+@test
+@max_stack(4096)
+fn simultaneous_builders_and_head_progress() can(Panic, LockLevel <= 3) {
+    let e = start(16u32);
+    let tag = e * 256u64;
+    assert(nvc_import(e, tag));
+    let first = nvc_reserve(e, 0usize, 7u32);
+    assert(nvc_attach(e, 0usize, first.ticket, tag));
+    assert_eq(nvc_commit(e, 0usize, first.ticket), 1u32);
+    let next = nvc_reserve(e, 0usize, 8u32);
+    let copy = nvc_reserve(e, 1usize, 2u32);
+    assert(nvc_attach(e, 0usize, next.ticket, tag));
+    assert(nvc_attach(e, 1usize, copy.ticket, tag));
+    assert(nvc_complete(e, 0usize, 1u32, first.next));
+    assert(nvc_abort(e, 1usize, copy.ticket));
+    assert(!nvc_unpin(e, tag));
+    assert_eq(nvc_scanout_pin(e, tag), 0u64);
+    assert_eq(nvc_commit(e, 0usize, next.ticket), 2u32);
+    assert_eq(nvc_snapshot(e, 0usize).used, 8u32);
+    assert(!nvc_unpin(e, tag));
+    assert(nvc_complete(e, 0usize, 2u32, next.next));
+    assert(nvc_unpin(e, tag));
+    close(e);
+}

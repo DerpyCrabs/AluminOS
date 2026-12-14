@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ smph_wake };
+static LEAF: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005
+@max_stack(4096)
+fn nested() -> u32 can(LockLevel <= 1) {
+    return LEAF.with::[u32](|inout tag| { return smph_wake(0usize, tag).status; });
+}

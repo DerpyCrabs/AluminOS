@@ -1,0 +1,4 @@
+import allocation.{ BlockRun };
+// DL3102. The same run cannot be surrendered twice.
+@max_stack(4096)
+fn twice(own run: BlockRun) -> (BlockRun, BlockRun) { return (move run, move run); }

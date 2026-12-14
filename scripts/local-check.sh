@@ -107,9 +107,16 @@ for name, rel in re.findall(r"\(\"([^\"]+)\",\s*\"([^\"]+)\"\)", m.group(1)):
                 "$derp" fmt --check compile_fail/*.derp
                 local f
                 for f in compile_fail/*.derp; do
-                    if "$derp" check "$f" -I . --target-dir "$out" > "$out/$(basename "$f").log" 2>&1; then
-                        echo "expected compile failure did not fail: $f" >&2
-                        exit 1
+                    if grep -q 'DL5001' "$f"; then
+                        if "$derp" verify "$f" -I . --target-dir "$out" --freestanding --no-alloc > "$out/$(basename "$f").log" 2>&1; then
+                            echo "expected verify failure did not fail: $f" >&2
+                            exit 1
+                        fi
+                    else
+                        if "$derp" check "$f" -I . --target-dir "$out" > "$out/$(basename "$f").log" 2>&1; then
+                            echo "expected compile failure did not fail: $f" >&2
+                            exit 1
+                        fi
                     fi
                 done
             fi

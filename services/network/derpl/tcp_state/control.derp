@@ -1,0 +1,337 @@
+import arithmetic.{ LIMIT, MSS, RTO_MIN, RTO_MAX, advance, distance, acknowledges, fits, fresh, credit, grow, threshold, deadline, backoff, probe_seq, probe_len };
+import machine.{ CLOSED, LISTEN, SYN_SENT, SYN_RECEIVED, ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT, CLOSING, LAST_ACK, TIME_WAIT, REJECT,
+    SYN, SYN_ACK, ACK, FIN, RESET, SEND, CLOSE, ABORT, DRAIN, ACTIVE, PASSIVE, SYN_DONE, FIN_DONE, EXPIRE, next };
+
+pub const INVALID: u32 = 0u32;
+pub const OK: u32 = 1u32;
+pub const BLOCKED: u32 = 2u32;
+pub const RETRANSMIT: u32 = 3u32;
+pub const PROBE: u32 = 4u32;
+pub const KEEPALIVE: u32 = 5u32;
+pub const RETIRED: u32 = 6u32;
+pub const IDLE: u32 = 7u32;
+pub const TWO_MSL: u32 = 240000u32;
+const MAX_RETRIES: u32 = 8u32;
+
+@repr(C)
+pub struct Input {
+    pub now: u64 = 0u64,
+    pub kind: u32 = 0u32,
+    pub seq: u32 = 0u32,
+    pub ack: u32 = 0u32,
+    pub wnd: u32 = 0u32,
+    pub bytes: u32 = 0u32,
+}
+
+@repr(C)
+pub struct Report {
+    pub due: u64 = 0u64,
+    pub status: u32 = INVALID,
+    pub state: u32 = CLOSED,
+    pub una: u32 = 0u32,
+    pub nxt: u32 = 0u32,
+    pub snd_wnd: u32 = 0u32,
+    pub rcv_nxt: u32 = 0u32,
+    pub rcv_wnd: u32 = 0u32,
+    pub probe_seq: u32 = 0u32,
+    pub probe_len: u32 = 0u32,
+    pub flight: u32 = 0u32,
+    pub cwnd: u32 = 0u32,
+    pub ssthresh: u32 = 0u32,
+    pub rto: u32 = 0u32,
+    pub retries: u32 = 0u32,
+}
+
+pub struct Control {
+    pub parent: u64 = 0u64,
+    pub now: u64 = 0u64,
+    pub due: u64 = 0u64,
+    pub state: u32 = CLOSED,
+    pub backlog: u32 = 0u32,
+    pub capacity: u32 = 0u32,
+    pub keep: u32 = 0u32,
+    pub una: u32 = 0u32,
+    pub nxt: u32 = 0u32,
+    pub snd_wnd: u32 = 0u32,
+    pub rcv_nxt: u32 = 0u32,
+    pub rcv_wnd: u32 = 0u32,
+    pub wl1: u32 = 0u32,
+    pub wl2: u32 = 0u32,
+    pub cwnd: u32 = 0u32,
+    pub ssthresh: u32 = 0u32,
+    pub rto: u32 = 0u32,
+    pub retries: u32 = 0u32,
+    pub persist: bool = false,
+}
+
+@max_stack(4096)
+pub fn report(c: Control, status: u32) -> Report
+ensures(result.probe_len <= result.flight && result.probe_len <= 1u32)
+ensures(status != PROBE || c.una != c.nxt || (result.probe_seq +% 1u32 == c.una && result.probe_len == 0u32))
+ensures(result.flight == c.nxt -% c.una && result.state == c.state && result.status == status) {
+    let probe = status == PROBE || status == KEEPALIVE;
+    let seq = if probe { probe_seq(c.una, c.nxt) } else { 0u32 };
+    let len = if probe { probe_len(c.una, c.nxt) } else { 0u32 };
+    return Report { probe_seq: seq, probe_len: len, due: c.due, status: status, state: c.state, una: c.una, nxt: c.nxt,
+        snd_wnd: c.snd_wnd, rcv_nxt: c.rcv_nxt, rcv_wnd: c.rcv_wnd, flight: distance(c.una, c.nxt),
+        cwnd: c.cwnd, ssthresh: c.ssthresh, rto: c.rto, retries: c.retries };
+}
+
+@max_stack(4096)
+pub fn create(parent: u64, iss: u32, capacity: u32, backlog: u32, keep: u32, start: Input) -> Control
+ensures(result.cwnd == 2u32 * MSS && result.ssthresh == LIMIT && result.rto == RTO_MIN)
+ensures(result.rcv_wnd == capacity && result.parent == parent)
+ensures((backlog != 0u32 && result.state == LISTEN && result.due == 0u64) ||
+    (backlog == 0u32 && (result.nxt -% result.una) == 1u32 &&
+    ((parent == 0u64 && result.state == SYN_SENT) || (parent != 0u64 && result.state == SYN_RECEIVED)))) {
+    var c = Control { now: start.now, parent: parent, capacity: capacity, rcv_wnd: capacity, keep: keep,
+        cwnd: 2u32 * MSS, ssthresh: LIMIT, rto: RTO_MIN, ..default };
+    if backlog != 0u32 {
+        c.state = next(CLOSED, PASSIVE);
+        c.backlog = backlog;
+        return c;
+    }
+    c.una = iss;
+    c.nxt = advance(iss, 1u32);
+    c.due = deadline(start.now, RTO_MIN);
+    if parent == 0u64 {
+        c.state = next(CLOSED, ACTIVE);
+    } else {
+        c.state = next(LISTEN, SYN);
+        c.rcv_nxt = advance(start.seq, 1u32);
+        c.snd_wnd = start.wnd;
+        c.wl1 = start.seq;
+        c.wl2 = iss;
+    }
+    return c;
+}
+
+@max_stack(4096)
+fn idle_due(state: u32, now: u64, keep: u32) -> u64
+ensures((state == ESTABLISHED && keep != 0u32) || result == 0u64) {
+    if state == ESTABLISHED && keep != 0u32 { return deadline(now, keep); }
+    return 0u64;
+}
+
+// Only the first outstanding byte starts a retransmission timer. A blocked
+// zero-window send with no outstanding bytes arms persist without spending UNA.
+@max_stack(4096)
+fn transmit(inout c: Control, e: Input) -> u32
+requires(e.kind == CLOSE || e.kind == SEND)
+ensures(result == OK || result == INVALID || result == BLOCKED || result == RETIRED)
+ensures(result != RETIRED || c.state == CLOSED)
+ensures(result != OK || (c.nxt -% c.una) <= LIMIT) {
+    let closing = e.kind == CLOSE;
+    let dest = next(c.state, CLOSE);
+    if closing {
+        if dest == REJECT || c.parent != 0u64 { return INVALID; }
+        if dest == CLOSED { c.state = CLOSED; return RETIRED; }
+    } else if (c.state != ESTABLISHED && c.state != CLOSE_WAIT) || c.parent != 0u64 || e.bytes == 0u32 {
+        return INVALID;
+    }
+    let count = if closing { 1u32 } else { e.bytes };
+    let flight = distance(c.una, c.nxt);
+    if count > credit(flight, c.snd_wnd, c.cwnd) {
+        if c.snd_wnd == 0u32 && flight == 0u32 && !c.persist {
+            c.persist = true;
+            c.due = deadline(e.now, c.rto);
+        }
+        return BLOCKED;
+    }
+    if flight == 0u32 {
+        c.retries = 0u32;
+        c.due = deadline(e.now, c.rto);
+    }
+    c.nxt = advance(c.nxt, count);
+    if closing { c.state = dest; }
+    return OK;
+}
+
+@max_stack(4096)
+fn handshake(inout c: Control, e: Input) -> u32
+requires(e.kind == SYN || e.kind == SYN_ACK)
+ensures(result == INVALID || result == OK || result == RETRANSMIT)
+ensures(result != OK || c.state == ESTABLISHED || c.state == SYN_RECEIVED) {
+    if e.bytes != 0u32 || e.wnd > LIMIT { return INVALID; }
+    if c.state == SYN_RECEIVED {
+        if advance(e.seq, 1u32) != c.rcv_nxt { return INVALID; }
+        if e.kind == SYN { return RETRANSMIT; }
+        if c.parent != 0u64 || e.ack != c.nxt { return INVALID; }
+        c.state = next(c.state, SYN_DONE);
+    } else {
+        if c.state != SYN_SENT || (e.kind == SYN_ACK && e.ack != c.nxt) { return INVALID; }
+        c.state = next(c.state, e.kind);
+        c.rcv_nxt = advance(e.seq, 1u32);
+    }
+    c.wl1 = e.seq;
+    c.snd_wnd = e.wnd;
+    if e.kind == SYN_ACK {
+        c.una = e.ack;
+        c.retries = 0u32;
+        c.rto = RTO_MIN;
+        c.due = idle_due(c.state, e.now, c.keep);
+    }
+    c.wl2 = c.una;
+    return OK;
+}
+
+@max_stack(4096)
+fn receive(inout c: Control, e: Input) -> u32
+ensures(result == INVALID || result == OK || result == RETIRED)
+ensures(result != RETIRED || c.state == CLOSED)
+ensures(result != OK || c.state <= TIME_WAIT) {
+    let fin = e.kind == FIN;
+    if c.state == TIME_WAIT {
+        if !fin || e.bytes != 0u32 || advance(e.seq, 1u32) != c.rcv_nxt || e.ack != c.nxt { return INVALID; }
+        c.state = next(c.state, FIN);
+        c.due = deadline(e.now, TWO_MSL);
+        return OK;
+    }
+    if c.state < SYN_RECEIVED || c.state >= TIME_WAIT || e.wnd > LIMIT ||
+    !fits(c.rcv_nxt, c.rcv_wnd, e.seq, e.bytes, fin) || !acknowledges(c.una, c.nxt, e.ack) { return INVALID; }
+    if c.state >= CLOSE_WAIT && (fin || e.bytes != 0u32) { return INVALID; }
+
+    let delta = distance(c.una, e.ack);
+    if c.state == SYN_RECEIVED {
+        if e.ack != c.nxt { return INVALID; }
+        c.state = next(c.state, SYN_DONE);
+    } else if delta != 0u32 {
+        var payload = delta;
+        if e.ack == c.nxt && (c.state == FIN_WAIT_1 || c.state == CLOSING || c.state == LAST_ACK) {
+            c.state = next(c.state, FIN_DONE);
+            if c.state == CLOSED { return RETIRED; }
+            payload = delta - 1u32;
+        }
+        if c.cwnd < MSS || c.cwnd > LIMIT { return INVALID; }
+        c.cwnd = grow(c.cwnd, c.ssthresh, payload);
+    }
+    if fresh(c.wl1, c.wl2, e.seq, e.ack) {
+        c.snd_wnd = e.wnd;
+        c.wl1 = e.seq;
+        c.wl2 = e.ack;
+    }
+    c.una = e.ack;
+    if e.bytes > c.rcv_wnd { return INVALID; }
+    c.rcv_wnd -= e.bytes;
+    c.rcv_nxt = advance(c.rcv_nxt, e.bytes);
+    if fin {
+        c.state = next(c.state, FIN);
+        c.rcv_nxt = advance(c.rcv_nxt, 1u32);
+    }
+    if delta != 0u32 || (c.persist && c.snd_wnd != 0u32) {
+        c.retries = 0u32;
+        c.rto = RTO_MIN;
+        c.persist = false;
+        c.due = deadline(e.now, c.rto);
+    }
+    if c.snd_wnd == 0u32 && c.una != c.nxt && (c.state == ESTABLISHED || c.state == CLOSE_WAIT) {
+        c.persist = true;
+    }
+    if c.state == TIME_WAIT {
+        c.due = deadline(e.now, TWO_MSL);
+    } else if c.una == c.nxt && !c.persist {
+        c.retries = 0u32;
+        c.due = idle_due(c.state, e.now, c.keep);
+    }
+    return OK;
+}
+
+@max_stack(4096)
+pub fn apply(inout c: Control, e: Input) -> u32
+ensures(result <= RETIRED)
+ensures(result != RETIRED || c.state == CLOSED) {
+    if e.now < c.now { return INVALID; }
+    if e.kind == ACTIVE && c.state == LISTEN {
+        c.state = next(c.state, ACTIVE);
+        c.backlog = 0u32;
+        c.una = e.seq;
+        c.nxt = advance(e.seq, 1u32);
+        c.due = deadline(e.now, RTO_MIN);
+        return OK;
+    }
+    if e.kind == CLOSE || e.kind == SEND { return transmit(inout c, e); }
+    if e.kind == SYN || e.kind == SYN_ACK { return handshake(inout c, e); }
+    if e.kind == ACK || e.kind == FIN { return receive(inout c, e); }
+    if e.kind == RESET || e.kind == ABORT {
+        if e.kind == RESET {
+            if c.state == SYN_SENT {
+                if e.ack != c.nxt { return INVALID; }
+            } else if e.seq != c.rcv_nxt { return INVALID; }
+        }
+        if next(c.state, e.kind) != CLOSED { return INVALID; }
+        c.state = CLOSED;
+        return RETIRED;
+    }
+    if e.kind == DRAIN && c.state >= ESTABLISHED && c.state < TIME_WAIT && c.parent == 0u64 {
+        if c.rcv_wnd > c.capacity || e.bytes > c.capacity - c.rcv_wnd { return INVALID; }
+        c.rcv_wnd += e.bytes;
+        return OK;
+    }
+    return INVALID;
+}
+
+// A persist episode has its own backoff and never consumes loss retries.
+@max_stack(4096)
+fn timer_action(now: u64, due: u64, state: u32, persist: bool, retries: u32, flight: u32) -> u32
+ensures((result == IDLE) == (due == 0u64 || now < due))
+ensures(result != RETIRED || (due != 0u64 && now >= due && (state == TIME_WAIT || (!persist && retries >= MAX_RETRIES))))
+ensures(result != PROBE || (persist && state != TIME_WAIT))
+ensures(result != RETRANSMIT || (flight > 0u32 && !persist && retries < MAX_RETRIES))
+ensures(result != KEEPALIVE || (flight == 0u32 && !persist && retries < MAX_RETRIES))
+ensures(state != TIME_WAIT || result == IDLE || result == RETIRED) {
+    if due == 0u64 || now < due { return IDLE; }
+    if state == TIME_WAIT { return RETIRED; }
+    if persist { return PROBE; }
+    if retries >= MAX_RETRIES { return RETIRED; }
+    if flight == 0u32 { return KEEPALIVE; }
+    return RETRANSMIT;
+}
+
+// Exactly one action per call, even if polling resumed after a long pause.
+@max_stack(4096)
+pub fn tick(inout c: Control, now: u64) -> u32
+ensures(result == INVALID || result == RETIRED || result == IDLE || result == KEEPALIVE || result == PROBE || result == RETRANSMIT)
+ensures(result != PROBE || c.snd_wnd == 0u32)
+ensures(result != RETRANSMIT || (c.cwnd == MSS && c.rto >= RTO_MIN && c.rto <= RTO_MAX && c.retries <= MAX_RETRIES)) {
+    if now < c.now { return INVALID; }
+    let flight = distance(c.una, c.nxt);
+    let action = timer_action(now, c.due, c.state, c.persist, c.retries, flight);
+    if action == IDLE { return IDLE; }
+    if c.state == TIME_WAIT {
+        c.state = next(c.state, EXPIRE);
+        return RETIRED;
+    }
+    if c.rto < RTO_MIN || c.rto > RTO_MAX || flight > LIMIT { return INVALID; }
+    if action == PROBE {
+        if c.snd_wnd != 0u32 { return INVALID; }
+        c.rto = backoff(c.rto);
+        c.due = deadline(now, c.rto);
+        return PROBE;
+    }
+    if action == RETIRED {
+        c.state = next(c.state, ABORT);
+        return RETIRED;
+    }
+    if c.retries >= MAX_RETRIES { return INVALID; }
+    if action == KEEPALIVE {
+        if c.keep == 0u32 || c.state != ESTABLISHED { return INVALID; }
+        c.retries += 1u32;
+        c.due = deadline(now, c.keep);
+        return KEEPALIVE;
+    }
+    if c.retries == 0u32 { c.ssthresh = threshold(flight); }
+    c.cwnd = MSS;
+    c.retries += 1u32;
+    c.rto = backoff(c.rto);
+    c.due = deadline(now, c.rto);
+    return RETRANSMIT;
+}
+
+// No old sequence numbers, timers or owner associations survive reclamation.
+@max_stack(4096)
+pub fn cleared() -> Control
+ensures(result.state == CLOSED && result.parent == 0u64 && result.due == 0u64)
+ensures(result.una == 0u32 && result.nxt == 0u32 && result.rcv_nxt == 0u32)
+ensures(result.snd_wnd == 0u32 && result.rcv_wnd == 0u32 && !result.persist) {
+    return Control { ..default };
+}

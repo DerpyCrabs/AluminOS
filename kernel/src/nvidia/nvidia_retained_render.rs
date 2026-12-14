@@ -648,7 +648,9 @@ impl RetainedDisplay {
         // remains pending and can wake the owner after this bounded poll.
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial);
-        if result.is_err() {self.report_engine_fault()?;}
+        if let Err(ref err) = result && !matches!(err, Error::Host(HostError::Invalid)) {
+            self.report_engine_fault()?;
+        }
         result
     }
     pub fn render_progress(&mut self)->Result<(u32,u32,u32),Error> {
@@ -664,7 +666,9 @@ impl RetainedDisplay {
         // remains pending and can wake the owner after this bounded poll.
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_engine_serial(serial);
-        if result.is_err() {self.report_engine_fault()?;}
+        if let Err(ref err) = result && !matches!(err, Error::Host(HostError::Invalid)) {
+            self.report_engine_fault()?;
+        }
         result
     }
     pub(super) fn report_engine_fault(&mut self)->Result<(),Error> {

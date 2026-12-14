@@ -882,3 +882,41 @@ fn control_only_preserves_the_peer_and_drops_other_queued_traffic() {
     assert_eq!(sockets.get::<tcp::Socket>(server).recv_queue(), 0);
     assert_eq!(sockets.get::<tcp::Socket>(handle).recv_queue(), 5);
 }
+
+#[test]
+fn listener_reads_pending_and_pooled_socket_clears_timeout_and_reno_state() {
+    let (mut net, mut wire, mut peer, mut iface, mut sockets, _) = setup_config(false, 100);
+    let fresh_listener = net.listen(48170).unwrap();
+    assert_eq!(net.state(fresh_listener), Ok(State::Connecting));
+    assert_eq!(net.receive(fresh_listener), Ok(Received::Pending));
+    assert_eq!(
+        net.receive_with(fresh_listener, 16, |_| 0),
+        Ok(aluminos_network::ReceiveStatus::Pending)
+    );
+    net.release(fresh_listener).unwrap();
+
+    // Connect and release a socket so it returns to the pool with a 100ms timeout set.
+    let outbound = net.connect(endpoint(), 0).unwrap();
+    net.release(outbound).unwrap();
+
+    // Reuse the pooled socket for a passive listener: it must not inherit the 100ms timeout.
+    let listener = net.listen(48171).unwrap();
+    let mut client = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    );
+    client
+        .connect(iface.context(), (Ipv4Address::new(10, 0, 2, 15), 48171), 52100)
+        .unwrap();
+    let _handle = sockets.add(client);
+    for ms in 0..30 {
+        net.poll(&mut wire, ms).unwrap();
+        iface.poll(Instant::from_millis(ms as i64), &mut peer, &mut sockets);
+    }
+    assert_eq!(net.state(listener), Ok(State::Connected));
+    net.write(listener, b"0123456789".to_vec()).unwrap();
+    for ms in 30..200 {
+        net.poll(&mut wire, ms).unwrap();
+    }
+    assert_eq!(net.state(listener), Ok(State::Connected));
+}

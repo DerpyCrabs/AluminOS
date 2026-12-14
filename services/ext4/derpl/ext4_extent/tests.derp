@@ -1,0 +1,162 @@
+import c_abi.{ ee_alloc_blocks, ee_alloc_inode, ee_free_blocks, ee_free_inode, ee_counts, ee_lookup, ee_insert_run, ee_split, ee_truncate, ee_merge_adjacent, ee_validate_invariants };
+import std.linux.thread.{ ThreadGroup };
+
+@test
+@max_stack(4096)
+fn crossing_bytes_and_failed_claim_preserve_counts() can(Panic, LockLevel <= 2) {
+    let a = ee_alloc_blocks(0, 7, 11);
+    let b = ee_alloc_blocks(1, 32767, 1);
+    let i = ee_alloc_inode(1, 32767);
+    assert(a != 0u64 && b != 0u64 && i != 0u64);
+    assert_eq(ee_alloc_blocks(0, 0, 8), 0u64);
+    assert_eq(ee_alloc_blocks(1, 32767, 2), 0u64);
+    assert_eq(ee_alloc_blocks(1, 0, 0), 0u64);
+    assert_eq(ee_alloc_blocks(1, 7, u32.MAX), 0u64);
+    assert_eq(ee_alloc_inode(1, 32767), 0u64);
+    assert_eq(ee_alloc_inode(2, 0), 0u64);
+    assert(!ee_free_inode(a) && !ee_free_blocks(i));
+    let s = ee_counts(1);
+    assert(s.valid && s.free_inodes == 32767u32 && s.free_blocks == 32767u32);
+    assert_eq(s.total_free_blocks, 65524u32);
+    assert_eq(s.total_free_inodes, 65535u32);
+    let c = ee_alloc_blocks(0, 0, 7);
+    assert(c != 0u64 && ee_free_blocks(c));
+    assert(ee_free_blocks(a) && ee_free_inode(i) && ee_free_blocks(b));
+    assert(!ee_free_blocks(b) && !ee_free_inode(i));
+    assert(!ee_counts(2).valid);
+}
+
+@test
+@max_stack(4096)
+fn slot_exhaustion_and_reuse() can(Panic, LockLevel <= 2) {
+    var tickets = [0u64; 32];
+    for k in 0usize..32usize {
+        tickets[k] = ee_alloc_inode(0, k as u32);
+        assert(tickets[k] != 0u64);
+    }
+    assert_eq(ee_alloc_blocks(0, 0, 3), 0u64);
+    assert(ee_free_inode(tickets[0]));
+    let replacement = ee_alloc_inode(0, 0);
+    assert(replacement != 0u64 && !ee_free_inode(tickets[0]));
+    assert(ee_free_inode(replacement));
+    for k in 1usize..32usize { assert(ee_free_inode(tickets[k])); }
+    let b = ee_alloc_blocks(0, 0, 3);
+    assert(b != 0u64 && ee_free_blocks(b));
+}
+
+@test
+@max_stack(4096)
+fn both_address_limits_and_encoding() can(Panic, LockLevel <= 1) {
+    assert(!ee_insert_run(u64.MAX, 1, 1, false));
+    assert(!ee_insert_run(0, u64.MAX, 1, false));
+    assert(!ee_insert_run(0, 1, u64.MAX, false));
+    assert(!ee_insert_run(0, 0, 1, false));
+    assert(!ee_insert_run(0, 1, 0, false));
+    assert(!ee_insert_run(0, 1, 32768, true));
+    assert(!ee_insert_run(0, 1, 32769, false));
+    assert(!ee_insert_run(4294967295, 1, 2, false));
+    assert(!ee_insert_run(0, 281474976710655, 2, false));
+    assert(ee_insert_run(4294967295, 281474976710655, 1, true));
+    assert(ee_insert_run(0, 1, 32768, false));
+    assert(ee_lookup(4294967295).unwritten);
+    assert_eq(ee_lookup(4294967296).len, 0u64);
+    assert(!ee_truncate(4294967297) && ee_truncate(4294967296));
+    assert_eq(ee_validate_invariants().count, 2u32);
+    assert(ee_truncate(0));
+}
+
+@test
+@max_stack(4096)
+fn middle_insert_and_split_rekey_the_next_leaf() can(Panic, LockLevel <= 1) {
+    for k in 0u64..5u64 { assert(ee_insert_run(60u64 - k * 10u64, 100u64 + k * 20u64, 8, false)); }
+    assert(ee_insert_run(5, 250, 4, true));
+    assert(!ee_insert_run(19, 201, 2, false));
+    assert(!ee_insert_run(27, 204, 2, false));
+    assert(!ee_insert_run(9, 100, 1, false));
+    assert(!ee_split(20) && !ee_split(29));
+    assert(ee_split(43));
+    let s = ee_validate_invariants();
+    assert(s.valid && s.depth == 1u32 && s.count == 7u32 && s.leaves == 2u32);
+    assert_eq(ee_lookup(42).len, 3u64);
+    assert_eq(ee_lookup(43).physical, 143u64);
+    assert_eq(ee_lookup(47).len, 5u64);
+    assert_eq(ee_lookup(48).len, 0u64);
+    assert(ee_merge_adjacent(40));
+    assert(!ee_merge_adjacent(40));
+    assert(ee_truncate(46));
+    assert_eq(ee_lookup(45).len, 6u64);
+    assert_eq(ee_lookup(46).len, 0u64);
+    assert_eq(ee_validate_invariants().depth, 0u32);
+    assert(ee_truncate(0));
+}
+
+@test
+@max_stack(4096)
+fn merge_requires_matching_physical_run_and_encoding() can(Panic, LockLevel <= 1) {
+    assert(ee_insert_run(0, 1, 32767, true));
+    assert(ee_insert_run(32767, 32768, 1, true));
+    assert(!ee_merge_adjacent(0));
+    assert(ee_insert_run(32768, 32769, 1, false));
+    assert(!ee_merge_adjacent(32767));
+    assert(ee_insert_run(32769, 40000, 1, false));
+    assert(!ee_merge_adjacent(32768));
+    assert(ee_split(10) && ee_lookup(10).unwritten && ee_merge_adjacent(0));
+    assert(ee_truncate(0));
+}
+
+@test
+@max_stack(4096)
+fn full_tree_rejects_split_without_losing_suffix() can(Panic, LockLevel <= 1) {
+    for k in 0u64..16u64 { assert(ee_insert_run(3u64 * k, 1u64 + k * 4u64, 2, false)); }
+    assert(!ee_insert_run(100, 200, 1, true) && !ee_split(4));
+    let s = ee_validate_invariants();
+    assert(s.valid && s.count == 16u32 && s.leaves == 4u32);
+    for k in 0u64..16u64 { assert_eq(ee_lookup(k * 3u64 + 1u64).physical, 1u64 + k * 4u64); }
+    assert(ee_truncate(0));
+}
+
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+static ERRORS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn worker(own id: u64) can(Block, Alloc, Ffi, LockLevel <= 2) {
+    let shared = ee_alloc_inode(0, 101);
+    if shared != 0u64 {
+        let _ = WINS.fetch_add(1u32, Ordering.Relaxed);
+        WINNER.store(shared, Ordering.Relaxed);
+    }
+    for k in 0u32..8u32 {
+        let run = ee_alloc_blocks(0, (id as u32) * 8u32, 8);
+        if run == 0u64 || !ee_free_blocks(run) || ee_free_blocks(run) { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); }
+    }
+    if !ee_insert_run(id * 3u64, id * 3u64 + 1u64, 2, false) { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); }
+}
+static WINNER: AtomicU64 = AtomicU64.new(0u64);
+
+@max_stack(4096)
+fn retire(own ticket: u64) can(Block, Alloc, Ffi, LockLevel <= 2) {
+    if ee_free_inode(ticket) { let _ = WINS.fetch_add(1u32, Ordering.Relaxed); }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_claim_and_retire_once() can(Panic, Block, Alloc, Ffi, LockLevel <= 2) {
+    var jobs = ThreadGroup.new();
+    for id in 0u64..4u64 {
+        match jobs.start::[u64](id, worker) { Ok(_) => {}, Err(_) => { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); } }
+    }
+    assert((move jobs).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Relaxed), 1u32);
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    assert_eq(ee_validate_invariants().count, 4u32);
+    assert(ee_truncate(0));
+    var releases = ThreadGroup.new();
+    for id in 0u64..4u64 {
+        match releases.start::[u64](WINNER.load(Ordering.Relaxed), retire) { Ok(_) => {}, Err(_) => { let _ = ERRORS.fetch_add(1u32, Ordering.Relaxed); } }
+    }
+    assert((move releases).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Relaxed), 2u32);
+    assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
+    let s = ee_counts(0);
+    assert(s.valid && s.total_free_blocks == 65536u32 && s.total_free_inodes == 65536u32);
+}

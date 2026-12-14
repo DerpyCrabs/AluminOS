@@ -1,0 +1,568 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import ring.{ MAX, used, room, produce, consume, passed, admits, slot };
+
+const CHANNELS: usize = 3usize;
+const BACKINGS: usize = 128usize;
+const SLOTS: usize = 34usize;
+const RUN: u32 = 1u32;
+const STOP: u32 = 2u32;
+const RETIRING: u32 = 3u32;
+const FENCED: u32 = 4u32;
+
+pub linear struct EntryLease { generation: u64, count: u32 }
+pub linear struct KickoffLease { entries: EntryLease, rejected: bool }
+pub linear struct ImportLease { tag: u64 }
+pub linear struct ScanoutLease { generation: u64 }
+enum Batch { Empty, Building(KickoffLease), Live(EntryLease) }
+enum Backing { Empty, Pinned(ImportLease) }
+enum Scan { Empty, Pinned(ScanoutLease) }
+
+struct Channel {
+    get: u32 = 0u32,
+    put: u32 = 0u32,
+    submitted: u32 = 0u32,
+    retired: u32 = 0u32,
+    ticket: u64 = 0u64,
+    fault: bool = false,
+}
+struct Use {
+    generation: u64,
+    staged: [bool; CHANNELS],
+    last: [u32; CHANNELS],
+}
+struct Device {
+    epoch: u64,
+    serial: u64,
+    mode: u32,
+    cap: u32,
+    queues: [Channel; CHANNELS],
+    slots: [Batch; SLOTS],
+    imports: [Backing; BACKINGS],
+    scans: [Scan; BACKINGS],
+    uses: [Use; BACKINGS],
+    objects: usize,
+    displayed: usize,
+}
+
+@max_stack(4096)
+fn discard(own b: Batch) {
+    match move b {
+        Batch.Empty => {},
+        Batch.Building(k) => {
+            let KickoffLease { entries, rejected: _ } = move k;
+            let EntryLease { generation: _, count: _ } = move entries;
+        },
+        Batch.Live(e) => { let EntryLease { generation: _, count: _ } = move e; },
+    }
+}
+
+impl Device {
+    // Permanent SDK table. Keep the dead by-value destructor unannotated
+    // because clang 18 can spill the entire aggregate on aarch64.
+    pub fn dispose(own self) requires(self.objects == 0usize && self.mode == 0u32) {
+        let Device { epoch: _, serial: _, mode: _, cap: _, queues: _, slots, imports, scans, uses: _, objects: _, displayed: _ } = move self;
+        for b in move slots { discard(move b); }
+        for item in move imports {
+            match move item {
+                Backing.Empty => {},
+                Backing.Pinned(p) => { let ImportLease { tag: _ } = move p; },
+            }
+        }
+        for s in move scans {
+            match move s {
+                Scan.Empty => {},
+                Scan.Pinned(p) => { let ScanoutLease { generation: _ } = move p; },
+            }
+        }
+    }
+}
+
+static GPU: IrqLinearOrderedMutex[Device, 3] = IrqLinearOrderedMutex::[Device, 3].new(Device {
+        epoch: 0u64, serial: 0u64, mode: 0u32, cap: 0u32,
+        queues: [Channel { ..default }; CHANNELS], slots: [Batch.Empty; SLOTS],
+        imports: [Backing.Empty; BACKINGS], scans: [Scan.Empty; BACKINGS],
+        uses: [Use { generation: 0u64, staged: [false; 3], last: [0u32; 3] }; BACKINGS],
+        objects: 0usize, displayed: 0usize,
+    });
+
+@repr(C)
+pub struct Reservation {
+    pub ticket: u64 = 0u64,
+    pub sequence: u32 = 0u32,
+    pub first: u32 = 0u32,
+    pub next: u32 = 0u32,
+    pub push_offset: u32 = 0u32,
+    pub push_bytes: u32 = 0u32,
+}
+
+@repr(C)
+pub struct State {
+    pub mode: u32 = 0u32,
+    pub capacity: u32 = 0u32,
+    pub get: u32 = 0u32,
+    pub put: u32 = 0u32,
+    pub used: u32 = 0u32,
+    pub submitted: u32 = 0u32,
+    pub retired: u32 = 0u32,
+    pub building: bool = false,
+    pub fault: bool = false,
+    pub displayed: usize = 0usize,
+    pub objects: usize = 0usize,
+}
+
+@max_stack(4096)
+fn active(d: Device, epoch: u64) -> bool
+ensures(result == (epoch != 0u64 && epoch == d.epoch && d.mode == RUN)) {
+    return epoch != 0u64 && epoch == d.epoch && d.mode == RUN;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_open(capacity: u32) -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            if capacity < 2u32 || capacity > MAX || d.epoch == u64.MAX || d.objects != 0usize ||
+            (d.mode != 0u32 && d.mode != FENCED) { return 0u64; }
+            d.epoch += 1u64;
+            d.mode = RUN;
+            d.cap = capacity;
+            d.serial = 0u64;
+            for q in 0usize..CHANNELS { d.queues[q] = Channel { ..default }; }
+            return d.epoch;
+        });
+}
+
+@max_stack(4096)
+fn plan(c: Channel, cap: u32, q: usize, n: u32, ticket: u64) -> Reservation
+ensures(result.ticket == 0u64 || (result.ticket == ticket && !c.fault && c.ticket == 0u64 &&
+    q < CHANNELS && c.retired <= c.submitted && result.sequence > c.submitted && result.sequence - c.submitted == 1u32))
+ensures(result.ticket == 0u64 || (cap <= MAX && c.get < cap && result.first == c.put && c.put < cap &&
+    result.next < cap && n > 0u32 && used(c.get, result.next, cap) == used(c.get, c.put, cap) + n))
+ensures(result.ticket == 0u64 || (result.push_bytes > 0u32 && result.push_offset + result.push_bytes <= 8192u32)) {
+    if q >= CHANNELS || c.retired > c.submitted || c.submitted == u32.MAX { return Reservation { ..default }; }
+    if ticket == 0u64 || c.ticket != 0u64 || c.fault || cap > MAX || c.put >= cap || c.get >= cap ||
+    !admits(q, c.retired, c.submitted) || n == 0u32 || n > room(c.get, c.put, cap) {
+        return Reservation { ..default };
+    }
+    let next = produce(c.get, c.put, n, cap);
+    let seq = c.submitted + 1u32;
+    let i = slot(q, c.submitted);
+    let offset = if q == 0usize { (i as u32) * 256u32 } else { 0u32 };
+    return Reservation { ticket: ticket, sequence: seq, first: c.put,
+        next: next, push_offset: offset, push_bytes: if q == 0usize { 256u32 } else { 4096u32 } };
+}
+
+@max_stack(4096)
+fn reserve(inout b: Batch, ticket: u64, n: u32) -> bool
+ensures(!result || (ticket > 0u64 && n > 0u32 && n < MAX)) {
+    if ticket == 0u64 || n == 0u32 || n >= MAX { return false; }
+    match move b {
+        Batch.Empty => {
+            let lease = EntryLease { generation: ticket, count: n };
+            let held = KickoffLease { entries: move lease, rejected: false };
+            b = Batch.Building(move held);
+            return true;
+        },
+        Batch.Building(k) => { b = Batch.Building(move k); return false; },
+        Batch.Live(e) => { b = Batch.Live(move e); return false; },
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_reserve(epoch: u64, q: usize, entries: u32) -> Reservation can(LockLevel <= 3) {
+    return GPU.with::[Reservation](|inout d| {
+            if !active(d, epoch) || q >= CHANNELS || d.serial == u64.MAX { return Reservation { ..default }; }
+            let p = plan(d.queues[q], d.cap, q, entries, d.serial + 1u64);
+            if p.ticket == 0u64 { return p; }
+            let i = slot(q, d.queues[q].submitted);
+            if !reserve(inout d.slots[i], p.ticket, entries) { return Reservation { ..default }; }
+            d.serial = p.ticket;
+            d.queues[q].ticket = p.ticket;
+            return p;
+        });
+}
+
+@max_stack(4096)
+fn index(tag: u64) -> usize
+ensures(result < BACKINGS) {
+    return (tag % 128u64) as usize;
+}
+
+@max_stack(4096)
+fn matches_tag(b: Backing, tag: u64) -> bool {
+    match b {
+        Backing.Empty => return false,
+        Backing.Pinned(p) => return p.tag == tag,
+    }
+}
+
+@max_stack(4096)
+fn scanning(s: Scan) -> bool {
+    match s {
+        Scan.Empty => return false,
+        Scan.Pinned(_) => return true,
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_import(epoch: u64, tag: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            let i = index(tag);
+            if !active(d, epoch) || d.objects >= BACKINGS || tag <= d.uses[i].generation { return false; }
+            let b = inout d.imports[i];
+            match move b {
+                Backing.Pinned(p) => { b = Backing.Pinned(move p); return false; },
+                Backing.Empty => {
+                    b = Backing.Pinned(ImportLease { tag: tag });
+                    d.uses[i] = Use { generation: tag, staged: [false; 3], last: [0u32; 3] };
+                    d.objects += 1usize;
+                    return true;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+fn owns(d: Device, epoch: u64, q: usize, ticket: u64) -> bool
+ensures(result == (epoch == d.epoch && q < CHANNELS && ticket != 0u64 && d.queues[q].ticket == ticket)) {
+    return epoch == d.epoch && q < CHANNELS && ticket != 0u64 && d.queues[q].ticket == ticket;
+}
+
+@max_stack(4096)
+fn validate(inout b: Batch, ticket: u64, valid: bool) -> bool
+ensures(!result || valid) {
+    match move b {
+        Batch.Empty => { b = Batch.Empty; return false; },
+        Batch.Live(e) => { b = Batch.Live(move e); return false; },
+        Batch.Building(k) => {
+            var held = move k;
+            if held.entries.generation == ticket && !valid { held.rejected = true; }
+            let ok = held.entries.generation == ticket && !held.rejected;
+            b = Batch.Building(move held);
+            return ok;
+        },
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_attach(epoch: u64, q: usize, ticket: u64, tag: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if d.mode != RUN || !owns(d, epoch, q, ticket) { return false; }
+            let i = index(tag);
+            let valid = matches_tag(d.imports[i], tag) && !scanning(d.scans[i]);
+            let j = slot(q, d.queues[q].submitted);
+            if !validate(inout d.slots[j], ticket, valid) { return false; }
+            d.uses[i].staged[q] = true;
+            return true;
+        });
+}
+
+// Resolve only this queue's staged pins. Abort leaves all older uses intact.
+@max_stack(4096)
+fn resolve(inout u: Use, q: usize, seq: u32, before: u32, held: bool)
+requires(q < CHANNELS && before == u.last[q] && held == u.staged[q])
+ensures(!u.staged[q])
+ensures(seq == 0u32 || !held || u.last[q] == seq)
+ensures((seq != 0u32 && held) || u.last[q] == before) {
+    if u.staged[q] && seq != 0u32 { u.last[q] = seq; }
+    u.staged[q] = false;
+}
+
+@max_stack(4096)
+fn finish(inout c: Channel, inout b: Batch, cap: u32, ticket: u64, commit: bool, prior: u32, put: u32) -> bool
+requires(prior == c.submitted && put == c.put)
+ensures(!result || c.ticket == 0u64)
+ensures(!result || !commit || (c.put < cap && c.retired < c.submitted && c.submitted > prior && c.submitted - prior == 1u32))
+ensures((result && commit) || (c.put == put && c.submitted == prior))
+ensures(!result || !commit || (c.get < cap && cap <= MAX && put < cap && c.put < cap &&
+    used(c.get, c.put, cap) > used(c.get, put, cap))) {
+    match move b {
+        Batch.Empty => { b = Batch.Empty; return false; },
+        Batch.Live(e) => { b = Batch.Live(move e); return false; },
+        Batch.Building(k) => {
+            if ticket == 0u64 || ticket != c.ticket || k.entries.generation != ticket {
+                b = Batch.Building(move k);
+                return false;
+            }
+            if !commit {
+                discard(Batch.Building(move k));
+                b = Batch.Empty;
+                c.ticket = 0u64;
+                return true;
+            }
+            let n = k.entries.count;
+            if k.rejected || c.fault || cap > MAX || c.put >= cap || c.get >= cap ||
+            c.retired > c.submitted || c.submitted == u32.MAX || n == 0u32 || n > room(c.get, c.put, cap) {
+                b = Batch.Building(move k);
+                return false;
+            }
+            c.put = produce(c.get, c.put, n, cap);
+            c.submitted += 1u32;
+            c.ticket = 0u64;
+            let KickoffLease { entries, rejected: _ } = move k;
+            b = Batch.Live(move entries);
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+fn settle(inout d: Device, q: usize, ticket: u64, commit: bool) -> bool
+requires(q < CHANNELS) {
+    let j = slot(q, d.queues[q].submitted);
+    let prior = d.queues[q].submitted;
+    let put = d.queues[q].put;
+    if !finish(inout d.queues[q], inout d.slots[j], d.cap, ticket, commit, prior, put) { return false; }
+    let seq = if commit { d.queues[q].submitted } else { 0u32 };
+    for i in 0usize..BACKINGS {
+        let before = d.uses[i].last[q];
+        let held = d.uses[i].staged[q];
+        resolve(inout d.uses[i], q, seq, before, held);
+    }
+    return true;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_commit(epoch: u64, q: usize, ticket: u64) -> u32 can(LockLevel <= 3) {
+    return GPU.with::[u32](|inout d| {
+            if d.mode != RUN || !owns(d, epoch, q, ticket) { return 0u32; }
+            if !settle(inout d, q, ticket, true) { return 0u32; }
+            return d.queues[q].submitted;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_abort(epoch: u64, q: usize, ticket: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if (d.mode != RUN && d.mode != STOP) || !owns(d, epoch, q, ticket) { return false; }
+            return settle(inout d, q, ticket, false);
+        });
+}
+
+@max_stack(4096)
+fn complete(inout c: Channel, inout b: Batch, cap: u32, seq: u32, raw: u32, prior: u32) -> bool
+requires(prior == c.retired)
+ensures(!result || (c.get < cap && c.retired == seq && seq <= c.submitted && seq > prior && seq - prior == 1u32))
+ensures(result || c.retired == prior)
+ensures(!result || (match b { Batch.Empty => true, Batch.Building(_) => false, Batch.Live(_) => false })) {
+    if c.fault || c.get >= cap || c.put >= cap || cap > MAX ||
+    c.retired >= c.submitted || seq != c.retired + 1u32 { return false; }
+    match move b {
+        Batch.Empty => { b = Batch.Empty; return false; },
+        Batch.Building(k) => { b = Batch.Building(move k); return false; },
+        Batch.Live(e) => {
+            let n = e.count;
+            if n == 0u32 || n > used(c.get, c.put, cap) || !passed(c.get, c.put, n, raw, cap) {
+                b = Batch.Live(move e);
+                return false;
+            }
+            c.get = consume(c.get, c.put, n, cap);
+            c.retired = seq;
+            discard(Batch.Live(move e));
+            b = Batch.Empty;
+            return true;
+        },
+    }
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn nvc_complete(epoch: u64, q: usize, sequence: u32, raw_get: u32) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if epoch != d.epoch || (d.mode != RUN && d.mode != STOP) || q >= CHANNELS { return false; }
+            let i = slot(q, d.queues[q].retired);
+            let prior = d.queues[q].retired;
+            return complete(inout d.queues[q], inout d.slots[i], d.cap, sequence, raw_get, prior);
+        });
+}
+
+@max_stack(4096)
+fn idle(u: Use, a: u32, b: u32, c: u32) -> bool
+ensures(result == (!u.staged[0] && !u.staged[1] && !u.staged[2] &&
+    u.last[0] <= a && u.last[1] <= b && u.last[2] <= c)) {
+    return !u.staged[0] && !u.staged[1] && !u.staged[2] &&
+    u.last[0] <= a && u.last[1] <= b && u.last[2] <= c;
+}
+
+@max_stack(4096)
+fn free_to_use(d: Device, i: usize) -> bool
+requires(i < BACKINGS) {
+    return idle(d.uses[i], d.queues[0].retired, d.queues[1].retired, d.queues[2].retired);
+}
+
+// Pin before UPDATE. The owner releases the old image only on a matching
+// replacement/blank acknowledgement. Each surface has at most one pin.
+@export("C")
+@max_stack(4096)
+pub fn nvc_scanout_pin(epoch: u64, tag: u64) -> u64 can(LockLevel <= 3) {
+    return GPU.with::[u64](|inout d| {
+            let i = index(tag);
+            if !active(d, epoch) || d.serial == u64.MAX || d.displayed >= BACKINGS ||
+            !matches_tag(d.imports[i], tag) || !free_to_use(d, i) { return 0u64; }
+            let s = inout d.scans[i];
+            match move s {
+                Scan.Pinned(p) => { s = Scan.Pinned(move p); return 0u64; },
+                Scan.Empty => {
+                    d.serial += 1u64;
+                    d.displayed += 1usize;
+                    s = Scan.Pinned(ScanoutLease { generation: d.serial });
+                    return d.serial;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+fn release(inout s: Scan, cookie: u64, acknowledged: bool) -> bool
+ensures(!result || (acknowledged && cookie != 0u64))
+ensures(!result || (match s { Scan.Empty => true, Scan.Pinned(_) => false })) {
+    if !acknowledged || cookie == 0u64 { return false; }
+    match move s {
+        Scan.Empty => { s = Scan.Empty; return false; },
+        Scan.Pinned(p) => {
+            if p.generation != cookie { s = Scan.Pinned(move p); return false; }
+            let ScanoutLease { generation: _ } = move p;
+            s = Scan.Empty;
+            return true;
+        },
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_scanout_release(epoch: u64, tag: u64, cookie: u64, acknowledged: bool) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            let i = index(tag);
+            if d.epoch != epoch || d.displayed == 0usize || !matches_tag(d.imports[i], tag) { return false; }
+            if !release(inout d.scans[i], cookie, acknowledged) { return false; }
+            d.displayed -= 1usize;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn reclaim(inout b: Backing, tag: u64, pinned: bool, ready: bool, mode: u32) -> bool
+ensures(!result || (!pinned && (ready || mode == FENCED) && mode != RETIRING))
+ensures(!result || (match b { Backing.Empty => true, Backing.Pinned(_) => false })) {
+    if pinned || mode == RETIRING || (!ready && mode != FENCED) { return false; }
+    match move b {
+        Backing.Empty => { b = Backing.Empty; return false; },
+        Backing.Pinned(p) => {
+            if p.tag != tag { b = Backing.Pinned(move p); return false; }
+            let ImportLease { tag: _ } = move p;
+            b = Backing.Empty;
+            return true;
+        },
+    }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_unpin(epoch: u64, tag: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if epoch != d.epoch || d.objects == 0usize { return false; }
+            let i = index(tag);
+            let ready = free_to_use(d, i);
+            let pinned = scanning(d.scans[i]);
+            if !reclaim(inout d.imports[i], tag, pinned, ready, d.mode) { return false; }
+            d.objects -= 1usize;
+            return true;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_stop(epoch: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !active(d, epoch) { return false; }
+            d.mode = STOP;
+            return true;
+        });
+}
+
+// Any uncertain channel publication freezes admission device-wide.
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn nvc_fault(epoch: u64, q: usize) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if d.epoch != epoch || q >= CHANNELS || (d.mode != RUN && d.mode != STOP) { return false; }
+            d.mode = STOP;
+            d.queues[q].fault = true;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn safe(c: Channel) -> bool
+ensures(result == (c.ticket == 0u64 && (c.fault || (c.retired == c.submitted && c.get == c.put)))) {
+    return c.ticket == 0u64 && (c.fault || (c.retired == c.submitted && c.get == c.put));
+}
+
+@max_stack(4096)
+fn may_retire(d: Device, epoch: u64) -> bool
+ensures(!result || (d.displayed == 0usize && d.queues[0].ticket == 0u64 && d.queues[1].ticket == 0u64 && d.queues[2].ticket == 0u64))
+ensures(!result || d.queues[0].fault || (d.queues[0].get == d.queues[0].put && d.queues[0].submitted == d.queues[0].retired))
+ensures(!result || d.queues[1].fault || (d.queues[1].get == d.queues[1].put && d.queues[1].submitted == d.queues[1].retired))
+ensures(!result || d.queues[2].fault || (d.queues[2].get == d.queues[2].put && d.queues[2].submitted == d.queues[2].retired))
+ensures(result == (d.mode == STOP && d.epoch == epoch && d.displayed == 0usize &&
+    safe(d.queues[0]) && safe(d.queues[1]) && safe(d.queues[2]))) {
+    return d.mode == STOP && d.epoch == epoch && d.displayed == 0usize &&
+    safe(d.queues[0]) && safe(d.queues[1]) && safe(d.queues[2]);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_begin_retirement(epoch: u64) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| {
+            if !may_retire(d, epoch) { return false; }
+            d.mode = RETIRING;
+            return true;
+        });
+}
+
+// Only an externally verified requester fence allows cancellation. Keep
+// the last successful sequence visible even when work was cancelled.
+@max_stack(4096)
+fn finish_reset(inout d: Device, epoch: u64, dma_fenced: bool) -> bool
+ensures(!result || (d.epoch == epoch && dma_fenced && d.mode == FENCED)) {
+    if !dma_fenced || epoch != d.epoch || d.mode != RETIRING { return false; }
+    for i in 0usize..SLOTS {
+        let b = inout d.slots[i];
+        discard(move b);
+        b = Batch.Empty;
+    }
+    d.mode = FENCED;
+    return true;
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_finish_reset(epoch: u64, dma_fenced: bool) -> bool can(LockLevel <= 3) {
+    return GPU.with::[bool](|inout d| finish_reset(inout d, epoch, dma_fenced));
+}
+
+@max_stack(4096)
+fn snapshot(d: Device, epoch: u64, q: usize) -> State
+ensures(result.retired <= result.submitted && result.mode <= FENCED)
+ensures(result.mode == 0u32 || (result.capacity <= MAX && result.put < result.capacity &&
+    result.get < result.capacity && result.used <= result.capacity - 1u32 &&
+    (result.get + result.used == result.put || result.get + result.used == result.put + result.capacity))) {
+    if epoch == 0u64 || d.epoch != epoch || q >= CHANNELS || d.mode > FENCED { return State { ..default }; }
+    let c = d.queues[q];
+    if c.retired > c.submitted || d.cap > MAX || c.put >= d.cap || c.get >= d.cap { return State { ..default }; }
+    return State { mode: d.mode, capacity: d.cap, get: c.get, put: c.put, used: used(c.get, c.put, d.cap),
+        submitted: c.submitted, retired: c.retired, building: c.ticket != 0u64, fault: c.fault,
+        displayed: d.displayed, objects: d.objects };
+}
+
+@export("C")
+@max_stack(4096)
+pub fn nvc_snapshot(epoch: u64, q: usize) -> State can(LockLevel <= 3) {
+    return GPU.with::[State](|inout d| snapshot(d, epoch, q));
+}

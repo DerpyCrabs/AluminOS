@@ -1,0 +1,48 @@
+import tree.{ Extent, Shape, lookup, insert_run, split, truncate, merge_adjacent, validate_invariants };
+import allocation.{ Counts, allocate, release, counts };
+
+@max_stack(4096)
+@export("C")
+pub fn ee_alloc_blocks(group: u32, first: u32, len: u32) -> u64 can(LockLevel <= 2) { return allocate(group, first, len, false); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_alloc_inode(group: u32, index: u32) -> u64 can(LockLevel <= 2) { return allocate(group, index, 1u32, true); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_free_blocks(ticket: u64) -> bool can(LockLevel <= 2) { return release(ticket, false); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_free_inode(ticket: u64) -> bool can(LockLevel <= 2) { return release(ticket, true); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_counts(group: u32) -> Counts can(LockLevel <= 1) { return counts(group); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_lookup(logical: u64) -> Extent can(LockLevel <= 1) { return lookup(logical); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_insert_run(logical: u64, physical: u64, len: u64, unwritten: bool) -> bool can(LockLevel <= 1) {
+    return insert_run(Extent { logical: logical, physical: physical, len: len, unwritten: unwritten });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ee_split(cut: u64) -> bool can(LockLevel <= 1) { return split(cut); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_truncate(keep: u64) -> bool can(LockLevel <= 1) { return truncate(keep); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_merge_adjacent(logical: u64) -> bool can(LockLevel <= 1) { return merge_adjacent(logical); }
+
+@max_stack(4096)
+@export("C")
+pub fn ee_validate_invariants() -> Shape can(LockLevel <= 1) { return validate_invariants(); }

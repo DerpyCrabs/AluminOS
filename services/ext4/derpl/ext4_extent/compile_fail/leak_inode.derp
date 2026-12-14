@@ -1,0 +1,4 @@
+import allocation.{ InodeLease };
+// DL3101. A failed create cannot forget its inode.
+@max_stack(4096)
+fn lose(own lease: InodeLease) {}

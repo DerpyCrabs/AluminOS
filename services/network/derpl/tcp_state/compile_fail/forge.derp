@@ -1,0 +1,7 @@
+import registry.{ Lease };
+
+// DL2001
+@max_stack(4096)
+fn forge() -> Lease {
+    return Lease { tag: 1u64 };
+}
