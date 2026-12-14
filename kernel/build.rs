@@ -245,8 +245,9 @@ fn build_derpl_crate(
     derp_target: &str,
     no_sse: bool,
     name: &str,
+    rel_dir: &str,
 ) {
-    let pkg_dir = root.join("derpl").join(name);
+    let pkg_dir = root.join(rel_dir);
     let cache_dir = out_dir.join(format!("derpl-{name}"));
     let archive = out_dir.join(format!("lib{name}.a"));
     let mut build = std::process::Command::new(derp);
@@ -272,27 +273,27 @@ fn build_derpl_crate(
     assert!(ffi_status.success(), "DerpL emit-rust-ffi failed for {name}");
 }
 
-const DERPL_CRATES: &[&str] = &[
-    "scheduler_sync",
-    "win64_net_io",
-    "page_cache",
-    "va_folio",
-    "win64_pipes",
-    "dma_rings",
-    "vfs_journal",
-    "gpu_fence",
-    "win64_window",
-    "mem_frames",
-    "win64_audio_ring",
-    "wifi_station",
-    "win64_sync_objects",
-    "win64_jobs",
-    "intel_mem",
-    "browser_session",
-    "win64_registry",
-    "win64_heap_slab",
-    "usb_xhci",
-    "linux_proc_fds",
+const DERPL_CRATES: &[(&str, &str)] = &[
+    ("scheduler_sync", "kernel/scheduler/derpl/scheduler_sync"),
+    ("va_folio", "kernel/memory/derpl/va_folio"),
+    ("mem_frames", "kernel/memory/derpl/mem_frames"),
+    ("page_cache", "services/filesystem/derpl/page_cache"),
+    ("vfs_journal", "services/ext4/derpl/vfs_journal"),
+    ("dma_rings", "drivers/nvme/derpl/dma_rings"),
+    ("wifi_station", "drivers/iwlwifi/derpl/wifi_station"),
+    ("usb_xhci", "drivers/usb/derpl/usb_xhci"),
+    ("gpu_fence", "drivers/display/derpl/gpu_fence"),
+    ("intel_mem", "kernel/src/intel/derpl/intel_mem"),
+    ("browser_session", "ui/desktop/derpl/browser_session"),
+    ("linux_proc_fds", "personality/linux/derpl/linux_proc_fds"),
+    ("win64_net_io", "personality/win64/derpl/win64_net_io"),
+    ("win64_pipes", "personality/win64/derpl/win64_pipes"),
+    ("win64_window", "personality/win64/derpl/win64_window"),
+    ("win64_audio_ring", "personality/win64/derpl/win64_audio_ring"),
+    ("win64_sync_objects", "personality/win64/derpl/win64_sync_objects"),
+    ("win64_jobs", "personality/win64/derpl/win64_jobs"),
+    ("win64_registry", "personality/win64/derpl/win64_registry"),
+    ("win64_heap_slab", "personality/win64/derpl/win64_heap_slab"),
 ];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {
@@ -304,18 +305,18 @@ fn derpl_libs(root: &std::path::Path, target: &str) {
         _ => panic!("unsupported target for DerpL freestanding build: {target}"),
     };
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for &name in DERPL_CRATES {
-        watch_derpl_tree(&root.join("derpl").join(name));
+    for &(_, rel_dir) in DERPL_CRATES {
+        watch_derpl_tree(&root.join(rel_dir));
     }
     std::thread::scope(|s| {
-        for &name in DERPL_CRATES {
+        for &(name, rel_dir) in DERPL_CRATES {
             let derp = &derp;
             let out_dir = &out_dir;
-            s.spawn(move || build_derpl_crate(derp, root, out_dir, derp_target, no_sse, name));
+            s.spawn(move || build_derpl_crate(derp, root, out_dir, derp_target, no_sse, name, rel_dir));
         }
     });
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    for &name in DERPL_CRATES {
+    for &(name, _) in DERPL_CRATES {
         println!("cargo:rustc-link-lib=static={name}");
     }
 }

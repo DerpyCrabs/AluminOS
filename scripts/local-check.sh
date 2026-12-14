@@ -76,18 +76,22 @@ run_derpl() {
         echo "DerpL compiler not found at $derp (set ALUMINOS_DERPL_BIN)" >&2
         return 1
     fi
-    local mods=()
-    mapfile -t mods < <(python3 -c '
+    local entries=()
+    mapfile -t entries < <(python3 -c '
 import re, pathlib
 txt = pathlib.Path("kernel/build.rs").read_text()
-m = re.search(r"const DERPL_CRATES:\s*&\[&str\]\s*=\s*&\[(.*?)\];", txt, re.S)
+m = re.search(r"const DERPL_CRATES:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\];", txt, re.S)
 assert m, "DERPL_CRATES not found in kernel/build.rs"
-for name in re.findall(r"\"([^\"]+)\"", m.group(1)):
-    print(name)
+for name, rel in re.findall(r"\(\"([^\"]+)\",\s*\"([^\"]+)\"\)", m.group(1)):
+    print(f"{name}\t{rel}")
 ')
-    local pids=() logs=() mod
-    for mod in "${mods[@]}"; do
-        local dir="$root/derpl/$mod"
+    local pids=() logs=() names=() rels=() entry
+    for entry in "${entries[@]}"; do
+        local mod="${entry%%$'\t'*}"
+        local rel="${entry#*$'\t'}"
+        names+=("$mod")
+        rels+=("$rel")
+        local dir="$root/$rel"
         local out="$root/target/derpl-verify/$mod"
         local log="$out/local-check.log"
         mkdir -p "$out"
@@ -113,8 +117,8 @@ for name in re.findall(r"\"([^\"]+)\"", m.group(1)):
         pids+=("$!")
     done
     local failed=0 i
-    for i in "${!mods[@]}"; do
-        echo "==> derpl/${mods[$i]}"
+    for i in "${!names[@]}"; do
+        echo "==> ${rels[$i]}"
         if ! wait "${pids[$i]}"; then
             failed=1
         fi
