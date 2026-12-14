@@ -267,12 +267,19 @@ fn send_stream(
     if rem == 0 {
         return Ok(Some(*sent));
     }
-    let avail = snd_buf.saturating_sub(tx_queue.len());
-    if avail == 0 {
+    let next = crate::derpl_bridge::wnio_send_cursor(
+        (*sent).min(u32::MAX as usize) as u32,
+        payload.len().min(u32::MAX as usize) as u32,
+        tx_queue.len().min(u32::MAX as usize) as u32,
+        snd_buf.min(u32::MAX as usize) as u32,
+    )
+    .map(|v| v as usize)
+    .unwrap_or_else(|| *sent + rem.min(snd_buf.saturating_sub(tx_queue.len())));
+    let take = next.saturating_sub(*sent);
+    if take == 0 {
         *wake_net = true;
         return Ok(None);
     }
-    let take = rem.min(avail);
     tx_queue.extend(&payload[*sent..*sent + take]);
     *sent += take;
     *wake_net = true;
@@ -663,6 +670,7 @@ pub(super) fn closing(handle: u64, owner: u32, wake: &mut WakeList) {
 }
 
 pub(crate) fn retire_thread(tid: u64) {
+    let _ = crate::derpl_bridge::wnio_retire_thread(rt::pid(), tid as u32);
     if ACTIVE.load(Ordering::Acquire) {
         // The retiring thread may have used its stack for OVERLAPPED and
         // buffers. As for pipe teardown, discard those pointers without I/O.

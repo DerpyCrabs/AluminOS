@@ -231,10 +231,8 @@ pub(crate) fn process_wait_event(handle: u64) -> Option<u64> {
 }
 
 pub(crate) fn register_thread(pid: u32, tid: u64) -> bool {
-    if pid == primary_pid() {
-        return true;
-    }
-    derpl_bridge::wpipe_register_thread(pid, tid) == 0
+    let rc = derpl_bridge::wpipe_register_thread(pid, tid);
+    rc == 0 || pid == primary_pid()
 }
 
 pub(crate) fn thread_cancelled(tid: u64) -> bool {
@@ -276,11 +274,8 @@ fn wake_cancelled_threads(pid: u32) {
 }
 
 pub(crate) fn retire_thread(tid: u64) -> Option<(u32, u64)> {
-    if CHILD_COUNT.load(Ordering::Acquire) == 0 {
-        return None;
-    }
     let exit = derpl_bridge::wpipe_retire_thread(tid);
-    if exit.error == 0 && exit.last && exit.pid != 0 {
+    if exit.error == 0 && exit.last && exit.pid != 0 && exit.pid != primary_pid() {
         Some((exit.pid, exit.event))
     } else {
         None
@@ -563,6 +558,7 @@ pub(crate) fn cancel_io(handle: u64, over: u64, current_thread: bool) -> Result<
 }
 
 pub(crate) fn retire_pipe_io(tid: u64) {
+    let _ = derpl_bridge::wpipe_retire_pipe_io(tid);
     if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }

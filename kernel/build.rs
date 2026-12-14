@@ -247,8 +247,6 @@ fn build_derpl_crate(
     name: &str,
 ) {
     let pkg_dir = root.join("derpl").join(name);
-    watch_derpl_tree(&pkg_dir);
-
     let cache_dir = out_dir.join(format!("derpl-{name}"));
     let archive = out_dir.join(format!("lib{name}.a"));
     let mut build = std::process::Command::new(derp);
@@ -272,9 +270,16 @@ fn build_derpl_crate(
         .status()
         .unwrap_or_else(|e| panic!("invoke DerpL emit-rust-ffi for {name}: {e}"));
     assert!(ffi_status.success(), "DerpL emit-rust-ffi failed for {name}");
-
-    println!("cargo:rustc-link-lib=static={name}");
 }
+
+const DERPL_CRATES: &[&str] = &[
+    "scheduler_sync",
+    "win64_net_io",
+    "page_cache",
+    "va_folio",
+    "win64_pipes",
+    "dma_rings",
+];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {
     let derp = find_derp_compiler();
@@ -285,11 +290,18 @@ fn derpl_libs(root: &std::path::Path, target: &str) {
         _ => panic!("unsupported target for DerpL freestanding build: {target}"),
     };
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for &name in DERPL_CRATES {
+        watch_derpl_tree(&root.join("derpl").join(name));
+    }
+    std::thread::scope(|s| {
+        for &name in DERPL_CRATES {
+            let derp = &derp;
+            let out_dir = &out_dir;
+            s.spawn(move || build_derpl_crate(derp, root, out_dir, derp_target, no_sse, name));
+        }
+    });
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "scheduler_sync");
-    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "win64_net_io");
-    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "page_cache");
-    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "va_folio");
-    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "win64_pipes");
-    build_derpl_crate(&derp, root, &out_dir, derp_target, no_sse, "dma_rings");
+    for &name in DERPL_CRATES {
+        println!("cargo:rustc-link-lib=static={name}");
+    }
 }

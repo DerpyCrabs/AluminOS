@@ -2522,10 +2522,12 @@ pub(crate) fn socket(af: i32, sock_type: i32, protocol: i32) -> u64 {
         } else {
             SocketTransport::Unattached
         };
+        let owner = rt::pid();
+        let _ = crate::derpl_bridge::wnio_open_socket(owner, handle, af as u32, sock_type == SOCK_DGRAM);
         SOCKETS.lock().insert(
             handle,
             SocketEntry {
-                owner: rt::pid(),
+                owner,
                 modes: 0,
                 accepted_from: None,
                 family: af,
@@ -2578,6 +2580,7 @@ pub(crate) fn closesocket(sock: u64) -> i32 {
         let mut table = SOCKETS.lock();
         if table.get(&sock)?.owner != rt::pid() { return None; }
         let mut entry = table.remove(&sock)?;
+        let _ = crate::derpl_bridge::wnio_close_socket(entry.owner, sock);
         overlapped::closing(sock, entry.owner, &mut signals);
         drop(table);
         drop(signals);

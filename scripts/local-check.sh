@@ -76,13 +76,24 @@ run_derpl() {
         echo "DerpL compiler not found at $derp (set ALUMINOS_DERPL_BIN)" >&2
         return 1
     fi
-    local mod
-    for mod in scheduler_sync win64_net_io page_cache va_folio win64_pipes dma_rings; do
+    local mods=()
+    mapfile -t mods < <(python3 -c '
+import re, pathlib
+txt = pathlib.Path("kernel/build.rs").read_text()
+m = re.search(r"const DERPL_CRATES:\s*&\[&str\]\s*=\s*&\[(.*?)\];", txt, re.S)
+assert m, "DERPL_CRATES not found in kernel/build.rs"
+for name in re.findall(r"\"([^\"]+)\"", m.group(1)):
+    print(name)
+')
+    local pids=() logs=() mod
+    for mod in "${mods[@]}"; do
         local dir="$root/derpl/$mod"
         local out="$root/target/derpl-verify/$mod"
+        local log="$out/local-check.log"
         mkdir -p "$out"
-        echo "==> derpl/$mod"
+        logs+=("$log")
         (
+            set -euo pipefail
             cd "$dir"
             "$derp" fmt --check *.derp
             "$derp" check . --target-dir "$out"
@@ -98,8 +109,18 @@ run_derpl() {
                     fi
                 done
             fi
-        )
+        ) >"$log" 2>&1 &
+        pids+=("$!")
     done
+    local failed=0 i
+    for i in "${!mods[@]}"; do
+        echo "==> derpl/${mods[$i]}"
+        if ! wait "${pids[$i]}"; then
+            failed=1
+        fi
+        cat "${logs[$i]}"
+    done
+    return "$failed"
 }
 
 run_test() {

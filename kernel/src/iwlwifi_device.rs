@@ -307,6 +307,14 @@ impl WifiBoot {
         let reset = self.set(GP, RESET);
         let settle = host.now_ns();
         while host.now_ns().saturating_sub(settle) < SETTLE_NS { core::hint::spin_loop(); }
+        if self.tx_epoch != 0 {
+            let _ = crate::derpl_bridge::dma_tx_stop(0, self.tx_epoch, stopped);
+            let _ = crate::derpl_bridge::dma_tx_stop(1, self.tx_epoch, stopped);
+            if stopped {
+                while crate::derpl_bridge::dma_tx_pop(0, self.tx_epoch).tag != 0 {}
+                while crate::derpl_bridge::dma_tx_pop(1, self.tx_epoch).tag != 0 {}
+            }
+        }
         crate::application_runtime::log_line(format_args!("AluminOS: Wi-Fi shutdown master-disabled={stopped} reset={reset:?}"));
     }
 
@@ -583,14 +591,22 @@ impl WifiBoot {
         self.recycle_q_before(0, end)
     }
 
-    fn retire_data_slots(&mut self, diff: usize) {
-        let mask = aluminos_iwlwifi::context::DATA_TFD_ENTRIES - 1;
+    fn retire_data_slots(&mut self, queue: u16, diff: usize) {
+        let next = self.data_tail.wrapping_add(diff as u16);
         let mut frames = 0usize;
-        for step in 0..diff {
-            let slot = (usize::from(self.data_tail) + step) & mask;
-            frames += usize::from(self.data_slot_frames.get(slot).copied().unwrap_or(1));
+        let retired = crate::derpl_bridge::dma_tx_report(0, self.tx_epoch, queue, next, 4096, 0);
+        if retired > 0 {
+            loop {
+                let rec = crate::derpl_bridge::dma_tx_pop(0, self.tx_epoch);
+                if rec.tag == 0 {
+                    break;
+                }
+                frames += usize::from(rec.frames);
+            }
+        } else {
+            frames = diff;
         }
-        self.data_tail = self.data_tail.wrapping_add(diff as u16);
+        self.data_tail = next;
         self.data_inflight -= diff;
         self.data_retired_pending += frames;
     }
@@ -621,6 +637,8 @@ impl WifiBoot {
                 if reply[34..36] == [8, 0x41] || reply[34..36] == [0x88, 0x41] {
                     crate::wifi_network::observe_tx(report);
                 }
+                let _ = crate::derpl_bridge::dma_tx_report(1, self.tx_epoch, queue, next, 4096, 0);
+                while crate::derpl_bridge::dma_tx_pop(1, self.tx_epoch).tag != 0 {}
                 self.management_pending = false;
                 handled = true;
             }
@@ -631,7 +649,7 @@ impl WifiBoot {
             {
                 let diff = usize::from(ssn.wrapping_sub(self.data_tail) & mask);
                 if diff > 0 && diff <= self.data_inflight {
-                    self.retire_data_slots(diff);
+                    self.retire_data_slots(d_queue, diff);
                 }
                 crate::wifi_network::observe_tx(report);
             }
@@ -640,7 +658,7 @@ impl WifiBoot {
         {
             let diff = usize::from(tfd_index.wrapping_sub(self.data_tail) & mask);
             if diff > 0 && diff <= self.data_inflight {
-                self.retire_data_slots(diff);
+                self.retire_data_slots(d_queue, diff);
             }
             crate::wifi_network::observe_tx(aluminos_iwlwifi::context::TxReport {
                 status: if done > 0 { 1 } else { 0x80 },
@@ -1771,8 +1789,14 @@ impl WifiBoot {
         let radio = self.radio.as_ref().ok_or(Error::Config)?;
         let mut transfer = management_transfer(self.memory.address().get(), queue, write, frame,
                                            channel, radio.tx_chains, self.legacy_tlc_v4).ok_or(Error::Config)?;
-        transfer.header[54..56].copy_from_slice(&(self.tx_sequence << 4).to_le_bytes());
+        let sn = self.tx_sequence;
+        transfer.header[54..56].copy_from_slice(&(sn << 4).to_le_bytes());
         self.tx_sequence = self.tx_sequence.wrapping_add(1) & 0xfff;
+        self.tx_tag = self.tx_tag.wrapping_add(1).max(1);
+        let receipt = crate::derpl_bridge::dma_tx_submit(1, self.tx_epoch, self.tx_tag, sn, 1);
+        if receipt.tag == 0 {
+            return Err(Error::Backend);
+        }
         self.write_tx_dma(
             MGMT_PACKET,
             &transfer.header[..transfer.header_len],
@@ -1785,9 +1809,15 @@ impl WifiBoot {
         self.memory.before_doorbell();
         self.management_status = None;
         self.management_pending = true;
-        let next = write.wrapping_add(1);
+        let next = receipt.cursor.wrapping_add(1);
         self.management_queue = Some((queue, next));
-        self.write(0x460, (u32::from(queue) << 16) | u32::from(next))
+        let res = self.write(0x460, (u32::from(queue) << 16) | u32::from(next));
+        if res.is_ok() {
+            let _ = crate::derpl_bridge::dma_tx_publish(1, self.tx_epoch, next);
+        } else {
+            let _ = crate::derpl_bridge::dma_tx_stop(1, self.tx_epoch, false);
+        }
+        res
     }
 
     fn enqueue_data_tx(&mut self, channel: u8, frame: &[u8], frame_count: u8, ipv4_l4_csum: bool) -> Result<(), Error> {
@@ -1804,8 +1834,20 @@ impl WifiBoot {
             self.legacy_tlc_v4,
             ipv4_l4_csum,
         ).ok_or(Error::Config)?;
-        transfer.header[54..56].copy_from_slice(&(self.data_tx_sequence << 4).to_le_bytes());
+        let sn = self.data_tx_sequence;
+        transfer.header[54..56].copy_from_slice(&(sn << 4).to_le_bytes());
         self.data_tx_sequence = self.data_tx_sequence.wrapping_add(1) & 0xfff;
+        self.tx_tag = self.tx_tag.wrapping_add(1).max(1);
+        let receipt = crate::derpl_bridge::dma_tx_submit(
+            0,
+            self.tx_epoch,
+            self.tx_tag,
+            sn,
+            frame_count.max(1),
+        );
+        if receipt.tag == 0 {
+            return Err(Error::Backend);
+        }
         self.write_tx_dma(
             transfer.packet_offset,
             &transfer.header[..transfer.header_len],
@@ -1815,11 +1857,7 @@ impl WifiBoot {
             transfer.count,
             frame.len() as u16,
         )?;
-        let slot_idx = usize::from(write) & (aluminos_iwlwifi::context::DATA_TFD_ENTRIES - 1);
-        if let Some(slot) = self.data_slot_frames.get_mut(slot_idx) {
-            *slot = frame_count;
-        }
-        let next = write.wrapping_add(1);
+        let next = receipt.cursor.wrapping_add(1);
         self.data_queue = Some((queue, next));
         self.data_inflight += 1;
         Ok(())
@@ -1828,7 +1866,13 @@ impl WifiBoot {
     fn ring_data_doorbell(&mut self) -> Result<(), Error> {
         let (queue, write) = self.data_queue.ok_or(Error::Config)?;
         self.memory.before_doorbell();
-        self.write(0x460, (u32::from(queue) << 16) | u32::from(write))
+        let res = self.write(0x460, (u32::from(queue) << 16) | u32::from(write));
+        if res.is_ok() {
+            let _ = crate::derpl_bridge::dma_tx_publish(0, self.tx_epoch, write);
+        } else {
+            let _ = crate::derpl_bridge::dma_tx_stop(0, self.tx_epoch, false);
+        }
+        res
     }
 
     fn allocate_scd_queue(&mut self, host: &crate::acpi_host::BootstrapHost, payload: &[u8; 36]) -> Result<(u16, u16), Error> {
@@ -1850,6 +1894,12 @@ impl WifiBoot {
         if let Some(queue) = self.management_queue { return Ok(queue); }
         let payload = aluminos_iwlwifi::context::management_queue(self.memory.address().get(), 0).ok_or(Error::Bounds)?;
         let queue = self.allocate_scd_queue(host, &payload)?;
+        if self.tx_epoch == 0 {
+            self.tx_epoch = 1;
+        }
+        if !crate::derpl_bridge::dma_tx_open(1, self.tx_epoch, queue.0, queue.1) {
+            return Err(Error::Backend);
+        }
         self.management_queue = Some(queue);
         Ok(queue)
     }
@@ -1858,11 +1908,16 @@ impl WifiBoot {
         if let Some(queue) = self.data_queue { return Ok(queue); }
         let payload = aluminos_iwlwifi::context::data_queue(self.memory.address().get(), 0).ok_or(Error::Bounds)?;
         let queue = self.allocate_scd_queue(host, &payload)?;
+        if self.tx_epoch == 0 {
+            self.tx_epoch = 1;
+        }
+        if !crate::derpl_bridge::dma_tx_open(0, self.tx_epoch, queue.0, queue.1) {
+            return Err(Error::Backend);
+        }
         self.data_queue = Some(queue);
         self.data_tail = queue.1;
         self.data_inflight = 0;
         self.data_retired_pending = 0;
-        self.data_slot_frames = alloc::vec![1u8; aluminos_iwlwifi::context::DATA_TFD_ENTRIES];
         Ok(queue)
     }
 

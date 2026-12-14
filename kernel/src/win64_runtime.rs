@@ -5901,6 +5901,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     search_reset_all();
     let primary_exit_ev = fast_sync_alloc(FAST_KIND_MANUAL_EVENT, 0, 1).unwrap_or(0);
     crate::win64_multiprocess::init_primary(pid as u32, primary_exit_ev);
+    let _ = crate::win64_multiprocess::register_thread(pid as u32, tid);
     flush_stdout_batch(true);
     if let Some(reg_bytes) = read_ext4_file_opt("/native/win64/registry.bin") {
         let _ = crate::win64_registry::restore_snapshot(&reg_bytes);
@@ -11242,6 +11243,7 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
         };
         let va = addr as u64;
         let shard = sync_va_shard(va);
+        let slot = (((va >> 3) ^ (va >> 12)) as usize) & 1023;
         let deadline = if timeout_ms == INFINITE {
             None
         } else {
@@ -11250,20 +11252,45 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
                 .map(|e| Host::now_ns(e.host).saturating_add(u64::from(timeout_ms) * 1_000_000))
         };
         let observed = entry.epoch().load(Ordering::Acquire);
+        let seen_epoch = crate::derpl_bridge::wait_epoch(slot);
+        if !matches_now() {
+            return Some(false);
+        }
         ADDR_WAITERS[shard].0.fetch_add(1, Ordering::SeqCst);
-        sharded_register_waiter(&ADDR_WAIT_SHARDS, va, tid);
+        let spin_iters = if timeout_ms == 0 { 0 } else { ADAPTIVE_SYNC_SPIN_ITERS };
         let mut expired = false;
-        if matches_now() {
-            let spin_iters = if timeout_ms == 0 { 0 } else { ADAPTIVE_SYNC_SPIN_ITERS };
+        let mut park_cb = || -> u32 {
+            if !matches_now() {
+                return 2;
+            }
             if let Ok(home) = crate::browser_smp::homes().current() {
                 if win64_home_wait_adaptive(home, tid, &entry, observed, deadline, spin_iters)
                     == aluminos_scheduler::WaitResult::TimedOut
                 {
-                    expired = matches_now();
+                    if matches_now() {
+                        return 5;
+                    }
                 }
             }
+            if worker_exiting(tid) { 6 } else { 1 }
+        };
+        let rc = crate::derpl_bridge::wait_park(slot, tid, 0, seen_epoch, false, &mut park_cb);
+        if rc == 5 {
+            expired = true;
+        } else if rc == 3 {
+            // Slot saturated (>32 waiters in one hash bucket): fall back to overflow shard.
+            sharded_register_waiter(&ADDR_WAIT_SHARDS, va, tid);
+            if matches_now() {
+                if let Ok(home) = crate::browser_smp::homes().current() {
+                    if win64_home_wait_adaptive(home, tid, &entry, observed, deadline, spin_iters)
+                        == aluminos_scheduler::WaitResult::TimedOut
+                    {
+                        expired = matches_now();
+                    }
+                }
+            }
+            sharded_unregister_waiter(&ADDR_WAIT_SHARDS, va, tid);
         }
-        sharded_unregister_waiter(&ADDR_WAIT_SHARDS, va, tid);
         ADDR_WAITERS[shard].0.fetch_sub(1, Ordering::AcqRel);
         Some(expired)
     });
@@ -11279,7 +11306,13 @@ fn win32_wake_addr_single(addr: u64) {
     if ADDR_WAITERS[shard].0.load(Ordering::SeqCst) == 0 {
         return;
     }
+    let slot = (((addr >> 3) ^ (addr >> 12)) as usize) & 1023;
     crate::win64_extended::kernel(|_| {
+        let list = crate::derpl_bridge::wait_wake(slot, 0, 0, false);
+        let n = list.count.min(list.tids.len());
+        if n > 0 {
+            wake_tids(&list.tids[..n]);
+        }
         let woken = sharded_wake_waiters(&ADDR_WAIT_SHARDS, addr, false);
         wake_tids(&woken);
     });
@@ -11290,7 +11323,13 @@ fn win32_wake_addr_all(addr: u64) {
     if ADDR_WAITERS[shard].0.load(Ordering::SeqCst) == 0 {
         return;
     }
+    let slot = (((addr >> 3) ^ (addr >> 12)) as usize) & 1023;
     crate::win64_extended::kernel(|_| {
+        let list = crate::derpl_bridge::wait_wake(slot, 0, 0, true);
+        let n = list.count.min(list.tids.len());
+        if n > 0 {
+            wake_tids(&list.tids[..n]);
+        }
         let woken = sharded_wake_waiters(&ADDR_WAIT_SHARDS, addr, true);
         wake_tids(&woken);
     });

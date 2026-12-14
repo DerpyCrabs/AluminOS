@@ -33,13 +33,19 @@ mod dma_rings_ffi {
     include!(concat!(env!("OUT_DIR"), "/dma_rings_ffi.rs"));
 }
 
-pub(crate) use scheduler_sync_ffi::Apc;
+pub(crate) use scheduler_sync_ffi::{Apc, Entity as SchedEntity, WakeList as SchedWakeList};
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
 pub(crate) use page_cache_ffi::CacheStats as PageCacheStats;
 pub(crate) use va_folio_ffi::{Budget as VfBudget, Va as VfVa};
-pub(crate) use win64_pipes_ffi::{Exit as WpipeExit, Target as WpipeTarget};
-pub(crate) use dma_rings_ffi::{RxFrame as DmaRxFrame, RxState as DmaRxState};
+pub(crate) use win64_pipes_ffi::{
+    Completion as WpipeCompletion, Create as WpipeCreate, Exit as WpipeExit, Info as WpipeInfo,
+    Request as WpipeRequest, Step as WpipeStep, Target as WpipeTarget,
+};
+pub(crate) use dma_rings_ffi::{
+    NvmeReceipt as DmaNvmeReceipt, RxFrame as DmaRxFrame, RxState as DmaRxState,
+    Ticket as DmaBlockTicket, TxReceipt as DmaTxReceipt,
+};
 
 /// Non-returning trap entry required by freestanding DerpL libraries.
 /// Terminates via the kernel's non-allocating, non-unwinding fatal path.
@@ -66,6 +72,50 @@ pub(crate) fn apc_queue(slot: usize, owner: u64, item: Apc) -> bool {
 
 pub(crate) fn apc_retire(slot: usize, owner: u64) -> bool {
     scheduler_sync_ffi::alum_apc_retire(slot, owner)
+}
+
+#[allow(dead_code)]
+pub(crate) fn rq_enqueue(cpu: usize, entity: SchedEntity, waking: bool) -> bool {
+    scheduler_sync_ffi::alum_rq_enqueue(cpu, entity, waking)
+}
+
+#[allow(dead_code)]
+pub(crate) fn rq_pick(cpu: usize, critical_budget: bool) -> u64 {
+    scheduler_sync_ffi::alum_rq_pick(cpu, critical_budget)
+}
+
+#[allow(dead_code)]
+pub(crate) fn rq_finish(cpu: usize, elapsed_ns: u64, sleep: bool) -> SchedEntity {
+    scheduler_sync_ffi::alum_rq_finish(cpu, elapsed_ns, sleep)
+}
+
+pub(crate) fn wait_epoch(slot: usize) -> u64 {
+    scheduler_sync_ffi::alum_wait_epoch(slot)
+}
+
+pub(crate) fn wait_wake(slot: usize, tid: u64, mode: u32, all: bool) -> SchedWakeList {
+    scheduler_sync_ffi::alum_wake(slot, tid, mode, all)
+}
+
+pub(crate) fn wait_park<P: FnMut() -> u32>(
+    slot: usize,
+    tid: u64,
+    mode: u32,
+    seen: u64,
+    try_only: bool,
+    park: &mut P,
+) -> u32 {
+    unsafe extern "C" fn trampoline<P: FnMut() -> u32>(ctx: u64) -> u32 {
+        // SAFETY: `ctx` points to the live stack-pinned `park` closure for the
+        // synchronous duration of `alum_wait`.
+        let cb = unsafe { &mut *(ctx as *mut P) };
+        cb()
+    }
+    let ctx = (park as *mut P) as u64;
+    // SAFETY: `trampoline` and `ctx` remain valid for the synchronous `alum_wait` call.
+    unsafe {
+        scheduler_sync_ffi::alum_wait(slot, tid, mode, seen, try_only, ctx, Some(trampoline::<P>))
+    }
 }
 
 pub(crate) fn alertable_wait<P, I>(
@@ -155,10 +205,46 @@ pub(crate) fn wnio_spans(first: u32, second: u32, offset: u32, want: u32) -> Opt
     (rc == 0).then_some(out)
 }
 
-#[allow(dead_code)]
 pub(crate) fn wnio_send_cursor(sent: u32, total: u32, queued: u32, window: u32) -> Option<u32> {
     let next = win64_net_io_ffi::wnio_send_cursor(sent, total, queued, window);
     (next != u32::MAX).then_some(next)
+}
+
+pub(crate) fn wnio_open_socket(pid: u32, socket: u64, family: u32, udp: bool) -> u32 {
+    win64_net_io_ffi::wnio_open_socket(pid, socket, family, udp)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wnio_set_modes(pid: u32, socket: u64, modes: u32) -> u32 {
+    win64_net_io_ffi::wnio_set_modes(pid, socket, modes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wnio_bind_port(pid: u32, socket: u64, port: u64, key: u64) -> u32 {
+    win64_net_io_ffi::wnio_bind_port(pid, socket, port, key)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wnio_change(pid: u32, socket: u64, next: u32) -> u32 {
+    win64_net_io_ffi::wnio_change(pid, socket, next)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wnio_cancel_io(pid: u32, socket: u64, over: u64, tid: u32) -> u32 {
+    win64_net_io_ffi::wnio_cancel_io(pid, socket, over, tid)
+}
+
+pub(crate) fn wnio_retire_thread(pid: u32, tid: u32) -> u32 {
+    win64_net_io_ffi::wnio_retire_thread(pid, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wnio_retire_process(pid: u32) -> u32 {
+    win64_net_io_ffi::wnio_retire_process(pid)
+}
+
+pub(crate) fn wnio_close_socket(pid: u32, socket: u64) -> u32 {
+    win64_net_io_ffi::wnio_close_socket(pid, socket)
 }
 
 // ============================================================================
@@ -351,6 +437,115 @@ pub(crate) fn wpipe_retire_thread(tid: u64) -> WpipeExit {
     win64_pipes_ffi::wpipe_retire_thread(tid)
 }
 
+pub(crate) fn wpipe_retire_pipe_io(tid: u64) -> WpipeExit {
+    win64_pipes_ffi::wpipe_retire_pipe_io(tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_reap_child(pid: u32) -> u32 {
+    win64_pipes_ffi::wpipe_reap_child(pid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_create_pipe(create: WpipeCreate) -> Result<u64, u32> {
+    let mut handle = 0u64;
+    let err = win64_pipes_ffi::wpipe_create_pipe(create, &mut handle);
+    if err == 0 { Ok(handle) } else { Err(err) }
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_open_client(pid: u32, name: u64, access: u32, flags: u32) -> Result<u64, u32> {
+    let mut handle = 0u64;
+    let err = win64_pipes_ffi::wpipe_open_client(pid, name, access, flags, &mut handle);
+    if err == 0 { Ok(handle) } else { Err(err) }
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_duplicate_pipe(
+    src: u32,
+    h: u64,
+    dst: u32,
+    rights: u32,
+    inherit: bool,
+    options: u32,
+    inherited: bool,
+) -> Result<u64, u32> {
+    let mut out = 0u64;
+    let err = win64_pipes_ffi::wpipe_duplicate_pipe(
+        src, h, dst, rights, inherit, options, inherited, &mut out,
+    );
+    if err == 0 { Ok(out) } else { Err(err) }
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_submit_io(req: WpipeRequest) -> Result<u64, u32> {
+    let mut ticket = 0u64;
+    let err = win64_pipes_ffi::wpipe_submit_io(req, &mut ticket);
+    if err == 0 { Ok(ticket) } else { Err(err) }
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_disconnect_pipe(pid: u32, h: u64) -> u32 {
+    win64_pipes_ffi::wpipe_disconnect_pipe(pid, h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_pipe_info(pid: u32, h: u64) -> WpipeInfo {
+    win64_pipes_ffi::wpipe_pipe_info(pid, h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_configure_pipe(
+    pid: u32,
+    h: u64,
+    modes: u32,
+    mask: u32,
+    flags: u32,
+    mode: u32,
+) -> u32 {
+    win64_pipes_ffi::wpipe_configure_pipe(pid, h, modes, mask, flags, mode)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_close_pipe(pid: u32, h: u64) -> u32 {
+    win64_pipes_ffi::wpipe_close_pipe(pid, h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_cancel_io(pid: u32, h: u64, over: u64, tid: u64) -> u32 {
+    win64_pipes_ffi::wpipe_cancel_io(pid, h, over, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_progress(ticket: u64, immediate: bool) -> WpipeStep {
+    win64_pipes_ffi::wpipe_progress(ticket, immediate)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_io_status(pid: u32, h: u64, over: u64) -> WpipeCompletion {
+    win64_pipes_ffi::wpipe_io_status(pid, h, over)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_claim(ticket: u64) -> WpipeCompletion {
+    win64_pipes_ffi::wpipe_claim(ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_ack(ticket: u64) -> bool {
+    win64_pipes_ffi::wpipe_ack(ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_notification_modes(pid: u32, h: u64, modes: u32) -> u32 {
+    win64_pipes_ffi::wpipe_notification_modes(pid, h, modes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wpipe_sync_step(pid: u32, h: u64, op: u32, length: u32, waiting: bool) -> WpipeStep {
+    win64_pipes_ffi::wpipe_sync_step(pid, h, op, length, waiting)
+}
+
 // ============================================================================
 // dma_rings: IRQ-safe DerpL 802.11 BA RX reorder window (0 unsafe FFI)
 // ============================================================================
@@ -394,4 +589,127 @@ pub(crate) fn dma_rx_close(id: usize, epoch: u64, discard: bool) -> bool {
 
 pub(crate) fn dma_rx_pop(id: usize, epoch: u64) -> DmaRxFrame {
     dma_rings_ffi::dma_rx_pop(id, epoch)
+}
+
+pub(crate) fn dma_tx_open(lane: usize, epoch: u64, queue: u16, cursor: u16) -> bool {
+    dma_rings_ffi::dma_tx_open(lane, epoch, queue, cursor)
+}
+
+pub(crate) fn dma_tx_submit(
+    lane: usize,
+    epoch: u64,
+    tag: u64,
+    sn: u16,
+    frames: u8,
+) -> DmaTxReceipt {
+    dma_rings_ffi::dma_tx_submit(lane, epoch, tag, sn, frames)
+}
+
+pub(crate) fn dma_tx_publish(lane: usize, epoch: u64, next: u16) -> bool {
+    dma_rings_ffi::dma_tx_publish(lane, epoch, next)
+}
+
+pub(crate) fn dma_tx_report(
+    lane: usize,
+    epoch: u64,
+    queue: u16,
+    next: u16,
+    base: u16,
+    bitmap: u64,
+) -> usize {
+    dma_rings_ffi::dma_tx_report(lane, epoch, queue, next, base, bitmap)
+}
+
+pub(crate) fn dma_tx_stop(lane: usize, epoch: u64, fenced: bool) -> bool {
+    dma_rings_ffi::dma_tx_stop(lane, epoch, fenced)
+}
+
+pub(crate) fn dma_tx_pop(lane: usize, epoch: u64) -> DmaTxReceipt {
+    dma_rings_ffi::dma_tx_pop(lane, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_nv_open(q: usize, epoch: u64, depth: usize) -> bool {
+    dma_rings_ffi::dma_nv_open(q, epoch, depth)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_nv_submit(
+    q: usize,
+    epoch: u64,
+    tag: u64,
+    sector: u64,
+    sectors: u32,
+) -> DmaNvmeReceipt {
+    dma_rings_ffi::dma_nv_submit(q, epoch, tag, sector, sectors)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_nv_publish(q: usize, epoch: u64, tail: usize) -> bool {
+    dma_rings_ffi::dma_nv_publish(q, epoch, tail)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_nv_complete(
+    q: usize,
+    epoch: u64,
+    index: usize,
+    phase: bool,
+    sqid: usize,
+    sq_head: usize,
+    cid: u16,
+) -> DmaNvmeReceipt {
+    dma_rings_ffi::dma_nv_complete(q, epoch, index, phase, sqid, sq_head, cid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_nv_stop(q: usize, epoch: u64, fenced: bool) -> bool {
+    dma_rings_ffi::dma_nv_stop(q, epoch, fenced)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_nv_drain(q: usize, epoch: u64) -> DmaNvmeReceipt {
+    dma_rings_ffi::dma_nv_drain(q, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_block_open(
+    ch: usize,
+    epoch: u64,
+    depth: usize,
+    capacity: u64,
+    limit: u32,
+) -> bool {
+    dma_rings_ffi::dma_block_open(ch, epoch, depth, capacity, limit)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_block_submit(
+    ch: usize,
+    epoch: u64,
+    op: u32,
+    sector: u64,
+    sectors: u32,
+) -> DmaBlockTicket {
+    dma_rings_ffi::dma_block_submit(ch, epoch, op, sector, sectors)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_block_take(ch: usize, epoch: u64, peek: bool) -> DmaBlockTicket {
+    dma_rings_ffi::dma_block_take(ch, epoch, peek)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_block_finish(ch: usize, epoch: u64, ticket: DmaBlockTicket) -> bool {
+    dma_rings_ffi::dma_block_finish(ch, epoch, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_block_poll(ch: usize, epoch: u64, peek: bool) -> DmaBlockTicket {
+    dma_rings_ffi::dma_block_poll(ch, epoch, peek)
+}
+
+#[allow(dead_code)]
+pub(crate) fn dma_block_close(ch: usize, epoch: u64) -> bool {
+    dma_rings_ffi::dma_block_close(ch, epoch)
 }

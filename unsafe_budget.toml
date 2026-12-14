@@ -562,4 +562,4 @@ version = 1
 "kernel/src/linux_runtime.rs" = 39
 
 # Formally verified freestanding DerpL kernel module FFI bridge (derp_trap + C ABI calls + synchronous trampolines).
-"kernel/src/derpl_bridge.rs" = 10
+"kernel/src/derpl_bridge.rs" = 13
