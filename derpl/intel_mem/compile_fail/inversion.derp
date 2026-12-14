@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ im_va_stop };
+
+static TRANSPORT: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005. No VA teardown under the CTB rank.
+@max_stack(4096)
+fn invert() -> bool can(LockLevel <= 3) {
+    return TRANSPORT.with::[bool](|inout n| im_va_stop(0usize, 1u64, false));
+}

@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ ws_reset_event };
+static INNER: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. Same-rank table access is forbidden.
+@max_stack(4096)
+fn reenter() -> u32 can(LockLevel <= 1) {
+    return INNER.with::[u32](|inout h| { return ws_reset_event(1u32, h); });
+}

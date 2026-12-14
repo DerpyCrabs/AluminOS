@@ -1,0 +1,8 @@
+import render.{ BufferLease };
+
+// DL3102
+@max_stack(4096)
+fn twice(own lease: BufferLease, finish: fn(own BufferLease)) {
+    finish(move lease);
+    finish(move lease);
+}

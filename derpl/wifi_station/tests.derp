@@ -1,0 +1,333 @@
+import std.linux.thread.{ ThreadGroup };
+import c_abi.{ wst_begin, wst_phase, wst_authenticated, wst_associated, wst_notification,
+    wst_associated_beacon, wst_expire, wst_m1, wst_m3, wst_authorize, wst_rekey, wst_rx, wst_floor,
+    wst_ba_reserve, wst_ba_bind, wst_ba_lookup, wst_ba_release, wst_disconnect, wst_finish };
+import baid.{ successor, NONE };
+import security.{ MAX_PN };
+
+@max_stack(4096)
+fn start() -> u64 can(Panic, LockLevel <= 3) {
+    let e = wst_begin(42u64, 1u64, 90u64);
+    assert(e != 0u64);
+    assert_eq(wst_phase(e), 1u32);
+    return e;
+}
+
+@max_stack(4096)
+fn join(e: u64) can(Panic, LockLevel <= 3) {
+    assert(wst_authenticated(e));
+    assert(wst_associated(e, 2007u32));
+    assert(wst_m1(e, 5u64));
+}
+
+@max_stack(4096)
+fn connected() -> u64 can(Panic, LockLevel <= 3) {
+    let e = start();
+    join(e);
+    let g = e * 10u64;
+    assert(wst_m3(e, 6u64, g, g, 2u32, 77u64));
+    assert(wst_authorize(e, 6u64, true, true, true));
+    return e;
+}
+
+@max_stack(4096)
+fn stop(e: u64) can(Panic, LockLevel <= 3) {
+    assert(wst_disconnect(e));
+    assert(wst_finish(e));
+    assert_eq(wst_phase(e), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn phases_and_abort() can(Panic, LockLevel <= 3) {
+    assert_eq(successor(u64.MAX - 1u64), u64.MAX);
+    assert_eq(successor(u64.MAX), 0u64);
+    assert_eq(wst_begin(0u64, 1u64, 2u64), 0u64);
+    assert_eq(wst_begin(42u64, 1u64, 1u64), 0u64);
+    let e = start();
+    assert_eq(wst_begin(42u64, 0u64, 5u64), 0u64);
+    assert(!wst_associated(e, 1u32));
+    assert(!wst_finish(e));
+    assert(!wst_m1(e, 0u64));
+    assert(wst_authenticated(e));
+    assert_eq(wst_phase(e), 2u32);
+    assert(!wst_authenticated(e));
+    assert(!wst_associated(e, 0u32));
+    assert(!wst_associated(e, 2008u32));
+    assert(wst_associated(e, 1u32));
+    assert_eq(wst_phase(e), 3u32);
+    assert(!wst_associated(e, 1u32));
+    stop(e);
+    let next = start();
+    assert(next > e);
+    assert(!wst_authenticated(e));
+    stop(next);
+}
+
+@test
+@max_stack(4096)
+fn m3_and_firmware_receipts() can(Panic, LockLevel <= 3) {
+    let e = start();
+    let g = e * 10u64;
+    assert(wst_authenticated(e));
+    assert(wst_associated(e, 1u32));
+    assert(!wst_m3(e, 6u64, g, g, 0u32, 0u64));
+    assert(wst_m1(e, 5u64));
+    assert(!wst_m1(e, 4u64));
+    assert(!wst_m3(e, 5u64, g, g, 2u32, 0u64));
+    assert(!wst_m3(e, 6u64, g, g, 4u32, 0u64));
+    assert(!wst_m3(e, 6u64, g, g, 2u32, MAX_PN + 1u64));
+    assert(!wst_m3(e, 6u64, 0u64, g, 2u32, 0u64));
+    assert(!wst_authorize(e, 6u64, true, true, true));
+    assert(wst_m3(e, 6u64, g, g, 0u32, 9u64));
+    assert(!wst_m3(e, 6u64, g, g, 0u32, 9u64));
+    assert(!wst_m3(e, 7u64, g, g, 0u32, 0u64));
+    assert(!wst_authorize(e, 7u64, true, true, true));
+    assert(!wst_authorize(e, 6u64, false, true, true));
+    assert(!wst_authorize(e, 6u64, true, false, true));
+    assert(!wst_authorize(e, 6u64, true, true, false));
+    assert(!wst_rx(e, false, g, 0u32, 0usize, 1u64));
+    assert_eq(wst_ba_reserve(e, 0usize), 0u64);
+    assert(wst_authorize(e, 6u64, true, true, true));
+    assert_eq(wst_phase(e), 4u32);
+    assert(wst_rx(e, true, g, 0u32, 0usize, 10u64));
+    assert(!wst_authorize(e, 6u64, true, true, true));
+    assert_eq(wst_floor(e, true, g, 0u32, 0usize), 10u64);
+    assert_eq(wst_floor(e, false, g, 0u32, 0usize), 0u64);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn beacon_is_one_shot() can(Panic, LockLevel <= 3) {
+    let e = start();
+    assert(!wst_notification(e, 2u64, 1u32, 1u32, 1u32, 0u32));
+    assert(!wst_notification(e, 3u64, 0u32, 1u32, 1u32, 1u32));
+    assert(wst_notification(e, 4u64, 0u32, 1u32, 1u32, 0u32));
+    assert(!wst_associated_beacon(e, 5u64, 42u64, 42u64));
+    join(e);
+    assert(!wst_associated_beacon(e, 6u64, 1u64, 42u64));
+    assert(!wst_associated_beacon(e, 7u64, 42u64, 1u64));
+    assert(wst_associated_beacon(e, 8u64, 42u64, 42u64));
+    assert(!wst_notification(e, 9u64, 0u32, 1u32, 1u32, 0u32));
+    assert(!wst_associated_beacon(e, 10u64, 42u64, 42u64));
+    assert(!wst_expire(e, 90u64));
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn expiry_and_stop_notice() can(Panic, LockLevel <= 3) {
+    let e = connected();
+    assert(wst_notification(e, 2u64, 0u32, 1u32, 1u32, 0u32));
+    assert(!wst_expire(e, 89u64));
+    assert(wst_expire(e, 90u64));
+    assert(!wst_expire(e, 91u64));
+    assert(!wst_associated_beacon(e, 91u64, 42u64, 42u64));
+    stop(e);
+    let n = connected();
+    assert(!wst_expire(e, u64.MAX));
+    assert(wst_notification(n, 2u64, 0u32, 1u32, 1u32, 0u32));
+    assert(wst_notification(n, 3u64, 0u32, 1u32, 0u32, 0u32));
+    assert(!wst_associated_beacon(n, 4u64, 42u64, 42u64));
+    stop(n);
+    let b = connected();
+    assert(wst_notification(b, 5u64, 0u32, 1u32, 1u32, 0u32));
+    assert(!wst_associated_beacon(b, 90u64, 42u64, 42u64));
+    stop(b);
+}
+
+@test
+@max_stack(4096)
+fn all_replay_lanes_and_48_bit_boundary() can(Panic, LockLevel <= 3) {
+    let e = connected();
+    let g = e * 10u64;
+    for tid in 0usize..16usize {
+        assert_eq(wst_floor(e, false, g, 0u32, tid), 0u64);
+        assert_eq(wst_floor(e, true, g, 2u32, tid), 77u64);
+        assert(!wst_rx(e, false, g, 0u32, tid, 0u64));
+        assert(!wst_rx(e, true, g, 2u32, tid, 77u64));
+        assert(wst_rx(e, false, g, 0u32, tid, 78u64));
+        assert(wst_rx(e, true, g, 2u32, tid, 78u64));
+        assert(!wst_rx(e, false, g, 0u32, tid, 78u64));
+        assert(!wst_rx(e, true, g, 2u32, tid, 1u64));
+        assert(!wst_rx(e, true, g, 1u32, tid, 79u64));
+        assert(!wst_rx(e, false, g, 0u32, tid, MAX_PN + 1u64));
+        assert_eq(wst_floor(e, false, g, 0u32, tid), 78u64);
+        assert(wst_rx(e, false, g, 0u32, tid, MAX_PN));
+        assert(!wst_rx(e, false, g, 0u32, tid, MAX_PN));
+    }
+    assert(!wst_rx(e, true, g, 2u32, 16usize, 79u64));
+    assert_eq(wst_floor(e, false, g, 0u32, usize.MAX), u64.MAX);
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn independent_rekey() can(Panic, LockLevel <= 3) {
+    let e = connected();
+    let g = e * 10u64;
+    let n = g + 1u64;
+    assert(wst_rx(e, false, g, 0u32, 5usize, 91u64));
+    assert(wst_rx(e, true, g, 2u32, 5usize, 88u64));
+    assert(!wst_rekey(e, true, g, g, 1u32, 0u64));
+    assert(!wst_rekey(e, true, g, g - 1u64, 2u32, 0u64));
+    assert(!wst_rekey(e, true, g, n, 4u32, 0u64));
+    assert(!wst_rekey(e, true, g, n, 3u32, MAX_PN + 1u64));
+    assert_eq(wst_floor(e, true, g, 2u32, 5usize), 88u64);
+    assert(wst_rekey(e, true, g, n, 3u32, 8u64));
+    assert(!wst_rekey(e, true, g, n + 1u64, 3u32, 0u64));
+    assert(!wst_rx(e, true, g, 2u32, 5usize, 89u64));
+    assert(!wst_rx(e, true, n, 2u32, 5usize, 89u64));
+    assert_eq(wst_floor(e, false, g, 0u32, 5usize), 91u64);
+    assert(!wst_rekey(e, false, g, n, 1u32, 0u64));
+    assert(!wst_rekey(e, false, g, n, 0u32, 1u64));
+    assert(wst_rekey(e, false, g, n, 0u32, 0u64));
+    for tid in 0usize..16usize {
+        assert_eq(wst_floor(e, true, n, 3u32, tid), 8u64);
+        assert_eq(wst_floor(e, false, n, 0u32, tid), 0u64);
+    }
+    assert(!wst_rx(e, false, g, 0u32, 5usize, 92u64));
+    assert(wst_rx(e, false, n, 0u32, 5usize, 1u64));
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn roam_rejects_old_events_and_key_serials() can(Panic, LockLevel <= 3) {
+    let old = connected();
+    let g = old * 10u64;
+    let t = wst_ba_reserve(old, 3usize);
+    assert(wst_ba_bind(old, 3usize, t, 0u32));
+    assert(wst_disconnect(old));
+    assert_eq(wst_phase(old), 5u32);
+    assert(!wst_rx(old, false, g, 0u32, 0usize, 9u64));
+    assert(!wst_finish(old));
+    assert(wst_ba_release(old, 3usize, t, 0u32));
+    assert(wst_finish(old));
+    let e = start();
+    let n = e * 10u64;
+    assert(e > old);
+    assert_eq(wst_phase(old), u32.MAX);
+    assert(!wst_notification(old, 3u64, 0u32, 1u32, 1u32, 0u32));
+    assert(!wst_expire(old, 90u64));
+    assert(!wst_disconnect(old));
+    join(e);
+    assert(!wst_m3(old, 6u64, n, n, 2u32, 0u64));
+    assert(!wst_m3(e, 6u64, g, n, 2u32, 0u64));
+    assert(!wst_m3(e, 6u64, n, g, 2u32, 0u64));
+    assert(wst_m3(e, 6u64, n, n, 2u32, 0u64));
+    assert(!wst_authorize(old, 6u64, true, true, true));
+    assert(wst_authorize(e, 6u64, true, true, true));
+    assert(!wst_rx(old, false, n, 0u32, 0usize, 9u64));
+    assert(!wst_rx(e, false, g, 0u32, 0usize, 9u64));
+    let next = wst_ba_reserve(e, 3usize);
+    assert(next > t);
+    assert(!wst_ba_bind(old, 3usize, next, 0u32));
+    assert(wst_ba_bind(e, 3usize, next, 0u32));
+    assert(!wst_ba_release(old, 3usize, next, 0u32));
+    assert(!wst_ba_release(e, 3usize, t, 0u32));
+    assert(wst_ba_release(e, 3usize, next, 0u32));
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn addba_retry_collision_and_cancel() can(Panic, LockLevel <= 3) {
+    let e = connected();
+    let g = e * 10u64;
+    assert_eq(wst_ba_reserve(e, 16usize), 0u64);
+    assert_eq(wst_ba_lookup(e, 16usize).baid, NONE);
+    assert_eq(wst_ba_lookup(e, 16usize).ticket, 0u64);
+    let a = wst_ba_reserve(e, 0usize);
+    assert(a != 0u64);
+    assert_eq(wst_ba_reserve(e, 0usize), 0u64);
+    assert(!wst_ba_bind(e, 0usize, a, 32u32));
+    assert(wst_ba_bind(e, 0usize, a, 31u32));
+    assert(!wst_ba_bind(e, 0usize, a, 30u32));
+    assert_eq(wst_ba_reserve(e, 0usize), 0u64);
+    let binding = wst_ba_lookup(e, 0usize);
+    assert_eq(binding.baid, 31u32);
+    assert_eq(binding.ticket, a);
+    let b = wst_ba_reserve(e, 15usize);
+    assert(!wst_ba_bind(e, 15usize, b, 31u32));
+    assert_eq(wst_ba_lookup(e, 15usize).baid, NONE);
+    assert(!wst_ba_release(e, 15usize, b, 31u32));
+    assert(wst_ba_release(e, 15usize, b, NONE));
+    assert(!wst_ba_release(e, 0usize, a, NONE));
+    assert(!wst_ba_release(e, 0usize, a, 1u32));
+    assert(!wst_rekey(e, false, g, g + 1u64, 0u32, 0u64));
+    assert(wst_ba_release(e, 0usize, a, 31u32));
+    assert(!wst_ba_release(e, 0usize, a, 31u32));
+    let c = wst_ba_reserve(e, 0usize);
+    assert(c > b);
+    assert(wst_ba_bind(e, 0usize, c, 31u32));
+    assert(!wst_ba_release(e, 0usize, a, 31u32));
+    assert(wst_ba_release(e, 0usize, c, 31u32));
+    assert(wst_rekey(e, false, g, g + 1u64, 0u32, 0u64));
+    stop(e);
+}
+
+@test
+@max_stack(4096)
+fn teardown_enumerates_all_tids_including_late_completion() can(Panic, LockLevel <= 3) {
+    let e = connected();
+    for tid in 0usize..16usize {
+        let t = wst_ba_reserve(e, tid);
+        assert(t > 0u64);
+        if tid != 15usize { assert(wst_ba_bind(e, tid, t, (tid as u32) * 2u32)); }
+    }
+    assert(wst_disconnect(e));
+    assert(!wst_disconnect(e));
+    assert_eq(wst_begin(12u64, 0u64, 1u64), 0u64);
+    for tid in 0usize..16usize {
+        assert(!wst_finish(e));
+        let t = wst_ba_lookup(e, tid).ticket;
+        assert(t > 0u64);
+        let id = (tid as u32) * 2u32;
+        if tid == 15usize {
+            assert_eq(wst_ba_lookup(e, tid).baid, NONE);
+            assert(wst_ba_bind(e, tid, t, id));
+        }
+        assert_eq(wst_ba_lookup(e, tid).baid, id);
+        assert(wst_ba_release(e, tid, t, id));
+        assert_eq(wst_ba_lookup(e, tid).ticket, 0u64);
+        assert_eq(wst_ba_reserve(e, tid), 0u64);
+    }
+    assert(wst_finish(e));
+}
+
+static START: AtomicBool = AtomicBool.new(false);
+static PACKETS: AtomicU32 = AtomicU32.new(0u32);
+static REQUESTS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn contender(own e: u64) can(LockLevel <= 3) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    if wst_rx(e, false, e * 10u64, 0u32, 7usize, 5u64) {
+        let _ = PACKETS.fetch_add(1u32, Ordering.AcqRel);
+    }
+    if wst_ba_reserve(e, 7usize) != 0u64 {
+        let _ = REQUESTS.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_duplicate_indications() can(Panic, LockLevel <= 3, Alloc, Block) {
+    let e = connected();
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        match group.start::[u64](e, contender) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(PACKETS.load(Ordering.Acquire), 1u32);
+    assert_eq(REQUESTS.load(Ordering.Acquire), 1u32);
+    let ticket = wst_ba_lookup(e, 7usize).ticket;
+    assert(wst_ba_release(e, 7usize, ticket, NONE));
+    stop(e);
+}

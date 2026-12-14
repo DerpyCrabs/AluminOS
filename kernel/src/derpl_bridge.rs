@@ -53,6 +53,31 @@ mod mem_frames_ffi {
     include!(concat!(env!("OUT_DIR"), "/mem_frames_ffi.rs"));
 }
 
+#[allow(dead_code, non_camel_case_types)]
+mod win64_audio_ring_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_audio_ring_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod wifi_station_ffi {
+    include!(concat!(env!("OUT_DIR"), "/wifi_station_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_sync_objects_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_sync_objects_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_jobs_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_jobs_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod intel_mem_ffi {
+    include!(concat!(env!("OUT_DIR"), "/intel_mem_ffi.rs"));
+}
+
 pub(crate) use scheduler_sync_ffi::{Apc, Entity as SchedEntity, WakeList as SchedWakeList};
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
@@ -80,6 +105,25 @@ pub(crate) use win64_window_ffi::{
 #[allow(unused_imports)]
 pub(crate) use mem_frames_ffi::{
     Counts as MfCounts, Mapping as MfMapping, Section as MfSection,
+};
+#[allow(unused_imports)]
+pub(crate) use win64_audio_ring_ffi::{
+    Header as WaHeader, Snapshot as WaSnapshot, Span as WaSpan,
+};
+#[allow(unused_imports)]
+pub(crate) use wifi_station_ffi::BaBinding as WstBaBinding;
+#[allow(unused_imports)]
+pub(crate) use win64_sync_objects_ffi::{
+    Create as WsCreate, Handles as WsHandles, Poll as WsPoll, Wakes as WsWakes,
+};
+#[allow(unused_imports)]
+pub(crate) use win64_jobs_ffi::{
+    Info as WjInfo, JobList as WjJobList, Limits as WjLimits, Notice as WjNotice,
+};
+#[allow(unused_imports)]
+pub(crate) use intel_mem_ffi::{
+    Completion as ImCompletion, Descriptor as ImDescriptor, Plan as ImPlan, Reply as ImReply,
+    Request as ImRequest, State as ImState, Va as ImVa, Word as ImWord,
 };
 
 /// Non-returning trap entry required by freestanding DerpL libraries.
@@ -1116,4 +1160,525 @@ pub(crate) fn mf_shootdown_ack(cpu_mask: u64, epoch: u64) -> bool {
 #[allow(dead_code)]
 pub(crate) fn mf_pop_reclaimable() -> MfMapping {
     mem_frames_ffi::mf_pop_reclaimable()
+}
+
+// ============================================================================
+// win64_audio_ring: IRQ-safe DerpL WASAPI & waveOut ring/clock/lease core
+// ============================================================================
+
+pub(crate) fn wa_open(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_open(i, epoch)
+}
+
+pub(crate) fn wa_initialize(i: usize, epoch: u64, capacity: u32) -> u32 {
+    win64_audio_ring_ffi::wa_initialize(i, epoch, capacity)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_state(i: usize, epoch: u64) -> WaSnapshot {
+    win64_audio_ring_ffi::wa_state(i, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_get_buffer(i: usize, epoch: u64, frames: u32) -> WaSpan {
+    win64_audio_ring_ffi::wa_get_buffer(i, epoch, frames)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_release_buffer(i: usize, epoch: u64, ticket: u64, written: u32) -> u32 {
+    win64_audio_ring_ffi::wa_release_buffer(i, epoch, ticket, written)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_begin_read(i: usize, epoch: u64, demand: u32) -> WaSpan {
+    win64_audio_ring_ffi::wa_begin_read(i, epoch, demand)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_finish_read(i: usize, epoch: u64, ticket: u64, accepted: u32) -> u32 {
+    win64_audio_ring_ffi::wa_finish_read(i, epoch, ticket, accepted)
+}
+
+pub(crate) fn wa_start(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_start(i, epoch)
+}
+
+pub(crate) fn wa_stop(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_stop(i, epoch)
+}
+
+pub(crate) fn wa_reset(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_reset(i, epoch)
+}
+
+pub(crate) fn wa_close(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_close(i, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_open(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_wave_open(i, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_prepare(i: usize, epoch: u64, key: u64, bytes: u32) -> WaHeader {
+    win64_audio_ring_ffi::wa_wave_prepare(i, epoch, key, bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_unprepare(i: usize, epoch: u64, key: u64) -> WaHeader {
+    win64_audio_ring_ffi::wa_wave_unprepare(i, epoch, key)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_write(i: usize, epoch: u64, key: u64, bytes: u32) -> WaHeader {
+    win64_audio_ring_ffi::wa_wave_write(i, epoch, key, bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_query(i: usize, epoch: u64, key: u64) -> WaHeader {
+    win64_audio_ring_ffi::wa_wave_query(i, epoch, key)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_complete(i: usize, epoch: u64, ticket: u64) -> u32 {
+    win64_audio_ring_ffi::wa_wave_complete(i, epoch, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_reset(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_wave_reset(i, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_close(i: usize, epoch: u64) -> u32 {
+    win64_audio_ring_ffi::wa_wave_close(i, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wa_wave_take_done(i: usize, epoch: u64) -> WaHeader {
+    win64_audio_ring_ffi::wa_wave_take_done(i, epoch)
+}
+
+// ============================================================================
+// wifi_station: IRQ-safe DerpL iwlwifi association, CCMP replay & BAID core
+// ============================================================================
+
+pub(crate) fn wst_begin(bssid: u64, now: u64, deadline: u64) -> u64 {
+    wifi_station_ffi::wst_begin(bssid, now, deadline)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_phase(epoch: u64) -> u32 {
+    wifi_station_ffi::wst_phase(epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_authenticated(epoch: u64) -> bool {
+    wifi_station_ffi::wst_authenticated(epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_associated(epoch: u64, aid: u32) -> bool {
+    wifi_station_ffi::wst_associated(epoch, aid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_notification(
+    epoch: u64,
+    now: u64,
+    link: u32,
+    status: u32,
+    start: u32,
+    config: u32,
+) -> bool {
+    wifi_station_ffi::wst_notification(epoch, now, link, status, start, config)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_associated_beacon(epoch: u64, now: u64, sender: u64, bssid: u64) -> bool {
+    wifi_station_ffi::wst_associated_beacon(epoch, now, sender, bssid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_expire(epoch: u64, now: u64) -> bool {
+    wifi_station_ffi::wst_expire(epoch, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_m1(epoch: u64, replay: u64) -> bool {
+    wifi_station_ffi::wst_m1(epoch, replay)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_m3(
+    epoch: u64,
+    replay: u64,
+    ptk: u64,
+    gtk: u64,
+    index: u32,
+    rsc: u64,
+) -> bool {
+    wifi_station_ffi::wst_m3(epoch, replay, ptk, gtk, index, rsc)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_authorize(
+    epoch: u64,
+    replay: u64,
+    m4_ok: bool,
+    ptk_ok: bool,
+    gtk_ok: bool,
+) -> bool {
+    wifi_station_ffi::wst_authorize(epoch, replay, m4_ok, ptk_ok, gtk_ok)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_rekey(
+    epoch: u64,
+    group: bool,
+    previous: u64,
+    serial: u64,
+    index: u32,
+    rsc: u64,
+) -> bool {
+    wifi_station_ffi::wst_rekey(epoch, group, previous, serial, index, rsc)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_rx(
+    epoch: u64,
+    group: bool,
+    serial: u64,
+    index: u32,
+    tid: usize,
+    pn: u64,
+) -> bool {
+    wifi_station_ffi::wst_rx(epoch, group, serial, index, tid, pn)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_floor(epoch: u64, group: bool, serial: u64, index: u32, tid: usize) -> u64 {
+    wifi_station_ffi::wst_floor(epoch, group, serial, index, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_ba_reserve(epoch: u64, tid: usize) -> u64 {
+    wifi_station_ffi::wst_ba_reserve(epoch, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_ba_bind(epoch: u64, tid: usize, ticket: u64, baid: u32) -> bool {
+    wifi_station_ffi::wst_ba_bind(epoch, tid, ticket, baid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_ba_lookup(epoch: u64, tid: usize) -> WstBaBinding {
+    wifi_station_ffi::wst_ba_lookup(epoch, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wst_ba_release(epoch: u64, tid: usize, ticket: u64, baid: u32) -> bool {
+    wifi_station_ffi::wst_ba_release(epoch, tid, ticket, baid)
+}
+
+pub(crate) fn wst_disconnect(epoch: u64) -> bool {
+    wifi_station_ffi::wst_disconnect(epoch)
+}
+
+pub(crate) fn wst_finish(epoch: u64) -> bool {
+    wifi_station_ffi::wst_finish(epoch)
+}
+
+// ============================================================================
+// win64_sync_objects: IRQ-safe DerpL Win64 Event/Mutex/Semaphore/WaitAll core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn ws_create(c: WsCreate, out: &mut u64) -> u32 {
+    win64_sync_objects_ffi::ws_create(c, out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_open_named(pid: u32, name: u64, kind: u32, access: u32, out: &mut u64) -> u32 {
+    win64_sync_objects_ffi::ws_open_named(pid, name, kind, access, out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_duplicate_handle(
+    pid: u32,
+    h: u64,
+    dest: u32,
+    access: u32,
+    out: &mut u64,
+) -> u32 {
+    win64_sync_objects_ffi::ws_duplicate_handle(pid, h, dest, access, out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_pin_registered(pid: u32, h: u64, completion: bool, out: &mut u64) -> u32 {
+    win64_sync_objects_ffi::ws_pin_registered(pid, h, completion, out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_query_thread(pid: u32, h: u64, tid: &mut u64, code: &mut u32) -> u32 {
+    win64_sync_objects_ffi::ws_query_thread(pid, h, tid, code)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_probe_wait(
+    pid: u32,
+    tid: u64,
+    handles: &mut WsHandles,
+    count: u32,
+    wait_all: bool,
+) -> WsPoll {
+    win64_sync_objects_ffi::ws_probe_wait(pid, tid, handles, count, wait_all)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_arm_wait(
+    pid: u32,
+    tid: u64,
+    handles: &mut WsHandles,
+    count: u32,
+    wait_all: bool,
+) -> WsPoll {
+    win64_sync_objects_ffi::ws_arm_wait(pid, tid, handles, count, wait_all)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_finish_wait(pid: u32, tid: u64, cancel: bool) -> WsPoll {
+    win64_sync_objects_ffi::ws_finish_wait(pid, tid, cancel)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_close_handle(pid: u32, h: u64, wakes: &mut WsWakes) -> u32 {
+    win64_sync_objects_ffi::ws_close_handle(pid, h, wakes)
+}
+
+pub(crate) fn ws_retire_process(pid: u32) -> u32 {
+    win64_sync_objects_ffi::ws_retire_process(pid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_set_event(pid: u32, h: u64, wakes: &mut WsWakes) -> u32 {
+    win64_sync_objects_ffi::ws_set_event(pid, h, wakes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_pulse_event(pid: u32, h: u64, wakes: &mut WsWakes) -> u32 {
+    win64_sync_objects_ffi::ws_pulse_event(pid, h, wakes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_reset_event(pid: u32, h: u64) -> u32 {
+    win64_sync_objects_ffi::ws_reset_event(pid, h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_release_mutex(pid: u32, tid: u64, h: u64, wakes: &mut WsWakes) -> u32 {
+    win64_sync_objects_ffi::ws_release_mutex(pid, tid, h, wakes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn ws_release_semaphore(
+    pid: u32,
+    h: u64,
+    delta: u32,
+    previous: &mut u32,
+    wakes: &mut WsWakes,
+) -> u32 {
+    win64_sync_objects_ffi::ws_release_semaphore(pid, h, delta, previous, wakes)
+}
+
+pub(crate) fn ws_complete_thread(tid: u64, code: u32, wakes: &mut WsWakes) -> u32 {
+    win64_sync_objects_ffi::ws_complete_thread(tid, code, wakes)
+}
+
+// ============================================================================
+// win64_jobs: IRQ-safe DerpL Win64 job objects & commit accounting core
+// ============================================================================
+
+pub(crate) fn wj_reset() {
+    win64_jobs_ffi::wj_reset()
+}
+
+pub(crate) fn wj_create(owner: u32, out: &mut u64) -> u32 {
+    win64_jobs_ffi::wj_create(owner, out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wj_duplicate(owner: u32, h: u64, dest: u32, out: &mut u64) -> u32 {
+    win64_jobs_ffi::wj_duplicate(owner, h, dest, out)
+}
+
+pub(crate) fn wj_set_limits(owner: u32, h: u64, l: WjLimits) -> u32 {
+    win64_jobs_ffi::wj_set_limits(owner, h, l)
+}
+
+pub(crate) fn wj_query(owner: u32, h: u64) -> WjInfo {
+    win64_jobs_ffi::wj_query(owner, h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wj_process(pid: u32) -> WjInfo {
+    win64_jobs_ffi::wj_process(pid)
+}
+
+pub(crate) fn wj_contains(owner: u32, h: u64, pid: u32, yes: &mut bool) -> u32 {
+    win64_jobs_ffi::wj_contains(owner, h, pid, yes)
+}
+
+pub(crate) fn wj_associate(owner: u32, h: u64, port: u64, key: u64) -> u32 {
+    win64_jobs_ffi::wj_associate(owner, h, port, key)
+}
+
+pub(crate) fn wj_assign(owner: u32, h: u64, pid: u32) -> u32 {
+    win64_jobs_ffi::wj_assign(owner, h, pid)
+}
+
+pub(crate) fn wj_start(parent: u32, pid: u32, count: u32, list: &mut WjJobList) -> u32 {
+    win64_jobs_ffi::wj_start(parent, pid, count, list)
+}
+
+pub(crate) fn wj_terminate(owner: u32, h: u64, code: u32) -> u32 {
+    win64_jobs_ffi::wj_terminate(owner, h, code)
+}
+
+pub(crate) fn wj_close(owner: u32, h: u64) -> u32 {
+    win64_jobs_ffi::wj_close(owner, h)
+}
+
+pub(crate) fn wj_pop_kill_pid(code: &mut u32) -> u32 {
+    win64_jobs_ffi::wj_pop_kill_pid(code)
+}
+
+pub(crate) fn wj_pop_notice() -> WjNotice {
+    win64_jobs_ffi::wj_pop_notice()
+}
+
+pub(crate) fn wj_retire_process(pid: u32) -> u32 {
+    win64_jobs_ffi::wj_retire_process(pid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wj_reserve(pid: u32, kind: u32, key: u64, bytes: u64, ticket: &mut u64) -> u32 {
+    win64_jobs_ffi::wj_reserve(pid, kind, key, bytes, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wj_publish(pid: u32, ticket: u64) -> u32 {
+    win64_jobs_ffi::wj_publish(pid, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wj_rollback(pid: u32, ticket: u64) -> u32 {
+    win64_jobs_ffi::wj_rollback(pid, ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wj_release(pid: u32, kind: u32, key: u64, amount: u64) -> u32 {
+    win64_jobs_ffi::wj_release(pid, kind, key, amount)
+}
+
+pub(crate) fn wj_release_thread(pid: u32, tid: u64) -> u32 {
+    win64_jobs_ffi::wj_release_thread(pid, tid)
+}
+
+// ============================================================================
+// intel_mem: IRQ-safe DerpL Intel GGTT/PPGTT VA range & GuC CTB ring core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn im_va_open(vm: usize, epoch: u64, limit: u64) -> bool {
+    intel_mem_ffi::im_va_open(vm, epoch, limit)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_va_claim(
+    vm: usize,
+    epoch: u64,
+    owner: u64,
+    low: u64,
+    high: u64,
+    bytes: u64,
+    align: u64,
+    fixed: bool,
+) -> ImVa {
+    intel_mem_ffi::im_va_claim(vm, epoch, owner, low, high, bytes, align, fixed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_va_release(v: ImVa, fenced: bool) -> bool {
+    intel_mem_ffi::im_va_release(v, fenced)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_va_drain_owner(vm: usize, epoch: u64, owner: u64, fenced: bool) -> ImVa {
+    intel_mem_ffi::im_va_drain_owner(vm, epoch, owner, fenced)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_va_stop(vm: usize, epoch: u64, fenced: bool) -> bool {
+    intel_mem_ffi::im_va_stop(vm, epoch, fenced)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_va_drain(vm: usize, epoch: u64) -> ImVa {
+    intel_mem_ffi::im_va_drain(vm, epoch)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_open(
+    q: usize,
+    epoch: u64,
+    tx: u32,
+    rx: u32,
+    budget: u32,
+    padded: bool,
+) -> bool {
+    intel_mem_ffi::im_ct_open(q, epoch, tx, rx, budget, padded)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_send(
+    q: usize,
+    epoch: u64,
+    d: ImDescriptor,
+    r: ImRequest,
+    now: u64,
+) -> ImPlan {
+    intel_mem_ffi::im_ct_send(q, epoch, d, r, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_word(plan: ImPlan, offset: u32, payload: u32) -> ImWord {
+    intel_mem_ffi::im_ct_word(plan, offset, payload)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_receive(
+    q: usize,
+    epoch: u64,
+    d: ImDescriptor,
+    r: ImReply,
+    now: u64,
+) -> ImCompletion {
+    intel_mem_ffi::im_ct_receive(q, epoch, d, r, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_poll(q: usize, epoch: u64, now: u64) -> ImState {
+    intel_mem_ffi::im_ct_poll(q, epoch, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_stop(q: usize, epoch: u64, fenced: bool) -> bool {
+    intel_mem_ffi::im_ct_stop(q, epoch, fenced)
+}
+
+#[allow(dead_code)]
+pub(crate) fn im_ct_drain(q: usize, epoch: u64) -> ImCompletion {
+    intel_mem_ffi::im_ct_drain(q, epoch)
 }

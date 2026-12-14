@@ -1,0 +1,217 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+
+pub const MAX_PN: u64 = 281474976710655u64;
+const TIDS: usize = 16usize;
+const KEYS: usize = 2usize;
+
+pub linear struct AssocLease { epoch: u64 }
+pub linear struct KeyGeneration {
+    serial: u64,
+    index: u32,
+    last: [u64; TIDS],
+}
+enum Owner { Empty, Live(AssocLease) }
+enum Slot { Empty, Live(KeyGeneration) }
+struct Vault {
+    owner: Owner,
+    slots: [Slot; KEYS],
+    // Survives disassociation. A delayed install cannot recreate an old key.
+    high: [u64; KEYS],
+}
+
+@max_stack(4096)
+fn retire(own slot: Slot) {
+    match move slot {
+        Slot.Empty => {},
+        Slot.Live(key) => { let KeyGeneration { serial: _, index: _, last: _ } = move key; },
+    }
+}
+
+@max_stack(4096)
+fn end(own owner: Owner) {
+    match move owner {
+        Owner.Empty => {},
+        Owner.Live(lease) => { let AssocLease { epoch: _ } = move lease; },
+    }
+}
+
+@max_stack(4096)
+impl Vault {
+    pub fn dispose(own self) {
+        let Vault { owner, slots, high: _ } = move self;
+        for slot in move slots { retire(move slot); }
+        end(move owner);
+    }
+}
+
+static VAULT: IrqLinearOrderedMutex[Vault, 2] = IrqLinearOrderedMutex::[Vault, 2].new(Vault {
+        owner: Owner.Empty, slots: [Slot.Empty; KEYS], high: [0u64; KEYS],
+    });
+
+@max_stack(4096)
+fn owns(owner: Owner, epoch: u64) -> bool {
+    match owner {
+        Owner.Empty => return false,
+        Owner.Live(lease) => return lease.epoch == epoch,
+    }
+}
+
+@max_stack(4096)
+pub fn acquire(epoch: u64) -> bool can(LockLevel <= 2) {
+    return VAULT.with::[bool](|inout v| {
+            let owner = inout v.owner;
+            match move owner {
+                Owner.Live(lease) => { owner = Owner.Live(move lease); return false; },
+                Owner.Empty => { owner = Owner.Live(AssocLease { epoch: epoch }); return true; },
+            }
+        });
+}
+
+@max_stack(4096)
+fn clear(inout slot: Slot) {
+    retire(move slot);
+    slot = Slot.Empty;
+}
+
+@max_stack(4096)
+pub fn relinquish(epoch: u64) -> bool can(LockLevel <= 2) {
+    return VAULT.with::[bool](|inout v| {
+            if !owns(v.owner, epoch) { return false; }
+            for i in 0usize..KEYS { clear(inout v.slots[i]); }
+            let owner = inout v.owner;
+            end(move owner);
+            owner = Owner.Empty;
+            return true;
+        });
+}
+
+// One PTK (index 0) and one active GTK (two-bit index, including zero).
+@max_stack(4096)
+fn fresh(high: u64, serial: u64, group: bool, index: u32, rsc: u64) -> bool
+ensures(result == (serial > high && index < 4u32 && rsc <= MAX_PN &&
+    (group || (index == 0u32 && rsc == 0u64)))) {
+    return serial > high && index < 4u32 && rsc <= MAX_PN &&
+    (group || (index == 0u32 && rsc == 0u64));
+}
+
+@max_stack(4096)
+pub fn admissible(epoch: u64, ptk: u64, gtk: u64, index: u32, rsc: u64) -> bool can(LockLevel <= 2) {
+    return VAULT.with::[bool](|inout v| {
+            return owns(v.owner, epoch) && fresh(v.high[0], ptk, false, 0u32, 0u64) &&
+            fresh(v.high[1], gtk, true, index, rsc);
+        });
+}
+
+@max_stack(4096)
+fn seed(high: u64, serial: u64, index: u32, rsc: u64) -> KeyGeneration
+requires(serial > high && index < 4u32 && rsc <= MAX_PN)
+ensures(result.serial == serial && result.serial > high && result.index == index)
+ensures(result.last[0] == rsc)
+ensures(result.last[1] == rsc)
+ensures(result.last[2] == rsc)
+ensures(result.last[3] == rsc)
+ensures(result.last[4] == rsc)
+ensures(result.last[5] == rsc)
+ensures(result.last[6] == rsc)
+ensures(result.last[7] == rsc)
+ensures(result.last[8] == rsc)
+ensures(result.last[9] == rsc)
+ensures(result.last[10] == rsc)
+ensures(result.last[11] == rsc)
+ensures(result.last[12] == rsc)
+ensures(result.last[13] == rsc)
+ensures(result.last[14] == rsc)
+ensures(result.last[15] == rsc)
+{
+    return KeyGeneration { serial: serial, index: index, last: [rsc; TIDS] };
+}
+
+@max_stack(4096)
+fn install_generation(inout slot: Slot, inout high: u64, previous: u64, serial: u64, group: bool, index: u32, rsc: u64) -> bool
+requires(high == previous)
+ensures(!result || (high == serial && serial > previous && rsc <= MAX_PN))
+ensures(result || high == previous)
+ensures(high >= previous) {
+    if !fresh(previous, serial, group, index, rsc) { return false; }
+    retire(move slot);
+    slot = Slot.Live(seed(high, serial, index, rsc));
+    high = serial;
+    return true;
+}
+
+// Both installs become visible in one critical section, after M4 and firmware receipts.
+@max_stack(4096)
+pub fn install(epoch: u64, ptk: u64, gtk: u64, index: u32, rsc: u64) -> bool can(LockLevel <= 2) {
+    return VAULT.with::[bool](|inout v| {
+            if !owns(v.owner, epoch) || !fresh(v.high[0], ptk, false, 0u32, 0u64) ||
+            !fresh(v.high[1], gtk, true, index, rsc) { return false; }
+            let p = v.high[0];
+            let g = v.high[1];
+            if !install_generation(inout v.slots[0], inout v.high[0], p, ptk, false, 0u32, 0u64) { return false; }
+            return install_generation(inout v.slots[1], inout v.high[1], g, gtk, true, index, rsc);
+        });
+}
+
+@max_stack(4096)
+fn role(group: bool) -> usize
+ensures(result < KEYS && (result == 1usize) == group) {
+    return if group { 1usize } else { 0usize };
+}
+
+@max_stack(4096)
+pub fn rotate(epoch: u64, group: bool, previous: u64, serial: u64, index: u32, rsc: u64) -> bool can(LockLevel <= 2) {
+    return VAULT.with::[bool](|inout v| {
+            let i = role(group);
+            if !owns(v.owner, epoch) || previous == 0u64 || v.high[i] != previous { return false; }
+            return install_generation(inout v.slots[i], inout v.high[i], previous, serial, group, index, rsc);
+        });
+}
+
+// Refusal preserves the exact old floor. No modular arithmetic at exhaustion.
+@max_stack(4096)
+fn advance(inout last: u64, prior: u64, current: u64, serial: u64, current_index: u32, index: u32, pn: u64) -> bool
+requires(last == prior)
+ensures(result == (current != 0u64 && serial == current && current_index == index && pn > prior && pn <= MAX_PN))
+ensures(last >= prior && (!result || (last == pn && last > prior && last <= MAX_PN)))
+ensures(result || last == prior) {
+    if current == 0u64 || serial != current || current_index != index || pn <= prior || pn > MAX_PN { return false; }
+    last = pn;
+    return true;
+}
+
+@max_stack(4096)
+fn update(inout slot: Slot, serial: u64, index: u32, tid: usize, pn: u64) -> bool
+requires(tid < TIDS) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Live(key) => {
+            var k = move key;
+            let prior = k.last[tid];
+            let ok = advance(inout k.last[tid], prior, k.serial, serial, k.index, index, pn);
+            slot = Slot.Live(move k);
+            return ok;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn receive(epoch: u64, group: bool, serial: u64, index: u32, tid: usize, pn: u64) -> bool can(LockLevel <= 2) {
+    return VAULT.with::[bool](|inout v| {
+            if !owns(v.owner, epoch) || tid >= TIDS { return false; }
+            return update(inout v.slots[role(group)], serial, index, tid, pn);
+        });
+}
+
+@max_stack(4096)
+pub fn floor(epoch: u64, group: bool, serial: u64, index: u32, tid: usize) -> u64 can(LockLevel <= 2) {
+    return VAULT.with::[u64](|inout v| {
+            if !owns(v.owner, epoch) || tid >= TIDS { return u64.MAX; }
+            match v.slots[role(group)] {
+                Slot.Empty => return u64.MAX,
+                Slot.Live(key) => {
+                    if key.serial != serial || key.index != index { return u64.MAX; }
+                    return key.last[tid];
+                },
+            }
+        });
+}

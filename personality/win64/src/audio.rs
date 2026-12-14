@@ -1120,6 +1120,9 @@ impl WasapiStreamState {
         };
         // Ensure at least 2 periods of buffer so event-driven ping-pong double buffering always works.
         let min_buf = req_period.saturating_mul(2).max(default_period);
+        if min_buf > MAX_BUFFER_FRAMES {
+            return Err(AUDCLNT_E_INVALID_DEVICE_PERIOD);
+        }
         let buffer_frames = req_buf.clamp(min_buf, MAX_BUFFER_FRAMES);
 
         let native_cap = (client_to_native_frames(u64::from(buffer_frames), format.sample_rate)

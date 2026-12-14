@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+static RADIO: IrqOrderedMutex[u32, 3] = IrqOrderedMutex::[u32, 3].new(0u32);
+
+// DL4003
+@irq_handler
+@max_stack(4096)
+fn wait(park: fn() -> u32 can(Block)) -> u32 can(Block, LockLevel <= 3) {
+    return RADIO.with::[u32](|inout state| park());
+}

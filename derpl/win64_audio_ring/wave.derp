@@ -1,0 +1,206 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import geometry.{ LAST };
+
+const HANDLES: usize = 16usize;
+const LIMIT: usize = 32usize;
+const BAD_HANDLE: u32 = 5u32;
+const FULL: u32 = 7u32;
+const ARG: u32 = 11u32;
+const BUSY: u32 = 33u32;
+const UNPREPARED: u32 = 34u32;
+const PREPARED: u32 = 2u32;
+const QUEUED: u32 = 18u32;
+const DONE: u32 = 3u32;
+
+@repr(C)
+pub struct Header {
+    pub key: u64 = 0u64,
+    pub ticket: u64 = 0u64,
+    pub flags: u32 = 0u32,
+    pub status: u32 = 0u32,
+}
+
+struct Entry { key: u64 = 0u64, ticket: u64 = 0u64, bytes: u32 = 0u32 }
+struct Cursor {
+    epoch: u64 = 0u64,
+    issued: u64 = 0u64,
+    finished: u64 = 0u64,
+    taken: u64 = 0u64,
+    active: bool = false,
+}
+struct Device { cursor: Cursor, entries: [Entry; LIMIT] }
+struct Registry { devices: [Device; HANDLES] }
+
+static WAVE: IrqOrderedMutex[Registry, 1] =
+IrqOrderedMutex::[Registry, 1].new(Registry { devices: [Device {
+            cursor: Cursor { ..default }, entries: [Entry { ..default }; LIMIT] }; HANDLES] });
+
+@max_stack(4096)
+fn valid(c: Cursor, epoch: u64) -> bool
+ensures(result == (c.active && c.epoch == epoch && c.taken <= c.finished && c.finished <= c.issued)) {
+    return c.active && c.epoch == epoch && c.taken <= c.finished && c.finished <= c.issued;
+}
+
+// Ticket zero means prepared but never queued. A completed ticket remains
+// pinned until Rust takes its delivery record, including after a reset.
+@max_stack(4096)
+fn describe(e: Entry, c: Cursor) -> Header
+ensures(result.key == e.key && result.ticket == e.ticket)
+ensures((result.flags == QUEUED) == (e.ticket > c.finished))
+ensures((result.flags == PREPARED) == (e.ticket == 0u64))
+ensures((result.flags == DONE) == (e.ticket > 0u64 && e.ticket <= c.finished)) {
+    var flags = PREPARED;
+    if e.ticket > c.finished { flags = QUEUED; }
+    else if e.ticket != 0u64 { flags = DONE; }
+    return Header { key: e.key, ticket: e.ticket, flags: flags, ..default };
+}
+
+@max_stack(4096)
+fn find(d: Device, key: u64) -> usize
+ensures(result <= LIMIT) {
+    var i = 0usize;
+    let bound = LIMIT;
+    while i < bound
+    invariant(i <= bound && bound == LIMIT)
+    decreases(bound - i) {
+        if d.entries[i].key == key { return i; }
+        i += 1usize;
+    }
+    return LIMIT;
+}
+
+@max_stack(4096)
+pub fn wave_open(i: usize, epoch: u64) -> u32 can(LockLevel <= 1) {
+    return WAVE.with::[u32](|inout r| {
+            if i >= HANDLES { return BAD_HANDLE; }
+            let d = inout r.devices[i];
+            if d.cursor.active || epoch <= d.cursor.epoch { return BAD_HANDLE; }
+            d.cursor = Cursor { epoch: epoch, active: true, ..default };
+            for j in 0usize..LIMIT { d.entries[j] = Entry { ..default }; }
+            return 0u32;
+        });
+}
+
+pub const PREPARE: u32 = 1u32;
+pub const UNPREPARE: u32 = 2u32;
+pub const WRITE: u32 = 3u32;
+pub const QUERY: u32 = 4u32;
+
+@max_stack(4096)
+fn admission(c: Cursor, e: Entry, op: u32, bytes: u32) -> u32
+ensures(result != 0u32 || e.ticket <= c.taken)
+ensures(result != 0u32 || op != WRITE || (bytes <= e.bytes && c.issued < LAST))
+ensures(e.ticket <= c.taken || result == BUSY) {
+    if e.ticket > c.taken { return BUSY; }
+    if op == WRITE {
+        if bytes > e.bytes { return ARG; }
+        if c.issued == LAST { return FULL; }
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+fn issue(c: Cursor) -> Cursor
+requires(c.taken <= c.finished && c.finished <= c.issued && c.issued < LAST)
+ensures(result.taken == c.taken && result.finished == c.finished && result.issued == c.issued + 1u64)
+ensures(result.taken <= result.finished && result.finished < result.issued) {
+    var out = c;
+    out.issued = c.issued + 1u64;
+    return out;
+}
+
+@max_stack(4096)
+fn deliver(c: Cursor) -> Cursor
+requires(c.taken < c.finished && c.finished <= c.issued)
+ensures(result.taken == c.taken + 1u64 && result.finished == c.finished && result.issued == c.issued)
+ensures(result.taken <= result.finished && result.finished <= result.issued) {
+    var out = c;
+    out.taken = c.taken + 1u64;
+    return out;
+}
+
+@max_stack(4096)
+pub fn header(i: usize, epoch: u64, key: u64, bytes: u32, op: u32) -> Header can(LockLevel <= 1) {
+    return WAVE.with::[Header](|inout r| {
+            if i >= HANDLES { return Header { status: BAD_HANDLE, ..default }; }
+            let d = inout r.devices[i];
+            let c = d.cursor;
+            if !valid(c, epoch) { return Header { status: BAD_HANDLE, ..default }; }
+            if key == 0u64 { return Header { status: ARG, ..default }; }
+            var j = find(d, key);
+            if j >= LIMIT {
+                if op != PREPARE { return Header { status: UNPREPARED, ..default }; }
+                j = find(d, 0u64);
+                if j >= LIMIT { return Header { status: FULL, ..default }; }
+            }
+            let e = d.entries[j];
+            if op == QUERY { return describe(e, c); }
+            let rc = admission(c, e, op, bytes);
+            if rc != 0u32 { return Header { status: rc, ..default }; }
+            if op == PREPARE {
+                d.entries[j] = Entry { key: key, bytes: bytes, ..default };
+            } else if op == UNPREPARE {
+                d.entries[j] = Entry { ..default };
+                return Header { key: key, flags: if e.ticket == 0u64 { 0u32 } else { 1u32 }, ..default };
+            } else if op == WRITE && c.issued < LAST {
+                d.cursor = issue(c);
+                d.entries[j].ticket = d.cursor.issued;
+            } else { return Header { status: ARG, ..default }; }
+            return describe(d.entries[j], d.cursor);
+        });
+}
+
+pub const COMPLETE: u32 = 1u32;
+pub const WAVE_RESET: u32 = 2u32;
+pub const WAVE_CLOSE: u32 = 3u32;
+
+@max_stack(4096)
+fn transition(c: Cursor, op: u32, ticket: u64) -> Cursor
+requires(c.taken <= c.finished && c.finished <= c.issued && c.active)
+ensures(result.taken == c.taken && result.issued == c.issued)
+ensures(result.finished >= c.finished && result.finished <= c.issued)
+ensures(op != WAVE_RESET || result.finished == c.issued)
+ensures(result.active == (op != WAVE_CLOSE || c.taken != c.issued))
+ensures(op != COMPLETE || result.finished == c.finished || (result.finished == ticket && ticket - 1u64 == c.finished)) {
+    var out = c;
+    if op == COMPLETE && c.finished < c.issued && ticket == c.finished + 1u64 {
+        out.finished = ticket;
+    }
+    if op == WAVE_RESET { out.finished = c.issued; }
+    if op == WAVE_CLOSE && c.taken == c.issued { out.active = false; }
+    return out;
+}
+
+@max_stack(4096)
+pub fn wave_control(i: usize, epoch: u64, op: u32, ticket: u64) -> u32 can(LockLevel <= 1) {
+    return WAVE.with::[u32](|inout r| {
+            if i >= HANDLES { return BAD_HANDLE; }
+            let c = r.devices[i].cursor;
+            if !valid(c, epoch) { return BAD_HANDLE; }
+            let next = transition(c, op, ticket);
+            if op == COMPLETE && next.finished == c.finished { return ARG; }
+            if op == WAVE_CLOSE && next.active { return BUSY; }
+            r.devices[i].cursor = next;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn take_done(i: usize, epoch: u64) -> Header can(LockLevel <= 1) {
+    return WAVE.with::[Header](|inout r| {
+            if i >= HANDLES { return Header { status: BAD_HANDLE, ..default }; }
+            let d = inout r.devices[i];
+            let c = d.cursor;
+            if !valid(c, epoch) { return Header { status: BAD_HANDLE, ..default }; }
+            if c.taken >= c.finished { return Header { ..default }; }
+            let ticket = c.taken + 1u64;
+            for j in 0usize..LIMIT {
+                let e = d.entries[j];
+                if e.ticket == ticket {
+                    d.cursor = deliver(c);
+                    return describe(e, c);
+                }
+            }
+            return Header { status: ARG, ..default };
+        });
+}

@@ -1,0 +1,5 @@
+import c_abi.{ ObjectLease };
+
+// DL3101. Even the last object must be explicitly consumed.
+@max_stack(4096)
+fn leak(own o: ObjectLease) {}

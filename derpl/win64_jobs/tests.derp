@@ -1,0 +1,366 @@
+import c_abi.{ Limits, JobList, wj_reset, wj_create, wj_duplicate, wj_set_limits, wj_query, wj_process, wj_contains, wj_associate, wj_assign, wj_start, wj_close, wj_terminate, wj_pop_kill_pid, wj_pop_notice, wj_retire_process, wj_reserve, wj_publish, wj_rollback, wj_release, wj_release_thread };
+import accounting.{ THREAD, VIEW, IMAGE, HEAP, PRIVATE, FULL, DENIED, INVALID, ARG, UNSUPPORTED, BUSY, issue, change };
+import std.linux.thread.{ ThreadGroup };
+
+const P: u32 = 1u32;
+const C: u32 = 20u32;
+const D: u32 = 10u32;
+
+@max_stack(4096)
+fn create(l: Limits) -> u64 can(LockLevel <= 2, Panic) {
+    var h = 0u64;
+    assert_eq(wj_create(P, inout h), 0u32);
+    assert(h >= 0x35000004u64 && h < 0x36000000u64);
+    assert_eq(wj_set_limits(P, h, l), 0u32);
+    return h;
+}
+
+@max_stack(4096)
+fn start(parent: u32, pid: u32, h: u64) -> u32 can(LockLevel <= 2) {
+    var list = JobList { handles: [0u64; 64] };
+    list.handles[0] = h;
+    return wj_start(parent, pid, if h == 0u64 { 0u32 } else { 1u32 }, inout list);
+}
+
+@max_stack(4096)
+fn reserve(pid: u32, kind: u32, key: u64, bytes: u64) -> u64 can(LockLevel <= 2, Panic) {
+    var ticket = 0u64;
+    assert_eq(wj_reserve(pid, kind, key, bytes, inout ticket), 0u32);
+    assert(ticket != 0u64);
+    return ticket;
+}
+
+@max_stack(4096)
+fn charge(pid: u32, kind: u32, key: u64, bytes: u64) can(LockLevel <= 2, Panic) {
+    assert_eq(wj_publish(pid, reserve(pid, kind, key, bytes)), 0u32);
+}
+
+@max_stack(4096)
+fn notice(code: u32, pid: u32) can(LockLevel <= 2, Panic) {
+    let n = wj_pop_notice();
+    assert_eq(n.code, code);
+    assert_eq(n.pid, pid);
+    assert_eq(n.port, 71u64);
+    assert_eq(n.key, u64.MAX);
+}
+
+@test
+@max_stack(4096)
+fn last_alias_and_exact_kills() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let h = create(Limits { flags: 0x2000u32, ..default });
+    var alias = 0u64;
+    assert_eq(wj_duplicate(P, h, C, inout alias), 0u32);
+    assert(alias != h);
+    assert_eq(wj_close(P, alias), INVALID);
+    assert_eq(wj_assign(P, h, C), 0u32);
+    assert_eq(wj_close(P, h), 0u32);
+    assert_eq(wj_close(P, h), INVALID);
+    var code = 0u32;
+    assert_eq(wj_pop_kill_pid(inout code), 0u32);
+    assert_eq(start(C, D, alias), 0u32);
+    assert_eq(wj_query(C, alias).active, 2u32);
+    assert_eq(wj_close(C, alias), 0u32);
+    assert_eq(wj_retire_process(C), BUSY);
+    assert_eq(start(C, 30u32, 0u64), DENIED);
+    assert_eq(wj_pop_kill_pid(inout code), D);
+    assert_eq(code, 1u32);
+    assert_eq(wj_pop_kill_pid(inout code), C);
+    assert_eq(wj_pop_kill_pid(inout code), 0u32);
+    assert_eq(wj_retire_process(C), 0u32);
+    assert_eq(wj_retire_process(D), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn nested_atomic_admission_and_closed_parent() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let a = create(Limits { ..default });
+    let b = create(Limits { flags: 8u32, active: 1u32, ..default });
+    var list = JobList { handles: [a; 64] };
+    assert_eq(wj_start(P, D, 65u32, inout list), ARG);
+    assert_eq(wj_start(P, D, 2u32, inout list), DENIED);
+    list.handles[1] = b;
+    assert_eq(start(P, C, b), 0u32);
+    assert_eq(wj_start(P, D, 2u32, inout list), DENIED);
+    assert_eq(wj_query(P, a).active, 0u32);
+    assert_eq(wj_process(D).error, INVALID);
+    assert_eq(wj_close(P, b), 0u32);
+    assert_eq(start(C, D, 0u64), DENIED);
+    var yes = false;
+    assert_eq(wj_contains(C, 0u64, C, inout yes), 0u32);
+    assert(yes);
+    assert_eq(wj_contains(P, b, C, inout yes), INVALID);
+    assert_eq(wj_retire_process(C), 0u32);
+    assert_eq(wj_contains(C, 0u64, C, inout yes), 0u32);
+    assert(!yes);
+}
+
+@test
+@max_stack(4096)
+fn replay_exit_and_zero() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let h = create(Limits { ..default });
+    assert_eq(start(P, C, h), 0u32);
+    assert_eq(wj_associate(P, h, 71u64, u64.MAX), 0u32);
+    assert_eq(wj_associate(P, h, 71u64, u64.MAX), ARG);
+    assert_eq(start(C, D, 0u64), 0u32);
+    assert_eq(wj_set_limits(P, h, Limits { flags: 8u32, active: 1u32, ..default }), ARG);
+    assert_eq(wj_assign(P, h, C), DENIED);
+    assert_eq(wj_close(P, h), 0u32);
+    assert_eq(wj_retire_process(D), 0u32);
+    assert_eq(wj_retire_process(D), 0u32);
+    assert_eq(wj_retire_process(C), 0u32);
+    notice(6u32, C);
+    notice(6u32, D);
+    notice(7u32, D);
+    notice(7u32, C);
+    notice(4u32, 0u32);
+    assert_eq(wj_pop_notice().code, 0u32);
+}
+
+@test
+@max_stack(4096)
+fn nested_quota_and_peak() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let a = create(Limits { flags: 0x300u32, process: 10u64, total: 12u64, ..default });
+    let b = create(Limits { flags: 0x100u32, process: 8u64, ..default });
+    assert_eq(wj_assign(P, b, C), UNSUPPORTED);
+    assert_eq(wj_associate(P, a, 71u64, u64.MAX), 0u32);
+    assert_eq(wj_associate(P, b, 71u64, u64.MAX), 0u32);
+    var list = JobList { handles: [a; 64] };
+    list.handles[1] = b;
+    assert_eq(wj_start(P, C, 2u32, inout list), 0u32);
+    assert_eq(start(C, D, 0u64), 0u32);
+    for i in 0usize..2usize { notice(6u32, C); }
+    for i in 0usize..2usize { notice(6u32, D); }
+    assert_eq(wj_set_limits(P, a, Limits { ..default }), UNSUPPORTED);
+    assert_eq(wj_process(D).process_limit, 8u64);
+    charge(C, THREAD, u64.MAX, 8u64);
+    charge(D, VIEW, u64.MAX, 4u64);
+    var t = 0u64;
+    assert_eq(wj_reserve(D, IMAGE, 9u64, 1u64, inout t), FULL);
+    notice(10u32, D);
+    assert_eq(wj_reserve(C, IMAGE, 9u64, 1u64, inout t), FULL);
+    notice(10u32, C);
+    notice(9u32, C);
+    assert_eq(t, 0u64);
+    assert_eq(wj_query(P, a).used, 12u64);
+    assert_eq(wj_query(P, b).used, 12u64);
+    assert_eq(wj_release_thread(C, u64.MAX), 0u32);
+    assert_eq(wj_release_thread(C, u64.MAX), INVALID);
+    assert_eq(wj_release(D, VIEW, u64.MAX, 0u64), 0u32);
+    assert_eq(wj_query(P, a).used, 0u64);
+    assert_eq(wj_query(P, a).peak, 12u64);
+    assert_eq(wj_query(P, b).process_peak, 8u64);
+    assert_eq(wj_process(D).peak, 4u64);
+    assert_eq(wj_pop_notice().code, 0u32);
+}
+
+@test
+@max_stack(4096)
+fn rollback_reuse_and_retire() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let h = create(Limits { ..default });
+    assert_eq(start(P, C, 0u64), 0u32);
+    let id = reserve(C, IMAGE, 1u64, 15u64);
+    assert_eq(wj_assign(P, h, C), 0u32);
+    assert_eq(wj_query(P, h).used, 15u64);
+    assert_eq(wj_rollback(D, id), INVALID);
+    assert_eq(wj_rollback(C, id), 0u32);
+    assert_eq(wj_rollback(C, id), INVALID);
+    let next = reserve(C, IMAGE, 1u64, 12u64);
+    assert_eq(wj_publish(C, id), INVALID);
+    assert_eq(wj_publish(C, next), 0u32);
+    assert_eq(wj_publish(C, next), INVALID);
+    assert_eq(wj_rollback(C, next), INVALID);
+    assert_eq(wj_release(C, IMAGE, 1u64, 0u64), ARG);
+    charge(C, VIEW, 1u64, 2u64);
+    charge(C, THREAD, 1u64, 3u64);
+    let pending = reserve(C, HEAP, 1u64, 7u64);
+    var t = 0u64;
+    assert_eq(wj_reserve(C, HEAP, 1u64, 1u64, inout t), DENIED);
+    assert_eq(wj_reserve(C, VIEW, 1u64, 1u64, inout t), DENIED);
+    assert_eq(wj_release(C, HEAP, 1u64, 0u64), INVALID);
+    assert_eq(wj_query(P, h).used, 24u64);
+    assert_eq(wj_retire_process(C), 0u32);
+    assert_eq(wj_query(P, h).used, 0u64);
+    assert_eq(wj_query(P, h).peak, 24u64);
+    assert_eq(start(P, C, h), 0u32);
+    charge(C, HEAP, 1u64, 7u64);
+    assert_eq(wj_rollback(C, pending), INVALID);
+    assert_eq(wj_process(C).used, 7u64);
+    assert_eq(wj_release(C, HEAP, 1u64, 0u64), 0u32);
+    assert_eq(wj_process(C).used, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn arithmetic_edges_and_partial_decommit() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    assert_eq(issue(4194302u64), 0x35fffffcu64);
+    assert_eq(issue(4194303u64), 0u64);
+    assert_eq(change(3u64, 4u64, 4u64, 4u64, true).used, 3u64);
+    assert_eq(change(3u64, 4u64, 4u64, 2u64, false).used, 3u64);
+    let h = create(Limits { ..default });
+    assert_eq(start(P, C, h), 0u32);
+    assert_eq(start(C, D, 0u64), 0u32);
+    charge(C, PRIVATE, 4u64, u64.MAX);
+    var ticket = 0u64;
+    assert_eq(wj_reserve(D, IMAGE, 0u64, 1u64, inout ticket), FULL);
+    assert_eq(wj_reserve(C, THREAD, 0u64, 1u64, inout ticket), FULL);
+    assert_eq(wj_release(C, PRIVATE, 4u64, 7u64), 0u32);
+    assert_eq(wj_release(C, PRIVATE, 4u64, u64.MAX), INVALID);
+    charge(D, IMAGE, 0u64, 7u64);
+    assert_eq(wj_query(P, h).used, u64.MAX);
+    assert_eq(wj_release(C, PRIVATE, 4u64, 0u64), 0u32);
+    assert_eq(wj_query(P, h).used, 7u64);
+    assert_eq(wj_query(P, h).peak, u64.MAX);
+}
+
+@test
+@max_stack(4096)
+fn termination_overlap_and_owner_retirement() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let a = create(Limits { ..default });
+    let b = create(Limits { flags: 0x2000u32, ..default });
+    assert_eq(wj_assign(P, a, C), 0u32);
+    assert_eq(wj_assign(P, b, C), 0u32);
+    assert_eq(wj_assign(P, b, D), 0u32);
+    assert_eq(wj_assign(P, a, P), 0u32);
+    assert_eq(wj_terminate(D, a, 17u32), INVALID);
+    assert_eq(wj_terminate(P, a, 17u32), 0u32);
+    var code = 0u32;
+    assert_eq(wj_pop_kill_pid(inout code), P);
+    assert_eq(code, 17u32);
+    assert_eq(wj_retire_process(P), 0u32);
+    assert_eq(wj_query(P, b).error, INVALID);
+    assert_eq(wj_pop_kill_pid(inout code), D);
+    assert_eq(code, 1u32);
+    assert_eq(wj_pop_kill_pid(inout code), C);
+    assert_eq(code, 17u32);
+    assert_eq(wj_pop_kill_pid(inout code), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn fifo_full_and_atomic_retry() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let h = create(Limits { flags: 0x300u32, process: 1u64, total: 1u64, ..default });
+    assert_eq(wj_associate(P, h, 71u64, u64.MAX), 0u32);
+    assert_eq(start(P, C, h), 0u32);
+    var t = 0u64;
+    for i in 0usize..511usize { assert_eq(wj_reserve(C, IMAGE, 0u64, 2u64, inout t), FULL); }
+    assert_eq(wj_reserve(C, IMAGE, 0u64, 2u64, inout t), BUSY);
+    assert_eq(wj_retire_process(C), BUSY);
+    assert_eq(wj_query(P, h).active, 1u32);
+    notice(6u32, C);
+    assert_eq(wj_retire_process(C), 0u32);
+    assert_eq(start(P, D, h), BUSY);
+    assert_eq(wj_process(D).error, INVALID);
+    for i in 0usize..511usize {
+        notice(9u32, C);
+        notice(10u32, C);
+    }
+    notice(7u32, C);
+    notice(4u32, 0u32);
+    assert_eq(wj_pop_notice().code, 0u32);
+}
+
+@test
+@max_stack(4096)
+fn all_jobs_and_reset_generation() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    var list = JobList { handles: [0u64; 64] };
+    for i in 0usize..64usize { list.handles[i] = create(Limits { ..default }); }
+    var out = 0u64;
+    assert_eq(wj_create(P, inout out), FULL);
+    assert_eq(wj_start(P, C, 64u32, inout list), 0u32);
+    let old = reserve(C, THREAD, 12u64, 17u64);
+    for i in 0usize..64usize { assert_eq(wj_query(P, list.handles[i]).used, 17u64); }
+    wj_reset();
+    let h = create(Limits { ..default });
+    assert_eq(wj_close(P, list.handles[0]), INVALID);
+    assert_eq(start(P, C, h), 0u32);
+    let fresh = reserve(C, THREAD, 12u64, 17u64);
+    assert(fresh != old);
+    assert_eq(wj_publish(C, old), INVALID);
+    assert_eq(wj_rollback(C, fresh), 0u32);
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+struct Request { pid: u32 }
+
+@max_stack(4096)
+fn actor(own request: Request) can(LockLevel <= 2) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    var t = 0u64;
+    if wj_reserve(request.pid, THREAD, 10u64, 5u64, inout t) == 0u32 {
+        if wj_publish(request.pid, t) == 0u32 { let _ = WINS.fetch_add(1u32, Ordering.AcqRel); }
+    }
+}
+
+@test
+@max_stack(4096)
+fn competing_for_last_bytes() can(LockLevel <= 2, Panic, Alloc, Block) {
+    wj_reset();
+    let h = create(Limits { flags: 0x200u32, total: 5u64, ..default });
+    assert_eq(start(P, C, h), 0u32);
+    assert_eq(start(P, D, h), 0u32);
+    GO.store(false, Ordering.Release);
+    WINS.store(0u32, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u32..2u32 {
+        let pid = if i == 0u32 { C } else { D };
+        match group.start::[Request](Request { pid: pid }, actor) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Acquire), 1u32);
+    assert_eq(wj_query(P, h).used, 5u64);
+    assert_eq(wj_process(C).used + wj_process(D).used, 5u64);
+    assert_eq(wj_retire_process(C), 0u32);
+    assert_eq(wj_retire_process(D), 0u32);
+    assert_eq(wj_query(P, h).used, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn primary_registration_and_handle_capacity() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    assert_eq(start(0u32, P, 0u64), 0u32);
+    let h = create(Limits { flags: 0x2000u32, ..default });
+    assert_eq(start(0u32, C, h), ARG);
+    assert_eq(wj_assign(P, h, P), 0u32);
+    assert_eq(start(P, C, 0u64), 0u32);
+    var alias = 0u64;
+    for i in 1usize..512usize { assert_eq(wj_duplicate(P, h, P, inout alias), 0u32); }
+    assert_eq(wj_duplicate(P, h, D, inout alias), FULL);
+    assert_eq(wj_retire_process(P), 0u32);
+    assert_eq(wj_query(P, alias).error, INVALID);
+    var code = 0u32;
+    assert_eq(wj_pop_kill_pid(inout code), C);
+    assert_eq(wj_pop_kill_pid(inout code), 0u32);
+    assert_eq(wj_retire_process(C), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn quota_survives_closed_parent_handle() can(LockLevel <= 2, Panic) {
+    wj_reset();
+    let h = create(Limits { flags: 0x300u32, process: 7u64, total: 9u64, ..default });
+    assert_eq(start(P, C, h), 0u32);
+    assert_eq(wj_close(P, h), 0u32);
+    assert_eq(start(C, D, 0u64), 0u32);
+    charge(C, VIEW, 5u64, 5u64);
+    var t = 0u64;
+    assert_eq(wj_reserve(D, IMAGE, 5u64, 5u64, inout t), FULL);
+    assert_eq(wj_retire_process(C), 0u32);
+    assert_eq(wj_reserve(D, IMAGE, 5u64, 8u64, inout t), FULL);
+    charge(D, IMAGE, 5u64, 7u64);
+    assert_eq(wj_process(D).used, 7u64);
+}

@@ -1,0 +1,72 @@
+// A span uses [offset, offset + first) followed by [0, second).
+@repr(C)
+pub struct Span {
+    pub ticket: u64 = 0u64,
+    pub status: u32 = 0u32,
+    pub offset: u32 = 0u32,
+    pub first: u32 = 0u32,
+    pub second: u32 = 0u32,
+}
+
+@max_stack(4096)
+pub fn split(cap: u32, at: u32, count: u32, ticket: u64) -> Span
+requires(at < cap && count <= cap)
+ensures(result.offset == at && result.ticket == ticket && result.status == 0u32)
+ensures(result.first <= cap - at && result.second <= at)
+ensures(result.first + result.second == count)
+ensures(result.second == 0u32 || result.first == cap - at) {
+    let tail = cap - at;
+    if count <= tail { return Span { ticket: ticket, offset: at, first: count, ..default }; }
+    return Span { ticket: ticket, offset: at, first: tail, second: count - tail, ..default };
+}
+
+// Subtract before adding so even a UINT32_MAX-sized ring is representable.
+@max_stack(4096)
+pub fn advance(cap: u32, at: u32, count: u32) -> u32
+requires(at < cap && count <= cap)
+ensures(result < cap)
+ensures(count >= cap - at || result == at + count)
+ensures(count < cap - at || result == count - (cap - at))
+ensures(count != cap || result == at) {
+    let tail = cap - at;
+    if count >= tail { return count - tail; }
+    return at + count;
+}
+
+@max_stack(4096)
+pub fn publish(cap: u32, used: u32, reserved: u32, written: u32) -> u32
+requires(used <= cap && reserved <= cap - used && written <= reserved)
+ensures(result == used + written && result <= cap && result >= used) {
+    return used + written;
+}
+
+@max_stack(4096)
+pub fn available(used: u32, demand: u32) -> u32
+ensures(result <= used && result <= demand)
+ensures(result == used || result == demand) {
+    if used < demand { return used; }
+    return demand;
+}
+
+pub const LAST: u64 = 18446744073709551615u64;
+
+@max_stack(4096)
+pub fn tick(total: u64, n: u64) -> u64
+ensures(result >= total)
+ensures(n > LAST - total || result == total + n)
+ensures(n <= LAST - total || result == LAST) {
+    if n > LAST - total { return LAST; }
+    return total + n;
+}
+
+// If unread data wraps, the entire writable interval ends before head.
+// Otherwise the second segment ends before head. Equal cursors may be full.
+@max_stack(4096)
+pub fn writer_span(cap: u32, head: u32, used: u32, count: u32, ticket: u64) -> Span
+requires(head < cap && used <= cap && count <= cap - used)
+ensures(result.offset < cap && result.first <= cap - result.offset && result.second <= head)
+ensures(result.first + result.second == count && result.status == 0u32 && result.ticket == ticket)
+ensures(used >= cap - head || result.offset == head + used)
+ensures(used < cap - head || (result.offset == used - (cap - head) && result.first <= head - result.offset && result.second == 0u32)) {
+    return split(cap, advance(cap, head, used), count, ticket);
+}

@@ -1,0 +1,306 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import ring.{ MAX, PACKET, used, free, produce, consume, padding, writable, charge, refund };
+
+const LANES: usize = 2usize;
+const DEPTH: usize = 32usize;
+
+@repr(C)
+pub struct Descriptor { pub head: u32, pub tail: u32, pub status: u32 }
+
+@repr(C)
+pub struct Request { pub deadline: u64, pub words: u32, pub credit: u32, pub action: u16 }
+
+@repr(C)
+pub struct Plan {
+    pub sequence: u32 = 0u32,
+    pub size: u32 = 0u32,
+    pub head: u32 = 0u32,
+    pub tail: u32 = 0u32,
+    pub pad: u32 = 0u32,
+    pub words: u32 = 0u32,
+    pub next: u32 = 0u32,
+    pub fence: u16 = 0u16,
+    pub fault: bool = false,
+}
+
+@repr(C)
+pub struct Word { pub index: u32, pub value: u32 }
+
+@repr(C)
+pub struct Reply { pub kind: u32, pub words: u32, pub fence: u16, pub action: u16 }
+
+@repr(C)
+pub struct Completion {
+    pub sequence: u32 = 0u32,
+    pub next: u32 = 0u32,
+    pub action: u16 = 0u16,
+    pub ok: bool = false,
+}
+
+@repr(C)
+pub struct State {
+    pub tx_free: u32 = 0u32,
+    pub rx_used: u32 = 0u32,
+    pub reserved: u32 = 0u32,
+    pub pending: usize = 0usize,
+    pub mode: u32 = 0u32,
+}
+
+struct Pending { sequence: u32 = 0u32, action: u16 = 0u16, deadline: u64 = 0u64, credit: u32 = 0u32 }
+struct Ring { head: u32 = 0u32, tail: u32 = 0u32, size: u32 = 0u32 }
+struct Pair {
+    tx: Ring,
+    rx: Ring,
+    slots: [Pending; DEPTH],
+    mode: u32,
+    epoch: u64,
+    clock: u64,
+    sequence: u32,
+    pending: usize,
+    budget: u32,
+    reserved: u32,
+    padded: bool,
+}
+
+struct Lane { lock: IrqOrderedMutex[Pair, 2] }
+@max_stack(4096)
+impl Lane {
+    fn new() -> Lane {
+        return Lane { lock: IrqOrderedMutex::[Pair, 2].new(Pair {
+                    tx: Ring { ..default }, rx: Ring { ..default }, slots: [Pending { ..default }; DEPTH],
+                    mode: 0, epoch: 0, clock: 0, sequence: 0, pending: 0, budget: 0, reserved: 0, padded: false,
+                }) };
+    }
+}
+
+static CT: [Lane; LANES] = [Lane.new(), Lane.new()];
+
+@max_stack(4096)
+pub fn ct_open(q: usize, epoch: u64, tx: u32, rx: u32, budget: u32, padded: bool) -> bool can(LockLevel <= 2) {
+    if q >= LANES || tx < 3u32 || rx < 3u32 || tx > MAX || rx > MAX || budget >= rx { return false; }
+    return CT[q].lock.with::[bool](|inout p| {
+            if epoch <= p.epoch || p.pending != 0usize || p.reserved != 0u32 || (p.mode != 0u32 && p.mode != 3u32) { return false; }
+            p.epoch = epoch;
+            p.mode = 1u32;
+            p.tx = Ring { size: tx, ..default };
+            p.rx = Ring { size: rx, ..default };
+            p.padded = padded;
+            p.budget = budget;
+            p.clock = 0u64;
+            p.sequence = 0u32;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn tick(inout p: Pair, now: u64) -> bool
+ensures(result || p.mode != 1u32) {
+    if p.mode != 1u32 { return false; }
+    if now < p.clock { p.mode = 2u32; return false; }
+    p.clock = now;
+    for i in 0usize..DEPTH {
+        let item = p.slots[i];
+        if item.sequence != 0u32 && item.deadline <= now { p.mode = 2u32; return false; }
+    }
+    return true;
+}
+
+// The low 16 bits belong to the wire. Even a no-response FAST request
+// must not borrow a fence still held by a slow command.
+@max_stack(4096)
+fn available(p: Pair, fence: u16) -> usize
+ensures(result <= DEPTH) {
+    var slot = DEPTH;
+    var i = 0usize;
+    let n = DEPTH;
+    while i < n invariant(n == DEPTH && i <= n && slot <= DEPTH) decreases(n - i) {
+        let seq = p.slots[i].sequence;
+        if seq == 0u32 { slot = i; }
+        else if (seq as u16) == fence { return DEPTH; }
+        i += 1usize;
+    }
+    return slot;
+}
+
+@max_stack(4096)
+fn reservation(credit: u32, padded: bool) -> u32
+requires(credit >= 2u32 && credit <= PACKET)
+ensures(result >= credit && result < 2u32 * credit)
+ensures((padded && result == credit + credit - 1u32) || (!padded && result == credit)) {
+    if padded { return credit + credit - 1u32; }
+    return credit;
+}
+
+@max_stack(4096)
+fn send(inout p: Pair, d: Descriptor, r: Request, now: u64) -> Plan
+ensures(result.sequence == 0u32 || (result.words == r.words && result.size <= MAX && result.head < result.size && result.tail < result.size && result.next < result.size))
+ensures(result.sequence == 0u32 || (result.pad < result.words && result.words <= PACKET && result.words + result.pad <= free(result.head, result.tail, result.size)))
+ensures(result.sequence == 0u32 || (result.next == p.tx.tail && result.fence == (result.sequence as u16))) {
+    if !tick(inout p, now) { return Plan { fault: true, ..default }; }
+    let size = p.tx.size;
+    let old = p.tx.head;
+    if size > MAX || d.head >= size || d.tail >= size || old >= size || d.status != 0u32 || d.tail != p.tx.tail ||
+    used(old, d.head, size) > used(old, d.tail, size) {
+        p.mode = 2u32;
+        return Plan { fault: true, ..default };
+    }
+    p.tx.head = d.head;
+    if r.words < 2u32 || r.words > PACKET || r.words >= size || r.credit == 1u32 || r.credit > PACKET ||
+    (r.credit != 0u32 && r.deadline <= now) || p.sequence == u32.MAX { return Plan { ..default }; }
+    let pad = padding(d.tail, size, r.words, p.padded);
+    if pad + r.words > free(d.head, d.tail, size) { return Plan { ..default }; }
+    let seq = p.sequence + 1u32;
+    let fence = seq as u16;
+    let slot = available(p, fence);
+    if slot >= DEPTH { return Plan { ..default }; }
+    if r.credit != 0u32 {
+        // Reserve worst-case wrap overhead for the final reply.
+        let cost = reservation(r.credit, p.padded);
+        // Unread events also occupy the ring. Counting a buffered reply
+        // twice until it is decoded is conservative and clears on receive.
+        let rx = p.rx;
+        if rx.size > MAX || rx.head >= rx.size || rx.tail >= rx.size { return Plan { ..default }; }
+        let room = free(rx.head, rx.tail, rx.size);
+        let cap = if p.budget < room { p.budget } else { room };
+        let before = p.reserved;
+        if cap > MAX || before > cap || cost > cap - before || p.pending >= DEPTH { return Plan { ..default }; }
+        p.slots[slot] = Pending { sequence: seq, action: r.action, deadline: r.deadline, credit: r.credit };
+        p.reserved = charge(before, cost, cap);
+        p.pending += 1usize;
+    }
+    let next = produce(d.head, d.tail, size, pad + r.words);
+    p.tx.tail = next;
+    p.sequence = seq;
+    return Plan { sequence: seq, fence: fence, size: size, head: d.head, tail: d.tail,
+        pad: pad, words: r.words, next: next, fault: false };
+}
+
+@max_stack(4096)
+pub fn ct_send(q: usize, epoch: u64, d: Descriptor, r: Request, now: u64) -> Plan can(LockLevel <= 2) {
+    if q >= LANES { return Plan { fault: true, ..default }; }
+    return CT[q].lock.with::[Plan](|inout p| {
+            if epoch != p.epoch { return Plan { fault: true, ..default }; }
+            return send(inout p, d, r, now);
+        });
+}
+
+// Supply packet[offset - pad] after the prefix. Padding ignores payload.
+@max_stack(4096)
+pub fn ct_word(plan: Plan, offset: u32, payload: u32) -> Word
+ensures(result.index == MAX || (result.index < plan.size && (offset >= plan.pad || result.value == 0u32)))
+ensures(result.index == MAX || (offset < plan.pad || result.value == payload)) {
+    let size = plan.size;
+    let h = plan.head;
+    let t = plan.tail;
+    if plan.sequence == 0u32 || size > MAX || h >= size || t >= size || plan.words > PACKET ||
+    plan.pad >= plan.words || offset >= plan.pad + plan.words || plan.pad + plan.words > free(h, t, size) {
+        return Word { index: MAX, value: 0u32 };
+    }
+    let index = writable(h, t, size, offset);
+    return Word { index: index, value: if offset < plan.pad { 0u32 } else { payload } };
+}
+
+@max_stack(4096)
+fn retire(inout p: Pair, i: usize, next: u32, before: u32, count: usize) -> Completion
+requires(i < DEPTH)
+ensures(!result.ok || (result.sequence != 0u32 && result.next == next && p.reserved < before && p.pending + 1usize == count))
+ensures(!result.ok || p.slots[i].sequence == 0u32)
+ensures(!result.ok || count != 1usize || (p.reserved == 0u32 && p.pending == 0usize)) {
+    let item = p.slots[i];
+    if before != p.reserved || count != p.pending || item.sequence == 0u32 || count == 0usize || item.credit < 2u32 || item.credit > PACKET { return Completion { ..default }; }
+    let cost = reservation(item.credit, p.padded);
+    if count == 1usize && cost != before { return Completion { ..default }; }
+    if cost > before { return Completion { ..default }; }
+    p.reserved = refund(before, cost);
+    p.pending = count - 1usize;
+    p.slots[i] = Pending { ..default };
+    return Completion { sequence: item.sequence, next: next, action: item.action, ok: true };
+}
+
+// The Rust decoder has already matched event context and action-specific
+// data. Unsolicited events and Busy never retire a request.
+@max_stack(4096)
+fn receive(inout p: Pair, d: Descriptor, r: Reply) -> Completion
+ensures(!result.ok || (result.next < MAX && result.next == p.rx.head && p.rx.tail == d.tail))
+ensures(!result.ok || r.kind == 0u32 || (result.action == r.action && (result.sequence as u16) == r.fence)) {
+    let size = p.rx.size;
+    let last = p.rx.tail;
+    if size > MAX || d.head >= size || d.tail >= size || last >= size || d.head != p.rx.head || d.status != 0u32 ||
+    used(last, d.tail, size) > free(d.head, last, size) { return Completion { ..default }; }
+    if r.kind > 2u32 || r.words < 2u32 || r.words > PACKET || r.words >= size { return Completion { ..default }; }
+    let pad = padding(d.head, size, r.words, p.padded);
+    if pad + r.words > used(d.head, d.tail, size) { return Completion { ..default }; }
+    let next = consume(d.head, d.tail, size, pad + r.words);
+    if r.kind == 0u32 {
+        p.rx.head = next;
+        p.rx.tail = d.tail;
+        return Completion { next: next, ok: true, ..default };
+    }
+    for i in 0usize..DEPTH {
+        let item = p.slots[i];
+        if item.sequence != 0u32 && (item.sequence as u16) == r.fence {
+            if item.action != r.action || r.words > item.credit || (r.kind == 1u32 && r.words != 2u32) { return Completion { ..default }; }
+            if r.kind == 2u32 {
+                let before = p.reserved;
+                let count = p.pending;
+                if !retire(inout p, i, next, before, count).ok { return Completion { ..default }; }
+            }
+            p.rx.head = next;
+            p.rx.tail = d.tail;
+            return Completion { sequence: item.sequence, next: next, action: item.action, ok: true };
+        }
+    }
+    return Completion { ..default };
+}
+
+@max_stack(4096)
+pub fn ct_receive(q: usize, epoch: u64, d: Descriptor, r: Reply, now: u64) -> Completion can(LockLevel <= 2) {
+    if q >= LANES { return Completion { ..default }; }
+    return CT[q].lock.with::[Completion](|inout p| {
+            if p.epoch != epoch || !tick(inout p, now) { return Completion { ..default }; }
+            let done = receive(inout p, d, r);
+            if !done.ok { p.mode = 2u32; }
+            return done;
+        });
+}
+
+@max_stack(4096)
+pub fn ct_poll(q: usize, epoch: u64, now: u64) -> State can(LockLevel <= 2) {
+    if q >= LANES { return State { ..default }; }
+    return CT[q].lock.with::[State](|inout p| {
+            if p.epoch != epoch { return State { ..default }; }
+            let _ = tick(inout p, now);
+            let tx = p.tx;
+            let rx = p.rx;
+            if tx.head >= tx.size || tx.tail >= tx.size || tx.size > MAX ||
+            rx.head >= rx.size || rx.tail >= rx.size || rx.size > MAX { return State { ..default }; }
+            return State { tx_free: free(tx.head, tx.tail, tx.size), rx_used: used(rx.head, rx.tail, rx.size),
+                reserved: p.reserved, pending: p.pending, mode: p.mode };
+        });
+}
+
+@max_stack(4096)
+pub fn ct_stop(q: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 2) {
+    if q >= LANES { return false; }
+    return CT[q].lock.with::[bool](|inout p| {
+            if epoch != p.epoch || p.mode == 0u32 || p.mode == 3u32 { return false; }
+            p.mode = if fenced { 3u32 } else { 2u32 };
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn ct_drain(q: usize, epoch: u64) -> Completion can(LockLevel <= 2) {
+    if q >= LANES { return Completion { ..default }; }
+    return CT[q].lock.with::[Completion](|inout p| {
+            if epoch != p.epoch || p.mode != 3u32 { return Completion { ..default }; }
+            for i in 0usize..DEPTH {
+                if p.slots[i].sequence != 0u32 {
+                    let before = p.reserved;
+                    let count = p.pending;
+                    return retire(inout p, i, 0u32, before, count);
+                }
+            }
+            return Completion { ..default };
+        });
+}

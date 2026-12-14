@@ -1,0 +1,544 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import accounting.{ JOBS, PROCS, CAP, INVALID, DENIED, FULL, ARG, BUSY, UNSUPPORTED, THREAD, IMAGE, PRIVATE, bit, advance, tighter, fits, Meter, change, replace_member };
+import leases.{ HANDLES, lookup, open, take, hold, finish, remove, purge };
+import notices.{ Notice, Queue, room, clear, push, pop };
+
+const ACTIVE: u32 = 8u32;
+const PROCESS_MEMORY: u32 = 0x100u32;
+const JOB_MEMORY: u32 = 0x200u32;
+const KILL: u32 = 0x2000u32;
+
+@repr(C)
+pub struct Limits {
+    pub flags: u32 = 0u32,
+    pub active: u32 = 0u32,
+    pub process: u64 = 0u64,
+    pub total: u64 = 0u64,
+}
+
+@repr(C)
+pub struct Info {
+    pub error: u32 = 0u32,
+    pub flags: u32 = 0u32,
+    pub active_limit: u32 = 0u32,
+    pub active: u32 = 0u32,
+    pub process_limit: u64 = 0u64,
+    pub job_limit: u64 = 0u64,
+    pub used: u64 = 0u64,
+    pub peak: u64 = 0u64,
+    pub process_peak: u64 = 0u64,
+}
+
+@repr(C)
+pub struct JobList { pub handles: [u64; 64] }
+
+struct Job {
+    refs: u32,
+    active: u32,
+    limits: Limits,
+    meter: Meter,
+    process_peak: u64,
+    port: u64,
+    key: u64,
+}
+
+struct Process {
+    pid: u32,
+    mask: u64,
+    meter: Meter,
+    stopping: bool,
+    pending: bool,
+    code: u32,
+}
+
+struct State { jobs: [Job; JOBS], procs: [Process; PROCS], notices: Queue }
+
+static STATE: IrqOrderedMutex[State, 2] = IrqOrderedMutex::[State, 2].new(State {
+        jobs: [Job { refs: 0u32, active: 0u32, limits: Limits { ..default }, meter: Meter { ..default },
+            process_peak: 0u64, port: 0u64, key: 0u64 }; JOBS],
+        procs: [Process { pid: 0u32, mask: 0u64, meter: Meter { ..default }, stopping: false, pending: false, code: 0u32 }; PROCS],
+        notices: Queue { items: [Notice { ..default }; CAP], ..default },
+    });
+
+@max_stack(4096)
+fn empty_job() -> Job {
+    return Job { refs: 0u32, active: 0u32, limits: Limits { ..default }, meter: Meter { ..default },
+        process_peak: 0u64, port: 0u64, key: 0u64 };
+}
+
+@max_stack(4096)
+fn fresh(pid: u32) -> Process {
+    return Process { pid: pid, mask: 0u64, meter: Meter { ..default }, stopping: false, pending: false, code: 0u32 };
+}
+
+@max_stack(4096)
+fn find(s: State, pid: u32) -> usize
+ensures(result <= PROCS) {
+    for i in 0usize..PROCS {
+        if s.procs[i].pid == pid { return i; }
+    }
+    return PROCS;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_reset() can(LockLevel <= 2) {
+    let _ = STATE.with::[u32](|inout s| {
+            purge(0u32);
+            for j in 0usize..JOBS { s.jobs[j] = empty_job(); }
+            for i in 0usize..PROCS { s.procs[i] = fresh(0u32); }
+            clear(inout s.notices);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_create(owner: u32, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            if owner == 0u32 { return ARG; }
+            for j in 0usize..JOBS {
+                if s.jobs[j].refs == 0u32 && s.jobs[j].active == 0u32 {
+                    let err = open(owner, j, inout out);
+                    if err == 0u32 {
+                        s.jobs[j] = empty_job();
+                        s.jobs[j].refs = 1u32;
+                    }
+                    return err;
+                }
+            }
+            return FULL;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_duplicate(owner: u32, h: u64, dest: u32, inout out: u64) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            let j = lookup(owner, h);
+            if j >= JOBS { return INVALID; }
+            if dest == 0u32 { return ARG; }
+            if s.jobs[j].refs >= (HANDLES as u32) { return FULL; }
+            let err = open(dest, j, inout out);
+            if err == 0u32 { s.jobs[j].refs += 1u32; }
+            return err;
+        });
+}
+
+@max_stack(4096)
+fn configure(inout job: Job, l: Limits) -> u32 {
+    if (l.flags & ~0x2708u32) != 0u32 { return UNSUPPORTED; }
+    let count = if (l.flags & ACTIVE) != 0u32 { l.active } else { 0u32 };
+    let process = if (l.flags & PROCESS_MEMORY) != 0u32 { l.process } else { 0u64 };
+    let total = if (l.flags & JOB_MEMORY) != 0u32 { l.total } else { 0u64 };
+    if ((l.flags & ACTIVE) != 0u32 && (count == 0u32 || count < job.active)) ||
+    ((l.flags & PROCESS_MEMORY) != 0u32 && process == 0u64) ||
+    ((l.flags & JOB_MEMORY) != 0u32 && total == 0u64) { return ARG; }
+    if job.active != 0u32 && (process != job.limits.process || total != job.limits.total) { return UNSUPPORTED; }
+    job.limits = Limits { flags: l.flags, active: count, process: process, total: total };
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_set_limits(owner: u32, h: u64, l: Limits) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            let j = lookup(owner, h);
+            if j >= JOBS { return INVALID; }
+            return configure(inout s.jobs[j], l);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_query(owner: u32, h: u64) -> Info can(LockLevel <= 2) {
+    return STATE.with::[Info](|inout s| {
+            let j = lookup(owner, h);
+            if j >= JOBS { return Info { error: INVALID, ..default }; }
+            let job = s.jobs[j];
+            return Info { flags: job.limits.flags, active_limit: job.limits.active, active: job.active,
+                process_limit: job.limits.process, job_limit: job.limits.total, used: job.meter.used,
+                peak: job.meter.peak, process_peak: job.process_peak, ..default };
+        });
+}
+
+@max_stack(4096)
+fn ceiling(s: State, mask: u64) -> u64
+ensures(result > 0u64) {
+    var limit = u64.MAX;
+    var j = 0usize;
+    let n = JOBS;
+    while j < n invariant(n == JOBS && j <= n && limit > 0u64) decreases(n - j) {
+        if (mask & bit(j)) != 0u64 { limit = tighter(limit, s.jobs[j].limits.process); }
+        j += 1usize;
+    }
+    return limit;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_process(pid: u32) -> Info can(LockLevel <= 2) {
+    return STATE.with::[Info](|inout s| {
+            let i = find(s, pid);
+            if pid == 0u32 || i >= PROCS { return Info { error: INVALID, ..default }; }
+            let p = s.procs[i];
+            return Info { used: p.meter.used, peak: p.meter.peak, process_limit: ceiling(s, p.mask), ..default };
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_contains(owner: u32, h: u64, pid: u32, inout yes: bool) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 { return ARG; }
+    return STATE.with::[u32](|inout s| {
+            var mask = u64.MAX;
+            if h != 0u64 {
+                let j = lookup(owner, h);
+                if j >= JOBS { return INVALID; }
+                mask = bit(j);
+            }
+            let i = find(s, pid);
+            yes = i < PROCS && (s.procs[i].mask & mask) != 0u64;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_associate(owner: u32, h: u64, port: u64, key: u64) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            let j = lookup(owner, h);
+            if j >= JOBS || port == 0u64 { return INVALID; }
+            if s.jobs[j].port != 0u64 { return ARG; }
+            if !room(s.notices, s.jobs[j].active as usize) { return BUSY; }
+            s.jobs[j].port = port;
+            s.jobs[j].key = key;
+            for i in 0usize..PROCS {
+                if (s.procs[i].mask & bit(j)) != 0u64 {
+                    push(inout s.notices, port, key, 6u32, s.procs[i].pid);
+                }
+            }
+            return 0u32;
+        });
+}
+
+// A process contributes all its outstanding bytes to every membership.
+// Job memory is aggregate, process memory is the tightest individual cap.
+@max_stack(4096)
+fn adjust(inout job: Job, old: u64, next: u64) {
+    let m = job.meter;
+    let limit = tighter(u64.MAX, job.limits.total);
+    if m.used <= m.peak && m.used <= limit && old <= m.used && fits(m.used - old, limit, next) {
+        job.meter = replace_member(m.used, m.peak, limit, old, next);
+        if next > job.process_peak { job.process_peak = next; }
+    }
+}
+
+@max_stack(4096)
+fn admit(inout s: State, i: usize, pid: u32, targets: u64, start: bool) -> u32
+requires(i < PROCS) {
+    let p = s.procs[i];
+    if p.stopping || (p.mask & targets) != 0u64 { return DENIED; }
+    var needed = 0usize;
+    var j = 0usize;
+    let n = JOBS;
+    while j < n invariant(n == JOBS && j <= n && needed <= j * 2usize) decreases(n - j) {
+        if (targets & bit(j)) != 0u64 {
+            let job = s.jobs[j];
+            if !start && (job.limits.process != 0u64 || job.limits.total != 0u64) { return UNSUPPORTED; }
+            if job.active > 513u32 || advance(job.active, job.limits.active) == 0u32 { return DENIED; }
+            if !fits(job.meter.used, tighter(u64.MAX, job.limits.total), p.meter.used) { return FULL; }
+            if job.port != 0u64 { needed += 1usize; }
+        }
+        j += 1usize;
+    }
+    if !room(s.notices, needed) { return BUSY; }
+    s.procs[i].pid = pid;
+    s.procs[i].mask = p.mask | targets;
+    for j in 0usize..JOBS {
+        if (targets & bit(j)) != 0u64 {
+            let job = s.jobs[j];
+            s.jobs[j].active = advance(job.active, job.limits.active);
+            adjust(inout s.jobs[j], 0u64, p.meter.used);
+            push(inout s.notices, job.port, job.key, 6u32, pid);
+        }
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_assign(owner: u32, h: u64, pid: u32) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            let j = lookup(owner, h);
+            if j >= JOBS || pid == 0u32 { return INVALID; }
+            var i = find(s, pid);
+            if i >= PROCS { i = find(s, 0u32); }
+            if i >= PROCS { return FULL; }
+            return admit(inout s, i, pid, bit(j), false);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_start(parent: u32, pid: u32, count: u32, inout list: JobList) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            if (parent == 0u32 && count != 0u32) || pid == 0u32 || pid == parent || count > 64u32 { return ARG; }
+            if find(s, pid) < PROCS { return DENIED; }
+            let i = find(s, 0u32);
+            if i >= PROCS { return FULL; }
+            var targets = 0u64;
+            for k in 0usize..JOBS {
+                if k >= (count as usize) { break; }
+                let j = lookup(parent, list.handles[k]);
+                if j >= JOBS { return INVALID; }
+                if (targets & bit(j)) != 0u64 { return DENIED; }
+                targets |= bit(j);
+            }
+            let a = find(s, parent);
+            if parent != 0u32 && a < PROCS {
+                if s.procs[a].stopping { return DENIED; }
+                targets |= s.procs[a].mask;
+            }
+            return admit(inout s, i, pid, targets, true);
+        });
+}
+
+// One non-overwritable pending cell per live PID, even for overlapping jobs.
+// A popped PID stays stopping until retirement, so children cannot escape.
+@max_stack(4096)
+fn stop(inout s: State, mask: u64, code: u32) {
+    for i in 0usize..PROCS {
+        if (s.procs[i].mask & mask) != 0u64 && !s.procs[i].stopping {
+            s.procs[i].stopping = true;
+            s.procs[i].pending = true;
+            s.procs[i].code = code;
+        }
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_terminate(owner: u32, h: u64, code: u32) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            let j = lookup(owner, h);
+            if j >= JOBS { return INVALID; }
+            stop(inout s, bit(j), code);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+fn drop_ref(inout s: State, j: usize) -> u64
+requires(j < JOBS) {
+    if s.jobs[j].refs == 0u32 { return 0u64; }
+    s.jobs[j].refs -= 1u32;
+    if s.jobs[j].refs == 0u32 && (s.jobs[j].limits.flags & KILL) != 0u32 { return bit(j); }
+    return 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_close(owner: u32, h: u64) -> u32 can(LockLevel <= 2) {
+    if h == 0u64 { return INVALID; }
+    return STATE.with::[u32](|inout s| {
+            var cursor = 0usize;
+            let j = take(owner, h, inout cursor);
+            if j >= JOBS { return INVALID; }
+            let mask = drop_ref(inout s, j);
+            if mask != 0u64 { stop(inout s, mask, 1u32); }
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_pop_kill_pid(inout code: u32) -> u32 can(LockLevel <= 2) {
+    return STATE.with::[u32](|inout s| {
+            var next = PROCS;
+            var pid = 0u32;
+            for i in 0usize..PROCS {
+                if s.procs[i].pending && (pid == 0u32 || s.procs[i].pid < pid) {
+                    next = i;
+                    pid = s.procs[i].pid;
+                }
+            }
+            if next < PROCS {
+                code = s.procs[next].code;
+                s.procs[next].pending = false;
+            }
+            return pid;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_pop_notice() -> Notice can(LockLevel <= 2) {
+    return STATE.with::[Notice](|inout s| { return pop(inout s.notices); });
+}
+
+@max_stack(4096)
+fn leave(inout s: State, i: usize) -> u32 can(LockLevel <= 1)
+requires(i < PROCS) {
+    let p = s.procs[i];
+    if p.pending { return BUSY; }
+    var needed = 0usize;
+    var j = 0usize;
+    let n = JOBS;
+    while j < n invariant(n == JOBS && j <= n && needed <= j * 2usize) decreases(n - j) {
+        if (p.mask & bit(j)) != 0u64 && s.jobs[j].port != 0u64 {
+            needed += if s.jobs[j].active == 1u32 { 2usize } else { 1usize };
+        }
+        j += 1usize;
+    }
+    if !room(s.notices, needed) { return BUSY; }
+    purge(p.pid);
+    for j in 0usize..JOBS {
+        if (p.mask & bit(j)) != 0u64 {
+            let job = s.jobs[j];
+            adjust(inout s.jobs[j], p.meter.used, 0u64);
+            if job.active > 0u32 { s.jobs[j].active = job.active - 1u32; }
+            push(inout s.notices, job.port, job.key, 7u32, p.pid);
+            if job.active == 1u32 { push(inout s.notices, job.port, job.key, 4u32, 0u32); }
+        }
+    }
+    s.procs[i] = fresh(0u32);
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_retire_process(pid: u32) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 { return ARG; }
+    return STATE.with::[u32](|inout s| {
+            let i = find(s, pid);
+            if i < PROCS {
+                let err = leave(inout s, i);
+                if err != 0u32 { return err; }
+            }
+            var mask = 0u64;
+            var cursor = 0usize;
+            for k in 0usize..HANDLES {
+                let j = take(pid, 0u64, inout cursor);
+                if j >= JOBS { break; }
+                mask |= drop_ref(inout s, j);
+            }
+            if mask != 0u64 { stop(inout s, mask, 1u32); }
+            return 0u32;
+        });
+}
+
+// Report every breached binding, including simultaneous process and job
+// caps. On backpressure no partial notice batch or charge is committed.
+@max_stack(4096)
+fn check_limits(inout s: State, p: Process, bytes: u64) -> u32 {
+    var denied = !fits(p.meter.used, u64.MAX, bytes);
+    var needed = 0usize;
+    var proc_mask = 0u64;
+    var job_mask = 0u64;
+    var i = 0usize;
+    let n = JOBS;
+    while i < n invariant(n == JOBS && i <= n && needed <= i * 2usize) decreases(n - i) {
+        let b = bit(i);
+        if (p.mask & b) != 0u64 {
+            let job = s.jobs[i];
+            if job.limits.process != 0u64 && !fits(p.meter.used, job.limits.process, bytes) {
+                denied = true;
+                proc_mask |= b;
+                if job.port != 0u64 { needed += 1usize; }
+            }
+            if !fits(job.meter.used, tighter(u64.MAX, job.limits.total), bytes) {
+                denied = true;
+                if job.limits.total != 0u64 {
+                    job_mask |= b;
+                    if job.port != 0u64 { needed += 1usize; }
+                }
+            }
+        }
+        i += 1usize;
+    }
+    if !denied { return 0u32; }
+    if !room(s.notices, needed) { return BUSY; }
+    for j in 0usize..JOBS {
+        let job = s.jobs[j];
+        if (proc_mask & bit(j)) != 0u64 { push(inout s.notices, job.port, job.key, 9u32, p.pid); }
+        if (job_mask & bit(j)) != 0u64 { push(inout s.notices, job.port, job.key, 10u32, p.pid); }
+    }
+    return FULL;
+}
+
+@max_stack(4096)
+fn apply(inout s: State, i: usize, bytes: u64, refund: bool)
+requires(i < PROCS) {
+    let p = s.procs[i];
+    let limit = ceiling(s, p.mask);
+    if p.meter.used <= p.meter.peak && p.meter.used <= limit {
+        let next = change(p.meter.used, p.meter.peak, limit, bytes, refund);
+        s.procs[i].meter = next;
+        for j in 0usize..JOBS {
+            if (p.mask & bit(j)) != 0u64 { adjust(inout s.jobs[j], p.meter.used, next.used); }
+        }
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_reserve(pid: u32, kind: u32, key: u64, bytes: u64, inout ticket: u64) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 || kind < THREAD || kind > PRIVATE || bytes == 0u64 { return ARG; }
+    return STATE.with::[u32](|inout s| {
+            let i = find(s, pid);
+            if i >= PROCS { return INVALID; }
+            let p = s.procs[i];
+            if p.stopping { return DENIED; }
+            let err = check_limits(inout s, p, bytes);
+            if err != 0u32 { return err; }
+            let status = hold(pid, kind, key, bytes, inout ticket);
+            if status == 0u32 { apply(inout s, i, bytes, false); }
+            return status;
+        });
+}
+
+@max_stack(4096)
+fn settle(pid: u32, ticket: u64, publish: bool) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 || ticket == 0u64 { return ARG; }
+    return STATE.with::[u32](|inout s| {
+            let i = find(s, pid);
+            if i >= PROCS { return INVALID; }
+            let bytes = finish(pid, ticket, publish);
+            if bytes == 0u64 { return INVALID; }
+            if !publish { apply(inout s, i, bytes, true); }
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_publish(pid: u32, ticket: u64) -> u32 can(LockLevel <= 2) {
+    return settle(pid, ticket, true);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_rollback(pid: u32, ticket: u64) -> u32 can(LockLevel <= 2) {
+    return settle(pid, ticket, false);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_release(pid: u32, kind: u32, key: u64, amount: u64) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 || kind < THREAD || kind > PRIVATE || kind == IMAGE || (amount != 0u64 && kind != PRIVATE) { return ARG; }
+    return STATE.with::[u32](|inout s| {
+            let i = find(s, pid);
+            if i >= PROCS { return INVALID; }
+            let bytes = remove(pid, kind, key, amount);
+            if bytes == 0u64 { return INVALID; }
+            apply(inout s, i, bytes, true);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wj_release_thread(pid: u32, tid: u64) -> u32 can(LockLevel <= 2) {
+    return wj_release(pid, THREAD, tid, 0u64);
+}

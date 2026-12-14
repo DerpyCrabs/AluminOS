@@ -1,0 +1,92 @@
+pub const MAX: u32 = 4096u32;
+pub const PACKET: u32 = 256u32;
+
+@max_stack(4096)
+pub fn used(head: u32, tail: u32, size: u32) -> u32
+requires(size <= MAX && head < size && tail < size)
+ensures(result < size && (head + result == tail || head + result == size + tail))
+ensures((result == 0u32) == (head == tail)) {
+    if head <= tail { return tail - head; }
+    return size - head + tail;
+}
+
+@max_stack(4096)
+pub fn free(head: u32, tail: u32, size: u32) -> u32
+requires(size <= MAX && head < size && tail < size)
+ensures(result < size && (head + size == tail + result + 1u32 || head == tail + result + 1u32))
+ensures(result + used(head, tail, size) + 1u32 == size) {
+    if head > tail { return head - tail - 1u32; }
+    return size - (tail - head) - 1u32;
+}
+
+@max_stack(4096)
+pub fn advance(pos: u32, step: u32, size: u32) -> u32
+requires(size <= MAX && pos < size && step < size)
+ensures(result < size && (result == pos + step || result + size == pos + step))
+ensures(used(pos, result, size) == step) {
+    let end = pos + step;
+    return if end < size { end } else { end - size };
+}
+
+// The new unread arc extends the old arc by exactly the write length.
+// The excluded sentinel dword still separates producer and consumer.
+@max_stack(4096)
+pub fn produce(head: u32, tail: u32, size: u32, words: u32) -> u32
+requires(size <= MAX && head < size && tail < size)
+requires(words > 0u32 && words <= free(head, tail, size))
+ensures(result < size && result != head)
+ensures(used(tail, result, size) == words)
+ensures(used(head, result, size) == used(head, tail, size) + words)
+ensures(free(head, result, size) + words == free(head, tail, size)) {
+    return advance(tail, words, size);
+}
+
+@max_stack(4096)
+pub fn consume(head: u32, tail: u32, size: u32, words: u32) -> u32
+requires(size <= MAX && head < size && tail < size)
+requires(words <= used(head, tail, size))
+ensures(result < size)
+ensures(used(head, result, size) == words)
+ensures(used(result, tail, size) + words == used(head, tail, size))
+ensures(free(result, tail, size) == free(head, tail, size) + words) {
+    return advance(head, words, size);
+}
+
+@max_stack(4096)
+pub fn padding(pos: u32, size: u32, words: u32, padded: bool) -> u32
+requires(pos < size && size <= MAX && words > 0u32 && words < size)
+ensures(result < words)
+ensures((result != 0u32) == (padded && pos + words > size))
+ensures(result == 0u32 || result + pos == size)
+ensures(!padded || advance(pos, result, size) + words <= size) {
+    if padded && words > size - pos { return size - pos; }
+    return 0u32;
+}
+
+// Used for each staged word, including wrap padding. No index is in
+// the old unread arc, even for messages which wrap at the last dword.
+@max_stack(4096)
+pub fn writable(head: u32, tail: u32, size: u32, offset: u32) -> u32
+requires(size <= MAX && head < size && tail < size)
+requires(offset < free(head, tail, size))
+ensures(result < size)
+ensures(used(tail, result, size) == offset)
+ensures(used(head, result, size) == used(head, tail, size) + offset)
+ensures(head <= tail || (tail <= result && result < head))
+ensures(head > tail || result >= tail || result < head) {
+    return advance(tail, offset, size);
+}
+
+@max_stack(4096)
+pub fn charge(reserved: u32, credit: u32, cap: u32) -> u32
+requires(cap <= MAX && reserved <= cap && credit <= cap - reserved)
+ensures(result == reserved + credit && result <= cap) {
+    return reserved + credit;
+}
+
+@max_stack(4096)
+pub fn refund(reserved: u32, credit: u32) -> u32
+requires(credit > 0u32 && credit <= reserved)
+ensures(result + credit == reserved && result < reserved) {
+    return reserved - credit;
+}

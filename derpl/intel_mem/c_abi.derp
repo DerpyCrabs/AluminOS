@@ -1,0 +1,80 @@
+import va.{ Va, va_open, va_claim, va_release, va_drain_owner, va_stop, va_drain };
+import ctb.{ Descriptor, Request, Plan, Word, Reply, Completion, State, ct_open, ct_send, ct_word, ct_receive, ct_poll, ct_stop, ct_drain };
+
+@export("C")
+@max_stack(4096)
+pub fn im_va_open(vm: usize, epoch: u64, limit: u64) -> bool can(LockLevel <= 3) {
+    return va_open(vm, epoch, limit);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_va_claim(vm: usize, epoch: u64, owner: u64, low: u64, high: u64, bytes: u64, align: u64, fixed: bool) -> Va can(LockLevel <= 3) {
+    return va_claim(vm, epoch, owner, low, high, bytes, align, fixed);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_va_release(v: Va, fenced: bool) -> bool can(LockLevel <= 3) {
+    return va_release(v, fenced);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_va_drain_owner(vm: usize, epoch: u64, owner: u64, fenced: bool) -> Va can(LockLevel <= 3) {
+    return va_drain_owner(vm, epoch, owner, fenced);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_va_stop(vm: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 3) {
+    return va_stop(vm, epoch, fenced);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_va_drain(vm: usize, epoch: u64) -> Va can(LockLevel <= 3) {
+    return va_drain(vm, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_open(q: usize, epoch: u64, tx: u32, rx: u32, budget: u32, padded: bool) -> bool can(LockLevel <= 2) {
+    return ct_open(q, epoch, tx, rx, budget, padded);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_send(q: usize, epoch: u64, d: Descriptor, r: Request, now: u64) -> Plan can(LockLevel <= 2) {
+    return ct_send(q, epoch, d, r, now);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_word(plan: Plan, offset: u32, payload: u32) -> Word {
+    return ct_word(plan, offset, payload);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_receive(q: usize, epoch: u64, d: Descriptor, r: Reply, now: u64) -> Completion can(LockLevel <= 2) {
+    return ct_receive(q, epoch, d, r, now);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_poll(q: usize, epoch: u64, now: u64) -> State can(LockLevel <= 2) {
+    return ct_poll(q, epoch, now);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_stop(q: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 2) {
+    return ct_stop(q, epoch, fenced);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn im_ct_drain(q: usize, epoch: u64) -> Completion can(LockLevel <= 2) {
+    return ct_drain(q, epoch);
+}

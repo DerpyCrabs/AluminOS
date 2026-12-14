@@ -1,0 +1,295 @@
+import c_abi.{ im_va_open, im_va_claim, im_va_release, im_va_drain_owner, im_va_stop, im_va_drain, im_ct_open, im_ct_send, im_ct_word, im_ct_receive, im_ct_poll, im_ct_stop, im_ct_drain };
+import ctb.{ Descriptor, Request, Reply };
+import ranges.{ PAGE, LIMIT };
+import ring.{ free, used, writable, padding, produce, consume };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn reserve(base: u64, bytes: u64) can(Panic, LockLevel <= 3) {
+    let v = im_va_claim(0usize, 1u64, 0u64, base, 4294967296u64, bytes, PAGE, true);
+    assert(v.id != 0u64 && v.base == base && v.bytes == bytes);
+    assert(!im_va_release(v, true));
+    assert_eq(im_va_claim(0usize, 1u64, 2u64, base, 4294967296u64, PAGE, PAGE, true).id, 0u64);
+}
+
+@test
+@max_stack(4096)
+fn ggtt_boot_and_scanout() can(Panic, LockLevel <= 3) {
+    assert(!im_va_open(0usize, 1u64, LIMIT));
+    assert(im_va_open(0usize, 1u64, 4294967296u64));
+    // Same 22 bases as Memory::prepare. Variable firmware and ADS sizes
+    // are fixture lengths. Reserve out of order as the owner does.
+    reserve(0x08000000u64, 9830400u64);
+    reserve(0x09000000u64, 9830400u64);
+    reserve(0x07400000u64, PAGE);
+    reserve(0x07300000u64, PAGE);
+    reserve(0x02000000u64, 524288u64);
+    reserve(0x02100000u64, PAGE);
+    reserve(0x02200000u64, 8192u64);
+    reserve(0x03000000u64, 1048576u64);
+    reserve(0x0a000000u64, 1048576u64);
+    reserve(0x0e010000u64, 8192u64);
+    reserve(0x0e050000u64, PAGE);
+    reserve(0x0e040000u64, PAGE);
+    reserve(0x0e020000u64, 8192u64);
+    reserve(0x0e030000u64, PAGE);
+    reserve(0x0e000000u64, 24576u64);
+    reserve(0x0d000000u64, 16384u64);
+    reserve(0x04000000u64, 16384u64);
+    reserve(0x05000000u64, 65536u64);
+    reserve(0x06000000u64, 24576u64);
+    reserve(0x07000000u64, 65536u64);
+    reserve(0x07100000u64, PAGE);
+    reserve(0x07200000u64, 57344u64);
+    let a = im_va_claim(0usize, 1u64, 5u64, 0x10000000u64, 0x20000000u64, 16777216u64, 2097152u64, false);
+    let b = im_va_claim(0usize, 1u64, 6u64, 0x10000000u64, 0x20000000u64, 16777216u64, 2097152u64, false);
+    assert_eq(a.base, 0x10000000u64);
+    assert_eq(b.base, 0x11000000u64);
+    assert(!im_va_release(a, false));
+    assert(im_va_release(a, true));
+    assert(!im_va_release(a, true));
+    let c = im_va_claim(0usize, 1u64, 5u64, a.base, b.base, a.bytes, PAGE, false);
+    assert(c.id != a.id && c.base == a.base);
+    assert(!im_va_release(a, true));
+    assert(im_va_stop(0usize, 1u64, false));
+    assert(!im_va_release(c, true));
+    assert_eq(im_va_drain(0usize, 1u64).id, 0u64);
+    assert(im_va_stop(0usize, 1u64, true));
+    assert(!im_va_open(0usize, 2u64, 4294967296u64));
+    var end = PAGE;
+    for i in 0usize..24usize {
+        let v = im_va_drain(0usize, 1u64);
+        assert(v.id != 0u64 && v.base >= end);
+        end = v.base + v.bytes;
+    }
+    assert_eq(im_va_drain(0usize, 1u64).id, 0u64);
+    assert(im_va_open(0usize, 2u64, 4294967296u64));
+    assert(!im_va_stop(0usize, 1u64, true));
+    let pinned = im_va_claim(0usize, 2u64, 0u64, PAGE, 65536u64, PAGE, PAGE, true);
+    let first = im_va_claim(0usize, 2u64, 77u64, PAGE, 65536u64, PAGE, PAGE, false);
+    let keep = im_va_claim(0usize, 2u64, 99u64, PAGE, 65536u64, PAGE, PAGE, false);
+    let last = im_va_claim(0usize, 2u64, 77u64, PAGE, 65536u64, PAGE, PAGE, false);
+    assert_eq(im_va_drain_owner(0usize, 2u64, 0u64, true).id, 0u64);
+    assert_eq(im_va_drain_owner(0usize, 2u64, 77u64, false).id, 0u64);
+    assert_eq(im_va_drain_owner(0usize, 2u64, 77u64, true), first);
+    assert_eq(im_va_drain_owner(0usize, 2u64, 77u64, true), last);
+    assert_eq(im_va_drain_owner(0usize, 2u64, 77u64, true).id, 0u64);
+    assert(!im_va_release(last, true));
+    assert(im_va_release(keep, true));
+    assert(im_va_stop(0usize, 2u64, true));
+    assert_eq(im_va_drain(0usize, 2u64), pinned);
+    assert(im_va_open(0usize, 3u64, 4294967296u64));
+}
+
+@test
+@max_stack(4096)
+fn ppgtt_holes_and_receipts() can(Panic, LockLevel <= 3) {
+    assert(!im_va_open(3usize, 1u64, LIMIT));
+    assert(!im_va_open(1usize, 0u64, LIMIT));
+    assert(im_va_open(1usize, 1u64, LIMIT));
+    assert(!im_va_open(1usize, 2u64, LIMIT));
+    assert_eq(im_va_claim(1usize, 1u64, 1u64, 0u64, LIMIT, PAGE, PAGE, false).id, 0u64);
+    assert_eq(im_va_claim(1usize, 1u64, 1u64, PAGE, LIMIT, PAGE, 8192u64, false).id, 0u64);
+    assert_eq(im_va_claim(1usize, 1u64, 1u64, PAGE, LIMIT, 0u64, PAGE, false).id, 0u64);
+    assert_eq(im_va_claim(1usize, 1u64, 1u64, PAGE, LIMIT, u64.MAX, PAGE, false).id, 0u64);
+    assert_eq(im_va_claim(1usize, 1u64, 1u64, LIMIT - PAGE, LIMIT, 8192u64, PAGE, false).id, 0u64);
+    let top = im_va_claim(1usize, 1u64, 1u64, LIMIT - PAGE, LIMIT, PAGE, PAGE, true);
+    assert_eq(top.base + top.bytes, LIMIT);
+    let mid = im_va_claim(1usize, 1u64, 2u64, PAGE, LIMIT, 65536u64, 65536u64, false);
+    assert_eq(mid.base, 65536u64);
+    let huge = im_va_claim(1usize, 1u64, 3u64, PAGE, LIMIT, 2097152u64, 2097152u64, false);
+    assert_eq(huge.base, 2097152u64);
+    let small = im_va_claim(1usize, 1u64, 4u64, PAGE, LIMIT, 61440u64, PAGE, false);
+    assert_eq(small.base, PAGE);
+    assert_eq(im_va_claim(1usize, 1u64, 6u64, PAGE, LIMIT, PAGE, PAGE, false).base, 131072u64);
+    assert_eq(im_va_claim(1usize, 1u64, 6u64, huge.base - PAGE, LIMIT, 8192u64, PAGE, true).id, 0u64);
+    var forged = mid;
+    forged.owner = 3u64;
+    assert(!im_va_release(forged, true));
+    forged = mid;
+    forged.bytes = PAGE;
+    assert(!im_va_release(forged, true));
+    assert(im_va_release(mid, true));
+    assert(im_va_release(small, true));
+    assert_eq(im_va_claim(1usize, 1u64, 7u64, PAGE, LIMIT, 126976u64, PAGE, false).base, PAGE);
+    assert(im_va_stop(1usize, 1u64, true));
+    for i in 0usize..4usize { assert(im_va_drain(1usize, 1u64).id != 0u64); }
+    assert(im_va_open(1usize, 2u64, LIMIT));
+    let fresh = im_va_claim(1usize, 2u64, 1u64, LIMIT - PAGE, LIMIT, PAGE, PAGE, true);
+    assert_eq(fresh.id, top.id);
+    assert(!im_va_release(top, true));
+    assert(im_va_release(fresh, true));
+}
+
+static START: AtomicBool = AtomicBool.new(false);
+static WON: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn contender(own owner: u64) can(LockLevel <= 3) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    let v = im_va_claim(2usize, 1u64, owner, PAGE, LIMIT, PAGE, PAGE, true);
+    if v.id != 0u64 { let _ = WON.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@test
+@max_stack(4096)
+fn same_address_race() can(Panic, Alloc, Block, LockLevel <= 3) {
+    assert(im_va_open(2usize, 1u64, LIMIT));
+    var group = ThreadGroup.new();
+    for i in 1u64..5u64 {
+        match group.start::[u64](i, contender) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WON.load(Ordering.Acquire), 1u32);
+    assert(im_va_stop(2usize, 1u64, true));
+    assert_eq(im_va_drain(2usize, 1u64).base, PAGE);
+    assert_eq(im_va_drain(2usize, 1u64).id, 0u64);
+}
+
+@max_stack(4096)
+fn desc(head: u32, tail: u32) -> Descriptor {
+    return Descriptor { head: head, tail: tail, status: 0u32 };
+}
+
+@max_stack(4096)
+fn request(words: u32, credit: u32) -> Request {
+    return Request { deadline: 100u64, words: words, credit: credit, action: 0x7000u16 };
+}
+
+@max_stack(4096)
+fn reply(kind: u32, words: u32, fence: u16) -> Reply {
+    return Reply { kind: kind, words: words, fence: fence, action: 0x7000u16 };
+}
+
+@test
+@max_stack(4096)
+fn small_ring_oracle() can(Panic) {
+    for h in 0u32..7u32 {
+        for t in 0u32..7u32 {
+            let busy = (t + 7u32 - h) % 7u32;
+            assert_eq(used(h, t, 7u32), busy);
+            assert_eq(free(h, t, 7u32), 6u32 - busy);
+            for k in 0u32..(6u32 - busy) {
+                let w = writable(h, t, 7u32, k);
+                assert_eq(w, (t + k) % 7u32);
+                for i in 0u32..busy { assert(w != (h + i) % 7u32); }
+                assert_eq(produce(h, t, 7u32, k + 1u32), (t + k + 1u32) % 7u32);
+            }
+            assert_eq(consume(h, t, 7u32, busy), t);
+        }
+    }
+    assert_eq(padding(4u32, 7u32, 3u32, true), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn padded_queue() can(Panic, LockLevel <= 2) {
+    assert(!im_ct_open(0usize, 1u64, 2u32, 8u32, 7u32, true));
+    assert(!im_ct_open(0usize, 1u64, 8u32, 8u32, 8u32, true));
+    assert(im_ct_open(0usize, 1u64, 8u32, 8u32, 7u32, true));
+    let a = im_ct_send(0usize, 1u64, desc(0u32, 0u32), request(7u32, 0u32), 1u64);
+    assert(a.next == 7u32 && a.pad == 0u32);
+    assert_eq(im_ct_poll(0usize, 1u64, 1u64).tx_free, 0u32);
+    // Three free dwords fit the payload alone. The extra NOP must be charged.
+    let full = im_ct_send(0usize, 1u64, desc(3u32, 7u32), request(3u32, 3u32), 2u64);
+    assert(!full.fault && full.sequence == 0u32);
+    let b = im_ct_send(0usize, 1u64, desc(4u32, 7u32), request(3u32, 3u32), 3u64);
+    assert(b.sequence == 2u32 && b.pad == 1u32 && b.next == 3u32);
+    let nop = im_ct_word(b, 0u32, u32.MAX);
+    assert(nop.index == 7u32 && nop.value == 0u32);
+    for i in 1u32..4u32 {
+        let w = im_ct_word(b, i, 17u32);
+        assert(w.index == i - 1u32 && w.value == 17u32);
+    }
+    assert_eq(im_ct_word(b, 4u32, 1u32).index, 4096u32);
+    assert_eq(im_ct_poll(0usize, 1u64, 4u64).reserved, 5u32);
+    assert_eq(im_ct_send(0usize, 1u64, desc(3u32, 3u32), request(2u32, 2u32), 4u64).sequence, 0u32);
+    let event = im_ct_receive(0usize, 1u64, desc(0u32, 7u32), reply(0u32, 5u32, 0u16), 5u64);
+    assert(event.ok && event.next == 5u32 && event.sequence == 0u32);
+    assert_eq(im_ct_poll(0usize, 1u64, 5u64).rx_used, 2u32);
+    assert(im_ct_receive(0usize, 1u64, desc(5u32, 7u32), reply(1u32, 2u32, b.fence), 6u64).ok);
+    assert_eq(im_ct_poll(0usize, 1u64, 6u64).reserved, 5u32);
+    let done = im_ct_receive(0usize, 1u64, desc(7u32, 3u32), reply(2u32, 3u32, b.fence), 7u64);
+    assert(done.ok && done.next == 3u32 && done.sequence == b.sequence);
+    assert_eq(im_ct_poll(0usize, 1u64, 8u64).reserved, 0u32);
+    assert(!im_ct_receive(0usize, 1u64, desc(3u32, 6u32), reply(2u32, 3u32, b.fence), 9u64).ok);
+    assert_eq(im_ct_poll(0usize, 1u64, 9u64).mode, 2u32);
+    assert(im_ct_stop(0usize, 1u64, true));
+    assert(im_ct_open(0usize, 2u64, 8u32, 8u32, 7u32, false));
+    let x = im_ct_send(0usize, 2u64, desc(0u32, 0u32), request(7u32, 3u32), 1u64);
+    let y = im_ct_send(0usize, 2u64, desc(3u32, 7u32), request(3u32, 3u32), 2u64);
+    assert(y.pad == 0u32 && y.next == 2u32);
+    assert_eq(im_ct_word(y, 1u32, 4u32).index, 0u32);
+    assert(im_ct_receive(0usize, 2u64, desc(0u32, 7u32), reply(0u32, 7u32, 0u16), 3u64).ok);
+    assert_eq(im_ct_receive(0usize, 2u64, desc(7u32, 4u32), reply(2u32, 3u32, y.fence), 4u64).sequence, y.sequence);
+    assert_eq(im_ct_receive(0usize, 2u64, desc(2u32, 4u32), reply(2u32, 2u32, x.fence), 4u64).sequence, x.sequence);
+    assert_eq(im_ct_poll(0usize, 2u64, 5u64).pending, 0usize);
+    assert(im_ct_receive(0usize, 2u64, desc(4u32, 3u32), reply(0u32, 2u32, 0u16), 6u64).ok);
+    assert_eq(im_ct_send(0usize, 2u64, desc(2u32, 2u32), request(2u32, 3u32), 7u64).sequence, 0u32);
+    assert(im_ct_receive(0usize, 2u64, desc(6u32, 3u32), reply(0u32, 5u32, 0u16), 8u64).ok);
+    assert_eq(im_ct_send(0usize, 2u64, desc(2u32, 2u32), request(2u32, 3u32), 9u64).sequence, 3u32);
+    assert(im_ct_stop(0usize, 2u64, false));
+    assert(!im_ct_drain(0usize, 2u64).ok);
+    assert(im_ct_stop(0usize, 2u64, true));
+    assert_eq(im_ct_drain(0usize, 2u64).sequence, 3u32);
+}
+
+@test
+@max_stack(4096)
+fn bounded_fences_and_reset() can(Panic, LockLevel <= 2) {
+    assert(im_ct_open(1usize, 1u64, 1024u32, 4096u32, 3840u32, false));
+    for i in 0u32..32u32 {
+        let p = im_ct_send(1usize, 1u64, desc(0u32, 2u32 * i), request(2u32, 3u32), 0u64);
+        assert_eq(p.sequence, i + 1u32);
+    }
+    let full = im_ct_send(1usize, 1u64, desc(0u32, 64u32), request(2u32, 3u32), 3u64);
+    assert(!full.fault && full.sequence == 0u32);
+    assert_eq(im_ct_poll(1usize, 1u64, 99u64).mode, 1u32);
+    let timeout = im_ct_poll(1usize, 1u64, 100u64);
+    assert(timeout.mode == 2u32 && timeout.pending == 32usize && timeout.reserved == 96u32);
+    assert(im_ct_send(1usize, 1u64, desc(0u32, 64u32), request(2u32, 0u32), 101u64).fault);
+    assert(!im_ct_drain(1usize, 1u64).ok);
+    assert(!im_ct_open(1usize, 2u64, 1024u32, 4096u32, 3840u32, false));
+    assert(im_ct_stop(1usize, 1u64, true));
+    assert(!im_ct_open(1usize, 2u64, 1024u32, 4096u32, 3840u32, false));
+    var total = 0u32;
+    for i in 0u32..32u32 {
+        let c = im_ct_drain(1usize, 1u64);
+        assert(c.ok && c.action == 0x7000u16);
+        total += c.sequence;
+    }
+    assert_eq(total, 528u32);
+    assert(!im_ct_drain(1usize, 1u64).ok);
+    assert_eq(im_ct_poll(1usize, 1u64, 101u64).reserved, 0u32);
+    assert(!im_ct_open(1usize, 1u64, 1024u32, 4096u32, 3840u32, false));
+    for epoch in 2u64..10u64 {
+        assert(im_ct_open(1usize, epoch, 1024u32, 4096u32, 3840u32, false));
+        assert(!im_ct_stop(1usize, epoch - 1u64, true));
+        let p = im_ct_send(1usize, epoch, desc(0u32, 0u32), request(4u32, 3u32), 5u64);
+        assert_eq(p.sequence, 1u32);
+        if epoch == 2u64 {
+            assert(im_ct_send(1usize, epoch, desc(5u32, 4u32), request(2u32, 0u32), 5u64).fault);
+        } else if epoch == 3u64 {
+            assert(im_ct_send(1usize, epoch, desc(0u32, 3u32), request(2u32, 0u32), 5u64).fault);
+        } else if epoch == 4u64 {
+            assert_eq(im_ct_poll(1usize, epoch, 4u64).mode, 2u32);
+        } else {
+            var r = reply(2u32, 3u32, p.fence);
+            var d = desc(0u32, 3u32);
+            if epoch == 5u64 { r.action = 1u16; }
+            if epoch == 6u64 { r.fence = 2u16; }
+            if epoch == 7u64 { d.tail = 2u32; }
+            if epoch == 8u64 { d.status = 1u32; }
+            if epoch == 9u64 { r.words = 4u32; d.tail = 4u32; }
+            assert(!im_ct_receive(1usize, epoch, d, r, 6u64).ok);
+        }
+        let state = im_ct_poll(1usize, epoch, 7u64);
+        assert(state.mode == 2u32 && state.reserved == 3u32 && state.pending == 1usize);
+        assert(im_ct_stop(1usize, epoch, true));
+        assert_eq(im_ct_drain(1usize, epoch).sequence, p.sequence);
+    }
+}

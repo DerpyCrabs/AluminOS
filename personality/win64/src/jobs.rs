@@ -185,8 +185,9 @@ impl Jobs {
         let mut events = Vec::new();
         for h in targets {
             let job = self.jobs.get_mut(&h).unwrap();
-            job.members.insert(pid);
-            job.notify(&mut events, 6, pid);
+            if job.members.insert(pid) {
+                job.notify(&mut events, 6, pid);
+            }
         }
         Ok(events)
     }

@@ -1,0 +1,103 @@
+pub const JOBS: usize = 64usize;
+pub const PROCS: usize = 513usize;
+pub const CAP: usize = 1024usize;
+pub const INVALID: u32 = 6u32;
+pub const DENIED: u32 = 5u32;
+pub const FULL: u32 = 8u32;
+pub const ARG: u32 = 87u32;
+pub const BUSY: u32 = 170u32;
+pub const UNSUPPORTED: u32 = 50u32;
+pub const THREAD: u32 = 1u32;
+pub const VIEW: u32 = 2u32;
+pub const IMAGE: u32 = 3u32;
+pub const HEAP: u32 = 4u32;
+pub const PRIVATE: u32 = 5u32;
+
+@max_stack(4096)
+pub fn issue(n: u64) -> u64
+ensures((result == 0u64) == (n >= 4194303u64))
+ensures(result == 0u64 || (result >= 0x35000004u64 && result < 0x36000000u64 && (result & 3u64) == 0u64))
+ensures(result == 0u64 || result == 0x35000004u64 + n * 4u64) {
+    if n >= 4194303u64 { return 0u64; }
+    return 0x35000004u64 + n * 4u64;
+}
+
+@max_stack(4096)
+pub fn bit(i: usize) -> u64
+requires(i < JOBS)
+ensures(result != 0u64 && (result & (result - 1u64)) == 0u64)
+ensures(result == (1u64 << (i as u32))) {
+    return 1u64 << (i as u32);
+}
+
+@max_stack(4096)
+pub fn position(head: usize, delta: usize) -> usize
+requires(head < CAP && delta < CAP)
+ensures(result < CAP)
+ensures(result == head + delta || result + CAP == head + delta) {
+    if head + delta >= CAP { return head + delta - CAP; }
+    return head + delta;
+}
+
+@max_stack(4096)
+pub fn tighter(a: u64, b: u64) -> u64
+ensures(result <= a && (b == 0u64 || result <= b))
+ensures(result == a || (b != 0u64 && result == b)) {
+    if b != 0u64 && b < a { return b; }
+    return a;
+}
+
+@max_stack(4096)
+pub fn fits(used: u64, limit: u64, bytes: u64) -> bool
+ensures(result == (used <= limit && bytes <= limit - used))
+ensures(!result || (used + bytes >= used && used + bytes <= limit)) {
+    return used <= limit && bytes <= limit - used;
+}
+
+pub struct Meter { pub used: u64 = 0u64, pub peak: u64 = 0u64 }
+
+// A failed debit is the identity. Subtraction checks the amount before
+// touching either field, including for a failed external allocation.
+@max_stack(4096)
+pub fn change(used: u64, peak: u64, limit: u64, bytes: u64, refund: bool) -> Meter
+requires(used <= peak && used <= limit)
+ensures(result.used <= limit && result.used <= result.peak)
+ensures(result.peak >= peak && (result.peak == peak || result.peak == result.used))
+ensures(!refund || result.peak == peak)
+ensures(!refund || bytes > used || (result.used + bytes == used && result.used <= used))
+ensures(!refund || bytes <= used || result.used == used)
+ensures(refund || bytes > limit - used || (result.used == used + bytes && result.used >= used))
+ensures(refund || bytes <= limit - used || (result.used == used && result.peak == peak)) {
+    if refund {
+        if bytes > used { return Meter { used: used, peak: peak }; }
+        return Meter { used: used - bytes, peak: peak };
+    }
+    if !fits(used, limit, bytes) { return Meter { used: used, peak: peak }; }
+    let next = used + bytes;
+    return Meter { used: next, peak: if next > peak { next } else { peak } };
+}
+
+@max_stack(4096)
+pub fn advance(active: u32, limit: u32) -> u32
+ensures(result <= 513u32)
+ensures((result == 0u32) == (active >= 513u32 || (limit != 0u32 && active >= limit)))
+ensures(result == 0u32 || (result == active + 1u32 && (limit == 0u32 || result <= limit))) {
+    if active >= 513u32 || (limit != 0u32 && active >= limit) { return 0u32; }
+    return active + 1u32;
+}
+
+// Replace just one member's contribution. The other members' aggregate
+// survives admission (old = 0), charge, rollback and exit (next = 0).
+@max_stack(4096)
+pub fn replace_member(used: u64, peak: u64, limit: u64, old: u64, next: u64) -> Meter
+requires(used <= peak && used <= limit && old <= used)
+requires(next <= limit - (used - old))
+requires(used - old + next <= limit)
+ensures(result.used >= next && result.used - next == used - old)
+ensures(result.used <= limit && result.used <= result.peak)
+ensures(result.peak >= peak && (result.peak == peak || result.peak == result.used))
+ensures(next > old || result.peak == peak)
+ensures(old != next || (result.used == used && result.peak == peak)) {
+    let total = used - old + next;
+    return Meter { used: total, peak: if total > peak { total } else { peak } };
+}

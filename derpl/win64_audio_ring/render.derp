@@ -1,0 +1,252 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import geometry.{ Span, split, writer_span, advance, publish, available, tick, LAST };
+
+const N: usize = 32usize;
+const NEW: u32 = 0u32;
+const READY: u32 = 1u32;
+const RUNNING: u32 = 2u32;
+const STOPPED: u32 = 3u32;
+const CLOSED: u32 = 4u32;
+const UNINIT: u32 = 0x88890001u32;
+const ALREADY: u32 = 0x88890002u32;
+const INVALID: u32 = 0x88890004u32;
+const NOT_STOPPED: u32 = 0x88890005u32;
+const TOO_LARGE: u32 = 0x88890006u32;
+const ORDER: u32 = 0x88890007u32;
+const SIZE: u32 = 0x88890009u32;
+const PENDING: u32 = 0x8889000bu32;
+const ARG: u32 = 0x80070057u32;
+
+pub linear struct BufferLease { ticket: u64, reserved: u32 }
+enum Slot { Empty, Held(BufferLease) }
+
+struct Stream {
+    epoch: u64 = 0u64,
+    serial: u64 = 0u64,
+    reader: u64 = 0u64,
+    played: u64 = 0u64,
+    underruns: u64 = 0u64,
+    phase: u32 = 0u32,
+    cap: u32 = 0u32,
+    head: u32 = 0u32,
+    used: u32 = 0u32,
+    demand: u32 = 0u32,
+    offered: u32 = 0u32,
+}
+
+@repr(C)
+pub struct Snapshot {
+    pub frames_played: u64 = 0u64,
+    pub underruns: u64 = 0u64,
+    pub status: u32 = 0u32,
+    pub phase: u32 = 0u32,
+    pub capacity: u32 = 0u32,
+    pub padding: u32 = 0u32,
+    pub read: u32 = 0u32,
+    pub write: u32 = 0u32,
+    pub outstanding: bool = false,
+    pub reading: bool = false,
+}
+
+struct Pool { streams: [Stream; N], leases: [Slot; N] }
+
+impl Pool {
+    pub fn dispose(own self) {
+        let Pool { streams: _, leases } = move self;
+        for slot in move leases {
+            if let Slot.Held(l) = move slot {
+                let BufferLease { ticket: _, reserved: _ } = move l;
+            }
+        }
+    }
+}
+
+static AUDIO: IrqLinearOrderedMutex[Pool, 2] =
+IrqLinearOrderedMutex::[Pool, 2].new(Pool { streams: [Stream { ..default }; N], leases: [Slot.Empty; N] });
+
+@max_stack(4096)
+fn held(p: Pool, i: usize) -> bool {
+    if i < N {
+        if let Slot.Held(_) = p.leases[i] { return true; }
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn live(s: Stream, epoch: u64) -> bool
+ensures(result == (epoch != 0u64 && epoch == s.epoch && s.phase < CLOSED)) {
+    return epoch != 0u64 && epoch == s.epoch && s.phase < CLOSED;
+}
+
+@max_stack(4096)
+pub fn open(i: usize, epoch: u64) -> u32 can(LockLevel <= 2) {
+    return AUDIO.with::[u32](|inout p| {
+            if i >= N { return INVALID; }
+            let s = p.streams[i];
+            if epoch <= s.epoch || (s.epoch != 0u64 && s.phase != CLOSED) { return INVALID; }
+            p.streams[i] = Stream { epoch: epoch, ..default };
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn initialize(i: usize, epoch: u64, cap: u32) -> u32 can(LockLevel <= 2) {
+    return AUDIO.with::[u32](|inout p| {
+            if i >= N || !live(p.streams[i], epoch) { return INVALID; }
+            if p.streams[i].phase != NEW { return ALREADY; }
+            if cap == 0u32 { return ARG; }
+            p.streams[i].cap = cap;
+            p.streams[i].phase = READY;
+            return 0u32;
+        });
+}
+
+pub const START: u32 = 1u32;
+pub const STOP: u32 = 2u32;
+pub const RESET: u32 = 3u32;
+pub const CLOSE: u32 = 4u32;
+
+@max_stack(4096)
+fn allowed(phase: u32, op: u32, writer: bool, reader: bool) -> u32
+ensures(result != 0u32 || op != RESET || (phase == STOPPED && !writer && !reader))
+ensures(result != 0u32 || op != CLOSE || (phase != RUNNING && !writer && !reader))
+ensures(result != 0u32 || op != START || phase == READY || phase == STOPPED)
+ensures(result != 0u32 || op != STOP || (phase == RUNNING && !reader)) {
+    if phase == NEW && op != CLOSE { return UNINIT; }
+    if op == START {
+        if phase != READY && phase != STOPPED { return NOT_STOPPED; }
+    } else if op == STOP {
+        if phase != RUNNING { return ORDER; }
+        if reader { return PENDING; }
+    } else if op == RESET || op == CLOSE {
+        if phase == RUNNING || (op == RESET && phase != STOPPED) { return NOT_STOPPED; }
+        if writer || reader { return PENDING; }
+    } else { return ARG; }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn control(i: usize, epoch: u64, op: u32) -> u32 can(LockLevel <= 2) {
+    return AUDIO.with::[u32](|inout p| {
+            if i >= N || !live(p.streams[i], epoch) { return INVALID; }
+            let s = p.streams[i];
+            let rc = allowed(s.phase, op, held(p, i), s.reader != 0u64);
+            if rc != 0u32 { return rc; }
+            if op == START { p.streams[i].phase = RUNNING; }
+            if op == STOP { p.streams[i].phase = STOPPED; }
+            if op == RESET {
+                p.streams[i].head = 0u32;
+                p.streams[i].used = 0u32;
+            }
+            if op == CLOSE { p.streams[i].phase = CLOSED; }
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn state(i: usize, epoch: u64) -> Snapshot can(LockLevel <= 2) {
+    return AUDIO.with::[Snapshot](|inout p| {
+            if i >= N || epoch == 0u64 || p.streams[i].epoch != epoch { return Snapshot { status: INVALID, ..default }; }
+            let s = p.streams[i];
+            var tail = 0u32;
+            if s.head < s.cap && s.used <= s.cap { tail = advance(s.cap, s.head, s.used); }
+            return Snapshot { frames_played: s.played, underruns: s.underruns, phase: s.phase, capacity: s.cap,
+                padding: s.used, read: s.head, write: tail, outstanding: held(p, i), reading: s.reader != 0u64, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn get_buffer(i: usize, epoch: u64, frames: u32) -> Span can(LockLevel <= 2) {
+    return AUDIO.with::[Span](|inout p| {
+            if i >= N || !live(p.streams[i], epoch) { return Span { status: INVALID, ..default }; }
+            let s = p.streams[i];
+            if s.phase == NEW { return Span { status: UNINIT, ..default }; }
+            if held(p, i) { return Span { status: ORDER, ..default }; }
+            if s.head >= s.cap || s.used > s.cap || s.serial == LAST { return Span { status: INVALID, ..default }; }
+            if frames > s.cap - s.used { return Span { status: TOO_LARGE, ..default }; }
+            let id = s.serial + 1u64;
+            let plan = writer_span(s.cap, s.head, s.used, frames, id);
+            let slot = inout p.leases[i];
+            match move slot {
+                Slot.Held(l) => { slot = Slot.Held(move l); return Span { status: ORDER, ..default }; },
+                Slot.Empty => {
+                    slot = Slot.Held(BufferLease { ticket: id, reserved: frames });
+                    p.streams[i].serial = id;
+                    return plan;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn release_buffer(i: usize, epoch: u64, ticket: u64, written: u32) -> u32 can(LockLevel <= 2) {
+    return AUDIO.with::[u32](|inout p| {
+            if i >= N || !live(p.streams[i], epoch) { return INVALID; }
+            let s = p.streams[i];
+            if s.phase == NEW { return UNINIT; }
+            let slot = inout p.leases[i];
+            match move slot {
+                Slot.Empty => { slot = Slot.Empty; return ORDER; },
+                Slot.Held(l) => {
+                    if l.ticket != ticket { slot = Slot.Held(move l); return ORDER; }
+                    if written > l.reserved || s.used > s.cap || l.reserved > s.cap - s.used {
+                        slot = Slot.Held(move l);
+                        return SIZE;
+                    }
+                    let next = publish(s.cap, s.used, l.reserved, written);
+                    let BufferLease { ticket: _, reserved: _ } = move l;
+                    slot = Slot.Empty;
+                    p.streams[i].used = next;
+                    return 0u32;
+                },
+            }
+        });
+}
+
+// A reader pins the offered prefix. Concurrent publication cannot enlarge it.
+@max_stack(4096)
+pub fn begin_read(i: usize, epoch: u64, demand: u32) -> Span can(LockLevel <= 2) {
+    return AUDIO.with::[Span](|inout p| {
+            if i >= N || !live(p.streams[i], epoch) { return Span { status: INVALID, ..default }; }
+            let s = p.streams[i];
+            if s.phase != RUNNING || s.reader != 0u64 { return Span { status: ORDER, ..default }; }
+            if s.head >= s.cap || s.used > s.cap || s.serial == LAST { return Span { status: INVALID, ..default }; }
+            let id = s.serial + 1u64;
+            let n = available(s.used, demand);
+            p.streams[i].reader = id;
+            p.streams[i].serial = id;
+            p.streams[i].offered = n;
+            p.streams[i].demand = demand;
+            return split(s.cap, s.head, n, id);
+        });
+}
+
+@max_stack(4096)
+fn retire(s: Stream, accepted: u32) -> Stream
+requires(s.head < s.cap && s.used <= s.cap && s.offered <= s.used && accepted <= s.demand)
+ensures(result.head < s.cap && result.used <= s.used && result.used <= s.cap)
+ensures(s.used - result.used <= accepted && s.used - result.used <= s.offered)
+ensures(s.used - result.used == accepted || s.used - result.used == s.offered)
+ensures(result.played >= s.played && result.underruns >= s.underruns && result.reader == 0u64)
+ensures(accepted > s.offered || result.underruns == s.underruns) {
+    var out = s;
+    let n = available(s.offered, accepted);
+    out.head = advance(s.cap, s.head, n);
+    out.used = s.used - n;
+    out.played = tick(s.played, n as u64);
+    if accepted > s.offered { out.underruns = tick(s.underruns, 1u64); }
+    out.reader = 0u64;
+    return out;
+}
+
+@max_stack(4096)
+pub fn finish_read(i: usize, epoch: u64, ticket: u64, accepted: u32) -> u32 can(LockLevel <= 2) {
+    return AUDIO.with::[u32](|inout p| {
+            if i >= N || !live(p.streams[i], epoch) { return INVALID; }
+            let s = p.streams[i];
+            if ticket == 0u64 || ticket != s.reader || s.phase != RUNNING { return ORDER; }
+            if s.head >= s.cap || s.used > s.cap || s.offered > s.used || accepted > s.demand { return SIZE; }
+            p.streams[i] = retire(s, accepted);
+            return 0u32;
+        });
+}

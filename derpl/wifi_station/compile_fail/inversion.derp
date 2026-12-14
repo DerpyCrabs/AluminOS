@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wst_disconnect };
+
+static LOW: IrqOrderedMutex[u64, 2] = IrqOrderedMutex::[u64, 2].new(0u64);
+
+// DL4005
+@max_stack(4096)
+fn invert() -> bool can(LockLevel <= 3) {
+    return LOW.with::[bool](|inout epoch| wst_disconnect(epoch));
+}

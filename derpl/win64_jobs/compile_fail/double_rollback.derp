@@ -1,0 +1,8 @@
+import leases.{ ChargeLease };
+
+// DL3102. The same charge cannot be refunded twice.
+@max_stack(4096)
+fn twice(own c: ChargeLease, refund: fn(own ChargeLease)) {
+    refund(move c);
+    refund(move c);
+}

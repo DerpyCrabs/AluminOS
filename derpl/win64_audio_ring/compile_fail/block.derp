@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+static LOCK: IrqOrderedMutex[u32, 1] = IrqOrderedMutex::[u32, 1].new(0u32);
+
+// DL4003
+@irq_handler
+@max_stack(4096)
+fn wait(park: fn() -> u32 can(Block)) -> u32 can(Block, LockLevel <= 1) {
+    return LOCK.with::[u32](|inout n| { return park(); });
+}

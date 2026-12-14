@@ -1,0 +1,124 @@
+import geometry.{ Span };
+import render.{ Snapshot, open, initialize, control, state, get_buffer, release_buffer, begin_read, finish_read, START, STOP, RESET, CLOSE };
+import wave.{ Header, wave_open, header, wave_control, take_done, PREPARE, UNPREPARE, WRITE, QUERY, COMPLETE, WAVE_RESET, WAVE_CLOSE };
+
+@export("C")
+@max_stack(4096)
+pub fn wa_open(i: usize, epoch: u64) -> u32 can(LockLevel <= 2) {
+    return open(i, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_initialize(i: usize, epoch: u64, capacity: u32) -> u32 can(LockLevel <= 2) {
+    return initialize(i, epoch, capacity);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_state(i: usize, epoch: u64) -> Snapshot can(LockLevel <= 2) {
+    return state(i, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_get_buffer(i: usize, epoch: u64, frames: u32) -> Span can(LockLevel <= 2) {
+    return get_buffer(i, epoch, frames);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_release_buffer(i: usize, epoch: u64, ticket: u64, written: u32) -> u32 can(LockLevel <= 2) {
+    return release_buffer(i, epoch, ticket, written);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_begin_read(i: usize, epoch: u64, demand: u32) -> Span can(LockLevel <= 2) {
+    return begin_read(i, epoch, demand);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_finish_read(i: usize, epoch: u64, ticket: u64, accepted: u32) -> u32 can(LockLevel <= 2) {
+    return finish_read(i, epoch, ticket, accepted);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_open(i: usize, epoch: u64) -> u32 can(LockLevel <= 1) {
+    return wave_open(i, epoch);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_start(i: usize, epoch: u64) -> u32 can(LockLevel <= 2) {
+    return control(i, epoch, START);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_stop(i: usize, epoch: u64) -> u32 can(LockLevel <= 2) {
+    return control(i, epoch, STOP);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_reset(i: usize, epoch: u64) -> u32 can(LockLevel <= 2) {
+    return control(i, epoch, RESET);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_close(i: usize, epoch: u64) -> u32 can(LockLevel <= 2) {
+    return control(i, epoch, CLOSE);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_prepare(i: usize, epoch: u64, key: u64, bytes: u32) -> Header can(LockLevel <= 1) {
+    return header(i, epoch, key, bytes, PREPARE);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_unprepare(i: usize, epoch: u64, key: u64) -> Header can(LockLevel <= 1) {
+    return header(i, epoch, key, 0u32, UNPREPARE);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_write(i: usize, epoch: u64, key: u64, bytes: u32) -> Header can(LockLevel <= 1) {
+    return header(i, epoch, key, bytes, WRITE);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_query(i: usize, epoch: u64, key: u64) -> Header can(LockLevel <= 1) {
+    return header(i, epoch, key, 0u32, QUERY);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_complete(i: usize, epoch: u64, ticket: u64) -> u32 can(LockLevel <= 1) {
+    return wave_control(i, epoch, COMPLETE, ticket);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_reset(i: usize, epoch: u64) -> u32 can(LockLevel <= 1) {
+    return wave_control(i, epoch, WAVE_RESET, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_close(i: usize, epoch: u64) -> u32 can(LockLevel <= 1) {
+    return wave_control(i, epoch, WAVE_CLOSE, 0u64);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wa_wave_take_done(i: usize, epoch: u64) -> Header can(LockLevel <= 1) {
+    return take_done(i, epoch);
+}
+

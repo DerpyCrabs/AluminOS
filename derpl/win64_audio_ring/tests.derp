@@ -1,0 +1,241 @@
+import c_abi.{ wa_open, wa_initialize, wa_state, wa_get_buffer, wa_release_buffer, wa_begin_read, wa_finish_read, wa_wave_open, wa_start, wa_stop, wa_reset, wa_close, wa_wave_prepare, wa_wave_unprepare, wa_wave_write, wa_wave_query, wa_wave_complete, wa_wave_reset, wa_wave_close, wa_wave_take_done };
+import geometry.{ advance, split, tick, LAST };
+import std.linux.thread.{ ThreadGroup };
+
+const ORDER: u32 = 0x88890007u32;
+const SIZE: u32 = 0x88890009u32;
+const PENDING: u32 = 0x8889000bu32;
+const INVALID: u32 = 0x88890004u32;
+const NOT_STOPPED: u32 = 0x88890005u32;
+
+@max_stack(4096)
+fn setup(i: usize, cap: u32) can(Panic, LockLevel <= 2) {
+    assert_eq(wa_open(i, 1u64), 0u32);
+    assert_eq(wa_initialize(i, 1u64, cap), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn lifecycle() can(Panic, LockLevel <= 2) {
+    assert_eq(wa_open(32usize, 1u64), INVALID);
+    assert_eq(wa_open(0usize, 0u64), INVALID);
+    assert_eq(wa_open(0usize, 2u64), 0u32);
+    assert_eq(wa_start(0usize, 2u64), 0x88890001u32);
+    assert_eq(wa_get_buffer(0usize, 2u64, 1u32).status, 0x88890001u32);
+    assert_eq(wa_initialize(0usize, 2u64, 0u32), 0x80070057u32);
+    assert_eq(wa_initialize(0usize, 2u64, 8u32), 0u32);
+    assert_eq(wa_initialize(0usize, 2u64, 4u32), 0x88890002u32);
+    assert_eq(wa_reset(0usize, 2u64), NOT_STOPPED);
+    assert_eq(wa_start(0usize, 2u64), 0u32);
+    assert_eq(wa_start(0usize, 2u64), NOT_STOPPED);
+    assert_eq(wa_close(0usize, 2u64), NOT_STOPPED);
+    assert_eq(wa_reset(0usize, 2u64), NOT_STOPPED);
+    assert_eq(wa_stop(0usize, 2u64), 0u32);
+    assert_eq(wa_stop(0usize, 2u64), ORDER);
+    assert_eq(wa_start(0usize, 2u64), 0u32);
+    assert_eq(wa_stop(0usize, 2u64), 0u32);
+    assert_eq(wa_close(0usize, 2u64), 0u32);
+    assert_eq(wa_state(0usize, 2u64).phase, 4u32);
+    assert_eq(wa_start(0usize, 2u64), INVALID);
+    assert_eq(wa_open(0usize, 2u64), INVALID);
+    assert_eq(wa_open(0usize, 3u64), 0u32);
+    assert_eq(wa_initialize(0usize, 2u64, 1u32), INVALID);
+    assert_eq(wa_close(0usize, 3u64), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn exclusive_and_retryable() can(Panic, LockLevel <= 2) {
+    setup(1usize, 8u32);
+    assert_eq(wa_release_buffer(1usize, 1u64, 0u64, 0u32), ORDER);
+    let w = wa_get_buffer(1usize, 1u64, 8u32);
+    assert(w.ticket != 0u64 && w.first == 8u32);
+    assert_eq(wa_get_buffer(1usize, 1u64, 9u32).status, ORDER);
+    assert_eq(wa_start(1usize, 1u64), 0u32);
+    assert_eq(wa_stop(1usize, 1u64), 0u32);
+    assert_eq(wa_reset(1usize, 1u64), PENDING);
+    assert_eq(wa_close(1usize, 1u64), PENDING);
+    assert_eq(wa_release_buffer(1usize, 1u64, w.ticket, 9u32), SIZE);
+    assert(wa_state(1usize, 1u64).outstanding);
+    assert_eq(wa_release_buffer(1usize, 1u64, w.ticket, 5u32), 0u32);
+    assert_eq(wa_get_buffer(1usize, 1u64, 4u32).status, 0x88890006u32);
+    let next = wa_get_buffer(1usize, 1u64, 0u32);
+    assert(next.ticket > w.ticket);
+    assert_eq(wa_release_buffer(1usize, 1u64, w.ticket, 0u32), ORDER);
+    assert_eq(wa_release_buffer(1usize, 1u64, next.ticket, 0u32), 0u32);
+    assert_eq(wa_state(1usize, 1u64).padding, 5u32);
+    assert_eq(wa_reset(1usize, 1u64), 0u32);
+    assert_eq(wa_state(1usize, 1u64).write, 0u32);
+}
+
+@test
+@max_stack(4096)
+fn both_spans_full_and_empty() can(Panic, LockLevel <= 2) {
+    setup(2usize, 7u32);
+    let w = wa_get_buffer(2usize, 1u64, 6u32);
+    assert_eq(wa_release_buffer(2usize, 1u64, w.ticket, 6u32), 0u32);
+    assert_eq(wa_state(2usize, 1u64).frames_played, 0u64);
+    assert_eq(wa_start(2usize, 1u64), 0u32);
+    let a = wa_begin_read(2usize, 1u64, 5u32);
+    assert_eq(wa_finish_read(2usize, 1u64, a.ticket, 5u32), 0u32);
+    let b = wa_get_buffer(2usize, 1u64, 6u32);
+    assert(b.offset == 6u32 && b.first == 1u32 && b.second == 5u32);
+    assert_eq(wa_release_buffer(2usize, 1u64, b.ticket, 6u32), 0u32);
+    let full = wa_state(2usize, 1u64);
+    assert(full.padding == 7u32 && full.write == full.read && full.read == 5u32);
+    let r = wa_begin_read(2usize, 1u64, 10u32);
+    assert(r.offset == 5u32 && r.first == 2u32 && r.second == 5u32);
+    assert_eq(wa_finish_read(2usize, 1u64, r.ticket, 10u32), 0u32);
+    let empty = wa_state(2usize, 1u64);
+    assert(empty.padding == 0u32 && empty.write == empty.read);
+    assert_eq(wa_stop(2usize, 1u64), 0u32);
+    assert_eq(wa_reset(2usize, 1u64), 0u32);
+    let clock = wa_state(2usize, 1u64);
+    assert(clock.frames_played == 12u64 && clock.underruns == 1u64);
+}
+
+@test
+@max_stack(4096)
+fn pinned_prefix_survives_concurrent_publication() can(Panic, LockLevel <= 2) {
+    setup(3usize, 4u32);
+    assert_eq(wa_begin_read(3usize, 1u64, 4u32).status, ORDER);
+    assert_eq(wa_start(3usize, 1u64), 0u32);
+    let r = wa_begin_read(3usize, 1u64, 4u32);
+    assert_eq(wa_begin_read(3usize, 1u64, 1u32).status, ORDER);
+    assert_eq(wa_stop(3usize, 1u64), PENDING);
+    let w = wa_get_buffer(3usize, 1u64, 4u32);
+    assert_eq(wa_release_buffer(3usize, 1u64, w.ticket, 4u32), 0u32);
+    assert_eq(wa_finish_read(3usize, 1u64, r.ticket, 5u32), SIZE);
+    assert_eq(wa_finish_read(3usize, 1u64, r.ticket, 4u32), 0u32);
+    let next = wa_begin_read(3usize, 1u64, 4u32);
+    assert_eq(next.first, 4u32);
+    assert_eq(wa_finish_read(3usize, 1u64, r.ticket, 4u32), ORDER);
+    assert_eq(wa_finish_read(3usize, 1u64, next.ticket, 0u32), 0u32);
+    let s = wa_state(3usize, 1u64);
+    assert(s.padding == 4u32 && s.frames_played == 0u64 && s.underruns == 1u64);
+}
+
+@test
+@max_stack(4096)
+fn reader_does_not_move_reserved_tail() can(Panic, LockLevel <= 2) {
+    setup(4usize, 5u32);
+    let w = wa_get_buffer(4usize, 1u64, 4u32);
+    assert_eq(wa_release_buffer(4usize, 1u64, w.ticket, 4u32), 0u32);
+    assert_eq(wa_start(4usize, 1u64), 0u32);
+    let b = wa_get_buffer(4usize, 1u64, 1u32);
+    let r = wa_begin_read(4usize, 1u64, 4u32);
+    assert_eq(wa_finish_read(4usize, 1u64, r.ticket, 3u32), 0u32);
+    assert_eq(wa_state(4usize, 1u64).write, b.offset);
+    assert_eq(wa_release_buffer(4usize, 1u64, b.ticket, 1u32), 0u32);
+    assert_eq(wa_state(4usize, 1u64).padding, 2u32);
+}
+
+@test
+@max_stack(4096)
+fn boundaries() can(Panic) {
+    let n = 4294967295u32;
+    let s = split(n, n - 1u32, n, 1u64);
+    assert(s.first == 1u32 && s.second == n - 1u32);
+    assert_eq(advance(n, n - 1u32, n), n - 1u32);
+    assert_eq(advance(1u32, 0u32, 1u32), 0u32);
+    assert_eq(tick(LAST - 1u64, 3u64), LAST);
+    assert_eq(tick(LAST, 0u64), LAST);
+}
+
+@test
+@max_stack(4096)
+fn wave_fifo_and_reset() can(Panic, LockLevel <= 1) {
+    assert_eq(wa_wave_open(0usize, 1u64), 0u32);
+    assert_eq(wa_wave_write(0usize, 1u64, 12u64, 4u32).status, 34u32);
+    assert_eq(wa_wave_prepare(0usize, 1u64, 12u64, 4u32).flags, 2u32);
+    assert_eq(wa_wave_prepare(0usize, 1u64, 14u64, 4u32).flags, 2u32);
+    assert_eq(wa_wave_write(0usize, 1u64, 14u64, 5u32).status, 11u32);
+    let a = wa_wave_write(0usize, 1u64, 14u64, 4u32);
+    let b = wa_wave_write(0usize, 1u64, 12u64, 2u32);
+    assert(a.flags == 18u32 && b.flags == 18u32);
+    assert_eq(wa_wave_prepare(0usize, 1u64, 14u64, 4u32).status, 33u32);
+    assert_eq(wa_wave_write(0usize, 1u64, 14u64, 4u32).status, 33u32);
+    assert_eq(wa_wave_unprepare(0usize, 1u64, 14u64).status, 33u32);
+    assert_eq(wa_wave_close(0usize, 1u64), 33u32);
+    assert_eq(wa_wave_complete(0usize, 1u64, b.ticket), 11u32);
+    assert_eq(wa_wave_complete(0usize, 1u64, a.ticket), 0u32);
+    assert_eq(wa_wave_reset(0usize, 1u64), 0u32);
+    assert_eq(wa_wave_query(0usize, 1u64, 12u64).flags, 3u32);
+    assert_eq(wa_wave_close(0usize, 1u64), 33u32);
+    assert_eq(wa_wave_take_done(0usize, 1u64).key, 14u64);
+    assert_eq(wa_wave_take_done(0usize, 1u64).key, 12u64);
+    assert_eq(wa_wave_take_done(0usize, 1u64).key, 0u64);
+    let c = wa_wave_write(0usize, 1u64, 12u64, 4u32);
+    assert(c.ticket > b.ticket && c.flags == 18u32);
+    assert_eq(wa_wave_complete(0usize, 1u64, b.ticket), 11u32);
+    assert_eq(wa_wave_complete(0usize, 1u64, c.ticket), 0u32);
+    assert_eq(wa_wave_take_done(0usize, 1u64).ticket, c.ticket);
+    assert_eq(wa_wave_unprepare(0usize, 1u64, 12u64).flags, 1u32);
+    assert_eq(wa_wave_close(0usize, 1u64), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn wave_generation_isolation() can(Panic, LockLevel <= 1) {
+    assert_eq(wa_wave_open(16usize, 1u64), 5u32);
+    assert_eq(wa_wave_open(1usize, 1u64), 0u32);
+    assert_eq(wa_wave_open(2usize, 1u64), 0u32);
+    assert_eq(wa_wave_prepare(1usize, 1u64, 0u64, 1u32).status, 11u32);
+    assert_eq(wa_wave_prepare(1usize, 1u64, 5u64, 1u32).status, 0u32);
+    assert_eq(wa_wave_write(2usize, 1u64, 5u64, 1u32).status, 34u32);
+    assert_eq(wa_wave_close(1usize, 1u64), 0u32);
+    assert_eq(wa_wave_open(1usize, 1u64), 5u32);
+    assert_eq(wa_wave_open(1usize, 2u64), 0u32);
+    assert_eq(wa_wave_reset(1usize, 1u64), 5u32);
+    assert_eq(wa_wave_query(1usize, 2u64, 5u64).status, 34u32);
+}
+
+@test
+@max_stack(4096)
+fn wave_capacity_and_drain() can(Panic, LockLevel <= 1) {
+    assert_eq(wa_wave_open(3usize, 1u64), 0u32);
+    for j in 1usize..33usize {
+        assert_eq(wa_wave_prepare(3usize, 1u64, j as u64, 8u32).status, 0u32);
+        assert_eq(wa_wave_write(3usize, 1u64, j as u64, 8u32).ticket, j as u64);
+    }
+    assert_eq(wa_wave_prepare(3usize, 1u64, 33u64, 8u32).status, 7u32);
+    assert_eq(wa_wave_reset(3usize, 1u64), 0u32);
+    for j in 1usize..33usize {
+        let h = wa_wave_take_done(3usize, 1u64);
+        assert(h.key == (j as u64) && h.flags == 3u32);
+    }
+    assert_eq(wa_wave_close(3usize, 1u64), 0u32);
+}
+
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn race(own id: usize) can(LockLevel <= 2) {
+    if wa_get_buffer(5usize, 1u64, 2u32).status == 0u32 {
+        let _ = WINS.fetch_add(1u32, Ordering.AcqRel);
+    }
+    if id == 0usize { let _ = wa_wave_reset(4usize, 1u64); }
+    else { let _ = wa_wave_complete(4usize, 1u64, 1u64); }
+}
+
+@test
+@max_stack(4096)
+fn competing_producers_and_reset_vs_completion() can(Panic, LockLevel <= 2, Alloc, Block) {
+    setup(5usize, 4u32);
+    assert_eq(wa_wave_open(4usize, 1u64), 0u32);
+    assert_eq(wa_wave_prepare(4usize, 1u64, 50u64, 1u32).status, 0u32);
+    assert_eq(wa_wave_write(4usize, 1u64, 50u64, 1u32).ticket, 1u64);
+    var group = ThreadGroup.new();
+    for i in 0usize..3usize {
+        match group.start::[usize](i, race) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Acquire), 1u32);
+    assert_eq(wa_release_buffer(5usize, 1u64, 1u64, 2u32), 0u32);
+    assert_eq(wa_wave_take_done(4usize, 1u64).key, 50u64);
+    assert_eq(wa_wave_take_done(4usize, 1u64).key, 0u64);
+    assert_eq(wa_wave_close(4usize, 1u64), 0u32);
+}

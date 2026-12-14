@@ -1,0 +1,99 @@
+pub const IDLE: u32 = 0u32;
+pub const AUTHENTICATING: u32 = 1u32;
+pub const ASSOCIATING: u32 = 2u32;
+pub const HANDSHAKING: u32 = 3u32;
+pub const AUTHORIZED: u32 = 4u32;
+pub const DISCONNECTING: u32 = 5u32;
+
+@max_stack(4096)
+pub fn current(active: u64, event: u64, phase: u32, expected: u32) -> bool
+ensures(result == (event != 0u64 && active == event && phase == expected)) {
+    return event != 0u64 && active == event && phase == expected;
+}
+
+@max_stack(4096)
+pub fn live(active: u64, event: u64, phase: u32) -> bool
+ensures(result == (event != 0u64 && event == active && phase >= AUTHENTICATING && phase <= AUTHORIZED)) {
+    return event != 0u64 && event == active && phase >= AUTHENTICATING && phase <= AUTHORIZED;
+}
+
+@max_stack(4096)
+pub fn step(inout phase: u32, active: u64, event: u64, expected: u32) -> bool
+requires(expected >= AUTHENTICATING && expected < AUTHORIZED)
+ensures(!result || (active == event && event != 0u64 && phase == expected + 1u32 && phase <= AUTHORIZED)) {
+    if !current(active, event, phase, expected) { return false; }
+    phase = expected + 1u32;
+    return true;
+}
+
+pub struct SessionProtection {
+    pub bssid: u64,
+    pub deadline: u64,
+    pub active: bool,
+}
+
+// A zero deadline is terminal even if the firmware repeats its start notice.
+@max_stack(4096)
+pub fn expire(inout p: SessionProtection, now: u64) -> bool
+ensures(!result || (p.deadline == 0u64 && !p.active))
+ensures(p.deadline == 0u64 || p.deadline > now) {
+    if p.deadline == 0u64 || now < p.deadline { return false; }
+    p.deadline = 0u64;
+    p.active = false;
+    return true;
+}
+
+@max_stack(4096)
+pub fn notification(inout p: SessionProtection, now: u64, link: u32, status: u32, start: u32, config: u32) -> bool
+ensures(!result || (link == 0u32 && config == 0u32 && p.active == (status == 1u32 && start == 1u32)))
+ensures(!result || !p.active || p.deadline > now) {
+    if link != 0u32 || config != 0u32 { return false; }
+    let elapsed = expire(inout p, now);
+    if elapsed || p.deadline == 0u64 { return false; }
+    p.active = status == 1u32 && start == 1u32;
+    if !p.active { p.deadline = 0u64; }
+    return true;
+}
+
+@max_stack(4096)
+pub fn associated_beacon(inout p: SessionProtection, now: u64, phase: u32, sender: u64, bssid: u64) -> bool
+ensures(!result || (phase >= HANDSHAKING && phase <= AUTHORIZED && sender == bssid && p.bssid == bssid && !p.active && p.deadline == 0u64)) {
+    let elapsed = expire(inout p, now);
+    if elapsed || !p.active || p.deadline == 0u64 || phase < HANDSHAKING || phase > AUTHORIZED ||
+    sender != p.bssid || bssid != p.bssid { return false; }
+    p.active = false;
+    p.deadline = 0u64;
+    return true;
+}
+
+pub struct Exchange {
+    pub stage: u32 = 0u32,
+    pub replay: u64 = 0u64,
+    pub ptk: u64 = 0u64,
+    pub gtk: u64 = 0u64,
+    pub index: u32 = 0u32,
+    pub rsc: u64 = 0u64,
+}
+
+@max_stack(4096)
+pub fn offer(inout x: Exchange, replay: u64) -> bool
+ensures(!result || (x.stage == 1u32 && x.replay == replay)) {
+    if x.stage != 0u32 { return false; }
+    x.stage = 1u32;
+    x.replay = replay;
+    return true;
+}
+
+@max_stack(4096)
+pub fn prepare(inout x: Exchange, prior: u64, replay: u64, ptk: u64, gtk: u64, index: u32, rsc: u64) -> bool
+requires(x.replay == prior)
+ensures(!result || (x.stage == 2u32 && x.replay == replay && replay > prior && x.ptk == ptk && x.gtk == gtk && x.index == index && x.rsc == rsc)) {
+    if x.stage != 1u32 || replay <= prior { return false; }
+    x.stage = 2u32;
+    x.replay = replay;
+    x.ptk = ptk;
+    x.gtk = gtk;
+    x.index = index;
+    x.rsc = rsc;
+    return true;
+}

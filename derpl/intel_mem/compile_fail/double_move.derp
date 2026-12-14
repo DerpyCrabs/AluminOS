@@ -1,0 +1,7 @@
+import va.{ GpuVaLease };
+
+// DL3102. The same mapping cannot be detached twice.
+@max_stack(4096)
+fn duplicate(own lease: GpuVaLease) -> (GpuVaLease, GpuVaLease) {
+    return (move lease, move lease);
+}

@@ -1,0 +1,543 @@
+import std.kernel.sync.{ IrqOrderedMutex, IrqLinearOrderedMutex };
+import model.{ EVENT, MUTEX, SEM, THREAD, SYNC, QUERY, INVALID, DENIED, FULL, ARG, PENDING, LIMIT, HANDLES, OBJECTS,
+    Handles, Wakes, Poll, Create, State, permits, issue, index, valid_count, released, initial, ready, acquire, unlock, complete };
+
+pub linear struct ObjectLease { name: u64, refs: usize, state: State }
+pub linear struct HandleLease { value: u64, pid: u32, access: u32, id: usize }
+enum Slot { Empty, Live(ObjectLease) }
+enum Alias { Empty, Live(HandleLease) }
+struct Table {
+    objects: [Slot; OBJECTS],
+    handles: [Alias; HANDLES],
+    generations: [u64; HANDLES],
+    cursor: usize,
+}
+
+impl Table {
+    pub fn dispose(own self) can(Panic) {
+        let Table { objects, handles, generations: _, cursor: _ } = move self;
+        for h in move handles {
+            if let Alias.Live(e) = move h {
+                let HandleLease { value: _, pid: _, access: _, id: _ } = move e;
+            }
+        }
+        for slot in move objects {
+            if let Slot.Live(o) = move slot {
+                let ObjectLease { name: _, refs: _, state: _ } = move o;
+            }
+        }
+    }
+}
+
+static TABLE: IrqLinearOrderedMutex[Table, 1] = IrqLinearOrderedMutex::[Table, 1].new(Table {
+        objects: [Slot.Empty; OBJECTS], handles: [Alias.Empty; HANDLES],
+        generations: [0u64; HANDLES], cursor: 0usize,
+    });
+
+struct Request {
+    pid: u32, tid: u64, handles: Handles, count: usize, all: bool, result: Poll,
+}
+struct Queue { waits: [Request; LIMIT] }
+static QUEUE: IrqOrderedMutex[Queue, 2] = IrqOrderedMutex::[Queue, 2].new(Queue {
+        waits: [Request { pid: 0u32, tid: 0u64, handles: Handles { items: [0u64; 64] }, count: 0usize,
+            all: false, result: Poll { code: 0u32, ..default } }; LIMIT],
+    });
+
+@max_stack(4096)
+fn failed(error: u32) -> Poll
+ensures(result.code == u32.MAX && result.error == error) {
+    return Poll { code: u32.MAX, error: error };
+}
+
+struct Ref { id: usize = OBJECTS, error: u32 = 0u32 }
+
+@max_stack(4096)
+fn resolve(t: Table, pid: u32, h: u64, need: u32) -> Ref
+ensures(result.error != 0u32 || result.id < OBJECTS) {
+    if let Alias.Live(e) = t.handles[index(h)] {
+        if e.value == h && e.pid == pid && e.id < OBJECTS {
+            if !permits(e.access, need) { return Ref { error: DENIED, ..default }; }
+            return Ref { id: e.id, ..default };
+        }
+    }
+    return Ref { error: INVALID, ..default };
+}
+
+@max_stack(4096)
+fn read(t: Table, id: usize) -> State {
+    if id < OBJECTS {
+        if let Slot.Live(o) = t.objects[id] { return o.state; }
+    }
+    return State { ..default };
+}
+
+@max_stack(4096)
+fn write(inout slot: Slot, state: State) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; },
+        Slot.Live(o) => {
+            var obj = move o;
+            obj.state = state;
+            slot = Slot.Live(move obj);
+        },
+    }
+}
+
+// Install one alias or leave both the generation and output unchanged.
+@max_stack(4096)
+fn bind(inout t: Table, pid: u32, id: usize, access: u32, inout out: u64) -> u32
+requires(id < OBJECTS)
+ensures(result == 0u32 || result == FULL) {
+    for k in 0usize..HANDLES {
+        let i = (t.cursor % HANDLES + k) % HANDLES;
+        let h = issue(i, t.generations[i]);
+        if h == 0u64 { continue; }
+        let s = inout t.handles[i];
+        match move s {
+            Alias.Empty => {
+                s = Alias.Live(HandleLease { value: h, pid: pid, access: access, id: id });
+                t.generations[i] += 1u64;
+                t.cursor = (i + 1usize) % HANDLES;
+                out = h;
+                return 0u32;
+            },
+            Alias.Live(e) => { s = Alias.Live(move e); },
+        }
+    }
+    return FULL;
+}
+
+@max_stack(4096)
+fn alias(inout t: Table, pid: u32, id: usize, access: u32, inout out: u64) -> u32 {
+    if id >= OBJECTS { return INVALID; }
+    if let Slot.Live(o) = t.objects[id] {
+        if o.refs >= HANDLES { return FULL; }
+    } else { return INVALID; }
+    let status = bind(inout t, pid, id, access, inout out);
+    if status != 0u32 { return status; }
+    let s = inout t.objects[id];
+    match move s {
+        Slot.Empty => { s = Slot.Empty; },
+        Slot.Live(o) => {
+            var obj = move o;
+            obj.refs += 1usize;
+            s = Slot.Live(move obj);
+        },
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+fn open(inout t: Table, c: Create, existing: bool, inout out: u64) -> u32 {
+    if c.pid == 0u32 || c.kind < EVENT || c.kind > THREAD { return ARG; }
+    if c.kind == THREAD && (c.name != 0u64 || c.tid == 0u64) { return ARG; }
+    if existing && c.name == 0u64 { return ARG; }
+    var free = OBJECTS;
+    for i in 0usize..OBJECTS {
+        if let Slot.Live(o) = t.objects[i] {
+            if c.name != 0u64 && c.name == o.name {
+                if c.kind != o.state.kind { return INVALID; }
+                let status = alias(inout t, c.pid, i, c.access, inout out);
+                if status == 0u32 && !existing { return 183u32; }
+                return status;
+            }
+            if c.kind == THREAD && o.state.kind == THREAD && c.tid == o.state.tid && !o.state.exited {
+                return alias(inout t, c.pid, i, c.access, inout out);
+            }
+        } else if free == OBJECTS {
+            free = i;
+            if c.name == 0u64 && c.kind != THREAD { break; }
+        }
+    }
+    if existing { return 2u32; }
+    if c.kind == SEM && !valid_count(c.initial, c.maximum) { return ARG; }
+    if c.kind == EVENT && c.initial > 1u32 { return ARG; }
+    if free >= OBJECTS { return FULL; }
+    let error = bind(inout t, c.pid, free, c.access, inout out);
+    if error != 0u32 { return error; }
+    let slot = inout t.objects[free];
+    match move slot {
+        Slot.Empty => { slot = Slot.Live(ObjectLease { name: c.name, refs: 1usize, state: initial(c) }); },
+        Slot.Live(o) => { slot = Slot.Live(move o); },
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_create(c: Create, inout out: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| { return open(inout t, c, false, inout out); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_open_named(pid: u32, name: u64, kind: u32, access: u32, inout out: u64) -> u32 can(LockLevel <= 1) {
+    let c = Create { pid: pid, name: name, kind: kind, access: access, ..default };
+    return TABLE.with::[u32](|inout t| { return open(inout t, c, true, inout out); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_duplicate_handle(pid: u32, h: u64, dest: u32, access: u32, inout out: u64) -> u32 can(LockLevel <= 1) {
+    if dest == 0u32 { return ARG; }
+    return TABLE.with::[u32](|inout t| {
+            let e = resolve(t, pid, h, access);
+            if e.error != 0u32 { return e.error; }
+            return alias(inout t, dest, e.id, access, inout out);
+        });
+}
+
+// A registration owns a private handle until the worker has joined. A
+// completion event needs MODIFY_STATE rather than SYNCHRONIZE.
+@max_stack(4096)
+@export("C")
+pub fn ws_pin_registered(pid: u32, h: u64, completion: bool, inout out: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let need = if completion { 2u32 } else { SYNC };
+            let e = resolve(t, pid, h, need);
+            if e.error != 0u32 { return e.error; }
+            let kind = read(t, e.id).kind;
+            if kind != EVENT && (completion || (kind != SEM && kind != THREAD)) { return INVALID; }
+            return alias(inout t, pid, e.id, need, inout out);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_query_thread(pid: u32, h: u64, inout tid: u64, inout code: u32) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let e = resolve(t, pid, h, 0u32);
+            if e.error != 0u32 { return e.error; }
+            if let Alias.Live(entry) = t.handles[index(h)] {
+                if (entry.access & QUERY) == 0u32 { return DENIED; }
+            }
+            let s = read(t, e.id);
+            if s.kind != THREAD { return INVALID; }
+            tid = s.tid;
+            code = s.code;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+fn unbind(inout t: Table, i: usize)
+requires(i < HANDLES) {
+    var id = OBJECTS;
+    {
+        let h = inout t.handles[i];
+        match move h {
+            Alias.Empty => { h = Alias.Empty; },
+            Alias.Live(e) => {
+                id = e.id;
+                let HandleLease { value: _, pid: _, access: _, id: _ } = move e;
+                h = Alias.Empty;
+            },
+        }
+    }
+    if id >= OBJECTS { return; }
+    let slot = inout t.objects[id];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; },
+        Slot.Live(o) => {
+            if o.refs <= 1usize {
+                let ObjectLease { name: _, refs: _, state: _ } = move o;
+                slot = Slot.Empty;
+            } else {
+                var obj = move o;
+                obj.refs -= 1usize;
+                slot = Slot.Live(move obj);
+            }
+        },
+    }
+}
+
+// No subrange may be committed until validation of the entire input ends.
+struct Plan { start: usize = 0usize, end: usize = 0usize, error: u32 = 0u32 }
+@max_stack(4096)
+fn select(count: usize, first: usize, every: bool, all: bool) -> Plan
+requires(count > 0usize && count <= LIMIT)
+ensures(result.error == 0u32)
+ensures(result.start <= result.end && result.end <= count)
+ensures((result.end == 0usize) == (first >= count || (all && !every)))
+ensures(result.end == 0usize || !all || (every && result.start == 0usize && result.end == count))
+ensures(result.end == 0usize || all || (result.start == first && result.end == first + 1usize)) {
+    if first >= count || (all && !every) { return Plan { ..default }; }
+    if all { return Plan { end: count, ..default }; }
+    return Plan { start: first, end: first + 1usize, ..default };
+}
+
+// A shared borrow of the table forbids consumption on every early return.
+// The bitmap is keyed by object identity, including distinct handle aliases.
+@max_stack(4096)
+fn validate(t: Table, pid: u32, tid: u64, handles: Handles, count: usize, all: bool, inout ids: [usize; LIMIT]) -> Plan
+ensures(result.error == 0u32 || result.end == 0usize)
+ensures(result.end == 0usize || (result.start < result.end && result.end <= count && count <= LIMIT))
+ensures(result.end == 0usize || !all || (result.start == 0usize && result.end == count))
+ensures(result.end == 0usize || all || result.end == result.start + 1usize)
+ensures((count > 0usize && count <= LIMIT && pid != 0u32 && tid != 0u64) || result.error == ARG) {
+    if pid == 0u32 || tid == 0u64 || count == 0usize || count > LIMIT { return Plan { error: ARG, ..default }; }
+    var seen = [0u64; 8];
+    var first = LIMIT;
+    var every = true;
+    var i = 0usize;
+    while i < count
+    invariant(i <= count && count > 0usize && count <= LIMIT)
+    invariant(first == LIMIT || first < i)
+    invariant(!every || i == 0usize || first == 0usize)
+    decreases(count - i) {
+        let e = resolve(t, pid, handles.items[i], SYNC);
+        if e.error != 0u32 { return Plan { error: e.error, ..default }; }
+        if all {
+            let word = e.id / 64usize;
+            let bit = 1u64 << ((e.id % 64usize) as u64);
+            if (seen[word] & bit) != 0u64 { return Plan { error: ARG, ..default }; }
+            seen[word] |= bit;
+        }
+        ids[i] = e.id;
+        let s = read(t, e.id);
+        if s.kind == 0u32 { return Plan { error: INVALID, ..default }; }
+        if ready(s, tid) {
+            if first == LIMIT { first = i; }
+        } else { every = false; }
+        i += 1usize;
+    }
+    return select(count, first, every, all);
+}
+
+@max_stack(4096)
+fn poll(inout t: Table, pid: u32, tid: u64, handles: Handles, count: usize, all: bool) -> Poll
+ensures((result.error != 0u32) == (result.code == u32.MAX))
+ensures(result.error != 0u32 || result.code == PENDING || result.code < 64u32 || (result.code >= 128u32 && result.code < 192u32))
+ensures(!all || result.code == 0u32 || result.code >= 128u32) {
+    var ids = [0usize; LIMIT];
+    let plan = validate(t, pid, tid, handles, count, all, inout ids);
+    if plan.error != 0u32 { return Poll { code: u32.MAX, error: plan.error }; }
+    if plan.end == 0usize { return Poll { code: PENDING, ..default }; }
+
+    // Only the table lock can change an object. Distinct indices make
+    // every readiness observation valid until that object's single commit.
+    var status = plan.start as u32;
+    var k = plan.start;
+    let end = plan.end;
+    while k < end
+    invariant(k <= end && end <= LIMIT)
+    invariant((status < 64u32 && (!all || status == 0u32)) || (status >= 128u32 && status < 192u32))
+    decreases(end - k) {
+        let id = ids[k];
+        let s = read(t, id);
+        if s.abandoned && status < 128u32 { status = 128u32 + (k as u32); }
+        write(inout t.objects[id], acquire(s, tid));
+        k += 1usize;
+    }
+    return Poll { code: status, ..default };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_probe_wait(pid: u32, tid: u64, inout handles: Handles, count: u32, wait_all: bool) -> Poll can(LockLevel <= 1) {
+    return TABLE.with::[Poll](|inout t| { return poll(inout t, pid, tid, handles, count as usize, wait_all); });
+}
+
+// Queue nodes remain allocated until finish. A timeout racing a grant
+// must collect the grant, even if a pulse has already been reset.
+@max_stack(4096)
+@export("C")
+pub fn ws_arm_wait(pid: u32, tid: u64, inout handles: Handles, count: u32, wait_all: bool) -> Poll can(LockLevel <= 2) {
+    if tid == 0u64 { return failed(ARG); }
+    return QUEUE.with::[Poll](|inout q| {
+            var free = LIMIT;
+            for i in 0usize..LIMIT {
+                if q.waits[i].tid == tid { return failed(170u32); }
+                if q.waits[i].tid == 0u64 && free == LIMIT { free = i; }
+            }
+            let p = ws_probe_wait(pid, tid, inout handles, count, wait_all);
+            if p.code == PENDING {
+                if free >= LIMIT { return failed(FULL); }
+                q.waits[free] = Request { pid: pid, tid: tid, handles: handles, count: count as usize, all: wait_all, result: p };
+            }
+            return p;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_finish_wait(pid: u32, tid: u64, cancel: bool) -> Poll can(LockLevel <= 2) {
+    if tid == 0u64 { return failed(ARG); }
+    return QUEUE.with::[Poll](|inout q| {
+            for i in 0usize..LIMIT {
+                let r = inout q.waits[i];
+                if r.pid == pid && r.tid == tid {
+                    let p = r.result;
+                    if cancel || p.code != PENDING { r.tid = 0u64; }
+                    return p;
+                }
+            }
+            return failed(INVALID);
+        });
+}
+
+@max_stack(4096)
+fn dispatch(inout q: Queue, inout t: Table, inout wakes: Wakes) {
+    var n = 0usize;
+    var i = 0usize;
+    let limit = LIMIT;
+    while i < limit
+    invariant(n <= i && i <= limit && limit == LIMIT)
+    decreases(limit - i) {
+        let r = inout q.waits[i];
+        if r.tid != 0u64 && r.result.code == PENDING {
+            let p = poll(inout t, r.pid, r.tid, r.handles, r.count, r.all);
+            if p.code != PENDING {
+                r.result = p;
+                wakes.tids[n] = r.tid;
+                n += 1usize;
+            }
+        }
+        i += 1usize;
+    }
+    wakes.count = n as u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_close_handle(pid: u32, h: u64, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    wakes.count = 0u32;
+    return QUEUE.with::[u32](|inout q| {
+            return TABLE.with::[u32](|inout t| {
+                let e = resolve(t, pid, h, 0u32);
+                if e.error != 0u32 { return e.error; }
+                unbind(inout t, index(h));
+                dispatch(inout q, inout t, inout wakes);
+                return 0u32;
+            });
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_retire_process(pid: u32) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 { return ARG; }
+    return QUEUE.with::[u32](|inout q| {
+            for i in 0usize..LIMIT {
+                if q.waits[i].pid == pid { q.waits[i].tid = 0u64; }
+            }
+            return TABLE.with::[u32](|inout t| {
+                for i in 0usize..HANDLES {
+                    if let Alias.Live(e) = t.handles[i] {
+                        if e.pid == pid { unbind(inout t, i); }
+                    }
+                }
+                return 0u32;
+            });
+        });
+}
+
+@max_stack(4096)
+fn signal(pid: u32, h: u64, pulse: bool, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    wakes.count = 0u32;
+    return QUEUE.with::[u32](|inout q| {
+            return TABLE.with::[u32](|inout t| {
+                let e = resolve(t, pid, h, 2u32);
+                if e.error != 0u32 { return e.error; }
+                var s = read(t, e.id);
+                if s.kind != EVENT { return INVALID; }
+                s.signaled = true;
+                write(inout t.objects[e.id], s);
+                dispatch(inout q, inout t, inout wakes);
+                if pulse {
+                    s.signaled = false;
+                    write(inout t.objects[e.id], s);
+                }
+                return 0u32;
+            });
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_set_event(pid: u32, h: u64, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    return signal(pid, h, false, inout wakes);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_pulse_event(pid: u32, h: u64, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    return signal(pid, h, true, inout wakes);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_reset_event(pid: u32, h: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let e = resolve(t, pid, h, 2u32);
+            if e.error != 0u32 { return e.error; }
+            var s = read(t, e.id);
+            if s.kind != EVENT { return INVALID; }
+            s.signaled = false;
+            write(inout t.objects[e.id], s);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_release_mutex(pid: u32, tid: u64, h: u64, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    wakes.count = 0u32;
+    return QUEUE.with::[u32](|inout q| {
+            return TABLE.with::[u32](|inout t| {
+                let e = resolve(t, pid, h, 1u32);
+                if e.error != 0u32 { return e.error; }
+                let s = read(t, e.id);
+                if s.kind != MUTEX { return INVALID; }
+                if tid == 0u64 || s.owner != tid || s.depth == 0u32 { return 288u32; }
+                let next = unlock(s, tid);
+                write(inout t.objects[e.id], next);
+                if next.depth == 0u32 { dispatch(inout q, inout t, inout wakes); }
+                return 0u32;
+            });
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_release_semaphore(pid: u32, h: u64, delta: u32, inout previous: u32, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    wakes.count = 0u32;
+    if delta == 0u32 || delta > 2147483647u32 { return ARG; }
+    return QUEUE.with::[u32](|inout q| {
+            return TABLE.with::[u32](|inout t| {
+                let e = resolve(t, pid, h, 2u32);
+                if e.error != 0u32 { return e.error; }
+                var s = read(t, e.id);
+                if s.kind != SEM { return INVALID; }
+                let count = released(s.count, s.maximum, delta);
+                if count == 0u32 { return 298u32; }
+                previous = s.count;
+                s.count = count;
+                write(inout t.objects[e.id], s);
+                dispatch(inout q, inout t, inout wakes);
+                return 0u32;
+            });
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn ws_complete_thread(tid: u64, code: u32, inout wakes: Wakes) -> u32 can(LockLevel <= 2) {
+    wakes.count = 0u32;
+    if tid == 0u64 { return ARG; }
+    return QUEUE.with::[u32](|inout q| {
+            for i in 0usize..LIMIT {
+                if q.waits[i].tid == tid { q.waits[i].tid = 0u64; }
+            }
+            return TABLE.with::[u32](|inout t| {
+                for i in 0usize..OBJECTS {
+                    let s = read(t, i);
+                    if (s.kind == THREAD && s.tid == tid) || (s.kind == MUTEX && s.owner == tid) {
+                        write(inout t.objects[i], complete(s, tid, code));
+                    }
+                }
+                dispatch(inout q, inout t, inout wakes);
+                return 0u32;
+            });
+        });
+}

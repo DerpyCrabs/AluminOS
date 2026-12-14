@@ -283,6 +283,11 @@ const DERPL_CRATES: &[&str] = &[
     "gpu_fence",
     "win64_window",
     "mem_frames",
+    "win64_audio_ring",
+    "wifi_station",
+    "win64_sync_objects",
+    "win64_jobs",
+    "intel_mem",
 ];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {

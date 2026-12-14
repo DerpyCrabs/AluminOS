@@ -1,0 +1,5 @@
+import leases.{ ChargeLease };
+
+// DL3101. Failure cannot abandon a pending refund.
+@max_stack(4096)
+fn leak(own charge: ChargeLease) {}

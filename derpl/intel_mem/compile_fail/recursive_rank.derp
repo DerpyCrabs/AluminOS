@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ im_ct_stop };
+
+static TRANSPORT: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005. A callback cannot reenter the same rank.
+@max_stack(4096)
+fn recurse() -> bool can(LockLevel <= 2) {
+    return TRANSPORT.with::[bool](|inout n| im_ct_stop(0usize, 1u64, false));
+}

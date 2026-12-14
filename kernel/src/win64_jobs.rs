@@ -5,8 +5,7 @@ use crate::{
     win64_runtime::cp2077 as rt,
     win64_sync_once as ports,
 };
-use alloc::vec::Vec;
-use aluminos_win64::jobs::{END, FIRST, Jobs, Notice};
+use aluminos_win64::jobs::{END, FIRST};
 use spin::Mutex;
 
 use alloc::{collections::BTreeMap, sync::Arc};
@@ -53,6 +52,7 @@ impl Drop for ImageCharge {
 }
 
 pub(crate) fn release_thread(pid: u32, tid: u64) {
+    let _ = crate::derpl_bridge::wj_release_thread(pid, tid);
     if let Some(account) = account(pid) {
         account.lock().remove(Block::Thread(tid));
     }
@@ -64,10 +64,41 @@ pub(crate) fn view(base: u64, bytes: usize) -> bool {
     })
 }
 
-static JOBS: Mutex<Jobs> = Mutex::new(Jobs::new());
+fn ensure_registered(pid: u32) {
+    if pid != 0 && crate::derpl_bridge::wj_process(pid).error != 0 {
+        let mut empty = crate::derpl_bridge::WjJobList { handles: [0; 64] };
+        let _ = crate::derpl_bridge::wj_start(0, pid, 0, &mut empty);
+    }
+}
+
+fn drain_effects() {
+    loop {
+        let ev = crate::derpl_bridge::wj_pop_notice();
+        if ev.code == 0 {
+            break;
+        }
+        if let Some(wake) =
+            ports::enqueue(ev.port, ev.code, ev.key, u64::from(ev.pid), 0)
+        {
+            rt::set_event(wake);
+        }
+    }
+    loop {
+        let mut code = 0u32;
+        let pid = crate::derpl_bridge::wj_pop_kill_pid(&mut code);
+        if pid == 0 {
+            break;
+        }
+        if pid == processes::primary_pid() {
+            crate::win64_runtime::request_shutdown();
+        } else if let Some(event) = processes::mark_child_exited(pid, code) {
+            rt::set_event(event);
+        }
+    }
+}
 
 pub(crate) fn reset() {
-    *JOBS.lock() = Jobs::new();
+    crate::derpl_bridge::wj_reset();
     ACCOUNTS.lock().clear();
     LIMITED.store(false, Ordering::Release);
 }
@@ -75,27 +106,7 @@ pub(crate) fn is_handle(h: u64) -> bool {
     (FIRST..END).contains(&h)
 }
 pub(crate) fn valid(h: u64) -> bool {
-    JOBS.lock().limits(rt::pid(), h).is_ok()
-}
-
-fn post(events: Vec<Notice>) {
-    for event in events {
-        if let Some(wake) =
-            ports::enqueue(event.port, event.code, event.key, u64::from(event.pid), 0)
-        {
-            rt::set_event(wake);
-        }
-    }
-}
-
-fn stop(pids: Vec<u32>, code: u32) {
-    for pid in pids {
-        if pid == processes::primary_pid() {
-            crate::win64_runtime::request_shutdown();
-        } else if let Some(event) = processes::mark_child_exited(pid, code) {
-            rt::set_event(event);
-        }
-    }
+    crate::derpl_bridge::wj_query(rt::pid(), h).error == 0
 }
 
 fn pid(h: u64) -> Result<u32, u32> {
@@ -110,7 +121,15 @@ pub(crate) fn create(sa: u64, name: u64) -> Result<u64, u32> {
     if sa != 0 || name != 0 {
         return Err(50);
     }
-    JOBS.lock().create(rt::pid())
+    let owner = rt::pid();
+    ensure_registered(owner);
+    let mut handle = 0u64;
+    let err = crate::derpl_bridge::wj_create(owner, &mut handle);
+    if err == 0 {
+        Ok(handle)
+    } else {
+        Err(err)
+    }
 }
 
 pub(crate) fn set(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
@@ -122,17 +141,35 @@ pub(crate) fn set(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
         2 | 9 if len >= if class == 2 { 64 } else { 144 } => {
             let flags = get::<u32>(buf + 16).ok_or(87u32)?;
             let limit = get::<u32>(buf + 40).ok_or(87u32)?;
-            let memory = if class == 9 {
+            let process = if class == 9 {
                 get::<u64>(buf + 112).ok_or(87u32)?
             } else {
                 0
             };
-            let result = JOBS.lock().set_limits(owner, h, flags, limit, memory);
+            let total = if class == 9 {
+                get::<u64>(buf + 120).ok_or(87u32)?
+            } else {
+                0
+            };
+            let err = crate::derpl_bridge::wj_set_limits(
+                owner,
+                h,
+                crate::derpl_bridge::WjLimits {
+                    flags,
+                    active: limit,
+                    process,
+                    total,
+                },
+            );
+            let result = if err == 0 { Ok(()) } else { Err(err) };
             trace_limits(class, flags, result);
             result
         }
         4 if len >= 4 => {
-            JOBS.lock().limits(owner, h)?;
+            let q = crate::derpl_bridge::wj_query(owner, h);
+            if q.error != 0 {
+                return Err(q.error);
+            }
             let bits = get::<u32>(buf).ok_or(87u32)?;
             let result = if bits == 0 { Ok(()) } else { Err(50) };
             trace_limits(class, bits, result);
@@ -143,9 +180,9 @@ pub(crate) fn set(h: u64, class: u32, buf: u64, len: u32) -> Result<(), u32> {
             if !ports::is_iocp_handle(port) {
                 return Err(6);
             }
-            let events = JOBS.lock().associate(owner, h, port, key)?;
-            post(events);
-            Ok(())
+            let err = crate::derpl_bridge::wj_associate(owner, h, port, key);
+            drain_effects();
+            if err == 0 { Ok(()) } else { Err(err) }
         }
         2 | 4 | 7 | 9 => Err(24),
         _ => Err(50),
@@ -162,7 +199,10 @@ fn trace_limits(class: u32, flags: u32, result: Result<(), u32>) {
 }
 
 pub(crate) fn query(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Result<(), u32> {
-    let (flags, limit, memory) = JOBS.lock().limits(rt::pid(), h)?;
+    let info = crate::derpl_bridge::wj_query(rt::pid(), h);
+    if info.error != 0 {
+        return Err(info.error);
+    }
     let needed = match class {
         2 => 64,
         4 => 4,
@@ -178,10 +218,13 @@ pub(crate) fn query(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Re
     }
     copy(buf, &[0u8; 144][..needed as usize]);
     if class != 4 {
-        put(buf + 16, flags);
-        put(buf + 40, limit);
+        put(buf + 16, info.flags);
+        put(buf + 40, info.active_limit);
         if class == 9 {
-            put(buf + 112, memory);
+            put(buf + 112, info.process_limit);
+            put(buf + 120, info.job_limit);
+            put(buf + 128, info.process_peak);
+            put(buf + 136, info.peak);
         }
     }
     Ok(())
@@ -189,7 +232,9 @@ pub(crate) fn query(h: u64, class: u32, buf: u64, len: u32, returned: u64) -> Re
 
 pub(crate) fn contains(process: u64, h: u64) -> Result<bool, u32> {
     let target = pid(process)?;
-    JOBS.lock().contains(rt::pid(), h, target)
+    let mut yes = false;
+    let err = crate::derpl_bridge::wj_contains(rt::pid(), h, target, &mut yes);
+    if err == 0 { Ok(yes) } else { Err(err) }
 }
 pub(crate) fn assign(h: u64, process: u64) -> Result<(), u32> {
     let target = pid(process)?;
@@ -198,35 +243,44 @@ pub(crate) fn assign(h: u64, process: u64) -> Result<(), u32> {
     {
         return Err(6);
     }
-    let events = JOBS.lock().join(rt::pid(), target, false, &[h])?;
-    post(events);
-    Ok(())
+    let err = crate::derpl_bridge::wj_assign(rt::pid(), h, target);
+    drain_effects();
+    if err == 0 { Ok(()) } else { Err(err) }
 }
 pub(crate) fn start(parent: u32, child: u32, jobs: &[u64]) -> Result<(), u32> {
-    let (events, limit) = {
-        let mut state = JOBS.lock();
-        let events = state.join(parent, child, true, jobs)?;
-        (events, state.memory_limit(child))
-    };
-    if let Some(limit) = limit {
+    ensure_registered(parent);
+    if jobs.len() > 64 {
+        return Err(87);
+    }
+    let mut list = crate::derpl_bridge::WjJobList { handles: [0; 64] };
+    for (dst, &h) in list.handles.iter_mut().zip(jobs.iter()) {
+        *dst = h;
+    }
+    let err = crate::derpl_bridge::wj_start(parent, child, jobs.len() as u32, &mut list);
+    if err != 0 {
+        drain_effects();
+        return Err(err);
+    }
+    let info = crate::derpl_bridge::wj_process(child);
+    if info.error == 0 && info.process_limit != u64::MAX {
         ACCOUNTS
             .lock()
-            .insert(child, Arc::new(Mutex::new(Commit::new(limit))));
+            .insert(child, Arc::new(Mutex::new(Commit::new(info.process_limit))));
         LIMITED.store(true, Ordering::Release);
     }
-    post(events);
+    drain_effects();
     Ok(())
 }
 
 pub(crate) fn terminate(h: u64, code: u32) -> Result<(), u32> {
-    let targets = JOBS.lock().members(rt::pid(), h)?;
-    stop(targets, code);
-    Ok(())
+    let err = crate::derpl_bridge::wj_terminate(rt::pid(), h, code);
+    drain_effects();
+    if err == 0 { Ok(()) } else { Err(err) }
 }
 pub(crate) fn close(owner: u32, h: u64) -> Result<(), u32> {
-    let targets = JOBS.lock().close(owner, h)?;
-    stop(targets, 1);
-    Ok(())
+    let err = crate::derpl_bridge::wj_close(owner, h);
+    drain_effects();
+    if err == 0 { Ok(()) } else { Err(err) }
 }
 pub(crate) fn retire(pid: u32) {
     {
@@ -234,12 +288,6 @@ pub(crate) fn retire(pid: u32) {
         accounts.remove(&pid);
         LIMITED.store(!accounts.is_empty(), Ordering::Release);
     }
-    let (events, owned) = {
-        let mut jobs = JOBS.lock();
-        (jobs.leave(pid), jobs.owned(pid))
-    };
-    post(events);
-    for h in owned {
-        let _ = close(pid, h);
-    }
+    let _ = crate::derpl_bridge::wj_retire_process(pid);
+    drain_effects();
 }

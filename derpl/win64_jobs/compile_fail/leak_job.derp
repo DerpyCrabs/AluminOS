@@ -1,0 +1,5 @@
+import leases.{ JobLease };
+
+// DL3101. An alias must be returned to its slot or consumed.
+@max_stack(4096)
+fn leak(own h: JobLease) {}

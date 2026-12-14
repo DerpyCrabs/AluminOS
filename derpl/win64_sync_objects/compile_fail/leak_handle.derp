@@ -1,0 +1,5 @@
+import c_abi.{ HandleLease };
+
+// DL3101. No silent loss of the reference represented by an alias.
+@max_stack(4096)
+fn leak(own h: HandleLease) {}

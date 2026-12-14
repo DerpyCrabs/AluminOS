@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wj_close };
+static PEER: IrqOrderedMutex[u32, 2] = IrqOrderedMutex::[u32, 2].new(0u32);
+
+// DL4005. Two level-two locks may not nest.
+@max_stack(4096)
+fn reenter() -> u32 can(LockLevel <= 2) {
+    return PEER.with::[u32](|inout pid| { return wj_close(pid, 4u64); });
+}

@@ -12,6 +12,8 @@ const GP: u64 = 0x24;
 ///
 /// DerpL owns 12-bit modular SN arithmetic, NSSN bounds, PN replay monotonicity,
 /// and arrival-timestamp expiry; Rust stores Ethernet frame payloads keyed by tag.
+static RX_REORDER_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 struct DerpRxReorder {
     session: usize,
     epoch: u64,
@@ -66,7 +68,7 @@ impl DerpRxReorder {
             let _ = crate::derpl_bridge::dma_rx_close(self.session, self.epoch, true);
             while crate::derpl_bridge::dma_rx_pop(self.session, self.epoch).tag != 0 {}
         }
-        self.epoch = self.epoch.saturating_add(1);
+        self.epoch = RX_REORDER_EPOCH.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         self.pending_amsdu = None;
         if self.slots.len() != 256 {
             self.slots.resize_with(256, || None);
@@ -231,6 +233,17 @@ pub struct Association {
     pending_keys: Option<aluminos_network::wifi::AcceptedKeys>,
     completed: Option<(alloc::vec::Vec<u8>, [u8; 99])>,
     last_activity_ns: u64,
+    wst_epoch: u64,
+}
+
+impl Drop for Association {
+    fn drop(&mut self) {
+        if self.wst_epoch != 0 {
+            let _ = crate::derpl_bridge::wst_disconnect(self.wst_epoch);
+            let _ = crate::derpl_bridge::wst_finish(self.wst_epoch);
+            self.wst_epoch = 0;
+        }
+    }
 }
 
 impl WifiBoot {
@@ -841,8 +854,13 @@ impl WifiBoot {
         self.allocate_management_queue(host)?;
         self.submit_management(channel, &frame)?;
         let now = host.now_ns();
-        self.association = Some(Association { bssid, deadline: now.saturating_add(2_000_000_000),
-            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, use_wide_caps: true, assoc_reject: None, protection: Default::default(), aid: None, use_qos: false, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], rx_reorder: DerpRxReorder::new(), rx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::RX_BUF_BYTES], tx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::DATA_PACKET_STRIDE], tx_amsdu_max_len: 0, pending_tx: None, baid_tids: 0, baid_tid0: None, pending_addba_resps: alloc::collections::VecDeque::new(), handshake: None, pending_keys: None, completed: None, ready_at: None, last_activity_ns: now });
+        let bssid_u48 = bssid.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+        let deadline = now.saturating_add(2_000_000_000);
+        // Drop any prior association first so wifi_station returns to IDLE before wst_begin.
+        self.association = None;
+        let wst_epoch = crate::derpl_bridge::wst_begin(bssid_u48, now, deadline);
+        self.association = Some(Association { bssid, deadline,
+            retry_at: now.saturating_add(250_000_000), authenticated: false, association_sent: false, use_wide_caps: true, assoc_reject: None, protection: Default::default(), aid: None, use_qos: false, network: None, data_pending: false, group_key: 0, counters: [[0;16];2], rx_reorder: DerpRxReorder::new(), rx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::RX_BUF_BYTES], tx_scratch: alloc::vec![0u8; aluminos_iwlwifi::context::DATA_PACKET_STRIDE], tx_amsdu_max_len: 0, pending_tx: None, baid_tids: 0, baid_tid0: None, pending_addba_resps: alloc::collections::VecDeque::new(), handshake: None, pending_keys: None, completed: None, ready_at: None, last_activity_ns: now, wst_epoch });
         Ok(())
     }
 

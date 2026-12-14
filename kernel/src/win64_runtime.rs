@@ -3229,6 +3229,13 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
         map.remove(&tid);
         WIN32_THREAD_PRIORITIES_COUNT.store(map.len(), Ordering::Release);
     }
+    let mut ws_wakes = crate::derpl_bridge::WsWakes { tids: [0; 64], count: 0 };
+    if crate::derpl_bridge::ws_complete_thread(tid, exit_code, &mut ws_wakes) == 0
+        && ws_wakes.count > 0
+    {
+        let n = (ws_wakes.count as usize).min(ws_wakes.tids.len());
+        wake_tids(&ws_wakes.tids[..n]);
+    }
     let woken = SYNC_ENGINE
         .lock()
         .as_mut()
@@ -6206,6 +6213,7 @@ fn retire_process(env: &HostEnv) {
     }
     let _ = crate::derpl_bridge::ww_retire_process(win32_get_current_process_id().max(1));
     while crate::derpl_bridge::ww_pop_retired_native() != 0 {}
+    let _ = crate::derpl_bridge::ws_retire_process(win32_get_current_process_id().max(1));
     reset_sysv_thunks();
     crate::win64_crt::reset_crt_state();
     crate::win64_extended::reset_fls();
@@ -6875,8 +6883,22 @@ fn fast_sync_rollback(obj: &FastSyncObj) {
             fast_sync_wake_waiters(obj, 1);
         }
         FAST_KIND_SEMAPHORE => {
-            obj.state.fetch_add(1, Ordering::SeqCst);
-            fast_sync_wake_waiters(obj, 1);
+            let max = i64::from(obj.max_count.load(Ordering::Acquire).max(1));
+            let mut cur = obj.state.load(Ordering::Acquire);
+            while cur < max {
+                match obj.state.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        fast_sync_wake_waiters(obj, 1);
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
         }
         _ => {}
     }
@@ -10572,11 +10594,11 @@ fn win32_pulse_event(handle: u64) -> i32 {
 
 fn win32_create_mutex_a(_sec: u64, initial_owner: i32, name: u64) -> u64 {
     if name == 0 { return win32_create_mutex(initial_owner); }
-    named_sync(name, false, SyncKind::Mutex, Some(SyncInitial::Mutex { owner: (initial_owner != 0).then(|| u64::from(win32_get_current_thread_id())) }))
+    named_sync(name, false, SyncKind::Mutex, Some(SyncInitial::Mutex { owner: (initial_owner != 0).then(|| current_win64_tid(current_teb_any())) }))
 }
 fn win32_create_mutex_w(_sec: u64, initial_owner: i32, name: u64) -> u64 {
     if name == 0 { return win32_create_mutex(initial_owner); }
-    named_sync(name, true, SyncKind::Mutex, Some(SyncInitial::Mutex { owner: (initial_owner != 0).then(|| u64::from(win32_get_current_thread_id())) }))
+    named_sync(name, true, SyncKind::Mutex, Some(SyncInitial::Mutex { owner: (initial_owner != 0).then(|| current_win64_tid(current_teb_any())) }))
 }
 fn win32_create_mutex(initial_owner: i32) -> u64 {
     unsafe {

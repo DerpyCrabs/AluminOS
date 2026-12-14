@@ -75,9 +75,21 @@ struct ComEntry {
     kind: ComKind,
 }
 
+static WA_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 struct WasapiStreamEntry {
     ref_count: u32,
+    wa_slot: Option<(usize, u64)>,
     state: WasapiStreamState,
+}
+
+impl WasapiStreamEntry {
+    fn close_derpl(&mut self) {
+        if let Some((slot, epoch)) = self.wa_slot.take() {
+            let _ = crate::derpl_bridge::wa_stop(slot, epoch);
+            let _ = crate::derpl_bridge::wa_close(slot, epoch);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -760,7 +772,8 @@ fn com_release(this: u64) -> u32 {
                     false
                 };
                 if remove_stream {
-                    if let Some(stream) = hub.wasapi_streams.remove(&stream_id) {
+                    if let Some(mut stream) = hub.wasapi_streams.remove(&stream_id) {
+                        stream.close_derpl();
                         buf_to_free = stream.state.guest_buf_ptr;
                     }
                 }
@@ -939,10 +952,18 @@ fn device_activate(
         let stream_id = {
             let mut hub = HUB.lock();
             let sid = hub.alloc_stream_id();
+            let epoch = WA_EPOCH.fetch_add(1, Ordering::AcqRel);
+            let slot = (sid as usize).wrapping_sub(1) % 32;
+            let wa_slot = if crate::derpl_bridge::wa_open(slot, epoch) == 0 {
+                Some((slot, epoch))
+            } else {
+                None
+            };
             hub.wasapi_streams.insert(
                 sid,
                 WasapiStreamEntry {
                     ref_count: 0,
+                    wa_slot,
                     state: WasapiStreamState::new(),
                 },
             );
@@ -1146,6 +1167,9 @@ fn audio_client_initialize(
                 return E_POINTER;
             };
             entry.state.guest_buf_ptr = guest_buf;
+            if let Some((slot, epoch)) = entry.wa_slot {
+                let _ = crate::derpl_bridge::wa_initialize(slot, epoch, entry.state.buffer_frames);
+            }
             entry.state.buffer_frames
         };
         crate::application_runtime::log_line(format_args!(
@@ -1314,6 +1338,9 @@ fn audio_client_start(this: u64) -> u32 {
             if let Err(hr) = entry.state.start(now_ns) {
                 return hr;
             }
+            if let Some((slot, epoch)) = entry.wa_slot {
+                let _ = crate::derpl_bridge::wa_start(slot, epoch);
+            }
             if (entry.state.stream_flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) != 0 {
                 entry.state.event_handle
             } else {
@@ -1339,7 +1366,12 @@ fn audio_client_stop(this: u64) -> u32 {
             return E_POINTER;
         };
         match entry.state.stop(now_ns) {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                if let Some((slot, epoch)) = entry.wa_slot {
+                    let _ = crate::derpl_bridge::wa_stop(slot, epoch);
+                }
+                S_OK
+            }
             Err(hr) => hr,
         }
     })
@@ -1355,7 +1387,12 @@ fn audio_client_reset(this: u64) -> u32 {
             return E_POINTER;
         };
         match entry.state.reset() {
-            Ok(()) => S_OK,
+            Ok(()) => {
+                if let Some((slot, epoch)) = entry.wa_slot {
+                    let _ = crate::derpl_bridge::wa_reset(slot, epoch);
+                }
+                S_OK
+            }
             Err(hr) => hr,
         }
     })
@@ -2434,7 +2471,9 @@ pub(crate) fn reset_process() {
     HW_PUMP_ACTIVE.store(false, Ordering::Release);
     let mut hub = HUB.lock();
     hub.com_objects.clear();
-    hub.wasapi_streams.clear();
+    for (_, mut stream) in core::mem::take(&mut hub.wasapi_streams) {
+        stream.close_derpl();
+    }
     hub.waveout_streams.clear();
     hub.pending_wave_callbacks.clear();
     hub.next_com_id = 1;

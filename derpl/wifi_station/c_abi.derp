@@ -1,0 +1,213 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import association.{ IDLE, AUTHENTICATING, ASSOCIATING, HANDSHAKING, AUTHORIZED, DISCONNECTING, SessionProtection, Exchange, current, live, step, expire, notification, associated_beacon, offer, prepare };
+import baid.{ Table, BaBinding, successor, reserve, bind, release, lookup, drained };
+import security.{ acquire, relinquish, admissible, install, rotate, receive, floor };
+
+// Rank 3 serializes the phase check through the rank 2 lease transition.
+// No callbacks, firmware I/O or waits while either lock is held.
+struct Station {
+    epoch: u64,
+    phase: u32,
+    protection: SessionProtection,
+    exchange: Exchange,
+    ba: Table,
+}
+static STA: IrqOrderedMutex[Station, 3] = IrqOrderedMutex::[Station, 3].new(Station {
+        epoch: 0u64, phase: IDLE,
+        protection: SessionProtection { bssid: 0u64, deadline: 0u64, active: false },
+        exchange: Exchange { ..default },
+        ba: Table { serial: 0u64, tickets: [0u64; 16], codes: [0u32; 16] },
+    });
+
+@export("C")
+@max_stack(4096)
+pub fn wst_begin(bssid: u64, now: u64, deadline: u64) -> u64 can(LockLevel <= 3) {
+    return STA.with::[u64](|inout s| {
+            if s.phase != IDLE || bssid == 0u64 || bssid >= 281474976710656u64 || deadline <= now { return 0u64; }
+            let epoch = successor(s.epoch);
+            if epoch == 0u64 || !acquire(epoch) { return 0u64; }
+            s.epoch = epoch;
+            s.phase = AUTHENTICATING;
+            s.protection = SessionProtection { bssid: bssid, deadline: deadline, active: false };
+            return epoch;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_phase(epoch: u64) -> u32 can(LockLevel <= 3) {
+    return STA.with::[u32](|inout s| {
+            if s.epoch != epoch { return u32.MAX; }
+            return s.phase;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_authenticated(epoch: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            return step(inout s.phase, s.epoch, epoch, AUTHENTICATING);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_associated(epoch: u64, aid: u32) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if aid == 0u32 || aid > 2007u32 { return false; }
+            return step(inout s.phase, s.epoch, epoch, ASSOCIATING);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_notification(epoch: u64, now: u64, link: u32, status: u32, start: u32, config: u32) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !live(s.epoch, epoch, s.phase) { return false; }
+            return notification(inout s.protection, now, link, status, start, config);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_associated_beacon(epoch: u64, now: u64, sender: u64, bssid: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !live(s.epoch, epoch, s.phase) { return false; }
+            return associated_beacon(inout s.protection, now, s.phase, sender, bssid);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_expire(epoch: u64, now: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !live(s.epoch, epoch, s.phase) { return false; }
+            return expire(inout s.protection, now);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_m1(epoch: u64, replay: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !current(s.epoch, epoch, s.phase, HANDSHAKING) { return false; }
+            return offer(inout s.exchange, replay);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_m3(epoch: u64, replay: u64, ptk: u64, gtk: u64, index: u32, rsc: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !current(s.epoch, epoch, s.phase, HANDSHAKING) || !admissible(epoch, ptk, gtk, index, rsc) { return false; }
+            let prior = s.exchange.replay;
+            return prepare(inout s.exchange, prior, replay, ptk, gtk, index, rsc);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_authorize(epoch: u64, replay: u64, m4_ok: bool, ptk_ok: bool, gtk_ok: bool) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            let x = s.exchange;
+            if !current(s.epoch, epoch, s.phase, HANDSHAKING) || x.stage != 2u32 || replay != x.replay ||
+            !m4_ok || !ptk_ok || !gtk_ok { return false; }
+            if !install(epoch, x.ptk, x.gtk, x.index, x.rsc) { return false; }
+            return step(inout s.phase, s.epoch, epoch, HANDSHAKING);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_rekey(epoch: u64, group: bool, previous: u64, serial: u64, index: u32, rsc: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !current(s.epoch, epoch, s.phase, AUTHORIZED) || (!group && !drained(s.ba)) { return false; }
+            return rotate(epoch, group, previous, serial, index, rsc);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_rx(epoch: u64, group: bool, serial: u64, index: u32, tid: usize, pn: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !current(s.epoch, epoch, s.phase, AUTHORIZED) { return false; }
+            return receive(epoch, group, serial, index, tid, pn);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_floor(epoch: u64, group: bool, serial: u64, index: u32, tid: usize) -> u64 can(LockLevel <= 3) {
+    return STA.with::[u64](|inout s| {
+            if !current(s.epoch, epoch, s.phase, AUTHORIZED) { return u64.MAX; }
+            return floor(epoch, group, serial, index, tid);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_ba_reserve(epoch: u64, tid: usize) -> u64 can(LockLevel <= 3) {
+    return STA.with::[u64](|inout s| {
+            if !current(s.epoch, epoch, s.phase, AUTHORIZED) || tid >= 16usize { return 0u64; }
+            return reserve(inout s.ba, tid);
+        });
+}
+
+// A firmware completion during disconnect must still be accounted for.
+@max_stack(4096)
+fn tracking(s: Station, epoch: u64, tid: usize) -> bool
+ensures(result == (tid < 16usize && epoch != 0u64 && epoch == s.epoch &&
+    (s.phase == AUTHORIZED || s.phase == DISCONNECTING))) {
+    return tid < 16usize && epoch != 0u64 && epoch == s.epoch &&
+    (s.phase == AUTHORIZED || s.phase == DISCONNECTING);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_ba_bind(epoch: u64, tid: usize, ticket: u64, baid: u32) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !tracking(s, epoch, tid) { return false; }
+            return bind(inout s.ba, tid, ticket, baid);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_ba_lookup(epoch: u64, tid: usize) -> BaBinding can(LockLevel <= 3) {
+    return STA.with::[BaBinding](|inout s| {
+            if !tracking(s, epoch, tid) { return BaBinding { ..default }; }
+            return lookup(s.ba, tid);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_ba_release(epoch: u64, tid: usize, ticket: u64, baid: u32) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !tracking(s, epoch, tid) { return false; }
+            return release(inout s.ba, tid, ticket, baid);
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_disconnect(epoch: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !live(s.epoch, epoch, s.phase) { return false; }
+            s.phase = DISCONNECTING;
+            s.protection = SessionProtection { bssid: 0u64, deadline: 0u64, active: false };
+            s.exchange = Exchange { ..default };
+            return true;
+        });
+}
+
+@export("C")
+@max_stack(4096)
+pub fn wst_finish(epoch: u64) -> bool can(LockLevel <= 3) {
+    return STA.with::[bool](|inout s| {
+            if !current(s.epoch, epoch, s.phase, DISCONNECTING) || !drained(s.ba) { return false; }
+            if !relinquish(epoch) { return false; }
+            s.phase = IDLE;
+            return true;
+        });
+}

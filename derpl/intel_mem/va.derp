@@ -1,0 +1,274 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import ranges.{ PAGE, LIMIT, fit, reclaim };
+
+const SLOTS: usize = 256usize;
+const SPACES: usize = 3usize;
+
+@repr(C)
+pub struct Va {
+    pub vm: usize = 0usize,
+    pub epoch: u64 = 0u64,
+    pub owner: u64 = 0u64,
+    pub id: u64 = 0u64,
+    pub base: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+}
+
+pub linear struct GpuVaLease { id: u32 }
+enum Slot { Empty, Held(GpuVaLease) }
+
+// next[0] is the head. All other links are one-based slot numbers.
+// The sorted list represents both the occupied ranges and every free gap.
+struct Space {
+    slots: [Slot; SLOTS],
+    records: [Va; SLOTS],
+    next: [usize; 257],
+    epoch: u64,
+    last: u64,
+    limit: u64,
+    used: u64,
+    count: usize,
+    mode: u32,
+}
+
+impl Space {
+    pub fn dispose(own self) requires(self.count == 0usize && self.used == 0u64) {
+        let Space { slots, records: _, next: _, epoch: _, last: _, limit: _, used: _, count: _, mode: _ } = move self;
+        for slot in move slots {
+            match move slot {
+                Slot.Empty => {},
+                Slot.Held(lease) => { let GpuVaLease { id: _ } = move lease; },
+            }
+        }
+    }
+}
+
+static BANKS: [IrqLinearOrderedMutex[Space, 3]; SPACES] = [
+    IrqLinearOrderedMutex::[Space, 3].new(Space {
+        slots: [Slot.Empty; SLOTS], records: [Va { ..default }; SLOTS], next: [0usize; 257],
+        epoch: 0, last: 0, limit: 0, used: 0, count: 0, mode: 0,
+    }),
+    IrqLinearOrderedMutex::[Space, 3].new(Space {
+        slots: [Slot.Empty; SLOTS], records: [Va { ..default }; SLOTS], next: [0usize; 257],
+        epoch: 0, last: 0, limit: 0, used: 0, count: 0, mode: 0,
+    }),
+    IrqLinearOrderedMutex::[Space, 3].new(Space {
+        slots: [Slot.Empty; SLOTS], records: [Va { ..default }; SLOTS], next: [0usize; 257],
+        epoch: 0, last: 0, limit: 0, used: 0, count: 0, mode: 0,
+    }),
+];
+
+@max_stack(4096)
+pub fn va_open(vm: usize, epoch: u64, limit: u64) -> bool can(LockLevel <= 3) {
+    if vm >= SPACES || limit <= PAGE || limit > LIMIT || limit % PAGE != 0u64 { return false; }
+    if vm == 0usize && limit > 4294967296u64 { return false; }
+    return BANKS[vm].with::[bool](|inout s| {
+            if s.mode != 0u32 && s.mode != 3u32 { return false; }
+            if epoch <= s.epoch || s.count != 0usize || s.used != 0u64 || s.next[0] != 0usize { return false; }
+            s.epoch = epoch;
+            s.limit = limit;
+            s.last = 0u64;
+            s.mode = 1u32;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn read(s: Space, index: usize) -> Va {
+    if index == 0usize || index > SLOTS { return Va { ..default }; }
+    match s.slots[index - 1usize] {
+        Slot.Empty => return Va { ..default },
+        Slot.Held(lease) => {
+            let v = s.records[index - 1usize];
+            if (lease.id as u64) != v.id { return Va { ..default }; }
+            return v;
+        },
+    }
+}
+
+@max_stack(4096)
+fn insert(inout s: Space, prev: usize, next: usize, left: u64, right: u64, v: Va, used: u64, n: usize) -> bool
+requires(prev <= SLOTS && n < SLOTS && v.bytes <= LIMIT && used <= LIMIT - v.bytes)
+requires(v.id > 0u64 && v.id <= 4294967295u64 && v.bytes > 0u64)
+requires(left >= PAGE && left <= v.base && v.base <= LIMIT && v.base + v.bytes <= right && right <= LIMIT)
+ensures(!result || (s.next[prev] > 0usize && s.next[prev] <= SLOTS && s.next[s.next[prev]] == next))
+ensures(!result || (s.records[s.next[prev] - 1usize].base >= left && s.records[s.next[prev] - 1usize].base + s.records[s.next[prev] - 1usize].bytes <= right))
+ensures(!result || (s.used == used + v.bytes && s.count == n + 1usize && s.last == v.id)) {
+    if s.next[prev] != next || n != s.count || used != s.used || right > s.limit { return false; }
+    // Check both neighbors again at the actual list mutation.
+    if prev != 0usize {
+        let lower = read(s, prev);
+        if lower.id == 0u64 || lower.base > left || lower.bytes > left - lower.base { return false; }
+    }
+    if next != 0usize && right > read(s, next).base { return false; }
+    for i in 0usize..SLOTS {
+        if i + 1usize == prev || i + 1usize == next { continue; }
+        let slot = inout s.slots[i];
+        match move slot {
+            Slot.Held(old) => { slot = Slot.Held(move old); },
+            Slot.Empty => {
+                slot = Slot.Held(GpuVaLease { id: v.id as u32 });
+                s.records[i] = v;
+                s.next[i + 1usize] = next;
+                s.next[prev] = i + 1usize;
+                s.last = v.id;
+                s.used = used + v.bytes;
+                s.count = n + 1usize;
+                return true;
+            },
+        }
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn claim(inout s: Space, vm: usize, epoch: u64, owner: u64, low: u64, high: u64, bytes: u64, align: u64, fixed: bool) -> Va
+ensures(result.id == 0u64 || (result.vm == vm && result.owner == owner && result.epoch == epoch && result.bytes == bytes))
+ensures(result.id == 0u64 || (result.base >= low && result.base + bytes <= high && high <= LIMIT && result.base % align == 0u64))
+ensures(result.id == 0u64 || !fixed || result.base == low) {
+    if s.mode != 1u32 || epoch != s.epoch || s.last >= 4294967295u64 || s.count >= SLOTS { return Va { ..default }; }
+    if low < PAGE || low >= high || high > s.limit || high > LIMIT || (!fixed && owner == 0u64) { return Va { ..default }; }
+    if bytes == 0u64 || bytes % PAGE != 0u64 || bytes > high - low || s.used > LIMIT - bytes { return Va { ..default }; }
+    if align != PAGE && align != 65536u64 && align != 2097152u64 { return Va { ..default }; }
+    var prev = 0usize;
+    var left = low;
+    var remaining = SLOTS;
+    while left < high
+    invariant(prev <= SLOTS && remaining <= SLOTS && left >= low && left <= LIMIT)
+    decreases(remaining) {
+        let next = s.next[prev];
+        let r = read(s, next);
+        var right = high;
+        if next != 0usize && r.base < right { right = r.base; }
+        let base = fit(left, right, bytes, align);
+        if base != 0u64 {
+            if fixed && base != low { return Va { ..default }; }
+            let v = Va { vm: vm, epoch: epoch, owner: owner, id: s.last + 1u64, base: base, bytes: bytes };
+            let used = s.used;
+            let n = s.count;
+            if insert(inout s, prev, next, left, right, v, used, n) { return v; }
+            return Va { ..default };
+        }
+        if next == 0usize || next > SLOTS || remaining == 0usize || r.base > LIMIT || r.bytes > LIMIT - r.base { break; }
+        if r.base + r.bytes > left { left = r.base + r.bytes; }
+        prev = next;
+        remaining -= 1usize;
+    }
+    return Va { ..default };
+}
+
+@max_stack(4096)
+pub fn va_claim(vm: usize, epoch: u64, owner: u64, low: u64, high: u64, bytes: u64, align: u64, fixed: bool) -> Va can(LockLevel <= 3) {
+    if vm >= SPACES { return Va { ..default }; }
+    return BANKS[vm].with::[Va](|inout s| claim(inout s, vm, epoch, owner, low, high, bytes, align, fixed));
+}
+
+@max_stack(4096)
+fn same(a: Va, b: Va) -> bool
+ensures(result == (a.id != 0u64 && a.id == b.id && a.vm == b.vm && a.epoch == b.epoch && a.owner == b.owner && a.base == b.base && a.bytes == b.bytes)) {
+    return a.id != 0u64 && a.id == b.id && a.vm == b.vm && a.epoch == b.epoch && a.owner == b.owner && a.base == b.base && a.bytes == b.bytes;
+}
+
+@max_stack(4096)
+fn consume(inout slot: Slot, wanted: Va) -> bool {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Held(lease) => {
+            if (lease.id as u64) != wanted.id { slot = Slot.Held(move lease); return false; }
+            let GpuVaLease { id: _ } = move lease;
+            slot = Slot.Empty;
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+fn unlink(inout s: Space, prev: usize, i: usize, next: usize, v: Va) -> bool
+requires(prev <= SLOTS && i > 0usize && i <= SLOTS)
+ensures(!result || (s.next[prev] == next && s.next[i] == 0usize && s.records[i - 1usize].id == 0u64)) {
+    if prev == i || i == next || s.next[prev] != i || s.next[i] != next || !same(s.records[i - 1usize], v) { return false; }
+    if !consume(inout s.slots[i - 1usize], v) { return false; }
+    s.records[i - 1usize] = Va { ..default };
+    s.next[prev] = next;
+    s.next[i] = 0usize;
+    return true;
+}
+
+@max_stack(4096)
+fn remove(inout s: Space, wanted: Va, draining: bool, used: u64, n: usize) -> Va
+ensures(result.id == 0u64 || (s.count + 1usize == n && s.used + result.bytes == used && s.used < used))
+ensures(result.id == 0u64 || draining || same(result, wanted))
+ensures(result.id == 0u64 || wanted.owner == 0u64 || result.owner == wanted.owner)
+ensures(result.id == 0u64 || n != 1usize || (s.used == 0u64 && s.next[0] == 0usize && s.count == 0usize)) {
+    if n != s.count || used != s.used || n == 0usize || n > SLOTS || used > LIMIT || s.epoch != wanted.epoch { return Va { ..default }; }
+    let all = draining && wanted.owner == 0u64;
+    if all {
+        if s.mode != 3u32 { return Va { ..default }; }
+    } else if s.mode != 1u32 || wanted.owner == 0u64 { return Va { ..default }; }
+    var prev = 0usize;
+    var left = PAGE;
+    var k = 0usize;
+    while k < n invariant(k <= n && prev <= SLOTS && left <= LIMIT) decreases(n - k) {
+        let i = s.next[prev];
+        if i == 0usize || i > SLOTS { break; }
+        let v = read(s, i);
+        if v.base < left || v.base > LIMIT || v.bytes == 0u64 || v.bytes > used || v.bytes > LIMIT - v.base { break; }
+        if all || (draining && wanted.owner == v.owner) || same(v, wanted) {
+            let next = s.next[i];
+            let right = if next == 0usize { s.limit } else { read(s, next).base };
+            if right > LIMIT || v.base + v.bytes > right { break; }
+            if n == 1usize && (prev != 0usize || next != 0usize || used != v.bytes) { break; }
+            let after = reclaim(left, v.base, v.bytes, right, used);
+            if !unlink(inout s, prev, i, next, v) { break; }
+            s.used = after;
+            s.count = n - 1usize;
+            return v;
+        }
+        left = v.base + v.bytes;
+        prev = i;
+        k += 1usize;
+    }
+    return Va { ..default };
+}
+
+@max_stack(4096)
+pub fn va_release(v: Va, fenced: bool) -> bool can(LockLevel <= 3) {
+    if v.vm >= SPACES || !fenced { return false; }
+    return BANKS[v.vm].with::[bool](|inout s| {
+            let used = s.used;
+            let n = s.count;
+            return remove(inout s, v, false, used, n).id != 0u64;
+        });
+}
+
+// A process may have surfaces in the shared GGTT as well as a private
+// PPGTT. Only the device owner may attest that all of its uses have ended.
+@max_stack(4096)
+pub fn va_drain_owner(vm: usize, epoch: u64, owner: u64, fenced: bool) -> Va can(LockLevel <= 3) {
+    if vm >= SPACES || owner == 0u64 || !fenced { return Va { ..default }; }
+    return BANKS[vm].with::[Va](|inout s| {
+            let used = s.used;
+            let n = s.count;
+            return remove(inout s, Va { epoch: epoch, owner: owner, ..default }, true, used, n);
+        });
+}
+
+@max_stack(4096)
+pub fn va_stop(vm: usize, epoch: u64, fenced: bool) -> bool can(LockLevel <= 3) {
+    if vm >= SPACES { return false; }
+    return BANKS[vm].with::[bool](|inout s| {
+            if epoch != s.epoch || s.mode == 0u32 || s.mode == 3u32 { return false; }
+            s.mode = if fenced { 3u32 } else { 2u32 };
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn va_drain(vm: usize, epoch: u64) -> Va can(LockLevel <= 3) {
+    if vm >= SPACES { return Va { ..default }; }
+    return BANKS[vm].with::[Va](|inout s| {
+            let used = s.used;
+            let n = s.count;
+            return remove(inout s, Va { epoch: epoch, ..default }, true, used, n);
+        });
+}

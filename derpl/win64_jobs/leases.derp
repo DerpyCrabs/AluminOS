@@ -1,0 +1,224 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import accounting.{ JOBS, issue, FULL, DENIED, PRIVATE };
+
+pub const HANDLES: usize = 512usize;
+const BLOCKS: usize = 4096usize;
+
+pub linear struct JobLease { owner: u32, job: usize, handle: u64 }
+enum HandleSlot { Empty, Live(JobLease) }
+
+struct Block { pid: u32, kind: u32, key: u64, bytes: u64, ticket: u64 }
+pub linear struct ChargeLease { block: Block, published: bool }
+enum Slot { Empty, Held(ChargeLease) }
+
+struct Table {
+    handles: [HandleSlot; HANDLES],
+    serial: u64,
+    charges: [Slot; BLOCKS],
+    high: usize,
+    sequence: u64,
+}
+
+@max_stack(4096)
+fn consume(own lease: ChargeLease) {
+    let ChargeLease { block: _, published: _ } = move lease;
+}
+
+impl Table {
+    pub fn dispose(own self) requires(self.serial == 0u64 && self.sequence == 0u64) {
+        let Table { handles, serial: _, charges, high: _, sequence: _ } = move self;
+        for h in move handles {
+            if let HandleSlot.Live(x) = move h {
+                let JobLease { owner: _, job: _, handle: _ } = move x;
+            }
+        }
+        for item in move charges {
+            if let Slot.Held(x) = move item { let ChargeLease { block: _, published: _ } = move x; }
+        }
+    }
+}
+
+static TABLE: IrqLinearOrderedMutex[Table, 1] = IrqLinearOrderedMutex::[Table, 1].new(Table {
+        handles: [HandleSlot.Empty; HANDLES], serial: 0u64, charges: [Slot.Empty; BLOCKS], high: 0usize, sequence: 0u64 });
+
+// All accesses are nested under the job registry. No leaf calls back up.
+@max_stack(4096)
+pub fn lookup(owner: u32, h: u64) -> usize can(LockLevel <= 1) {
+    return TABLE.with::[usize](|inout t| {
+            for i in 0usize..HANDLES {
+                if let HandleSlot.Live(x) = t.handles[i] {
+                    if x.owner == owner && x.handle == h { return x.job; }
+                }
+            }
+            return JOBS;
+        });
+}
+
+@max_stack(4096)
+pub fn open(owner: u32, job: usize, inout out: u64) -> u32 can(LockLevel <= 1)
+requires(job < JOBS && owner != 0u32) {
+    return TABLE.with::[u32](|inout t| {
+            let h = issue(t.serial);
+            if h == 0u64 { return FULL; }
+            for i in 0usize..HANDLES {
+                let slot = inout t.handles[i];
+                match move slot {
+                    HandleSlot.Empty => {
+                        slot = HandleSlot.Live(JobLease { owner: owner, job: job, handle: h });
+                        t.serial += 1u64;
+                        out = h;
+                        return 0u32;
+                    },
+                    HandleSlot.Live(x) => { slot = HandleSlot.Live(move x); },
+                }
+            }
+            return FULL;
+        });
+}
+
+// A zero handle selects the next alias at owner retirement only.
+@max_stack(4096)
+pub fn take(owner: u32, h: u64, inout cursor: usize) -> usize can(LockLevel <= 1) {
+    return TABLE.with::[usize](|inout t| {
+            for i in cursor..HANDLES {
+                let slot = inout t.handles[i];
+                match move slot {
+                    HandleSlot.Empty => { slot = HandleSlot.Empty; },
+                    HandleSlot.Live(x) => {
+                        if x.owner == owner && (h == 0u64 || x.handle == h) {
+                            let JobLease { owner: _, job, handle: _ } = move x;
+                            slot = HandleSlot.Empty;
+                            cursor = i + 1usize;
+                            return job;
+                        }
+                        slot = HandleSlot.Live(move x);
+                    },
+                }
+            }
+            return JOBS;
+        });
+}
+
+@max_stack(4096)
+fn same(b: Block, pid: u32, kind: u32, key: u64) -> bool
+ensures(result == (b.pid == pid && b.kind == kind && b.key == key)) {
+    return b.pid == pid && b.kind == kind && b.key == key;
+}
+
+@max_stack(4096)
+fn insert(inout t: Table, pid: u32, kind: u32, key: u64, bytes: u64, inout ticket: u64) -> u32 {
+    let n = t.high;
+    if n > BLOCKS || t.sequence == u64.MAX { return FULL; }
+    var free = n;
+    var i = 0usize;
+    while i < n invariant(i <= n && n <= BLOCKS && free <= n) decreases(n - i) {
+        match t.charges[i] {
+            Slot.Empty => { if free == n { free = i; } },
+            Slot.Held(x) => { if same(x.block, pid, kind, key) { return DENIED; } },
+        }
+        i += 1usize;
+    }
+    if free >= BLOCKS { return FULL; }
+    let slot = inout t.charges[free];
+    match move slot {
+        Slot.Empty => {
+            t.sequence += 1u64;
+            ticket = t.sequence;
+            slot = Slot.Held(ChargeLease { published: false, block: Block { pid: pid, kind: kind, key: key, bytes: bytes, ticket: ticket } });
+            if free == n { t.high = n + 1usize; }
+            return 0u32;
+        },
+        Slot.Held(x) => { slot = Slot.Held(move x); return DENIED; },
+    }
+}
+
+@max_stack(4096)
+pub fn hold(pid: u32, kind: u32, key: u64, bytes: u64, inout ticket: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| { return insert(inout t, pid, kind, key, bytes, inout ticket); });
+}
+
+// Only an outstanding reservation can be published or rolled back.
+// Return the exact nonzero size for the caller's accounting transition.
+@max_stack(4096)
+pub fn finish(pid: u32, ticket: u64, publish: bool) -> u64 can(LockLevel <= 1) {
+    return TABLE.with::[u64](|inout t| {
+            for i in 0usize..BLOCKS {
+                if i >= t.high { break; }
+                let slot = inout t.charges[i];
+                match move slot {
+                    Slot.Empty => { slot = Slot.Empty; },
+                    Slot.Held(x) => {
+                        if !x.published && x.block.pid == pid && x.block.ticket == ticket {
+                            let size = x.block.bytes;
+                            if publish { let ChargeLease { block, published: _ } = move x; slot = Slot.Held(ChargeLease { block: block, published: true }); }
+                            else { consume(move x); slot = Slot.Empty; }
+                            return size;
+                        }
+                        slot = Slot.Held(move x);
+                    },
+                }
+            }
+            return 0u64;
+        });
+}
+
+@max_stack(4096)
+pub fn remove(pid: u32, kind: u32, key: u64, amount: u64) -> u64 can(LockLevel <= 1) {
+    return TABLE.with::[u64](|inout t| {
+            for i in 0usize..BLOCKS {
+                if i >= t.high { break; }
+                let slot = inout t.charges[i];
+                match move slot {
+                    Slot.Empty => { slot = Slot.Empty; },
+                    Slot.Held(x) => {
+                        let b = x.block;
+                        if x.published && same(b, pid, kind, key) && amount <= b.bytes && (amount == 0u64 || kind == PRIVATE) {
+                            consume(move x);
+                            if amount != 0u64 && amount < b.bytes {
+                                slot = Slot.Held(ChargeLease { published: true, block: Block { pid: b.pid, kind: b.kind, key: b.key, bytes: b.bytes - amount, ticket: b.ticket } });
+                                return amount;
+                            }
+                            slot = Slot.Empty;
+                            return b.bytes;
+                        }
+                        slot = Slot.Held(move x);
+                    },
+                }
+            }
+            return 0u64;
+        });
+}
+
+// Retirement refunds the process total once. No per-block callback can
+// debit a reused PID after this pass. Reset preserves both serials.
+@max_stack(4096)
+pub fn purge(pid: u32) can(LockLevel <= 1) {
+    let _ = TABLE.with::[u32](|inout t| {
+            var high = 0usize;
+            for i in 0usize..BLOCKS {
+                if i >= t.high { break; }
+                let slot = inout t.charges[i];
+                match move slot {
+                    Slot.Empty => { slot = Slot.Empty; },
+                    Slot.Held(x) => {
+                        if pid == 0u32 || x.block.pid == pid { consume(move x); slot = Slot.Empty; }
+                        else { slot = Slot.Held(move x); high = i + 1usize; }
+                    },
+                }
+            }
+            t.high = high;
+            if pid == 0u32 {
+                for j in 0usize..HANDLES {
+                    let h = inout t.handles[j];
+                    match move h {
+                        HandleSlot.Empty => { h = HandleSlot.Empty; },
+                        HandleSlot.Live(y) => {
+                            let JobLease { owner: _, job: _, handle: _ } = move y;
+                            h = HandleSlot.Empty;
+                        },
+                    }
+                }
+            }
+            return 0u32;
+        });
+}

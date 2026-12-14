@@ -1,0 +1,5 @@
+import va.{ GpuVaLease };
+
+// DL3101. Even an error path must consume a lease.
+@max_stack(4096)
+fn lose(own lease: GpuVaLease) {}

@@ -1,0 +1,31 @@
+pub const PAGE: u64 = 4096u64;
+pub const LIMIT: u64 = 281474976710656u64;
+
+// A gap is bounded by the previous exclusive end and next inclusive base.
+// Zero is always outside the aperture and denotes failure.
+@max_stack(4096)
+pub fn fit(left: u64, right: u64, bytes: u64, align: u64) -> u64
+requires(left >= PAGE && left <= LIMIT && right <= LIMIT)
+requires(bytes > 0u64 && bytes <= LIMIT && bytes % PAGE == 0u64)
+requires(align == PAGE || align == 65536u64 || align == 2097152u64)
+ensures(result == 0u64 || (left <= result && result + bytes <= right && result + bytes <= LIMIT))
+ensures(result == 0u64 || (result % align == 0u64 && result % PAGE == 0u64 && result - left < align))
+ensures(result == 0u64 || (result - left) + bytes + (right - (result + bytes)) == right - left)
+{
+    var base = ((left + 4095u64) / 4096u64) * 4096u64;
+    if align == 65536u64 { base = ((left + 65535u64) / 65536u64) * 65536u64; }
+    if align == 2097152u64 { base = ((left + 2097151u64) / 2097152u64) * 2097152u64; }
+    if base + bytes > right { return 0u64; }
+    return base;
+}
+
+// Joining the neighboring holes restores exactly the consumed extent.
+@max_stack(4096)
+pub fn reclaim(left: u64, base: u64, bytes: u64, right: u64, used: u64) -> u64
+requires(left <= base && base <= LIMIT && bytes > 0u64 && bytes <= used && used <= LIMIT)
+requires(base + bytes <= right && right <= LIMIT)
+ensures(result + bytes == used && result < used)
+ensures((base - left) + (used - result) + (right - (base + bytes)) == right - left)
+{
+    return used - bytes;
+}

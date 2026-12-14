@@ -1,0 +1,161 @@
+pub const EVENT: u32 = 1u32;
+pub const MUTEX: u32 = 2u32;
+pub const SEM: u32 = 3u32;
+pub const THREAD: u32 = 4u32;
+pub const SYNC: u32 = 0x100000u32;
+pub const QUERY: u32 = 0x840u32;
+pub const INVALID: u32 = 6u32;
+pub const DENIED: u32 = 5u32;
+pub const FULL: u32 = 8u32;
+pub const ARG: u32 = 87u32;
+pub const PENDING: u32 = 258u32;
+pub const LIMIT: usize = 64usize;
+pub const HANDLES: usize = 1024usize;
+pub const OBJECTS: usize = 512usize;
+
+@repr(C)
+pub struct Handles { pub items: [u64; 64] }
+@repr(C)
+pub struct Wakes { pub count: u32, pub tids: [u64; 64] }
+@repr(C)
+pub struct Poll { pub code: u32, pub error: u32 = 0u32 }
+@repr(C)
+pub struct Create {
+    pub pid: u32,
+    pub kind: u32,
+    pub access: u32,
+    pub name: u64 = 0u64,
+    pub tid: u64 = 0u64,
+    pub initial: u32 = 0u32,
+    pub maximum: u32 = 0u32,
+    pub manual: bool = false,
+}
+pub struct State {
+    pub kind: u32 = 0u32,
+    pub manual: bool = false,
+    pub signaled: bool = false,
+    pub owner: u64 = 0u64,
+    pub depth: u32 = 0u32,
+    pub abandoned: bool = false,
+    pub count: u32 = 0u32,
+    pub maximum: u32 = 0u32,
+    pub tid: u64 = 0u64,
+    pub exited: bool = false,
+    pub code: u32 = 0u32,
+}
+
+@max_stack(4096)
+pub fn permits(access: u32, need: u32) -> bool
+ensures(result == ((access & need) == need)) {
+    return (need & ~access) == 0u32;
+}
+
+@max_stack(4096)
+pub fn issue(i: usize, generation: u64) -> u64
+requires(i < HANDLES)
+ensures(result == 0u64 || (result >= 0x54000000u64 && result < 0x55000000u64 && (result & 3u64) == 0u64))
+ensures(result == 0u64 || (result / 4u64) % 1024u64 == i as u64)
+ensures((result == 0u64) == (generation >= 4096u64)) {
+    if generation >= 4096u64 { return 0u64; }
+    return 0x54000000u64 + generation * 4096u64 + (i as u64) * 4u64;
+}
+
+@max_stack(4096)
+pub fn index(h: u64) -> usize
+ensures(result < HANDLES) {
+    return ((h / 4u64) % 1024u64) as usize;
+}
+
+@max_stack(4096)
+pub fn valid_count(n: u32, maximum: u32) -> bool
+ensures(result == (maximum > 0u32 && maximum <= 2147483647u32 && n <= maximum)) {
+    return maximum > 0u32 && maximum <= 2147483647u32 && n <= maximum;
+}
+
+// Zero cannot be the result of a successful positive release.
+@max_stack(4096)
+pub fn released(n: u32, maximum: u32, delta: u32) -> u32
+ensures(result == 0u32 || (result > n && result <= maximum && result - n == delta))
+ensures((result != 0u32) == (n <= maximum && delta > 0u32 && delta <= maximum - n)) {
+    if n > maximum || delta == 0u32 || delta > maximum - n { return 0u32; }
+    return n + delta;
+}
+
+@max_stack(4096)
+pub fn initial(c: Create) -> State
+ensures(result.kind == c.kind)
+ensures(result.owner == 0u64 || (c.kind == MUTEX && result.owner == c.tid && result.depth == 1u32))
+ensures((result.depth == 0u32) == (result.owner == 0u64))
+ensures(c.kind != SEM || (result.count == c.initial && result.maximum == c.maximum))
+ensures(c.kind != THREAD || (result.tid == c.tid && !result.exited && result.code == 259u32))
+ensures(c.kind != EVENT || (result.manual == c.manual && result.signaled == (c.initial != 0u32))) {
+    if c.kind == EVENT { return State { kind: EVENT, manual: c.manual, signaled: c.initial != 0u32, ..default }; }
+    if c.kind == MUTEX && c.tid != 0u64 { return State { kind: MUTEX, owner: c.tid, depth: 1u32, ..default }; }
+    if c.kind == SEM { return State { kind: SEM, count: c.initial, maximum: c.maximum, ..default }; }
+    if c.kind == THREAD { return State { kind: THREAD, tid: c.tid, code: 259u32, ..default }; }
+    return State { kind: c.kind, ..default };
+}
+
+@max_stack(4096)
+pub fn ready(s: State, tid: u64) -> bool
+ensures(s.kind != EVENT || result == s.signaled)
+ensures(s.kind != MUTEX || result == ((s.owner == 0u64 || s.owner == tid) && s.depth < u32.MAX))
+ensures(s.kind != SEM || result == (s.count > 0u32))
+ensures(s.kind != THREAD || result == s.exited) {
+    if s.kind == EVENT { return s.signaled; }
+    if s.kind == MUTEX { return (s.owner == 0u64 || s.owner == tid) && s.depth < u32.MAX; }
+    if s.kind == SEM { return s.count != 0u32; }
+    return s.kind == THREAD && s.exited;
+}
+
+@max_stack(4096)
+pub fn acquire(s: State, tid: u64) -> State
+ensures(result.kind == s.kind)
+ensures(s.kind != EVENT || result.signaled == (s.signaled && s.manual))
+ensures(s.kind != SEM || (result.maximum == s.maximum && result.count <= s.count))
+ensures(s.kind != SEM || s.count == 0u32 || result.count + 1u32 == s.count)
+ensures(s.kind != MUTEX || (s.owner != 0u64 && s.owner != tid) || s.depth == u32.MAX ||
+    (result.owner == tid && result.depth == s.depth + 1u32 && !result.abandoned))
+ensures(s.kind != THREAD || (result.exited == s.exited && result.code == s.code)) {
+    var next = s;
+    if s.kind == EVENT && !s.manual { next.signaled = false; }
+    if s.kind == SEM && s.count > 0u32 { next.count -= 1u32; }
+    if s.kind == MUTEX && (s.owner == 0u64 || s.owner == tid) && s.depth < u32.MAX {
+        next.owner = tid;
+        next.depth += 1u32;
+        next.abandoned = false;
+    }
+    return next;
+}
+
+@max_stack(4096)
+pub fn unlock(s: State, tid: u64) -> State
+requires(s.owner == tid && tid != 0u64 && s.depth > 0u32)
+ensures(result.depth == s.depth - 1u32)
+ensures((result.owner == 0u64) == (s.depth == 1u32))
+ensures(result.depth == 0u32 || result.owner == tid) {
+    var next = s;
+    next.depth -= 1u32;
+    if next.depth == 0u32 { next.owner = 0u64; }
+    return next;
+}
+
+@max_stack(4096)
+pub fn complete(s: State, tid: u64, code: u32) -> State
+requires(tid != 0u64)
+ensures(s.kind != MUTEX || s.owner != tid || (result.abandoned && result.owner == 0u64 && result.depth == 0u32))
+ensures(s.kind != MUTEX || s.owner == tid || (result.owner == s.owner && result.depth == s.depth && result.abandoned == s.abandoned))
+ensures(s.kind != THREAD || s.tid != tid || s.exited || (result.exited && result.code == code))
+ensures(!s.exited || (result.exited && result.code == s.code)) {
+    var next = s;
+    if s.kind == MUTEX && s.owner == tid {
+        next.owner = 0u64;
+        next.depth = 0u32;
+        next.abandoned = true;
+    }
+    if s.kind == THREAD && s.tid == tid && !s.exited {
+        next.exited = true;
+        next.code = code;
+    }
+    return next;
+}

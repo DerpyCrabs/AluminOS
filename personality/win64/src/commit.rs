@@ -85,7 +85,7 @@ impl Commit {
         true
     }
     pub fn refund(&mut self, bytes: u64) {
-        self.used -= bytes;
+        self.used = self.used.saturating_sub(bytes);
     }
     pub fn block(&mut self, key: Block, size: u64) -> bool {
         if self.blocks.contains_key(&key) || !self.charge(size) {

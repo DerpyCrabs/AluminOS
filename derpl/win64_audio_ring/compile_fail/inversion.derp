@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wa_reset };
+
+static LOW: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005
+@max_stack(4096)
+fn reverse() -> u32 can(LockLevel <= 2) {
+    return LOW.with::[u32](|inout epoch| { return wa_reset(0usize, epoch); });
+}

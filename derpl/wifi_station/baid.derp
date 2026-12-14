@@ -1,0 +1,183 @@
+const TIDS: usize = 16usize;
+pub const NONE: u32 = 32u32;
+
+// Ticket zero is free. A reserved TID has a ticket but no firmware id yet.
+// Store id + 1 so that BAID zero is usable and the entire table starts in BSS.
+pub struct Table {
+    pub serial: u64,
+    pub tickets: [u64; TIDS],
+    pub codes: [u32; TIDS],
+}
+
+@max_stack(4096)
+pub fn successor(serial: u64) -> u64
+ensures((result == 0u64) == (serial == u64.MAX))
+ensures(result == 0u64 || (result > serial && result - serial == 1u64)) {
+    if serial == u64.MAX { return 0u64; }
+    return serial + 1u64;
+}
+
+@max_stack(4096)
+pub fn reserve(inout t: Table, tid: usize) -> u64
+requires(tid < TIDS)
+ensures(result == 0u64 || (t.tickets[tid] == result && t.serial == result && t.codes[tid] == 0u32)) {
+    if t.tickets[tid] != 0u64 || t.codes[tid] != 0u32 { return 0u64; }
+    let next = successor(t.serial);
+    if next == 0u64 { return 0u64; }
+    t.serial = next;
+    t.tickets[tid] = next;
+    return next;
+}
+
+@max_stack(4096)
+fn unused(t: Table, code: u32) -> bool
+requires(code > 0u32 && code <= NONE)
+ensures(!result || t.codes[0] != code)
+ensures(!result || t.codes[1] != code)
+ensures(!result || t.codes[2] != code)
+ensures(!result || t.codes[3] != code)
+ensures(!result || t.codes[4] != code)
+ensures(!result || t.codes[5] != code)
+ensures(!result || t.codes[6] != code)
+ensures(!result || t.codes[7] != code)
+ensures(!result || t.codes[8] != code)
+ensures(!result || t.codes[9] != code)
+ensures(!result || t.codes[10] != code)
+ensures(!result || t.codes[11] != code)
+ensures(!result || t.codes[12] != code)
+ensures(!result || t.codes[13] != code)
+ensures(!result || t.codes[14] != code)
+ensures(!result || t.codes[15] != code)
+{
+    var i = 0usize;
+    let n = TIDS;
+    while i < n
+    invariant(i <= n && n == TIDS)
+    invariant(i <= 0usize || t.codes[0] != code)
+    invariant(i <= 1usize || t.codes[1] != code)
+    invariant(i <= 2usize || t.codes[2] != code)
+    invariant(i <= 3usize || t.codes[3] != code)
+    invariant(i <= 4usize || t.codes[4] != code)
+    invariant(i <= 5usize || t.codes[5] != code)
+    invariant(i <= 6usize || t.codes[6] != code)
+    invariant(i <= 7usize || t.codes[7] != code)
+    invariant(i <= 8usize || t.codes[8] != code)
+    invariant(i <= 9usize || t.codes[9] != code)
+    invariant(i <= 10usize || t.codes[10] != code)
+    invariant(i <= 11usize || t.codes[11] != code)
+    invariant(i <= 12usize || t.codes[12] != code)
+    invariant(i <= 13usize || t.codes[13] != code)
+    invariant(i <= 14usize || t.codes[14] != code)
+    invariant(i <= 15usize || t.codes[15] != code)
+    decreases(n - i) {
+        if t.codes[i] == code { return false; }
+        i += 1usize;
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn bind(inout t: Table, tid: usize, ticket: u64, baid: u32) -> bool
+requires(tid < TIDS)
+ensures(!result || (ticket != 0u64 && t.tickets[tid] == ticket && baid < NONE && t.codes[tid] == baid + 1u32))
+ensures(!result || tid == 0usize || t.codes[0] != baid + 1u32)
+ensures(!result || tid == 1usize || t.codes[1] != baid + 1u32)
+ensures(!result || tid == 2usize || t.codes[2] != baid + 1u32)
+ensures(!result || tid == 3usize || t.codes[3] != baid + 1u32)
+ensures(!result || tid == 4usize || t.codes[4] != baid + 1u32)
+ensures(!result || tid == 5usize || t.codes[5] != baid + 1u32)
+ensures(!result || tid == 6usize || t.codes[6] != baid + 1u32)
+ensures(!result || tid == 7usize || t.codes[7] != baid + 1u32)
+ensures(!result || tid == 8usize || t.codes[8] != baid + 1u32)
+ensures(!result || tid == 9usize || t.codes[9] != baid + 1u32)
+ensures(!result || tid == 10usize || t.codes[10] != baid + 1u32)
+ensures(!result || tid == 11usize || t.codes[11] != baid + 1u32)
+ensures(!result || tid == 12usize || t.codes[12] != baid + 1u32)
+ensures(!result || tid == 13usize || t.codes[13] != baid + 1u32)
+ensures(!result || tid == 14usize || t.codes[14] != baid + 1u32)
+ensures(!result || tid == 15usize || t.codes[15] != baid + 1u32)
+{
+    if ticket == 0u64 || t.tickets[tid] != ticket || t.codes[tid] != 0u32 || baid >= NONE { return false; }
+    let code = baid + 1u32;
+    if !unused(t, code) { return false; }
+    t.codes[tid] = code;
+    return true;
+}
+
+// NONE cancels an unallocated reservation only. For a live BAID require
+// both the allocation ticket and the actual firmware removal receipt.
+@max_stack(4096)
+pub fn release(inout t: Table, tid: usize, ticket: u64, baid: u32) -> bool
+requires(tid < TIDS)
+ensures(!result || (ticket != 0u64 && baid <= NONE && t.tickets[tid] == 0u64 && t.codes[tid] == 0u32)) {
+    if ticket == 0u64 || t.tickets[tid] != ticket || baid > NONE { return false; }
+    let code = if baid == NONE { 0u32 } else { baid + 1u32 };
+    if t.codes[tid] != code { return false; }
+    t.codes[tid] = 0u32;
+    t.tickets[tid] = 0u64;
+    return true;
+}
+
+@repr(C)
+pub struct BaBinding {
+    pub ticket: u64 = 0u64,
+    pub baid: u32 = 32u32,
+}
+
+@max_stack(4096)
+pub fn lookup(t: Table, tid: usize) -> BaBinding
+requires(tid < TIDS)
+ensures(result.ticket == t.tickets[tid] && result.baid <= NONE)
+ensures((result.baid < NONE) == (t.tickets[tid] != 0u64 && t.codes[tid] > 0u32 && t.codes[tid] <= NONE))
+ensures(result.baid == NONE || t.codes[tid] == result.baid + 1u32) {
+    let code = t.codes[tid];
+    let ticket = t.tickets[tid];
+    if ticket == 0u64 || code == 0u32 || code > NONE { return BaBinding { ticket: ticket, baid: NONE }; }
+    return BaBinding { ticket: ticket, baid: code - 1u32 };
+}
+
+@max_stack(4096)
+pub fn drained(t: Table) -> bool
+ensures(!result || t.tickets[0] == 0u64)
+ensures(!result || t.tickets[1] == 0u64)
+ensures(!result || t.tickets[2] == 0u64)
+ensures(!result || t.tickets[3] == 0u64)
+ensures(!result || t.tickets[4] == 0u64)
+ensures(!result || t.tickets[5] == 0u64)
+ensures(!result || t.tickets[6] == 0u64)
+ensures(!result || t.tickets[7] == 0u64)
+ensures(!result || t.tickets[8] == 0u64)
+ensures(!result || t.tickets[9] == 0u64)
+ensures(!result || t.tickets[10] == 0u64)
+ensures(!result || t.tickets[11] == 0u64)
+ensures(!result || t.tickets[12] == 0u64)
+ensures(!result || t.tickets[13] == 0u64)
+ensures(!result || t.tickets[14] == 0u64)
+ensures(!result || t.tickets[15] == 0u64)
+{
+    var i = 0usize;
+    let n = TIDS;
+    while i < n
+    invariant(i <= n && n == TIDS)
+    invariant(i <= 0usize || t.tickets[0] == 0u64)
+    invariant(i <= 1usize || t.tickets[1] == 0u64)
+    invariant(i <= 2usize || t.tickets[2] == 0u64)
+    invariant(i <= 3usize || t.tickets[3] == 0u64)
+    invariant(i <= 4usize || t.tickets[4] == 0u64)
+    invariant(i <= 5usize || t.tickets[5] == 0u64)
+    invariant(i <= 6usize || t.tickets[6] == 0u64)
+    invariant(i <= 7usize || t.tickets[7] == 0u64)
+    invariant(i <= 8usize || t.tickets[8] == 0u64)
+    invariant(i <= 9usize || t.tickets[9] == 0u64)
+    invariant(i <= 10usize || t.tickets[10] == 0u64)
+    invariant(i <= 11usize || t.tickets[11] == 0u64)
+    invariant(i <= 12usize || t.tickets[12] == 0u64)
+    invariant(i <= 13usize || t.tickets[13] == 0u64)
+    invariant(i <= 14usize || t.tickets[14] == 0u64)
+    invariant(i <= 15usize || t.tickets[15] == 0u64)
+    decreases(n - i) {
+        if t.tickets[i] != 0u64 { return false; }
+        i += 1usize;
+    }
+    return true;
+}

@@ -1,0 +1,5 @@
+import security.{ AssocLease };
+
+// DL3101
+@max_stack(4096)
+fn abandon(own lease: AssocLease) {}

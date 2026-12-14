@@ -1,0 +1,47 @@
+import accounting.{ CAP, position };
+
+@repr(C)
+pub struct Notice {
+    pub port: u64 = 0u64,
+    pub key: u64 = 0u64,
+    pub code: u32 = 0u32,
+    pub pid: u32 = 0u32,
+}
+
+pub struct Queue {
+    pub items: [Notice; CAP],
+    pub head: usize = 0usize,
+    pub count: usize = 0usize,
+}
+
+@max_stack(4096)
+pub fn room(q: Queue, n: usize) -> bool
+ensures(result == (q.head < CAP && q.count <= CAP && n <= CAP - q.count))
+ensures(!result || n + q.count <= CAP) {
+    return q.head < CAP && q.count <= CAP && n <= CAP - q.count;
+}
+
+@max_stack(4096)
+pub fn clear(inout q: Queue) {
+    q.head = 0usize;
+    q.count = 0usize;
+}
+
+// Producers preflight the complete batch before the first mutation.
+@max_stack(4096)
+pub fn push(inout q: Queue, port: u64, key: u64, code: u32, pid: u32) {
+    if port == 0u64 { return; }
+    if q.head < CAP && q.count < CAP {
+        q.items[position(q.head, q.count)] = Notice { port: port, key: key, code: code, pid: pid };
+        q.count += 1usize;
+    }
+}
+
+@max_stack(4096)
+pub fn pop(inout q: Queue) -> Notice {
+    if q.head >= CAP || q.count == 0usize { return Notice { ..default }; }
+    let item = q.items[q.head];
+    q.head = position(q.head, 1usize);
+    q.count -= 1usize;
+    return item;
+}

@@ -1,0 +1,7 @@
+import security.{ KeyGeneration };
+
+// DL3102
+@max_stack(4096)
+fn duplicate(own key: KeyGeneration) -> (KeyGeneration, KeyGeneration) {
+    return (move key, move key);
+}
