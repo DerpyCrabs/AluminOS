@@ -1,0 +1,4 @@
+import c_abi.{ SurfaceLease };
+
+@max_stack(4096)
+fn abandon(own w: SurfaceLease) {}

@@ -1,0 +1,8 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ bs_focus };
+static LOW: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+@max_stack(4096)
+fn invert() -> bool can(LockLevel <= 2) {
+    return LOW.with::[bool](|inout h| { return bs_focus(h); });
+}

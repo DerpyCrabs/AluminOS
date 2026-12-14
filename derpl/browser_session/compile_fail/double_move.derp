@@ -1,0 +1,7 @@
+import c_abi.{ SurfaceLease };
+
+@max_stack(4096)
+fn twice(own w: SurfaceLease, release: fn(own SurfaceLease)) {
+    release(move w);
+    release(move w);
+}

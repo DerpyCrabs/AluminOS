@@ -1,0 +1,5 @@
+import descriptors.{ FdLease };
+
+// DL3101. Every live slot owns a release obligation.
+@max_stack(4096)
+fn leak(own fd: FdLease) {}

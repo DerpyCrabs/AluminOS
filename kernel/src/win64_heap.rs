@@ -322,6 +322,11 @@ impl SlabState {
                 // Publish `keys[idx]` with Release after zeroing all 128 subpage entries.
                 self.keys[idx].store(chunk_base, Ordering::Release);
                 self.active_chunks.fetch_add(1, Ordering::AcqRel);
+                #[cfg(not(test))]
+                {
+                    let epoch = crate::derpl_bridge::wh_generation();
+                    let _ = crate::derpl_bridge::wh_chunk_register(epoch, chunk_base);
+                }
                 return Some(idx);
             }
             if key == chunk_base {
@@ -854,6 +859,8 @@ pub(crate) fn reset_process(host: &crate::acpi_host::BootstrapHost) {
     });
     STATE.free_chunks.lock().clear();
     STATE.reset_table();
+    let epoch = crate::derpl_bridge::wh_generation();
+    let _ = crate::derpl_bridge::wh_reset_process(epoch);
     let chunks = core::mem::take(&mut *CHUNKS.lock());
     for mapping in chunks {
         let _ = host.unmap_owned(mapping);

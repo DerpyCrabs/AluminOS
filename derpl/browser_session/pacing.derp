@@ -1,0 +1,120 @@
+@max_stack(4096)
+pub fn add_ns(base: u64, span: u64) -> u64
+ensures(result >= base)
+ensures(span > u64.MAX - base || result == base + span)
+ensures(span <= u64.MAX - base || result == u64.MAX) {
+    if span > u64.MAX - base { return u64.MAX; }
+    return base + span;
+}
+
+// Advance from a scheduled edge to the first strictly later edge. Taking
+// the remainder avoids multiplying the number of skipped intervals.
+@max_stack(4096)
+pub fn vsync(edge: u64, now: u64, period: u64) -> u64
+requires(period > 0u64 && now >= edge)
+ensures(result >= now && (now == u64.MAX || result > now))
+ensures(result - now <= period)
+ensures(result == u64.MAX || result - now == period - ((now - edge) % period)) {
+    let elapsed = (now - edge) % period;
+    let remaining = period - elapsed;
+    if remaining > u64.MAX - now { return u64.MAX; }
+    return now + remaining;
+}
+
+@max_stack(4096)
+pub fn earlier(now: u64, current: u64, candidate: u64) -> u64
+requires(current >= now)
+ensures(result >= now && result <= current)
+ensures(candidate > now || result == now)
+ensures(candidate <= now || (result <= candidate && (result == candidate || result == current))) {
+    if candidate <= now { return now; }
+    if candidate < current { return candidate; }
+    return current;
+}
+
+@repr(C)
+pub struct Damage {
+    pub left: u32 = 0,
+    pub top: u32 = 0,
+    pub right: u32 = 0,
+    pub bottom: u32 = 0,
+}
+
+@max_stack(4096)
+fn lo(a: u32, b: u32) -> u32
+ensures(result <= a && result <= b && (result == a || result == b)) {
+    if a < b { return a; }
+    return b;
+}
+
+@max_stack(4096)
+fn hi(a: u32, b: u32) -> u32
+ensures(result >= a && result >= b && (result == a || result == b)) {
+    if a > b { return a; }
+    return b;
+}
+
+@max_stack(4096)
+pub fn union(a: Damage, b: Damage) -> Damage
+ensures(result.left <= a.left && result.left <= b.left && result.top <= a.top && result.top <= b.top)
+ensures(result.right >= a.right && result.right >= b.right && result.bottom >= a.bottom && result.bottom >= b.bottom)
+ensures((result.left == a.left || result.left == b.left) && (result.top == a.top || result.top == b.top))
+ensures((result.right == a.right || result.right == b.right) && (result.bottom == a.bottom || result.bottom == b.bottom)) {
+    return Damage { left: lo(a.left, b.left), top: lo(a.top, b.top), right: hi(a.right, b.right), bottom: hi(a.bottom, b.bottom) };
+}
+
+@repr(C)
+pub struct Frame {
+    pub sequence: u64 = 0,
+    pub due: u64 = 0,
+    pub input_ns: u64 = 0,
+    pub damage: Damage,
+}
+
+@max_stack(4096)
+pub fn empty() -> Frame
+ensures(result.sequence == 0u64) {
+    return Frame { damage: Damage { ..default }, ..default };
+}
+
+@max_stack(4096)
+pub fn merge(previous: Frame, last: u64, due: u64, input_ns: u64, damage: Damage) -> Frame
+requires(last < u64.MAX && previous.sequence <= last)
+ensures(result.sequence == last + 1u64 && result.sequence > last && result.sequence > previous.sequence)
+ensures(result.due == due)
+ensures(result.input_ns == input_ns || (previous.sequence != 0u64 && result.input_ns == previous.input_ns))
+ensures(input_ns == 0u64 || (result.input_ns != 0u64 && result.input_ns <= input_ns))
+ensures(previous.sequence == 0u64 || previous.input_ns == 0u64 || (result.input_ns != 0u64 && result.input_ns <= previous.input_ns))
+ensures(result.damage.left <= damage.left && result.damage.right >= damage.right &&
+    result.damage.top <= damage.top && result.damage.bottom >= damage.bottom)
+ensures(previous.sequence == 0u64 || (result.damage.left <= previous.damage.left && result.damage.right >= previous.damage.right &&
+    result.damage.top <= previous.damage.top && result.damage.bottom >= previous.damage.bottom)) {
+    var stamp = input_ns;
+    var area = damage;
+    if previous.sequence != 0u64 {
+        area = union(previous.damage, damage);
+        if previous.input_ns != 0u64 && (stamp == 0u64 || previous.input_ns < stamp) { stamp = previous.input_ns; }
+    }
+    return Frame { sequence: last + 1u64, due: due, input_ns: stamp, damage: area };
+}
+
+@repr(C)
+pub struct Presentation {
+    pub sequence: u64 = 0,
+    pub latency_ns: u64 = 0,
+    pub sampled: bool = false,
+}
+
+@max_stack(4096)
+pub fn complete(frame: Frame, expected: u64, prior: u64, now: u64) -> Presentation
+ensures((result.sequence != 0u64) == (expected == frame.sequence && expected > prior && now >= frame.due && now >= frame.input_ns))
+ensures(result.sequence == 0u64 || (result.sequence == expected && result.sequence > prior))
+ensures(result.sampled == (result.sequence != 0u64 && frame.input_ns != 0u64))
+ensures(!result.sampled || result.latency_ns == now - frame.input_ns)
+ensures(result.sampled || result.latency_ns == 0u64) {
+    if expected != frame.sequence || expected <= prior || now < frame.due || now < frame.input_ns {
+        return Presentation { ..default };
+    }
+    if frame.input_ns == 0u64 { return Presentation { sequence: expected, ..default }; }
+    return Presentation { sequence: expected, latency_ns: now - frame.input_ns, sampled: true };
+}

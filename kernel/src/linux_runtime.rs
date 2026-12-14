@@ -7250,7 +7250,10 @@ fn sys_write_desc(
             }
             let tokens: Vec<Arc<WaitSignal>> = {
                 let mut st = ev.state.lock();
-                st.counter = st.counter.saturating_add(add);
+                if add > (u64::MAX - 1).saturating_sub(st.counter) {
+                    return EAGAIN;
+                }
+                st.counter += add;
                 ev.seq.fetch_add(1, Ordering::SeqCst);
                 st.waiters.drain(..).collect()
             };
@@ -10177,8 +10180,9 @@ fn sys_wait4_inner(proc_ref: &Arc<LinuxProcess>, target_pid: i32, options: i32) 
         let mut has_matching_child = false;
         let mut exited_pid = None;
         let mut exited_code = 0i32;
+        let mut reaped = None;
         {
-            let map = PROCESSES.lock();
+            let mut map = PROCESSES.lock();
             for (&cid, cproc) in map.iter() {
                 if cproc.ppid != proc_ref.pid {
                     continue;
@@ -10193,10 +10197,14 @@ fn sys_wait4_inner(proc_ref: &Arc<LinuxProcess>, target_pid: i32, options: i32) 
                     break;
                 }
             }
+            if let Some(cid) = exited_pid {
+                if map.remove(&cid).is_some() {
+                    reaped = Some((cid, (exited_code & 0xff) << 8));
+                }
+            }
         }
-        if let Some(cid) = exited_pid {
-            PROCESSES.lock().remove(&cid);
-            return Ok((cid, (exited_code & 0xff) << 8));
+        if let Some(res) = reaped {
+            return Ok(res);
         }
         if !has_matching_child {
             return Err(ECHILD);

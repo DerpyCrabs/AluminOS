@@ -1,0 +1,8 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ bs_producer_join };
+static GATE_LEVEL: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+@max_stack(4096)
+fn reenter() -> bool can(LockLevel <= 1) {
+    return GATE_LEVEL.with::[bool](|inout ticket| { return bs_producer_join(ticket); });
+}

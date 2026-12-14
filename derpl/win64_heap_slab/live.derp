@@ -1,0 +1,94 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import bounds.{ N, mask };
+
+struct Bitmap {
+    live: [u64; 16],
+    quarantine: [u64; 16],
+    count: usize,
+}
+
+@max_stack(4096)
+impl Bitmap {
+    fn empty() -> Bitmap {
+        return Bitmap { live: [0u64; 16], quarantine: [0u64; 16], count: 0usize };
+    }
+}
+
+static MAPS: IrqOrderedMutex[[Bitmap; N], 1] =
+IrqOrderedMutex::[[Bitmap; N], 1].new([Bitmap.empty(); N]);
+
+pub const QUERY: u32 = 0u32;
+pub const ALLOC: u32 = 1u32;
+pub const FREE: u32 = 2u32;
+pub const RECYCLE: u32 = 3u32;
+
+@repr(C)
+pub struct Update {
+    pub ok: bool = false,
+    pub subpage_empty: bool = false,
+    pub live_count: usize = 0usize,
+}
+
+struct Delta { bits: u64, held: u64, count: usize, empty: bool }
+
+// One bit changes hands. Rejected transitions never reach either store.
+@max_stack(4096)
+fn change(bits: u64, held: u64, bit: u64, count: usize, cap: usize, alloc: bool) -> Delta
+requires(cap > 0usize && cap <= 1024usize && count <= cap)
+requires(bit != 0u64 && (bit & (bit - 1u64)) == 0u64 && (held & bit) == 0u64)
+requires((alloc && count < cap && (bits & bit) == 0u64) || (!alloc && count > 0usize && (bits & bit) != 0u64))
+ensures(result.count <= cap)
+ensures((alloc && result.count == count + 1usize) || (!alloc && result.count + 1usize == count))
+ensures(result.empty == (!alloc && count == 1usize) && result.empty == (result.count == 0usize))
+ensures(result.bits == (bits ^ bit) && ((result.bits & bit) != 0u64) == alloc)
+ensures((alloc && result.held == held) || (!alloc && result.held == (held | bit))) {
+    if alloc { return Delta { bits: bits | bit, held: held, count: count + 1usize, empty: false }; }
+    return Delta { bits: bits & ~bit, held: held | bit, count: count - 1usize, empty: count == 1usize };
+}
+
+@max_stack(4096)
+fn apply(inout b: Bitmap, index: usize, cap: usize, op: u32) -> Update
+ensures(!result.ok || result.live_count <= cap)
+ensures(result.subpage_empty == (result.ok && op == FREE && result.live_count == 0usize)) {
+    let count = b.count;
+    if index >= cap || cap > 1024usize || count > cap { return Update { ..default }; }
+    let i = index / 64usize;
+    let bit = mask(index);
+    let bits = b.live[i];
+    let held = b.quarantine[i];
+    let live = (bits & bit) != 0u64;
+    let blocked = (held & bit) != 0u64;
+    if op == RECYCLE {
+        if live || !blocked { return Update { ..default }; }
+        b.quarantine[i] = held & ~bit;
+        return Update { ok: true, live_count: count, ..default };
+    }
+    if blocked { return Update { ..default }; }
+    if op == QUERY {
+        return Update { ok: live && count > 0usize, live_count: count, ..default };
+    }
+    if op != ALLOC && op != FREE { return Update { ..default }; }
+    let alloc = op == ALLOC;
+    if alloc == live || (alloc && count == cap) || (!alloc && count == 0usize) { return Update { ..default }; }
+    let d = change(bits, held, bit, count, cap, alloc);
+    b.live[i] = d.bits;
+    b.quarantine[i] = d.held;
+    b.count = d.count;
+    return Update { ok: true, live_count: d.count, subpage_empty: d.empty };
+}
+
+@max_stack(4096)
+pub fn update(page: usize, index: usize, cap: usize, op: u32) -> Update can(LockLevel <= 1) {
+    return MAPS.with::[Update](|inout maps| { if page >= N { return Update { ..default }; } return apply(inout maps[page], index, cap, op); });
+}
+
+// Called with exclusive registry ownership, before dropping a head lease.
+@max_stack(4096)
+pub fn clear(page: usize, force: bool) -> bool can(LockLevel <= 1) {
+    return MAPS.with::[bool](|inout maps| {
+            if page >= N { return false; }
+            if !force && maps[page].count != 0usize { return false; }
+            maps[page] = Bitmap.empty();
+            return true;
+        });
+}

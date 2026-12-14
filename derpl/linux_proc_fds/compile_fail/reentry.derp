@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ lpf_exit_group };
+static PEER: IrqOrderedMutex[i32, 3] = IrqOrderedMutex::[i32, 3].new(0i32);
+
+// DL4005. A callback at the process rank cannot reenter it.
+@max_stack(4096)
+fn reenter() -> i32 can(LockLevel <= 3) {
+    return PEER.with::[i32](|inout pid| { return lpf_exit_group(pid, 0u32); });
+}

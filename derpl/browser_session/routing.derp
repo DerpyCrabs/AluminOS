@@ -1,0 +1,75 @@
+import barrier.{ N };
+
+@repr(C)
+pub struct Surface {
+    pub workspace: u64 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub visible: bool = false,
+    pub minimized: bool = false,
+    pub fullscreen: bool = false,
+    pub csd: bool = false,
+}
+
+@repr(C)
+pub struct Seat {
+    pub workspace: u64 = 0,
+    pub focus: u64 = 0,
+    pub capture: u64 = 0,
+    pub moving: bool = false,
+}
+
+@max_stack(4096)
+pub fn eligible(s: Surface, workspace: u64) -> bool
+ensures(result == (s.visible && !s.minimized && s.workspace == workspace && s.width > 0u32 && s.height > 0u32)) {
+    return s.visible && !s.minimized && s.workspace == workspace && s.width > 0u32 && s.height > 0u32;
+}
+
+@max_stack(4096)
+pub fn hit(s: Surface, x: i32, y: i32) -> bool
+ensures(result == (s.x <= x && s.y <= y && (x as i64) < (s.x as i64) + (s.width as i64)
+    && (y as i64) < (s.y as i64) + (s.height as i64))) {
+    return s.x <= x && s.y <= y && (x as i64) < (s.x as i64) + (s.width as i64)
+    && (y as i64) < (s.y as i64) + (s.height as i64);
+}
+
+@max_stack(4096)
+pub fn reconcile(old: Seat, workspace: u64, top: u64) -> Seat
+ensures(result.workspace == workspace && result.focus == top)
+ensures(result.capture == 0u64 || (result.capture == top && result.capture == old.capture && old.workspace == workspace))
+ensures(result.moving == (old.moving && result.capture != 0u64))
+ensures(old.workspace != workspace || old.capture != top || result.capture == top) {
+    if old.workspace == workspace && top != 0u64 && old.capture == top {
+        return Seat { workspace: workspace, focus: top, capture: top, moving: old.moving };
+    }
+    return Seat { workspace: workspace, focus: top, ..default };
+}
+
+// Rank zero is reserved for an empty slot. The witness is arbitrary and
+// never affects the selection. No eligible competitor outranks the winner.
+@max_stack(4096)
+pub fn select_top(surfaces: [Surface; N], z: [u64; N], workspace: u64, witness: usize) -> usize
+requires(witness < N)
+ensures(result <= N)
+ensures(result == N || (z[result] > 0u64 && eligible(surfaces[result], workspace)))
+ensures(!eligible(surfaces[witness], workspace) || z[witness] == 0u64 || (result < N && z[result] >= z[witness])) {
+    var best = N;
+    var high = 0u64;
+    var i = 0usize;
+    let limit = N;
+    while i < limit
+    invariant(i <= limit && limit == N && best <= N)
+    invariant((best == N) == (high == 0u64))
+    invariant(best == N || (best < i && z[best] == high && eligible(surfaces[best], workspace)))
+    invariant(i <= witness || !eligible(surfaces[witness], workspace) || high >= z[witness])
+    decreases(limit - i) {
+        if z[i] > high && eligible(surfaces[i], workspace) {
+            best = i;
+            high = z[i];
+        }
+        i += 1usize;
+    }
+    return best;
+}

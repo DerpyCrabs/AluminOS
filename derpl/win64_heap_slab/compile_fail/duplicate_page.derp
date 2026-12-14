@@ -1,0 +1,6 @@
+import registry.{ SubpageLease };
+// DL3102. Two heads cannot share one lease.
+@max_stack(4096)
+fn duplicate(own page: SubpageLease) -> (SubpageLease, SubpageLease) {
+    return (move page, move page);
+}

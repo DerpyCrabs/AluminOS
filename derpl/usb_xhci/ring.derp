@@ -1,0 +1,156 @@
+// One 4 KiB segment as in controller.rs. Producers exclude Link, then
+// leave one usable TRB empty. The event segment has no Link.
+pub const LINK: usize = 255usize;
+
+@max_stack(4096)
+pub fn used(head: usize, tail: usize) -> usize
+requires(head < LINK && tail < LINK)
+ensures(result < LINK && (head + result == tail || head + result == tail + LINK))
+ensures((result == 0usize) == (head == tail)) {
+    if tail >= head { return tail - head; }
+    return LINK - head + tail;
+}
+
+@max_stack(4096)
+pub fn advance(start: usize, count: usize) -> usize
+requires(start < LINK && count < LINK)
+ensures(result < LINK)
+ensures((result == start + count || result + LINK == start + count))
+ensures(used(start, result) == count) {
+    let end = start + count;
+    if end >= LINK { return end - LINK; }
+    return end;
+}
+
+@max_stack(4096)
+pub fn phase(start: usize, count: usize, cycle: bool) -> bool
+requires(start < LINK && count < LINK)
+ensures((result != cycle) == (start + count >= LINK)) {
+    if start + count >= LINK { return !cycle; }
+    return cycle;
+}
+
+// Checking the final tail alone would miss a multi-TRB overrun.
+@max_stack(4096)
+pub fn fits(head: usize, tail: usize, count: usize) -> bool
+requires(head < LINK && tail < LINK && count > 0usize && count < LINK)
+ensures(result == (used(head, tail) + count < LINK))
+ensures(count != 1usize || result == (advance(tail, count) != head))
+ensures(!result || (advance(tail, count) != head &&
+    used(head, advance(tail, count)) == used(head, tail) + count)) {
+    return used(head, tail) + count < LINK;
+}
+
+// For ANY offset in an admitted batch the forward distance from head
+// lies beyond every outstanding TRB. Distinct offsets give distinct slots.
+@max_stack(4096)
+pub fn writable(head: usize, tail: usize, count: usize, offset: usize) -> usize
+requires(head < LINK && tail < LINK && count < LINK && offset < count)
+requires(used(head, tail) + count < LINK)
+ensures(result < LINK)
+ensures(used(head, result) == used(head, tail) + offset)
+ensures(used(head, result) >= used(head, tail) && used(head, result) < LINK - 1usize) {
+    return advance(tail, offset);
+}
+
+@max_stack(4096)
+pub fn retire(head: usize, tail: usize, count: usize) -> usize
+requires(head < LINK && tail < LINK && count > 0usize && count <= used(head, tail))
+ensures(result < LINK && used(result, tail) + count == used(head, tail))
+ensures((result == tail) == (count == used(head, tail))) {
+    return advance(head, count);
+}
+
+@repr(C)
+pub struct EventCursor {
+    pub index: usize = 0usize,
+    pub cycle: bool = false,
+    pub accepted: bool = false,
+}
+
+@max_stack(4096)
+pub fn consume(index: usize, cycle: bool, observed: usize, bit: bool) -> EventCursor
+requires(index <= LINK)
+ensures(result.index <= LINK && result.accepted == (index == observed && cycle == bit))
+ensures((result.cycle != cycle) == (result.accepted && index == LINK))
+ensures(!result.accepted || (index == LINK && result.index == 0usize) ||
+    (index < LINK && result.index == index + 1usize))
+ensures(result.accepted || result.index == index) {
+    if index != observed || cycle != bit { return EventCursor { index: index, cycle: cycle, ..default }; }
+    if index == LINK { return EventCursor { index: 0usize, cycle: !cycle, accepted: true }; }
+    return EventCursor { index: index + 1usize, cycle: cycle, accepted: true };
+}
+
+@repr(C)
+pub struct Plan {
+    pub first_id: u64 = 0u64,
+    pub start: usize = 0usize,
+    pub cycle: bool = false,
+    pub link: bool = false,
+    pub next: usize = 0usize,
+    pub next_cycle: bool = false,
+}
+
+@max_stack(4096)
+pub fn plan(head: usize, tail: usize, cycle: bool, first: u64, total: usize) -> Plan
+requires(head < LINK && tail < LINK && total > 0usize && total < LINK && first > 0u64)
+ensures((result.first_id != 0u64) == (used(head, tail) + total < LINK))
+ensures(result.first_id == 0u64 || (result.first_id == first && result.start == tail && result.cycle == cycle &&
+    result.next < LINK && result.next != head && used(head, result.next) == used(head, tail) + total))
+ensures(result.first_id == 0u64 || (result.link == (tail + total >= LINK) &&
+    (result.next_cycle != cycle) == result.link)) {
+    let pending = used(head, tail);
+    let ok = pending + total < LINK;
+    if !ok { return Plan { first_id: 0u64, ..default }; }
+    let end = advance(tail, total);
+    let pcs = phase(tail, total, cycle);
+    return Plan { first_id: first, start: tail, cycle: cycle, link: tail + total >= LINK,
+        next: end, next_cycle: pcs };
+}
+
+@max_stack(4096)
+pub fn address(base: u64, pos: usize, cycle: bool) -> u64
+requires(base <= u64.MAX - 4095u64 && pos < LINK)
+ensures(result >= base && result < base + 4080u64)
+ensures(result == base + (pos as u64) * 16u64 + (if cycle { 1u64 } else { 0u64 })) {
+    let ptr = base + (pos as u64) * 16u64;
+    if cycle { return ptr + 1u64; }
+    return ptr;
+}
+
+@repr(C)
+pub struct TrbPosition {
+    pub index: usize = 0usize,
+    pub cycle: bool = false,
+    pub link_after: bool = false,
+    pub valid: bool = false,
+}
+
+// Expand a receipt without carrying ring arithmetic into the DMA writer.
+// A receipt is metadata, never a capability to publish a stale batch.
+@max_stack(4096)
+pub fn position(p: Plan, offset: usize) -> TrbPosition
+ensures(!result.valid || (p.first_id != 0u64 && p.start < LINK && p.next < LINK && result.index < LINK))
+ensures(!result.valid || (offset < used(p.start, p.next) && used(p.start, result.index) == offset))
+ensures(!result.valid || (result.link_after == (result.index == LINK - 1usize) &&
+    (result.cycle != p.cycle) == (p.start + offset >= LINK))) {
+    if p.first_id == 0u64 || p.start >= LINK || p.next >= LINK { return TrbPosition { valid: false, ..default }; }
+    let count = used(p.start, p.next);
+    if offset >= count || p.link != (p.start > p.next) || p.link != (p.cycle != p.next_cycle) {
+        return TrbPosition { valid: false, ..default };
+    }
+    let index = advance(p.start, offset);
+    let bit = phase(p.start, offset, p.cycle);
+    return TrbPosition { index: index, cycle: bit, link_after: index == LINK - 1usize, valid: true };
+}
+
+@max_stack(4096)
+pub fn batch_size(tds: usize, width: usize) -> usize
+ensures(result < LINK)
+ensures(result == 0usize || (tds > 0usize && width > 0usize && tds <= result && width <= result &&
+    result == tds * width)) {
+    if tds == 0usize || tds >= LINK || width == 0usize || width >= LINK { return 0usize; }
+    let count = tds * width;
+    if count >= LINK { return 0usize; }
+    return count;
+}

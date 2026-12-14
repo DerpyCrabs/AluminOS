@@ -1,0 +1,221 @@
+pub const CHUNK: u64 = 2097152u64;
+pub const PAGE: u64 = 16384u64;
+pub const LIMIT: usize = 1024usize;
+pub const PAGES: usize = 128usize;
+pub const N: usize = 131072usize;
+
+// Zero requests take the smallest class. 32 is outside the class domain.
+@max_stack(4096)
+pub fn size_class(bytes: u64) -> usize
+ensures(result <= 32usize)
+ensures((result == 32usize) == (bytes > 524288u64))
+ensures(result != 0usize || (bytes <= 16u64))
+ensures(result != 1usize || (bytes > 16u64 && bytes <= 32u64))
+ensures(result != 2usize || (bytes > 32u64 && bytes <= 48u64))
+ensures(result != 3usize || (bytes > 48u64 && bytes <= 64u64))
+ensures(result != 4usize || (bytes > 64u64 && bytes <= 80u64))
+ensures(result != 5usize || (bytes > 80u64 && bytes <= 96u64))
+ensures(result != 6usize || (bytes > 96u64 && bytes <= 112u64))
+ensures(result != 7usize || (bytes > 112u64 && bytes <= 128u64))
+ensures(result != 8usize || (bytes > 128u64 && bytes <= 160u64))
+ensures(result != 9usize || (bytes > 160u64 && bytes <= 192u64))
+ensures(result != 10usize || (bytes > 192u64 && bytes <= 224u64))
+ensures(result != 11usize || (bytes > 224u64 && bytes <= 256u64))
+ensures(result != 12usize || (bytes > 256u64 && bytes <= 320u64))
+ensures(result != 13usize || (bytes > 320u64 && bytes <= 384u64))
+ensures(result != 14usize || (bytes > 384u64 && bytes <= 512u64))
+ensures(result != 15usize || (bytes > 512u64 && bytes <= 640u64))
+ensures(result != 16usize || (bytes > 640u64 && bytes <= 768u64))
+ensures(result != 17usize || (bytes > 768u64 && bytes <= 1024u64))
+ensures(result != 18usize || (bytes > 1024u64 && bytes <= 1280u64))
+ensures(result != 19usize || (bytes > 1280u64 && bytes <= 1536u64))
+ensures(result != 20usize || (bytes > 1536u64 && bytes <= 2048u64))
+ensures(result != 21usize || (bytes > 2048u64 && bytes <= 3072u64))
+ensures(result != 22usize || (bytes > 3072u64 && bytes <= 4096u64))
+ensures(result != 23usize || (bytes > 4096u64 && bytes <= 6144u64))
+ensures(result != 24usize || (bytes > 6144u64 && bytes <= 8192u64))
+ensures(result != 25usize || (bytes > 8192u64 && bytes <= 12288u64))
+ensures(result != 26usize || (bytes > 12288u64 && bytes <= 16384u64))
+ensures(result != 27usize || (bytes > 16384u64 && bytes <= 32768u64))
+ensures(result != 28usize || (bytes > 32768u64 && bytes <= 65536u64))
+ensures(result != 29usize || (bytes > 65536u64 && bytes <= 131072u64))
+ensures(result != 30usize || (bytes > 131072u64 && bytes <= 262144u64))
+ensures(result != 31usize || (bytes > 262144u64 && bytes <= 524288u64))
+{
+    var idx = 32usize;
+    if bytes <= 16u64 { idx = 0usize; }
+    else if bytes <= 32u64 { idx = 1usize; }
+    else if bytes <= 48u64 { idx = 2usize; }
+    else if bytes <= 64u64 { idx = 3usize; }
+    else if bytes <= 80u64 { idx = 4usize; }
+    else if bytes <= 96u64 { idx = 5usize; }
+    else if bytes <= 112u64 { idx = 6usize; }
+    else if bytes <= 128u64 { idx = 7usize; }
+    else if bytes <= 160u64 { idx = 8usize; }
+    else if bytes <= 192u64 { idx = 9usize; }
+    else if bytes <= 224u64 { idx = 10usize; }
+    else if bytes <= 256u64 { idx = 11usize; }
+    else if bytes <= 320u64 { idx = 12usize; }
+    else if bytes <= 384u64 { idx = 13usize; }
+    else if bytes <= 512u64 { idx = 14usize; }
+    else if bytes <= 640u64 { idx = 15usize; }
+    else if bytes <= 768u64 { idx = 16usize; }
+    else if bytes <= 1024u64 { idx = 17usize; }
+    else if bytes <= 1280u64 { idx = 18usize; }
+    else if bytes <= 1536u64 { idx = 19usize; }
+    else if bytes <= 2048u64 { idx = 20usize; }
+    else if bytes <= 3072u64 { idx = 21usize; }
+    else if bytes <= 4096u64 { idx = 22usize; }
+    else if bytes <= 6144u64 { idx = 23usize; }
+    else if bytes <= 8192u64 { idx = 24usize; }
+    else if bytes <= 12288u64 { idx = 25usize; }
+    else if bytes <= 16384u64 { idx = 26usize; }
+    else if bytes <= 32768u64 { idx = 27usize; }
+    else if bytes <= 65536u64 { idx = 28usize; }
+    else if bytes <= 131072u64 { idx = 29usize; }
+    else if bytes <= 262144u64 { idx = 30usize; }
+    else if bytes <= 524288u64 { idx = 31usize; }
+    return idx;
+}
+
+@max_stack(4096)
+pub fn width(cls: usize) -> u64
+requires(cls < 32usize)
+ensures(result >= 16u64 && result <= 524288u64 && result % 16u64 == 0u64)
+ensures((cls <= 26usize) == (result <= PAGE))
+ensures(result <= PAGE || result % PAGE == 0u64)
+ensures(cls != 0usize || result == 16u64)
+ensures(cls != 1usize || result == 32u64)
+ensures(cls != 2usize || result == 48u64)
+ensures(cls != 3usize || result == 64u64)
+ensures(cls != 4usize || result == 80u64)
+ensures(cls != 5usize || result == 96u64)
+ensures(cls != 6usize || result == 112u64)
+ensures(cls != 7usize || result == 128u64)
+ensures(cls != 8usize || result == 160u64)
+ensures(cls != 9usize || result == 192u64)
+ensures(cls != 10usize || result == 224u64)
+ensures(cls != 11usize || result == 256u64)
+ensures(cls != 12usize || result == 320u64)
+ensures(cls != 13usize || result == 384u64)
+ensures(cls != 14usize || result == 512u64)
+ensures(cls != 15usize || result == 640u64)
+ensures(cls != 16usize || result == 768u64)
+ensures(cls != 17usize || result == 1024u64)
+ensures(cls != 18usize || result == 1280u64)
+ensures(cls != 19usize || result == 1536u64)
+ensures(cls != 20usize || result == 2048u64)
+ensures(cls != 21usize || result == 3072u64)
+ensures(cls != 22usize || result == 4096u64)
+ensures(cls != 23usize || result == 6144u64)
+ensures(cls != 24usize || result == 8192u64)
+ensures(cls != 25usize || result == 12288u64)
+ensures(cls != 26usize || result == 16384u64)
+ensures(cls != 27usize || result == 32768u64)
+ensures(cls != 28usize || result == 65536u64)
+ensures(cls != 29usize || result == 131072u64)
+ensures(cls != 30usize || result == 262144u64)
+ensures(cls != 31usize || result == 524288u64)
+{
+    var bytes = 524288u64;
+    if cls == 0usize { bytes = 16u64; }
+    else if cls == 1usize { bytes = 32u64; }
+    else if cls == 2usize { bytes = 48u64; }
+    else if cls == 3usize { bytes = 64u64; }
+    else if cls == 4usize { bytes = 80u64; }
+    else if cls == 5usize { bytes = 96u64; }
+    else if cls == 6usize { bytes = 112u64; }
+    else if cls == 7usize { bytes = 128u64; }
+    else if cls == 8usize { bytes = 160u64; }
+    else if cls == 9usize { bytes = 192u64; }
+    else if cls == 10usize { bytes = 224u64; }
+    else if cls == 11usize { bytes = 256u64; }
+    else if cls == 12usize { bytes = 320u64; }
+    else if cls == 13usize { bytes = 384u64; }
+    else if cls == 14usize { bytes = 512u64; }
+    else if cls == 15usize { bytes = 640u64; }
+    else if cls == 16usize { bytes = 768u64; }
+    else if cls == 17usize { bytes = 1024u64; }
+    else if cls == 18usize { bytes = 1280u64; }
+    else if cls == 19usize { bytes = 1536u64; }
+    else if cls == 20usize { bytes = 2048u64; }
+    else if cls == 21usize { bytes = 3072u64; }
+    else if cls == 22usize { bytes = 4096u64; }
+    else if cls == 23usize { bytes = 6144u64; }
+    else if cls == 24usize { bytes = 8192u64; }
+    else if cls == 25usize { bytes = 12288u64; }
+    else if cls == 26usize { bytes = 16384u64; }
+    else if cls == 27usize { bytes = 32768u64; }
+    else if cls == 28usize { bytes = 65536u64; }
+    else if cls == 29usize { bytes = 131072u64; }
+    else if cls == 30usize { bytes = 262144u64; }
+    return bytes;
+}
+
+// u64.MAX - CHUNK. The exclusive end must also be representable.
+const MAX_START: u64 = 0xFFFFFFFFFFDFFFFFu64;
+
+@max_stack(4096)
+pub fn legal_base(base: u64) -> bool
+ensures(result == (base != 0u64 && base % CHUNK == 0u64 && base <= MAX_START)) {
+    return base != 0u64 && base % CHUNK == 0u64 && base <= MAX_START;
+}
+
+@max_stack(4096)
+pub fn chunk_of(addr: u64) -> u64
+ensures(result % CHUNK == 0u64 && result <= addr && addr - result < CHUNK) {
+    return addr - addr % CHUNK;
+}
+
+@max_stack(4096)
+pub fn page_index(chunk: usize, addr: u64) -> usize
+requires(chunk < LIMIT)
+ensures(result < N && result >= chunk * PAGES && result < (chunk + 1usize) * PAGES) {
+    return chunk * PAGES + ((addr % CHUNK) / PAGE) as usize;
+}
+
+// Match the TEB bump path. Even 512 KiB slots can start on a 64 KiB boundary.
+@max_stack(4096)
+pub fn extent(addr: u64, size: u64) -> usize
+requires(size >= 16u64 && size <= 524288u64)
+ensures(result <= 32usize)
+ensures(result == 0usize || (addr % PAGE == 0u64 && addr % CHUNK + (result as u64) * PAGE <= CHUNK))
+ensures(result == 0usize || (size <= PAGE && result == 1usize) || (result as u64) * PAGE == size)
+ensures(result == 0usize || size <= PAGE || (size == 32768u64 && addr % size == 0u64) || addr % 65536u64 == 0u64) {
+    if addr % PAGE != 0u64 || addr % CHUNK + size > CHUNK { return 0usize; }
+    if size <= PAGE { return 1usize; }
+    if size % PAGE != 0u64 { return 0usize; }
+    if size == 32768u64 && addr % size == 0u64 { return 2usize; }
+    if addr % 65536u64 != 0u64 { return 0usize; }
+    return (size / PAGE) as usize;
+}
+
+@max_stack(4096)
+pub fn capacity(size: u64) -> usize
+requires(size >= 16u64 && size <= 524288u64)
+ensures(result > 0usize && result <= 1024usize)
+ensures(size <= PAGE || result == 1usize)
+ensures(size > PAGE || ((result as u64) * size <= PAGE && (result as u64) * size + size > PAGE)) {
+    if size > PAGE { return 1usize; }
+    return (PAGE / size) as usize;
+}
+
+@max_stack(4096)
+pub fn mask(index: usize) -> u64
+ensures(result != 0u64 && (result & (result - 1u64)) == 0u64) {
+    return 1u64 << ((index % 64usize) as u32);
+}
+
+// Test the start and length independently. This also excludes the final
+// partial slot of e.g. a 48-byte page without rounding up to a full slot.
+@max_stack(4096)
+pub fn slot_at(offset: u64, size: u64, cap: usize, exact: bool, len: u64) -> usize
+requires(size >= 16u64 && size <= 524288u64 && cap > 0usize && cap <= 1024usize)
+ensures(result <= cap)
+ensures(result == cap || (result == (offset / size) as usize && (!exact || offset % size == 0u64)))
+ensures(result == cap || (len > 0u64 && len <= size - offset % size)) {
+    if len == 0u64 || (exact && offset % size != 0u64) { return cap; }
+    let i = (offset / size) as usize;
+    if i >= cap || len > size - offset % size { return cap; }
+    return i;
+}

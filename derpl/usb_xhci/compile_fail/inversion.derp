@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ xhci_pop_cancelled };
+
+static LOW: IrqOrderedMutex[u32, 3] = IrqOrderedMutex::[u32, 3].new(0u32);
+
+// DL4005. No return to the controller while holding a rank-3 lock.
+@max_stack(4096)
+fn inverted() -> u64 can(LockLevel <= 4) {
+    return LOW.with::[u64](|inout n| { return xhci_pop_cancelled(1usize); });
+}

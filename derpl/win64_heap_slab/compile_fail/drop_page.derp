@@ -1,0 +1,4 @@
+import registry.{ SubpageLease };
+// DL3101. A page lease cannot be forgotten on a failed release.
+@max_stack(4096)
+fn lose(own page: SubpageLease) {}

@@ -245,8 +245,9 @@ impl<B:Bus> Controller<B> {
         let s=self.slots[index].as_mut().ok_or(Error::Completion)?;
         let channel=s.hid.iter().position(|h|h.endpoint==e.endpoint()).ok_or(Error::Completion)?;
         let h=&mut s.hid[channel];
-        let (expected,payload)=h.pending.pop_front().ok_or(Error::Completion)?;
-        if expected!=e.parameter {return Err(Error::Completion);}
+        let &(expected,payload)=h.pending.front().ok_or(Error::Completion)?;
+        if (e.control & 4) != 0 || expected!=e.parameter {return Err(Error::Completion);}
+        h.pending.pop_front();
         h.interrupt.complete(1)?;
         // An unplugged port can complete its outstanding TD with USB transaction
         // error; the port change path disables the slot before any memory reuse.

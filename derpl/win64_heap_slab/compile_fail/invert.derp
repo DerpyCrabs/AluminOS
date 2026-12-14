@@ -1,0 +1,8 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import registry.{ generation };
+static MAP: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+// DL4005. Bitmap code cannot reenter the registry.
+@max_stack(4096)
+fn invert() -> u64 can(LockLevel <= 2) {
+    return MAP.with::[u64](|inout m| generation());
+}

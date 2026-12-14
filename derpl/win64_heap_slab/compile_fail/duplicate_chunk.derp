@@ -1,0 +1,6 @@
+import registry.{ ChunkLease };
+// DL3102. One registration cannot back two directory entries.
+@max_stack(4096)
+fn duplicate(own chunk: ChunkLease) -> (ChunkLease, ChunkLease) {
+    return (move chunk, move chunk);
+}

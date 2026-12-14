@@ -455,7 +455,7 @@ impl BrowserOwner {
             && !has_pending_input
             && !crate::desktop_window::has_pending_updates()
         {
-            Some(compositor_deadline::next_with_poll(now, 0, 250_000_000).unwrap_or_else(|| self.die()))
+            Some(crate::derpl_bridge::bs_next_deadline(now, 0, 250_000_000))
         } else {
             let visible = self.state(|s| s.has_visible_gpu_view());
             let gpu_active = self.gpu.is_some()
@@ -487,7 +487,7 @@ impl BrowserOwner {
             } else {
                 0
             };
-            Some(compositor_deadline::next_with_poll(now, renderer_deadline, poll_ns).unwrap_or_else(|| self.die()))
+            Some(crate::derpl_bridge::bs_next_deadline(now, renderer_deadline, poll_ns))
         };
         deadline
     }

@@ -1036,11 +1036,15 @@ fn apply_update(owner: &BrowserOwner, index: usize, update: Update, retired: boo
                     }
                 }
                 RetireTarget::Window(w, _) => {
-                    if s.sdl_windows.mapped.get(&id).is_some_and(|&(mw, current, _)| mw == w && current == chain) {
+                    if let Some(entry) = s.sdl_windows.mapped.get_mut(&id)
+                        && entry.0 == w
+                        && entry.1 == chain
+                    {
                         if let Err(err) = s.desktop.replace_content_quiet(w, snapshot) {
                             crate::application_runtime::record(format_args!("desktop window={id} replace_content_quiet failed: {err:?}"));
                             false
                         } else {
+                            entry.1 = 0;
                             true
                         }
                     } else {

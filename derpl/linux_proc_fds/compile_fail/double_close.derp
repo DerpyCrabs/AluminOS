@@ -1,0 +1,8 @@
+import descriptors.{ FdLease };
+
+// DL3102. One lease cannot pay for two closes.
+@max_stack(4096)
+fn twice(own fd: FdLease, close: fn(own FdLease)) {
+    close(move fd);
+    close(move fd);
+}

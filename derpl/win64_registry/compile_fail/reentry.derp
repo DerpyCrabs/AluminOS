@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wreg_pop_signal_event };
+
+static SIGNALS: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. A watch-level lock cannot reenter the signal queue.
+@max_stack(4096)
+fn reenter() -> u64 can(LockLevel <= 1) {
+    return SIGNALS.with::[u64](|inout h| { return wreg_pop_signal_event(); });
+}

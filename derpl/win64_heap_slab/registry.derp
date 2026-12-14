@@ -1,0 +1,359 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import bounds.{ LIMIT, CHUNK, N, PAGE, PAGES, width, extent, page_index, chunk_of, legal_base, capacity, slot_at };
+import live.{ Update, QUERY, update, clear };
+
+const BUCKETS: usize = 2048usize;
+pub linear struct ChunkLease { base: u64, id: u64, bank: usize }
+pub linear struct SubpageLease { id: u64, cls: usize }
+enum Bucket { Empty, Deleted, Active(ChunkLease) }
+enum Slot { Empty, Head(SubpageLease) }
+struct Registry {
+    epoch: u64,
+    serial: u64,
+    directory: [Bucket; BUCKETS],
+    used: [bool; LIMIT],
+    pages: [Slot; N],
+    occupied: [bool; N],
+}
+
+@max_stack(4096)
+impl Registry {
+    // This permanent IRQ mutex never transfers ownership. Process teardown
+    // consumes individual leases in place, without moving the backing arrays.
+    pub fn dispose(own self) can(Panic) {
+        let Registry { epoch: _, serial: _, directory, used: _, occupied: _, pages } = move self;
+        for slot in move pages {
+            if let Slot.Head(h) = move slot {
+                let SubpageLease { id: _, cls: _ } = move h;
+            }
+        }
+        for bucket in move directory {
+            if let Bucket.Active(c) = move bucket {
+                let ChunkLease { base: _, id: _, bank: _ } = move c;
+            }
+        }
+    }
+}
+
+static TABLE: IrqLinearOrderedMutex[Registry, 2] =
+IrqLinearOrderedMutex::[Registry, 2].new(Registry {
+        epoch: 0u64, serial: 0u64, directory: [Bucket.Empty; BUCKETS],
+        used: [false; LIMIT], pages: [Slot.Empty; N], occupied: [false; N],
+    });
+
+@repr(C)
+pub struct Pointer {
+    pub valid: bool = false,
+    pub size_class: usize = 0usize,
+    pub slot_size: u64 = 0u64,
+    pub chunk_base: u64 = 0u64,
+    pub slot_index: usize = 0usize,
+}
+
+@max_stack(4096)
+fn next(serial: u64) -> u64
+requires(serial < u64.MAX)
+ensures(result == serial + 1u64 && result > serial) {
+    return serial + 1u64;
+}
+
+// For aligned keys an unequal probe rules out even partial overlap.
+// Use differences so the lemma also holds for the top aligned integer.
+@max_stack(4096)
+fn same_chunk(a: u64, b: u64) -> bool
+ensures(result == (a == b))
+ensures(result || a % CHUNK != 0u64 || b % CHUNK != 0u64 ||
+    (a > b && a - b >= CHUNK) || (b > a && b - a >= CHUNK)) {
+    return a == b;
+}
+
+// Return either an exact match or a reusable bucket. Do not stop a
+// duplicate check at a tombstone left by individual chunk retirement.
+@max_stack(4096)
+fn probe(t: Registry, base: u64) -> usize
+ensures(result <= BUCKETS) {
+    let hash = ((base / CHUNK) *% 0x9E3779B97F4A7C15u64) >> 53u32;
+    var hole = BUCKETS;
+    let limit = BUCKETS;
+    var step = 0usize;
+    while step < BUCKETS
+    invariant(step <= BUCKETS && hole <= BUCKETS)
+    decreases(limit - step) {
+        let i = ((hash as usize) + step) % BUCKETS;
+        match t.directory[i] {
+            Bucket.Empty => { return if hole < BUCKETS { hole } else { i }; },
+            Bucket.Deleted => { if hole == BUCKETS { hole = i; } },
+            Bucket.Active(c) => { if same_chunk(c.base, base) { return i; } },
+        }
+        step += 1usize;
+    }
+    return hole;
+}
+
+struct Hit { id: u64, bank: usize }
+
+@max_stack(4096)
+fn lookup(t: Registry, addr: u64) -> Hit
+ensures((result.id == 0u64 && result.bank == LIMIT) || (result.id != 0u64 && result.bank < LIMIT)) {
+    let base = chunk_of(addr);
+    let i = probe(t, base);
+    if i < BUCKETS {
+        if let Bucket.Active(c) = t.directory[i] {
+            if c.base == base && c.bank < LIMIT && c.id != 0u64 {
+                return Hit { id: c.id, bank: c.bank };
+            }
+        }
+    }
+    return Hit { id: 0u64, bank: LIMIT };
+}
+
+@max_stack(4096)
+pub fn generation() -> u64 can(LockLevel <= 2) {
+    return TABLE.with::[u64](|inout t| t.epoch);
+}
+
+@max_stack(4096)
+pub fn find(addr: u64) -> u64 can(LockLevel <= 2) {
+    return TABLE.with::[u64](|inout t| lookup(t, addr).id);
+}
+
+@max_stack(4096)
+fn insert(inout t: Registry, epoch: u64, base: u64) -> u64
+ensures(result == 0u64 || (epoch == t.epoch && base != 0u64 && base % CHUNK == 0u64 && base <= u64.MAX - CHUNK)) {
+    if epoch != t.epoch || epoch == u64.MAX || t.serial == u64.MAX || !legal_base(base) { return 0u64; }
+    let i = probe(t, base);
+    if i >= BUCKETS { return 0u64; }
+    for bank in 0usize..LIMIT {
+        if t.used[bank] { continue; }
+        let b = inout t.directory[i];
+        match move b {
+            Bucket.Active(c) => { b = Bucket.Active(move c); return 0u64; },
+            Bucket.Empty => {},
+            Bucket.Deleted => {},
+        }
+        let id = next(t.serial);
+        b = Bucket.Active(ChunkLease { base: base, id: id, bank: bank });
+        t.serial = id;
+        t.used[bank] = true;
+        return id;
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+pub fn register(epoch: u64, base: u64) -> u64 can(LockLevel <= 2) {
+    return TABLE.with::[u64](|inout t| insert(inout t, epoch, base));
+}
+
+// Only a head carries a lease. Occupancy covers every continuation page.
+@max_stack(4096)
+fn mark(inout occupied: [bool; N], start: usize, end: usize, value: bool)
+requires(start < end && end <= N) {
+    var p = start;
+    while p < end invariant(start <= p && p <= end) decreases(end - p) {
+        occupied[p] = value;
+        p += 1usize;
+    }
+}
+
+@max_stack(4096)
+fn claim_at(inout t: Registry, chunk: u64, addr: u64, cls: usize) -> u64
+ensures(result == 0u64 || (chunk != 0u64 && cls < 32usize && addr % PAGE == 0u64)) {
+    if chunk == 0u64 || cls >= 32usize || t.serial == u64.MAX { return 0u64; }
+    let hit = lookup(t, addr);
+    if hit.id != chunk || hit.bank >= LIMIT { return 0u64; }
+    let span = extent(addr, width(cls));
+    let start = page_index(hit.bank, addr);
+    if span == 0usize || span > PAGES - start % PAGES { return 0u64; }
+    let end = start + span;
+    var p = start;
+    while p < end invariant(start <= p && p <= end) decreases(end - p) {
+        if t.occupied[p] { return 0u64; }
+        p += 1usize;
+    }
+    let slot = inout t.pages[start];
+    match move slot {
+        Slot.Head(h) => { slot = Slot.Head(move h); return 0u64; },
+        Slot.Empty => {
+            let id = next(t.serial);
+            slot = Slot.Head(SubpageLease { id: id, cls: cls });
+            t.serial = id;
+            mark(inout t.occupied, start, end, true);
+            return id;
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn claim(chunk: u64, addr: u64, cls: usize) -> u64 can(LockLevel <= 2) {
+    return TABLE.with::[u64](|inout t| claim_at(inout t, chunk, addr, cls));
+}
+
+@max_stack(4096)
+fn drop_page(inout slot: Slot, page: usize, force: bool) -> bool can(LockLevel <= 1) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Head(h) => {
+            if !clear(page, force) { slot = Slot.Head(move h); return false; }
+            let SubpageLease { id: _, cls: _ } = move h;
+            slot = Slot.Empty;
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+fn release_at(inout t: Registry, id: u64, addr: u64) -> bool can(LockLevel <= 1)
+ensures(!result || (id != 0u64 && addr % PAGE == 0u64)) {
+    let hit = lookup(t, addr);
+    if id == 0u64 || hit.bank >= LIMIT || addr % PAGE != 0u64 { return false; }
+    let start = page_index(hit.bank, addr);
+    var span = 0usize;
+    if let Slot.Head(h) = t.pages[start] {
+        if h.id != id || h.cls >= 32usize { return false; }
+        span = extent(addr, width(h.cls));
+    }
+    if span == 0usize || span > PAGES - start % PAGES || start + span > N { return false; }
+    if !drop_page(inout t.pages[start], start, false) { return false; }
+    mark(inout t.occupied, start, start + span, false);
+    return true;
+}
+
+@max_stack(4096)
+pub fn release(id: u64, addr: u64) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| release_at(inout t, id, addr));
+}
+
+@max_stack(4096)
+fn remove(inout t: Registry, i: usize, force: bool) -> bool can(LockLevel <= 1)
+requires(i < BUCKETS) {
+    var bank = LIMIT;
+    if let Bucket.Active(c) = t.directory[i] { bank = c.bank; }
+    if bank >= LIMIT { return false; }
+    for k in 0usize..PAGES {
+        let p = bank * PAGES + k;
+        if !t.occupied[p] { continue; }
+        if !force { return false; }
+        if let Slot.Head(_) = t.pages[p] {
+            if !drop_page(inout t.pages[p], p, true) { return false; }
+        }
+        t.occupied[p] = false;
+    }
+    let b = inout t.directory[i];
+    match move b {
+        Bucket.Active(c) => {
+            let ChunkLease { base: _, id: _, bank: _ } = move c;
+            b = Bucket.Deleted;
+            t.used[bank] = false;
+            return true;
+        },
+        Bucket.Empty => { b = Bucket.Empty; return false; },
+        Bucket.Deleted => { b = Bucket.Deleted; return false; },
+    }
+}
+
+@max_stack(4096)
+pub fn retire(id: u64, base: u64) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| {
+            let i = probe(t, base);
+            if i >= BUCKETS || id == 0u64 { return false; }
+            if let Bucket.Active(c) = t.directory[i] {
+                if c.id != id || c.base != base { return false; }
+                return remove(inout t, i, false);
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+fn drain(inout t: Registry, epoch: u64) -> bool can(LockLevel <= 1)
+ensures(!result || (epoch < u64.MAX && t.epoch == epoch + 1u64)) {
+    if t.epoch != epoch || epoch == u64.MAX { return false; }
+    for i in 0usize..BUCKETS {
+        if let Bucket.Active(_) = t.directory[i] {
+            if !remove(inout t, i, true) { return false; }
+        }
+        let b = inout t.directory[i];
+        match move b {
+            Bucket.Active(c) => { b = Bucket.Active(move c); return false; },
+            Bucket.Deleted => { b = Bucket.Empty; },
+            Bucket.Empty => { b = Bucket.Empty; },
+        }
+    }
+    t.epoch = next(epoch);
+    return true;
+}
+
+@max_stack(4096)
+pub fn reset(epoch: u64) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| drain(inout t, epoch));
+}
+
+struct Position {
+    page: usize,
+    index: usize = 0usize,
+    cap: usize = 0usize,
+    cls: usize = 0usize,
+    size: u64 = 0u64,
+}
+
+// Exact operations never walk back from a continuation. A byte-range
+// query may start there, but must end within this same live allocation.
+@max_stack(4096)
+fn locate(t: Registry, addr: u64, id: u64, exact: bool, len: u64) -> Position
+ensures(result.page <= N)
+ensures(result.page == N || !exact || addr % 16u64 == 0u64)
+ensures(result.page == N || (result.cls < 32usize && result.index < result.cap && result.cap <= 1024usize))
+ensures(result.page == N || (result.size >= 16u64 && result.size <= 524288u64 && result.size % 16u64 == 0u64)) {
+    if exact && addr % 16u64 != 0u64 { return Position { page: N, ..default }; }
+    let hit = lookup(t, addr);
+    if hit.bank >= LIMIT || len == 0u64 || len > CHUNK - addr % CHUNK { return Position { page: N, ..default }; }
+    let first = hit.bank * PAGES;
+    let at = page_index(hit.bank, addr);
+    var p = at;
+    while p >= first
+    invariant(p <= at && at < N)
+    decreases(p) {
+        if !t.occupied[p] { break; }
+        if let Slot.Head(h) = t.pages[p] {
+            if h.cls >= 32usize || (id != 0u64 && id != h.id) { break; }
+            let size = width(h.cls);
+            let cap = capacity(size);
+            let offset = ((at - p) as u64) * PAGE + addr % PAGE;
+            let index = slot_at(offset, size, cap, exact, len);
+            if index >= cap { break; }
+            return Position { page: p, index: index, cap: cap, cls: h.cls, size: size };
+        }
+        if exact || p == first || at - p >= 31usize { break; }
+        p -= 1usize;
+    }
+    return Position { page: N, ..default };
+}
+
+@max_stack(4096)
+pub fn mutate(id: u64, addr: u64, op: u32) -> Update can(LockLevel <= 2) {
+    return TABLE.with::[Update](|inout t| {
+            if id == 0u64 { return Update { ..default }; }
+            let pos = locate(t, addr, id, true, 1u64);
+            if pos.page >= N { return Update { ..default }; }
+            return update(pos.page, pos.index, pos.cap, op);
+        });
+}
+
+@max_stack(4096)
+pub fn validate(addr: u64) -> Pointer can(LockLevel <= 2) {
+    return TABLE.with::[Pointer](|inout t| {
+            let pos = locate(t, addr, 0u64, true, 1u64);
+            if pos.page >= N || !update(pos.page, pos.index, pos.cap, QUERY).ok { return Pointer { ..default }; }
+            return Pointer { valid: true, size_class: pos.cls, slot_size: pos.size, chunk_base: chunk_of(addr), slot_index: pos.index };
+        });
+}
+
+@max_stack(4096)
+pub fn contains(epoch: u64, addr: u64, len: u64) -> bool can(LockLevel <= 2) {
+    return TABLE.with::[bool](|inout t| {
+            if epoch != t.epoch { return false; }
+            let pos = locate(t, addr, 0u64, false, len);
+            return pos.page < N && update(pos.page, pos.index, pos.cap, QUERY).ok;
+        });
+}

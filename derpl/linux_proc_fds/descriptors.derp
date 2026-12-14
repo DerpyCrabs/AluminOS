@@ -1,0 +1,335 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import readiness.{ FILES, EVENT, EPOLL, Batch, init, retire, control, take, publish, event_io, arm, timer };
+
+pub const MAX_FDS: usize = 256usize;
+const TABLES: usize = 16usize;
+const SIZE: usize = 4096usize;
+const CLOEXEC: u32 = 0x80000u32;
+
+// Keep the searchable key and flag separate from the linear obligation.
+// Only install/release change the key, under the same lock as its lease.
+struct Entry { file: u32 = 0, clo: bool = false }
+pub linear struct FdLease { file: u32 }
+enum Slot { Empty, Live(FdLease) }
+struct Ledger { entries: [Entry; SIZE], slots: [Slot; SIZE], refs: [usize; FILES] }
+
+impl Ledger {
+    pub fn dispose(own self) {
+        let Ledger { entries: _, slots, refs: _ } = move self;
+        for slot in move slots {
+            if let Slot.Live(lease) = move slot {
+                let FdLease { file: _ } = move lease;
+            }
+        }
+    }
+}
+
+static FDS: IrqLinearOrderedMutex[Ledger, 2] = IrqLinearOrderedMutex::[Ledger, 2].new(Ledger {
+        entries: [Entry { ..default }; SIZE], slots: [Slot.Empty; SIZE], refs: [0usize; FILES],
+    });
+
+@repr(C)
+pub struct Closed { pub ids: [u32; MAX_FDS] }
+
+@repr(C)
+pub struct Info { pub file: usize = 0, pub refs: usize = 0, pub clo: bool = false }
+
+@max_stack(4096)
+fn index(table: usize, fd: usize) -> usize
+requires(table < TABLES && fd < MAX_FDS)
+ensures(result < SIZE && result == table * MAX_FDS + fd) {
+    return table * MAX_FDS + fd;
+}
+
+@max_stack(4096)
+fn lookup(t: Ledger, table: usize, fd: usize) -> Info
+ensures(result.file < FILES)
+ensures(result.file == 0usize || (table < TABLES && fd < MAX_FDS && result.refs > 0usize)) {
+    if table < TABLES && fd < MAX_FDS {
+        let e = t.entries[index(table, fd)];
+        let id = e.file as usize;
+        if id > 0usize && id < FILES && t.refs[id] > 0usize {
+            return Info { file: id, refs: t.refs[id], clo: e.clo };
+        }
+    }
+    return Info { ..default };
+}
+
+// One insertion or removal changes the count for precisely one OFD.
+// For an arbitrary observer, after + removed == before + inserted.
+@max_stack(4096)
+fn account(inout refs: [usize; FILES], id: usize, add: bool, count: usize, observer: usize, before: usize) -> usize
+requires(id > 0usize && id < FILES && observer < FILES && refs[observer] == before)
+requires(refs[id] == count)
+requires((add && refs[id] < SIZE) || (!add && refs[id] > 0usize))
+ensures(result == refs[id])
+ensures(!add || result == count + 1usize)
+ensures(add || result + 1usize == count)
+ensures((result == 0usize) == (!add && count == 1usize))
+ensures(observer == id || refs[observer] == before)
+ensures(observer != id || !add || refs[observer] == before + 1usize)
+ensures(observer != id || add || refs[observer] + 1usize == before)
+ensures(!add || (result > 0usize && result <= SIZE)) {
+    if add { refs[id] += 1usize; }
+    else { refs[id] -= 1usize; }
+    return refs[id];
+}
+
+@max_stack(4096)
+fn install(inout t: Ledger, table: usize, fd: usize, file: usize, clo: bool, prior: usize) -> i32
+requires(table < TABLES && fd < MAX_FDS && file > 0usize && file < FILES)
+requires(t.refs[file] == prior)
+ensures(result < 0i32 || (result as usize == fd && result as usize < MAX_FDS))
+ensures(result < 0i32 || t.refs[file] == prior + 1usize)
+ensures(result < 0i32 || (t.entries[table * MAX_FDS + fd].file as usize == file && t.entries[table * MAX_FDS + fd].clo == clo)) {
+    let pos = index(table, fd);
+    if t.entries[pos].file != 0u32 { return -16i32; }
+    let count = t.refs[file];
+    if count >= SIZE { return -24i32; }
+    let slot = inout t.slots[index(table, fd)];
+    match move slot {
+        Slot.Live(lease) => { slot = Slot.Live(move lease); return -16i32; },
+        Slot.Empty => { slot = Slot.Live(FdLease { file: file as u32 }); },
+    }
+    t.entries[pos] = Entry { file: file as u32, clo: clo };
+    let _ = account(inout t.refs, file, true, count, file, count);
+    return fd as i32;
+}
+
+@max_stack(4096)
+fn detach(inout t: Ledger, table: usize, fd: usize, id: usize, prior: usize, inout last: u32) -> i32 can(LockLevel <= 1)
+requires(table < TABLES && fd < MAX_FDS)
+requires(id > 0usize && id < FILES && t.refs[id] == prior && prior > 0usize)
+requires(t.entries[table * MAX_FDS + fd].file as usize == id)
+ensures(result != 0i32 || t.entries[table * MAX_FDS + fd].file == 0u32)
+ensures(result != 0i32 || t.refs[id] + 1usize == prior)
+ensures(result != 0i32 || (last == id as u32) == (prior == 1usize))
+ensures(last == 0u32 || (last as usize < FILES && t.refs[last as usize] == 0usize)) {
+    last = 0u32;
+    let slot = inout t.slots[index(table, fd)];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return -9i32; },
+        Slot.Live(lease) => {
+            if lease.file as usize != id {
+                slot = Slot.Live(move lease);
+                return -5i32;
+            }
+            let FdLease { file: _ } = move lease;
+            slot = Slot.Empty;
+            t.entries[index(table, fd)] = Entry { ..default };
+            let count = t.refs[id];
+            if account(inout t.refs, id, false, count, id, count) == 0usize {
+                retire(id);
+                last = id as u32;
+            }
+            return 0i32;
+        },
+    }
+}
+
+@max_stack(4096)
+fn release(inout t: Ledger, table: usize, fd: usize, inout last: u32) -> i32 can(LockLevel <= 1)
+requires(table < TABLES && fd < MAX_FDS) {
+    let id = t.entries[index(table, fd)].file as usize;
+    if id == 0usize || id >= FILES || t.refs[id] == 0usize { return -9i32; }
+    return detach(inout t, table, fd, id, t.refs[id], inout last);
+}
+
+@max_stack(4096)
+fn lowest(t: Ledger, table: usize, minimum: usize, witness: usize) -> usize
+requires(table < TABLES && minimum < MAX_FDS && witness < MAX_FDS)
+ensures(minimum <= result && result <= MAX_FDS)
+ensures(result == MAX_FDS || t.entries[table * MAX_FDS + result].file == 0u32)
+ensures(witness < minimum || witness >= result || t.entries[table * MAX_FDS + witness].file != 0u32) {
+    let n = MAX_FDS;
+    var fd = minimum;
+    while fd < n
+    invariant(minimum <= fd && fd <= n && n == MAX_FDS && table < TABLES)
+    invariant(witness < minimum || witness >= fd || t.entries[table * MAX_FDS + witness].file != 0u32)
+    decreases(n - fd) {
+        if t.entries[index(table, fd)].file == 0u32 { return fd; }
+        fd += 1usize;
+    }
+    return n;
+}
+
+@max_stack(4096)
+pub fn fd_alloc(table: usize, file: usize, clo: bool, kind: u32, initial: u32, semaphore: bool) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            if table >= TABLES || file == 0usize || file >= FILES || kind > EPOLL { return -22i32; }
+            if kind != EVENT && (initial != 0u32 || semaphore) { return -22i32; }
+            if t.refs[file] != 0usize { return -17i32; }
+            let fd = lowest(t, table, 0usize, 0usize);
+            if fd >= MAX_FDS { return -24i32; }
+            let rc = install(inout t, table, fd, file, clo, t.refs[file]);
+            if rc >= 0i32 { init(file, kind, initial, semaphore); }
+            return rc;
+        });
+}
+
+@max_stack(4096)
+pub fn fd_info(table: usize, fd: usize) -> Info can(LockLevel <= 2) {
+    return FDS.with::[Info](|inout t| { return lookup(t, table, fd); });
+}
+
+@max_stack(4096)
+pub fn fd_dup(table: usize, src: usize, minimum: usize, clo: bool) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            let id = lookup(t, table, src).file;
+            if id == 0usize || table >= TABLES { return -9i32; }
+            if minimum >= MAX_FDS { return -22i32; }
+            let fd = lowest(t, table, minimum, minimum);
+            if fd >= MAX_FDS { return -24i32; }
+            return install(inout t, table, fd, id, clo, t.refs[id]);
+        });
+}
+
+@max_stack(4096)
+fn dup_flag(src: usize, dst: usize, old: bool, three: bool, flags: u32) -> bool
+requires(!three || (src != dst && (flags == 0u32 || flags == CLOEXEC)))
+ensures(src != dst || result == old)
+ensures(src == dst || three || !result)
+ensures(!three || result == (flags == CLOEXEC)) {
+    if src == dst { return old; }
+    return three && flags == CLOEXEC;
+}
+
+@max_stack(4096)
+fn duplicate_exact(table: usize, src: usize, dst: usize, three: bool, flags: u32, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            last = 0u32;
+            if three && (src == dst || (flags != 0u32 && flags != CLOEXEC)) { return -22i32; }
+            let from = lookup(t, table, src);
+            if from.file == 0usize || dst >= MAX_FDS || table >= TABLES { return -9i32; }
+            let clo = dup_flag(src, dst, from.clo, three, flags);
+            if src == dst { return dst as i32; }
+            if lookup(t, table, dst).file != 0usize {
+                let rc = release(inout t, table, dst, inout last);
+                if rc != 0i32 { return rc; }
+            }
+            return install(inout t, table, dst, from.file, clo, t.refs[from.file]);
+        });
+}
+
+@max_stack(4096)
+pub fn fd_dup2(table: usize, src: usize, dst: usize, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return duplicate_exact(table, src, dst, false, 0u32, inout last);
+}
+
+@max_stack(4096)
+pub fn fd_dup3(table: usize, src: usize, dst: usize, flags: u32, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return duplicate_exact(table, src, dst, true, flags, inout last);
+}
+
+@max_stack(4096)
+pub fn fd_close(table: usize, fd: usize, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            if table >= TABLES || fd >= MAX_FDS { return -9i32; }
+            return release(inout t, table, fd, inout last);
+        });
+}
+
+@max_stack(4096)
+fn sweep(table: usize, all: bool, inout closed: Closed) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            if table >= TABLES { return -22i32; }
+            let limit = MAX_FDS;
+            var count = 0usize;
+            var fd = 0usize;
+            while fd < limit
+            invariant(count <= fd && fd <= limit && limit == MAX_FDS && table < TABLES)
+            decreases(limit - fd) {
+                let v = lookup(t, table, fd);
+                if v.file != 0usize && (all || v.clo) {
+                    var last = 0u32;
+                    let rc = release(inout t, table, fd, inout last);
+                    if rc != 0i32 { return rc; }
+                    if last != 0u32 { closed.ids[count] = last; count += 1usize; }
+                }
+                fd += 1usize;
+            }
+            return count as i32;
+        });
+}
+
+@max_stack(4096)
+pub fn fd_exec_cloexec(table: usize, inout closed: Closed) -> i32 can(LockLevel <= 2) {
+    return sweep(table, false, inout closed);
+}
+
+@max_stack(4096)
+pub fn fd_drain(table: usize, inout closed: Closed) -> i32 can(LockLevel <= 2) {
+    return sweep(table, true, inout closed);
+}
+
+@max_stack(4096)
+pub fn fd_fork(parent: usize, child: usize) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            if parent >= TABLES || child >= TABLES || parent == child { return -22i32; }
+            for fd in 0usize..MAX_FDS {
+                if lookup(t, child, fd).file != 0usize { return -16i32; }
+            }
+            for fd in 0usize..MAX_FDS {
+                let v = lookup(t, parent, fd);
+                if v.file != 0usize {
+                    let rc = install(inout t, child, fd, v.file, v.clo, t.refs[v.file]);
+                    if rc < 0i32 { return rc; }
+                }
+            }
+            return 0i32;
+        });
+}
+
+@max_stack(4096)
+pub fn fd_set_cloexec(table: usize, fd: usize, clo: bool) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            if table >= TABLES || fd >= MAX_FDS { return -9i32; }
+            let pos = index(table, fd);
+            if t.entries[pos].file == 0u32 { return -9i32; }
+            t.entries[pos].clo = clo;
+            return 0i32;
+        });
+}
+
+@max_stack(4096)
+pub fn epoll_ctl(table: usize, ep: usize, op: u32, fd: usize, mask: u32, data: u64) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            let instance = lookup(t, table, ep).file;
+            let file = lookup(t, table, fd).file;
+            if instance == 0usize || file == 0usize { return -9i32; }
+            return control(instance, file, fd, op, mask, data);
+        });
+}
+
+@max_stack(4096)
+pub fn epoll_wait(table: usize, ep: usize, maximum: usize, inout out: Batch) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| { return take(lookup(t, table, ep).file, maximum, inout out); });
+}
+
+@max_stack(4096)
+pub fn fd_ready(table: usize, fd: usize, bits: u32) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| { return publish(lookup(t, table, fd).file, bits); });
+}
+
+@max_stack(4096)
+pub fn eventfd_write(table: usize, fd: usize, amount: u64) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| {
+            var value = amount;
+            return event_io(lookup(t, table, fd).file, true, inout value);
+        });
+}
+
+@max_stack(4096)
+pub fn eventfd_read(table: usize, fd: usize, inout value: u64) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| { return event_io(lookup(t, table, fd).file, false, inout value); });
+}
+
+@max_stack(4096)
+pub fn timerfd_set(table: usize, fd: usize, deadline: u64, interval: u64, now: u64) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| { return arm(lookup(t, table, fd).file, deadline, interval, now); });
+}
+
+@max_stack(4096)
+pub fn timerfd_poll(table: usize, fd: usize, now: u64, consume: bool, inout count: u64) -> i32 can(LockLevel <= 2) {
+    return FDS.with::[i32](|inout t| { return timer(lookup(t, table, fd).file, now, consume, inout count); });
+}

@@ -1,0 +1,80 @@
+import registry.{ KeyInfo, open, resolve, close, retire, mutate, delete_key, rename, watch, epoch, dirty, persisted, clear };
+import watches.{ pop };
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_open_key(pid: u32, parent: u64, name: u64, access: u32, create: bool) -> KeyInfo can(LockLevel <= 2) {
+    return open(pid, parent, name, access, create);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_resolve(pid: u32, hkey: u64, need: u32) -> KeyInfo can(LockLevel <= 2) {
+    return resolve(pid, hkey, need);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_close_key(pid: u32, hkey: u64) -> u32 can(LockLevel <= 2) {
+    return close(pid, hkey);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_retire_process(pid: u32) -> u32 can(LockLevel <= 2) {
+    return retire(pid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_mutate(pid: u32, hkey: u64, change: u32) -> u32 can(LockLevel <= 2) {
+    return mutate(pid, hkey, change);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_delete_key(pid: u32, hkey: u64, recursive: bool) -> u32 can(LockLevel <= 2) {
+    return delete_key(pid, hkey, recursive);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_rename_key(pid: u32, hkey: u64, name: u64) -> u32 can(LockLevel <= 2) {
+    return rename(pid, hkey, name);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_watch(pid: u32, hkey: u64, subtree: bool, filter: u32, event_handle: u64) -> u32 can(LockLevel <= 2) {
+    return watch(pid, hkey, subtree, filter, event_handle);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_pop_signal_event() -> u64 can(LockLevel <= 1) {
+    return pop();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_epoch() -> u64 can(LockLevel <= 2) {
+    return epoch();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_dirty() -> bool can(LockLevel <= 2) {
+    return dirty();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_mark_persisted(snapshot: u64) -> bool can(LockLevel <= 2) {
+    return persisted(snapshot);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wreg_clear_session() -> bool can(LockLevel <= 2) {
+    return clear();
+}

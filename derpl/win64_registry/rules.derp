@@ -1,0 +1,81 @@
+pub const ROOTS: usize = 8usize;
+pub const DEPTH: usize = 128usize;
+pub const NODES: usize = 1024usize;
+pub const HANDLES: usize = 512usize;
+pub const WATCHES: usize = 256usize;
+pub const ROOT: u64 = 0x80000000u64;
+pub const BASE: u64 = 0x574b00000000u64;
+pub const ALL: u32 = 0xf003fu32;
+pub const CREATE: u32 = 4u32;
+pub const ENUM: u32 = 8u32;
+pub const NOTIFY: u32 = 16u32;
+pub const DELETE: u32 = 0x10000u32;
+pub const MISSING: u32 = 2u32;
+pub const DENIED: u32 = 5u32;
+pub const INVALID: u32 = 6u32;
+pub const FULL: u32 = 8u32;
+pub const ARG: u32 = 87u32;
+pub const EXISTS: u32 = 183u32;
+pub const DELETED: u32 = 1018u32;
+
+@max_stack(4096)
+pub fn canonical(h: u64) -> u64
+ensures(result == h || (result >= ROOT && result <= ROOT + 7u64 && (h & 0xffffffffu64) == result))
+ensures(h < 0xffffffff80000000u64 || h > 0xffffffff80000007u64 || result == (h & 0xffffffffu64)) {
+    if h >= 0xffffffff80000000u64 && h <= 0xffffffff80000007u64 { return h & 0xffffffffu64; }
+    return h;
+}
+
+@max_stack(4096)
+pub fn predefined(h: u64) -> bool
+ensures(result == (h >= ROOT && h <= ROOT + 7u64)) {
+    return h >= ROOT && h <= ROOT + 7u64;
+}
+
+// The serial never resets, even when the persistent tree is replaced.
+@max_stack(4096)
+pub fn issue(serial: u64) -> u64
+ensures((result == 0u64) == (serial >= 0xffffffffu64))
+ensures(result == 0u64 || (result == BASE + serial + 1u64 && result > ROOT + 7u64 && result < 0x574c00000000u64)) {
+    if serial >= 0xffffffffu64 { return 0u64; }
+    return BASE + serial + 1u64;
+}
+
+@max_stack(4096)
+pub fn permits(access: u32, need: u32) -> bool
+ensures(result == ((access & need) == need))
+ensures(!result || (need & ~access) == 0u32) {
+    return (access & need) == need;
+}
+
+@max_stack(4096)
+pub fn change_access(change: u32) -> u32
+ensures((result != 0u32) == (change == 2u32 || change == 4u32 || change == 8u32))
+ensures(change != 8u32 || result == 0x40000u32)
+ensures((change != 2u32 && change != 4u32) || result == 2u32) {
+    if change == 8u32 { return 0x40000u32; }
+    if change == 2u32 || change == 4u32 { return 2u32; }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn edge(parent: usize) -> usize
+requires(parent < DEPTH)
+ensures(result == parent + 1usize && result > parent && result <= DEPTH) {
+    return parent + 1usize;
+}
+
+@max_stack(4096)
+pub fn advance(epoch: u64) -> u64
+requires(epoch < u64.MAX)
+ensures(result > epoch && result == epoch + 1u64) {
+    return epoch + 1u64;
+}
+
+@max_stack(4096)
+pub fn release(refs: usize, pending: bool) -> bool
+requires(refs > 0usize && refs <= HANDLES)
+ensures(result == (pending && refs - 1usize == 0usize))
+ensures(!result || refs == 1usize) {
+    return pending && refs == 1usize;
+}

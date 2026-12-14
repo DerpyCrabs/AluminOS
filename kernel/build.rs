@@ -288,6 +288,11 @@ const DERPL_CRATES: &[&str] = &[
     "win64_sync_objects",
     "win64_jobs",
     "intel_mem",
+    "browser_session",
+    "win64_registry",
+    "win64_heap_slab",
+    "usb_xhci",
+    "linux_proc_fds",
 ];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {

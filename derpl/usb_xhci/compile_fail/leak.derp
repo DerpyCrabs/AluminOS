@@ -1,0 +1,5 @@
+import controller.{ TrbLease };
+
+// DL3101. Every admitted TD needs a terminal path.
+@max_stack(4096)
+fn abandon(own lease: TrbLease) {}

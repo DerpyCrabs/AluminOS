@@ -1,0 +1,425 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import rules.{ ROOTS, ROOT, NODES, HANDLES, DEPTH, ALL, CREATE, ENUM, NOTIFY, DELETE,
+    INVALID, DENIED, FULL, MISSING, ARG, EXISTS, DELETED, canonical, predefined,
+    issue, permits, change_access, advance, edge, release };
+import watches.{ valid, arm, matches, fire, closing, empty };
+
+pub linear struct KeyHandleLease {
+    pid: u32,
+    hkey: u64,
+    node: usize,
+    access: u32,
+    watch_gen: u64,
+}
+enum Slot { Empty, Live(KeyHandleLease) }
+
+// The first eight indices denote permanent hives. Other indices may be
+// reused only after unlink and final release. Never expose a raw index.
+struct Node {
+    id: u64 = 0u64,
+    parent: usize = 0usize,
+    name: u64 = 0u64,
+    depth: usize = 0usize,
+    refs: usize = 0usize,
+    pending: bool = false,
+}
+struct Table {
+    leases: [Slot; HANDLES],
+    nodes: [Node; NODES],
+    used: usize,
+    high: usize,
+    serial: u64,
+    epoch: u64,
+    saved: u64,
+}
+
+@max_stack(4096)
+fn consume(own key: KeyHandleLease) -> usize {
+    let KeyHandleLease { pid: _, hkey: _, node, access: _, watch_gen: _ } = move key;
+    return node;
+}
+
+impl Table {
+    pub fn dispose(own self) can(Panic) {
+        let Table { leases, nodes: _, used: _, high: _, serial: _, epoch: _, saved: _ } = move self;
+        for s in move leases {
+            if let Slot.Live(k) = move s { let _ = consume(move k); }
+        }
+    }
+}
+
+static TREE: IrqLinearOrderedMutex[Table, 2] =
+IrqLinearOrderedMutex::[Table, 2].new(Table { leases: [Slot.Empty; HANDLES], nodes: [Node { ..default }; NODES],
+        used: 0usize, high: 0usize, serial: 0u64, epoch: 0u64, saved: 0u64 });
+
+@repr(C)
+pub struct KeyInfo {
+    pub error: u32 = 0u32,
+    pub hkey: u64 = 0u64,
+    pub node_id: u64 = 0u64,
+    pub access: u32 = 0u32,
+    pub watch_gen: u64 = 0u64,
+    pub created: bool = false,
+    pub pending: bool = false,
+}
+
+struct Binding { key: KeyInfo, node: usize, slot: usize }
+
+@max_stack(4096)
+fn identity(t: Table, node: usize) -> u64
+requires(node < NODES)
+ensures(node >= ROOTS || (result >= 1u64 && result <= 8u64)) {
+    if node < ROOTS { return (node as u64) + 1u64; }
+    return t.nodes[node].id;
+}
+
+@max_stack(4096)
+fn lookup(t: Table, pid: u32, h: u64) -> Binding {
+    let bad = Binding { key: KeyInfo { error: INVALID, ..default }, node: NODES, slot: HANDLES };
+    if pid == 0u32 { return bad; }
+    let raw = canonical(h);
+    if predefined(raw) {
+        let node = (raw - ROOT) as usize;
+        return Binding { node: node, slot: HANDLES, key: KeyInfo { hkey: raw, node_id: raw - ROOT + 1u64, access: ALL, ..default } };
+    }
+    for i in 0usize..HANDLES {
+        if i >= t.used { break; }
+        if let Slot.Live(k) = t.leases[i] {
+            if k.pid == pid && k.hkey == raw && k.node < NODES {
+                return Binding { node: k.node, slot: i, key: KeyInfo { hkey: raw, access: k.access, node_id: identity(t, k.node),
+                        pending: t.nodes[k.node].pending, watch_gen: k.watch_gen, ..default } };
+            }
+        }
+    }
+    return bad;
+}
+
+@max_stack(4096)
+fn authorize(b: Binding, need: u32) -> u32
+ensures(result != 0u32 || (b.node < NODES && !b.key.pending && (b.key.access & need) == need)) {
+    if b.node >= NODES { return INVALID; }
+    if b.key.pending { return DELETED; }
+    if !permits(b.key.access, need) { return DENIED; }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn resolve(pid: u32, h: u64, need: u32) -> KeyInfo can(LockLevel <= 2) {
+    return TREE.with::[KeyInfo](|inout t| {
+            let b = lookup(t, pid, h);
+            if need != 0u32 {
+                let code = authorize(b, need);
+                if code != 0u32 { return KeyInfo { error: code, ..default }; }
+            }
+            return b.key;
+        });
+}
+
+@max_stack(4096)
+fn child(t: Table, parent: usize, name: u64) -> usize
+ensures(result >= ROOTS && result <= NODES) {
+    for i in ROOTS..NODES {
+        if i >= t.high { break; }
+        let n = t.nodes[i];
+        if n.id != 0u64 && !n.pending && n.parent == parent && n.name == name { return i; }
+    }
+    return NODES;
+}
+
+@max_stack(4096)
+fn vacant(t: Table) -> usize
+ensures(result >= ROOTS && result <= NODES) {
+    for i in ROOTS..NODES {
+        if t.nodes[i].id == 0u64 { return i; }
+    }
+    return NODES;
+}
+
+// Each hop to a parent strictly lowers depth. Include the starting node
+// so a removal can complete all outstanding watches on the removed tree.
+@max_stack(4096)
+fn under(t: Table, start: usize, ancestor: usize) -> bool {
+    var i = start;
+    var left = DEPTH;
+    while i < NODES invariant(left <= DEPTH) decreases(left) {
+        if i == ancestor { return true; }
+        if i < ROOTS || left == 0usize { return false; }
+        let p = t.nodes[i].parent;
+        if p >= NODES || t.nodes[p].depth >= t.nodes[i].depth { return false; }
+        i = p;
+        left -= 1usize;
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn publish(inout t: Table, epoch: u64, node: usize, change: u32, removed: usize) can(LockLevel <= 1)
+requires(epoch == t.epoch && epoch < u64.MAX && node < NODES)
+ensures(t.epoch == epoch + 1u64) {
+    t.epoch = advance(epoch);
+    fire(|watched, subtree, filter| {
+            return matches(filter, change, node == watched, subtree, subtree && under(t, node, watched),
+            removed < NODES && under(t, watched, removed));
+        });
+}
+
+// Allocate before publishing a new edge. No subsequent step can fail.
+@max_stack(4096)
+fn grant(inout t: Table, pid: u32, node: usize, access: u32, epoch: u64, serial: u64) -> u64
+requires(node < NODES && epoch == t.epoch && serial == t.serial)
+ensures(t.epoch == epoch)
+ensures(result == 0u64 || (result > ROOT + 7u64 && t.serial == serial + 1u64))
+ensures(result != 0u64 || t.serial == serial) {
+    let h = issue(t.serial);
+    if h == 0u64 || t.nodes[node].refs >= HANDLES { return 0u64; }
+    for i in 0usize..HANDLES {
+        let s = inout t.leases[i];
+        match move s {
+            Slot.Live(k) => { s = Slot.Live(move k); },
+            Slot.Empty => {
+                s = Slot.Live(KeyHandleLease { pid: pid, hkey: h, node: node, access: access, watch_gen: 0u64 });
+                t.serial += 1u64;
+                t.nodes[node].refs += 1usize;
+                if i >= t.used { t.used = i + 1usize; }
+                return h;
+            },
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+fn acquire(inout t: Table, pid: u32, parent: u64, name: u64, access: u32, create: bool) -> KeyInfo can(LockLevel <= 1) {
+    let b = lookup(t, pid, parent);
+    let p = b.node;
+    let need = if name == 0u64 { 0u32 } else if create { CREATE } else { ENUM };
+    let code = authorize(b, access | need);
+    if code != 0u32 { return KeyInfo { error: code, ..default }; }
+    if p >= NODES { return KeyInfo { error: INVALID, ..default }; }
+    var node = if name == 0u64 { p } else { child(t, p, name) };
+    let fresh = node == NODES;
+    let depth = t.nodes[p].depth;
+    let epoch = t.epoch;
+    if fresh {
+        if !create { return KeyInfo { error: MISSING, ..default }; }
+        if depth >= DEPTH || epoch >= u64.MAX - 8u64 { return KeyInfo { error: FULL, ..default }; }
+        node = vacant(t);
+    }
+    if node >= NODES { return KeyInfo { error: FULL, ..default }; }
+    let serial = t.serial;
+    let h = grant(inout t, pid, node, access, epoch, serial);
+    if h == 0u64 { return KeyInfo { error: FULL, ..default }; }
+    if fresh {
+        t.nodes[node] = Node { id: epoch + 9u64, name: name, parent: p, depth: edge(depth), refs: 1usize, ..default };
+        if node >= t.high { t.high = node + 1usize; }
+        publish(inout t, epoch, p, 1u32, NODES);
+    }
+    return KeyInfo { hkey: h, access: access, node_id: identity(t, node), created: fresh, ..default };
+}
+
+@max_stack(4096)
+pub fn open(pid: u32, parent: u64, name: u64, access: u32, create: bool) -> KeyInfo can(LockLevel <= 2) {
+    return TREE.with::[KeyInfo](|inout t| { return acquire(inout t, pid, parent, name, access, create); });
+}
+
+@max_stack(4096)
+pub fn mutate(pid: u32, h: u64, change: u32) -> u32 can(LockLevel <= 2) {
+    return TREE.with::[u32](|inout t| {
+            let need = change_access(change);
+            if need == 0u32 { return ARG; }
+            let b = lookup(t, pid, h);
+            let code = authorize(b, need);
+            if code != 0u32 { return code; }
+            let epoch = t.epoch;
+            if epoch == u64.MAX { return FULL; }
+            publish(inout t, epoch, b.node, change, NODES);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn rename(pid: u32, h: u64, name: u64) -> u32 can(LockLevel <= 2) {
+    return TREE.with::[u32](|inout t| {
+            if name == 0u64 { return ARG; }
+            let b = lookup(t, pid, h);
+            let code = authorize(b, DELETE);
+            if code != 0u32 { return code; }
+            let i = b.node;
+            if i < ROOTS || i >= NODES { return DENIED; }
+            let p = t.nodes[i].parent;
+            if p >= NODES { return INVALID; }
+            if t.nodes[i].name == name { return 0u32; }
+            if child(t, p, name) < NODES { return EXISTS; }
+            let epoch = t.epoch;
+            if epoch == u64.MAX { return FULL; }
+            t.nodes[i].name = name;
+            publish(inout t, epoch, p, 1u32, NODES);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+fn has_children(t: Table, parent: usize) -> bool {
+    for i in ROOTS..NODES {
+        if i >= t.high { break; }
+        if t.nodes[i].id != 0u64 && t.nodes[i].parent == parent { return true; }
+    }
+    return false;
+}
+
+// Mark before detaching. Even if a parent has no leases, ancestry must
+// remain traversable for all its descendants until the scan is complete.
+@max_stack(4096)
+fn detach(inout t: Table, start: usize)
+requires(start >= ROOTS && start < NODES) {
+    for i in ROOTS..NODES {
+        if i >= t.high { break; }
+        if t.nodes[i].id != 0u64 && !t.nodes[i].pending && under(t, i, start) {
+            t.nodes[i].pending = true;
+        }
+    }
+    for i in ROOTS..NODES {
+        if i >= t.high { break; }
+        if t.nodes[i].pending {
+            if t.nodes[i].refs == 0usize { t.nodes[i] = Node { ..default }; }
+            else { t.nodes[i].parent = NODES; }
+        }
+    }
+}
+
+@max_stack(4096)
+pub fn delete_key(pid: u32, h: u64, recursive: bool) -> u32 can(LockLevel <= 2) {
+    return TREE.with::[u32](|inout t| {
+            let b = lookup(t, pid, h);
+            let need = if recursive { DELETE | ENUM | 1u32 | 2u32 } else { DELETE };
+            let code = authorize(b, need);
+            if code != 0u32 { return code; }
+            let i = b.node;
+            if i < ROOTS || i >= NODES { return DENIED; }
+            let p = t.nodes[i].parent;
+            if p >= NODES { return INVALID; }
+            if !recursive && has_children(t, i) { return DENIED; }
+            let epoch = t.epoch;
+            if epoch == u64.MAX { return FULL; }
+            publish(inout t, epoch, p, 1u32, i);
+            detach(inout t, i);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn watch(pid: u32, h: u64, subtree: bool, filter: u32, event: u64) -> u32 can(LockLevel <= 2) {
+    return TREE.with::[u32](|inout t| {
+            if !valid(filter, event) { return ARG; }
+            let b = lookup(t, pid, h);
+            let code = authorize(b, NOTIFY);
+            if code != 0u32 { return code; }
+            let gen = arm(pid, b.key.hkey, b.node, subtree, filter, event);
+            if gen == 0u64 { return FULL; }
+            if b.slot < HANDLES {
+                let s = inout t.leases[b.slot];
+                match move s {
+                    Slot.Empty => { s = Slot.Empty; },
+                    Slot.Live(k) => {
+                        let KeyHandleLease { pid: owner, hkey, node, access, watch_gen: _ } = move k;
+                        s = Slot.Live(KeyHandleLease { pid: owner, hkey: hkey, node: node, access: access, watch_gen: gen });
+                    },
+                }
+            }
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+fn drop_slot(inout t: Table, i: usize)
+requires(i < HANDLES) {
+    let s = inout t.leases[i];
+    match move s {
+        Slot.Empty => { s = Slot.Empty; },
+        Slot.Live(k) => {
+            let node = consume(move k);
+            s = Slot.Empty;
+            if node < NODES {
+                let n = inout t.nodes[node];
+                if n.refs > 0usize && n.refs <= HANDLES {
+                    if release(n.refs, n.pending) { n = Node { ..default }; }
+                    else { n.refs -= 1usize; }
+                }
+            }
+        },
+    }
+}
+
+@max_stack(4096)
+pub fn close(pid: u32, h: u64) -> u32 can(LockLevel <= 2) {
+    return TREE.with::[u32](|inout t| {
+            let b = lookup(t, pid, h);
+            if b.key.error != 0u32 { return INVALID; }
+            closing(pid, b.key.hkey);
+            if b.slot < HANDLES { drop_slot(inout t, b.slot); }
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn retire(pid: u32) -> u32 can(LockLevel <= 2) {
+    if pid == 0u32 { return 0u32; }
+    return TREE.with::[u32](|inout t| {
+            closing(pid, 0u64);
+            var count = 0usize;
+            var i = 0usize;
+            let limit = HANDLES;
+            while i < limit && i < t.used
+            invariant(count <= i && i <= limit && limit == HANDLES)
+            decreases(limit - i) {
+                if let Slot.Live(k) = t.leases[i] {
+                    if k.pid == pid {
+                        drop_slot(inout t, i);
+                        count += 1usize;
+                    }
+                }
+                i += 1usize;
+            }
+            return count as u32;
+        });
+}
+
+@max_stack(4096)
+pub fn epoch() -> u64 can(LockLevel <= 2) {
+    return TREE.with::[u64](|inout t| { return t.epoch; });
+}
+
+@max_stack(4096)
+pub fn dirty() -> bool can(LockLevel <= 2) {
+    return TREE.with::[bool](|inout t| { return t.epoch != t.saved; });
+}
+
+@max_stack(4096)
+pub fn persisted(snapshot: u64) -> bool can(LockLevel <= 2) {
+    return TREE.with::[bool](|inout t| {
+            if t.epoch != snapshot { return false; }
+            t.saved = snapshot;
+            return true;
+        });
+}
+
+// Quiescent session replacement must not orphan a lease, signal or write.
+@max_stack(4096)
+pub fn clear() -> bool can(LockLevel <= 2) {
+    return TREE.with::[bool](|inout t| {
+            if t.saved != t.epoch || t.epoch == u64.MAX || !empty() { return false; }
+            for i in 0usize..HANDLES {
+                if i >= t.used { break; }
+                if let Slot.Live(_) = t.leases[i] { return false; }
+            }
+            for i in ROOTS..NODES {
+                if i >= t.high { break; }
+                t.nodes[i] = Node { ..default };
+            }
+            t.used = 0usize;
+            t.high = 0usize;
+            t.epoch = advance(t.epoch);
+            t.saved = t.epoch;
+            return true;
+        });
+}

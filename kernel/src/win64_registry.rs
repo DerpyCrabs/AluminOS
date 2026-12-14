@@ -21,6 +21,9 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 /// Resets per-process Win64 registry state to the default Windows 10 22H2 image.
 pub(crate) fn reset_process() {
     *REGISTRY.lock() = None;
+    let _ = crate::derpl_bridge::wreg_retire_process(rt::pid().max(1));
+    while crate::derpl_bridge::wreg_pop_signal_event() != 0 {}
+    let _ = crate::derpl_bridge::wreg_clear_session();
 }
 
 /// Serializes the active registry tree for persistence (e.g. to ext4).
@@ -572,6 +575,10 @@ pub(crate) fn reg_notify_change_key_value(key: u64, subtree: u32, filter: u32, e
         if event == 0 { return ERROR_INVALID_HANDLE; }
         let status = with_registry(|reg| {
             if !reg.is_valid_handle(key) { return Err(ERROR_INVALID_HANDLE); }
+            let core_filter = filter & !0x1000_0000;
+            if core_filter == 0 || (core_filter & !0x0f) != 0 {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
             if !sync && !rt::reset_event(event) { return Err(ERROR_INVALID_HANDLE); }
             reg.watch_key(key, subtree != 0, filter, event)
         });

@@ -1,0 +1,82 @@
+import bounds.{ size_class };
+import live.{ Update, ALLOC, FREE, RECYCLE };
+import registry.{ Pointer, generation, register, find, retire, claim, release, mutate, validate, contains, reset };
+
+@max_stack(4096)
+@export("C")
+pub fn wh_size_class(bytes: u64) -> usize
+ensures(result <= 32usize && (result == 32usize) == (bytes > 524288u64)) {
+    return size_class(bytes);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_generation() -> u64 can(LockLevel <= 2) {
+    return generation();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_chunk_register(epoch: u64, base: u64) -> u64 can(LockLevel <= 2) {
+    return register(epoch, base);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_chunk_lookup(addr: u64) -> u64 can(LockLevel <= 2) {
+    return find(addr);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_chunk_retire(chunk: u64, base: u64) -> bool can(LockLevel <= 2) {
+    return retire(chunk, base);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_subpage_claim(chunk: u64, addr: u64, cls: usize) -> u64 can(LockLevel <= 2) {
+    return claim(chunk, addr, cls);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_subpage_release(page: u64, addr: u64) -> bool can(LockLevel <= 2) {
+    return release(page, addr);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_validate_ptr(addr: u64) -> Pointer can(LockLevel <= 2) {
+    return validate(addr);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_contains_range(epoch: u64, addr: u64, len: u64) -> bool can(LockLevel <= 2) {
+    return contains(epoch, addr, len);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_slot_alloc(page: u64, addr: u64) -> Update can(LockLevel <= 2) {
+    return mutate(page, addr, ALLOC);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_slot_free(page: u64, addr: u64) -> Update can(LockLevel <= 2) {
+    return mutate(page, addr, FREE);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_slot_recycle(page: u64, addr: u64) -> bool can(LockLevel <= 2) {
+    return mutate(page, addr, RECYCLE).ok;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wh_reset_process(epoch: u64) -> bool can(LockLevel <= 2) {
+    return reset(epoch);
+}

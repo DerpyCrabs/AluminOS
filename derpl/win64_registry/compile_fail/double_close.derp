@@ -1,0 +1,8 @@
+import registry.{ KeyHandleLease };
+
+// DL3102. The first close transfers ownership.
+@max_stack(4096)
+fn twice(own k: KeyHandleLease, close: fn(own KeyHandleLease)) {
+    close(move k);
+    close(move k);
+}

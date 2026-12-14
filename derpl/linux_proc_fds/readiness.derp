@@ -1,0 +1,288 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+pub const FILES: usize = 257usize;
+const LIMIT: usize = 512usize;
+pub const EVENT: u32 = 1u32;
+pub const TIMER: u32 = 2u32;
+pub const EPOLL: u32 = 3u32;
+const MAXVAL: u64 = 18446744073709551614u64;
+const ET: u32 = 0x80000000u32;
+const ONESHOT: u32 = 0x40000000u32;
+const BITS: u32 = 0x201du32;
+
+struct Source {
+    kind: u32 = 0,
+    ready: u32 = 0,
+    value: u64 = 0,
+    interval: u64 = 0,
+    semaphore: bool = false,
+    cursor: usize = 0,
+}
+
+struct Watch {
+    ep: usize = 0,
+    file: usize = 0,
+    fd: usize = 0,
+    mask: u32 = 0,
+    data: u64 = 0,
+    pending: u32 = 0,
+    disabled: bool = false,
+}
+
+struct State { sources: [Source; FILES], watches: [Watch; LIMIT] }
+static IO: IrqOrderedMutex[State, 1] = IrqOrderedMutex::[State, 1].new(State {
+        sources: [Source { ..default }; FILES], watches: [Watch { ..default }; LIMIT],
+    });
+
+const BATCH: usize = 64usize;
+
+@repr(C)
+pub struct Batch { pub events: [u32; BATCH], pub data: [u64; BATCH] }
+
+@max_stack(4096)
+fn interest(mask: u32, ready: u32) -> u32
+ensures(result == (ready & BITS & (mask | 24u32)))
+ensures((result & ~ready) == 0u32) {
+    return ready & BITS & (mask | 24u32);
+}
+
+// The witness is arbitrary and does not influence the search. A successful
+// ADD must find a vacant slot and exclude the key at every visited index.
+@max_stack(4096)
+fn vacant(w: [Watch; LIMIT], key: Watch, witness: usize) -> usize
+requires(key.ep > 0usize && witness < LIMIT)
+ensures(result <= LIMIT)
+ensures(result == LIMIT || w[result].ep == 0usize)
+ensures(result == LIMIT || w[witness].ep != key.ep || w[witness].file != key.file || w[witness].fd != key.fd) {
+    var i = 0usize;
+    var free = LIMIT;
+    let n = LIMIT;
+    while i < n
+    invariant(i <= n && n == LIMIT && free <= n)
+    invariant(free == n || w[free].ep == 0usize)
+    invariant(i <= witness || w[witness].ep != key.ep || w[witness].file != key.file || w[witness].fd != key.fd)
+    decreases(n - i) {
+        let v = w[i];
+        if v.ep == key.ep && v.file == key.file && v.fd == key.fd { return LIMIT; }
+        if free == LIMIT && v.ep == 0usize { free = i; }
+        i += 1usize;
+    }
+    return free;
+}
+
+@max_stack(4096)
+fn insert(inout w: [Watch; LIMIT], key: Watch, witness: usize) -> usize
+requires(key.ep > 0usize && witness < LIMIT)
+ensures(result <= LIMIT)
+ensures(result == LIMIT || (w[result].ep == key.ep && w[result].file == key.file && w[result].fd == key.fd))
+ensures(result == LIMIT || result == witness || w[witness].ep != key.ep || w[witness].file != key.file || w[witness].fd != key.fd) {
+    let i = vacant(w, key, witness);
+    if i < LIMIT { w[i] = key; }
+    return i;
+}
+
+@max_stack(4096)
+pub fn control(ep: usize, file: usize, fd: usize, op: u32, mask: u32, data: u64) -> i32 can(LockLevel <= 1) {
+    if ep == file || op < 1u32 || op > 3u32 { return -22i32; }
+    if op != 2u32 && (mask & ~(BITS | ET | ONESHOT)) != 0u32 { return -22i32; }
+    return IO.with::[i32](|inout s| {
+            if ep == 0usize || ep >= FILES || file == 0usize || file >= FILES { return -9i32; }
+            if s.sources[ep].kind != EPOLL { return -22i32; }
+            if s.sources[file].kind == EPOLL { return -95i32; }
+            let key = Watch { ep: ep, file: file, fd: fd, mask: mask, data: data,
+                pending: interest(mask, s.sources[file].ready), ..default };
+            if op == 1u32 && insert(inout s.watches, key, 0usize) < LIMIT { return 0i32; }
+            for i in 0usize..LIMIT {
+                let v = s.watches[i];
+                if v.ep == ep && v.file == file && v.fd == fd {
+                    if op == 1u32 { return -17i32; }
+                    if op == 2u32 { s.watches[i] = Watch { ..default }; }
+                    else { s.watches[i] = key; }
+                    return 0i32;
+                }
+            }
+            if op == 1u32 { return -28i32; }
+            return -2i32;
+        });
+}
+
+@max_stack(4096)
+fn update(inout s: State, file: usize, bits: u32)
+requires(file > 0usize && file < FILES) {
+    let before = s.sources[file].ready;
+    if bits == before { return; }
+    s.sources[file].ready = bits;
+    for i in 0usize..LIMIT {
+        let v = inout s.watches[i];
+        if v.file == file && !v.disabled {
+            v.pending = (v.pending | interest(v.mask, bits & ~before)) & bits;
+        }
+    }
+}
+
+@max_stack(4096)
+fn deliver(mask: u32, ready: u32, pending: u32, disabled: bool) -> u32
+ensures(result == 0u32 || (!disabled && result == (ready & BITS & (mask | 24u32))))
+ensures(!disabled || result == 0u32)
+ensures((mask & ET) == 0u32 || pending != 0u32 || result == 0u32)
+ensures(disabled || ((mask & ET) != 0u32 && pending == 0u32) || result == (ready & BITS & (mask | 24u32))) {
+    if disabled || ((mask & ET) != 0u32 && pending == 0u32) { return 0u32; }
+    return interest(mask, ready);
+}
+
+// One revolution at most per wait. Level-triggered entries may recur only
+// on a subsequent call. Keep the next cursor after the last delivered item.
+@max_stack(4096)
+pub fn take(ep: usize, maximum: usize, inout out: Batch) -> i32 can(LockLevel <= 1) {
+    return IO.with::[i32](|inout s| {
+            if ep == 0usize || ep >= FILES { return -9i32; }
+            if s.sources[ep].kind != EPOLL || maximum == 0usize { return -22i32; }
+            var i = s.sources[ep].cursor;
+            var count = 0usize;
+            var left = LIMIT;
+            while left > 0usize && count < maximum && count < BATCH
+            invariant(ep > 0usize && ep < FILES && left <= LIMIT && count <= BATCH && count <= maximum)
+            decreases(left) {
+                if i >= LIMIT { i = 0usize; }
+                let v = s.watches[i];
+                if v.ep == ep && v.file < FILES {
+                    let ready = deliver(v.mask, s.sources[v.file].ready, v.pending, v.disabled);
+                    if ready != 0u32 {
+                        out.events[count] = ready;
+                        out.data[count] = v.data;
+                        count += 1usize;
+                        s.watches[i].pending = 0u32;
+                        s.watches[i].disabled = (v.mask & ONESHOT) != 0u32;
+                        s.sources[ep].cursor = i + 1usize;
+                    }
+                }
+                i += 1usize;
+                left -= 1usize;
+            }
+            return count as i32;
+        });
+}
+
+@max_stack(4096)
+pub fn retire(file: usize) can(LockLevel <= 1) {
+    IO.with::[()](|inout s| {
+            if file == 0usize || file >= FILES { return; }
+            for i in 0usize..LIMIT {
+                if s.watches[i].file == file || s.watches[i].ep == file { s.watches[i] = Watch { ..default }; }
+            }
+            s.sources[file] = Source { ..default };
+        });
+}
+
+@max_stack(4096)
+fn event_bits(value: u64) -> u32
+ensures(((result & 1u32) != 0u32) == (value != 0u64))
+ensures(((result & 4u32) != 0u32) == (value < MAXVAL)) {
+    if value == 0u64 { return 4u32; }
+    if value >= MAXVAL { return 1u32; }
+    return 5u32;
+}
+
+@max_stack(4096)
+pub fn init(file: usize, kind: u32, initial: u32, semaphore: bool) can(LockLevel <= 1) {
+    IO.with::[()](|inout s| {
+            if file == 0usize || file >= FILES { return; }
+            var src = Source { kind: kind, ..default };
+            if kind == EVENT {
+                src.semaphore = semaphore;
+                src.value = initial as u64;
+                src.ready = event_bits(src.value);
+            }
+            s.sources[file] = src;
+        });
+}
+
+struct Change { error: i32 = 0, value: u64, read: u64 = 0 }
+
+@max_stack(4096)
+fn counter(value: u64, semaphore: bool, write: bool, amount: u64) -> Change
+requires(value <= MAXVAL)
+ensures(result.value <= MAXVAL)
+ensures(result.error == 0i32 || result.value == value)
+ensures((result.error == -22i32) == (write && amount == u64.MAX))
+ensures((result.error == -11i32) == ((!write && value == 0u64) || (write && amount != u64.MAX && amount > MAXVAL - value)))
+ensures(!write || result.error != 0i32 || result.value == value + amount)
+ensures(write || result.error != 0i32 || (result.read + result.value == value && result.read > 0u64))
+ensures(write || result.error != 0i32 || (semaphore && result.read == 1u64) || (!semaphore && result.value == 0u64)) {
+    if write {
+        if amount == u64.MAX { return Change { value: value, error: -22i32, ..default }; }
+        if amount > MAXVAL - value { return Change { value: value, error: -11i32, ..default }; }
+        return Change { value: value + amount, ..default };
+    }
+    if value == 0u64 { return Change { value: value, error: -11i32, ..default }; }
+    if semaphore { return Change { value: value - 1u64, read: 1u64, ..default }; }
+    return Change { value: 0u64, read: value, ..default };
+}
+
+@max_stack(4096)
+pub fn event_io(file: usize, write: bool, inout amount: u64) -> i32 can(LockLevel <= 1) {
+    return IO.with::[i32](|inout s| {
+            if file == 0usize || file >= FILES { return -9i32; }
+            let src = s.sources[file];
+            if src.kind != EVENT || src.value > MAXVAL { return -22i32; }
+            let c = counter(src.value, src.semaphore, write, amount);
+            if c.error != 0i32 { return c.error; }
+            s.sources[file].value = c.value;
+            if !write { amount = c.read; }
+            update(inout s, file, event_bits(c.value));
+            return 0i32;
+        });
+}
+
+@max_stack(4096)
+pub fn arm(file: usize, deadline: u64, interval: u64, now: u64) -> i32 can(LockLevel <= 1) {
+    return IO.with::[i32](|inout s| {
+            if file == 0usize || file >= FILES { return -9i32; }
+            if s.sources[file].kind != TIMER { return -22i32; }
+            s.sources[file].value = deadline;
+            s.sources[file].interval = interval;
+            update(inout s, file, 0u32);
+            if deadline != 0u64 && now >= deadline { update(inout s, file, 1u32); }
+            return 0i32;
+        });
+}
+
+@max_stack(4096)
+fn elapsed(deadline: u64, interval: u64, now: u64) -> Change
+requires(deadline > 0u64 && now >= deadline)
+ensures(result.read > 0u64)
+ensures(result.value == 0u64 || result.value > now)
+ensures(interval != 0u64 || (result.value == 0u64 && result.read == 1u64))
+ensures(interval == 0u64 || result.read == 1u64 + (now - deadline) / interval) {
+    if interval == 0u64 { return Change { value: 0u64, read: 1u64, ..default }; }
+    let distance = now - deadline;
+    let count = distance / interval + 1u64;
+    let step = interval - distance % interval;
+    if step > u64.MAX - now { return Change { value: 0u64, read: count, ..default }; }
+    return Change { value: now + step, read: count, ..default };
+}
+
+@max_stack(4096)
+pub fn timer(file: usize, now: u64, consume: bool, inout count: u64) -> i32 can(LockLevel <= 1) {
+    return IO.with::[i32](|inout s| {
+            if file == 0usize || file >= FILES { return -9i32; }
+            let src = s.sources[file];
+            if src.kind != TIMER { return -22i32; }
+            if src.value == 0u64 || now < src.value { return -11i32; }
+            let change = elapsed(src.value, src.interval, now);
+            count = change.read;
+            if consume { s.sources[file].value = change.value; update(inout s, file, 0u32); }
+            else { update(inout s, file, 1u32); }
+            return 0i32;
+        });
+}
+
+@max_stack(4096)
+pub fn publish(file: usize, bits: u32) -> i32 can(LockLevel <= 1) {
+    return IO.with::[i32](|inout s| {
+            if file == 0usize || file >= FILES { return -9i32; }
+            if s.sources[file].kind != 0u32 { return -22i32; }
+            update(inout s, file, bits & BITS);
+            return 0i32;
+        });
+}

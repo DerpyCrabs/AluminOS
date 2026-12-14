@@ -1,0 +1,303 @@
+import c_abi.{ bs_surface_create, bs_surface_destroy, bs_surface_info, bs_surface_configure,
+    bs_workspace_switch, bs_input_state, bs_focus, bs_capture, bs_pointer_target, bs_drag_move,
+    bs_release_capture, bs_frame_request, bs_frame_take, bs_present_complete, bs_next_deadline,
+    bs_producer_start, bs_shutdown_begin, bs_producer_join, bs_can_retire_gpu };
+import routing.{ Surface, Seat, hit, reconcile };
+import pacing.{ Damage, union, add_ns, earlier, vsync, merge, empty, complete };
+import barrier.{ N, successor, drained };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn window(workspace: u64) -> Surface {
+    return Surface { workspace: workspace, width: 100u32, height: 80u32, visible: true, csd: true, ..default };
+}
+
+@max_stack(4096)
+fn rect(left: u32) -> Damage {
+    return Damage { left: left, right: 80u32, bottom: 40u32, ..default };
+}
+
+@test
+@max_stack(4096)
+fn missed_refresh_and_saturation() can(Panic) {
+    assert_eq(vsync(100u64, 100u64, 16u64), 116u64);
+    assert_eq(vsync(100u64, 149u64, 16u64), 164u64);
+    assert_eq(vsync(0u64, u64.MAX - 1u64, 10u64), u64.MAX);
+    assert_eq(vsync(0u64, u64.MAX, 1u64), u64.MAX);
+    assert_eq(vsync(1u64, 1u64, u64.MAX), u64.MAX);
+    assert_eq(add_ns(u64.MAX - 1u64, 2u64), u64.MAX);
+    assert_eq(earlier(7u64, 20u64, 5u64), 7u64);
+    assert_eq(earlier(7u64, 20u64, 25u64), 20u64);
+}
+
+@test
+@max_stack(4096)
+fn last_sequence_and_latency() can(Panic) {
+    assert_eq(successor(u64.MAX), 0u64);
+    let f = merge(empty(), u64.MAX - 1u64, 12u64, 9u64, rect(10u32));
+    assert_eq(f.sequence, u64.MAX);
+    assert_eq(complete(f, f.sequence, 1u64, 11u64).sequence, 0u64);
+    assert_eq(complete(f, f.sequence, u64.MAX, 13u64).sequence, 0u64);
+    assert_eq(complete(f, f.sequence, 1u64, u64.MAX).latency_ns, u64.MAX - 9u64);
+}
+
+@test
+@max_stack(4096)
+fn damage_extremes() can(Panic) {
+    let both = union(rect(3u32), Damage { left: 17u32, top: 4u32, right: u32.MAX, bottom: u32.MAX });
+    assert_eq(both.left, 3u32);
+    assert_eq(both.right, u32.MAX);
+    assert_eq(both.bottom, u32.MAX);
+    assert_eq(both.top, 0u32);
+}
+
+@test
+@max_stack(4096)
+fn half_open_hit() can(Panic) {
+    var s = window(1u64);
+    s.x = i32.MIN;
+    s.width = u32.MAX;
+    assert(hit(s, i32.MIN, 0i32));
+    assert(hit(s, i32.MAX - 1i32, 79i32));
+    assert(!hit(s, i32.MAX, 79i32));
+    assert(!hit(s, 0i32, 80i32));
+    assert(!hit(s, 0i32, -1i32));
+}
+
+@test
+@max_stack(4096)
+fn seat_transition() can(Panic) {
+    let prior = Seat { focus: 8u64, capture: 8u64, moving: true, ..default };
+    assert(reconcile(prior, 0u64, 8u64).moving);
+    assert_eq(reconcile(prior, 0u64, 9u64).capture, 0u64);
+    assert_eq(reconcile(prior, 2u64, 8u64).capture, 0u64);
+    assert(!reconcile(prior, 0u64, 0u64).moving);
+}
+
+@test
+@max_stack(4096)
+fn last_producer_blocks_retirement() can(Panic) {
+    var tickets = [0u64; N];
+    assert(!drained(false, tickets, 0usize));
+    tickets[127] = 77u64;
+    assert(!drained(true, tickets, 127usize));
+    tickets[127] = 0u64;
+    assert(drained(true, tickets, 127usize));
+}
+
+@max_stack(4096)
+fn routes() can(Panic, LockLevel <= 2) {
+    var s = window(0u64);
+    assert_eq(bs_surface_create(0u64, s, 10u64), 0u64);
+    assert_eq(bs_surface_create(1u64, s, 0u64), 0u64);
+    let a = bs_surface_create(1u64, s, 10u64);
+    let b = bs_surface_create(2u64, s, 10u64);
+    let c = bs_surface_create(3u64, window(7u64), 10u64);
+    assert(a != 0u64 && b > a && c > b);
+    assert_eq(bs_surface_info(b).owner, 2u64);
+    assert(bs_surface_info(b).surface.csd);
+    assert_eq(bs_input_state().focus, b);
+    assert_eq(bs_pointer_target(17i32, 15i32), b);
+    assert(!bs_focus(c));
+    assert(!bs_capture(a, false));
+    assert(bs_capture(b, true));
+    assert(!bs_capture(b, false));
+    assert(!bs_release_capture(a));
+    assert(bs_drag_move(b, -70i32, -80i32));
+    assert_eq(bs_surface_info(b).surface.x, -70i32);
+    assert_eq(bs_pointer_target(600i32, 700i32), b);
+    s.visible = false;
+    assert(bs_surface_configure(b, s));
+    assert_eq(bs_input_state().capture, 0u64);
+    assert_eq(bs_input_state().focus, a);
+    assert(!bs_drag_move(b, 1i32, 1i32));
+    assert(!bs_focus(b));
+    s.visible = true;
+    assert(bs_surface_configure(b, s));
+    assert(bs_focus(a));
+    assert(bs_surface_info(a).z > bs_surface_info(b).z);
+    assert(bs_capture(a, false));
+    assert(bs_release_capture(a));
+    assert(!bs_release_capture(a));
+    assert(bs_capture(a, true));
+    s.minimized = true;
+    assert(bs_surface_configure(a, s));
+    assert_eq(bs_input_state().focus, b);
+    assert_eq(bs_input_state().capture, 0u64);
+    assert(bs_capture(b, true));
+    let seat = bs_workspace_switch(7u64);
+    assert_eq(seat.focus, c);
+    assert_eq(seat.capture, 0u64);
+    assert_eq(bs_pointer_target(17i32, 15i32), c);
+    assert(bs_capture(c, true));
+    assert(bs_surface_configure(c, window(0u64)));
+    assert_eq(bs_input_state().focus, 0u64);
+    assert_eq(bs_input_state().capture, 0u64);
+    assert_eq(bs_workspace_switch(0u64).focus, c);
+    assert(bs_capture(c, true));
+    assert(bs_surface_destroy(c));
+    assert_eq(bs_input_state().focus, b);
+    assert_eq(bs_input_state().capture, 0u64);
+    assert(!bs_surface_destroy(c));
+    s.minimized = false;
+    s.fullscreen = true;
+    assert(bs_surface_configure(a, s));
+    assert(!bs_capture(a, true));
+    assert(bs_capture(a, false));
+    assert(bs_surface_destroy(a));
+    assert(bs_surface_destroy(b));
+    assert_eq(bs_input_state().focus, 0u64);
+}
+
+@max_stack(4096)
+fn pacing_path() can(Panic, LockLevel <= 2) {
+    let h = bs_surface_create(4u64, window(0u64), 16u64);
+    let other = bs_surface_create(5u64, window(0u64), 8u64);
+    assert_eq(bs_frame_request(h, 100u64, 101u64, rect(8u32)), 0u64);
+    assert_eq(bs_frame_request(h, 100u64, 0u64, rect(80u32)), 0u64);
+    let first = bs_frame_request(h, 100u64, 95u64, rect(20u32));
+    let second = bs_frame_request(h, 102u64, 93u64, rect(3u32));
+    let third = bs_frame_request(other, 103u64, 0u64, rect(33u32));
+    assert(first > 0u64 && first < second && second < third);
+    assert_eq(bs_next_deadline(103u64, 0u64, 40u64), 103u64);
+    let f = bs_frame_take(h, 104u64);
+    assert_eq(f.due, 100u64);
+    assert_eq(f.sequence, second);
+    assert_eq(f.input_ns, 93u64);
+    assert_eq(f.damage.left, 3u32);
+    assert_eq(bs_frame_take(other, 104u64).damage.left, 33u32);
+    assert(!bs_present_complete(other, third, 104u64).sampled);
+    let next = bs_frame_request(h, 106u64, 0u64, rect(24u32));
+    assert(next > third);
+    assert_eq(bs_frame_take(h, 107u64).sequence, 0u64);
+    assert_eq(bs_next_deadline(107u64, 0u64, 4u64), 111u64);
+    assert_eq(bs_present_complete(h, first, 107u64).sequence, 0u64);
+    assert_eq(bs_present_complete(h, second, 103u64).sequence, 0u64);
+    let p = bs_present_complete(h, second, 149u64);
+    assert(p.sampled && p.sequence == second && p.latency_ns == 56u64);
+    assert_eq(bs_present_complete(h, second, 149u64).sequence, 0u64);
+    assert_eq(bs_next_deadline(149u64, 153u64, 40u64), 153u64);
+    assert_eq(bs_next_deadline(149u64, 0u64, 40u64), 164u64);
+    assert_eq(bs_frame_take(h, 163u64).sequence, 0u64);
+    assert_eq(bs_frame_take(h, 164u64).sequence, next);
+    assert_eq(bs_present_complete(h, next, 164u64).sequence, next);
+    assert(bs_frame_request(h, 165u64, 0u64, rect(3u32)) > next);
+    let _ = bs_workspace_switch(1u64);
+    assert_eq(bs_next_deadline(165u64, 0u64, 40u64), 205u64);
+    assert_eq(bs_frame_take(h, 190u64).sequence, 0u64);
+    let _ = bs_workspace_switch(0u64);
+    var smaller = window(0u64);
+    smaller.width = 50u32;
+    assert(bs_surface_configure(h, smaller));
+    assert_eq(bs_frame_take(h, 190u64).sequence, 0u64);
+    assert_eq(bs_frame_request(h, 191u64, 0u64, rect(2u32)), 0u64);
+    assert(bs_surface_destroy(h));
+    assert(bs_surface_destroy(other));
+    assert_eq(bs_next_deadline(u64.MAX - 1u64, 0u64, 4u64), u64.MAX);
+}
+
+struct Paint { h: u64, x: u32 }
+
+@max_stack(4096)
+fn paint(own job: Paint) can(LockLevel <= 2) {
+    let _ = bs_frame_request(job.h, 100u64, job.x as u64, rect(job.x));
+}
+
+@max_stack(4096)
+fn parallel_paints() can(Panic, LockLevel <= 2, Block, Alloc) {
+    let h = bs_surface_create(1u64, window(0u64), 1u64);
+    var group = ThreadGroup.new();
+    for x in 3u32..7u32 {
+        match group.start::[Paint](Paint { h: h, x: x }, paint) {
+            Ok(_) => {},
+            Err(_) => panic("paint worker"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    let f = bs_frame_take(h, 101u64);
+    assert_eq(f.damage.left, 3u32);
+    assert_eq(f.input_ns, 3u64);
+    assert(bs_surface_destroy(h));
+}
+
+@max_stack(4096)
+fn capacity() can(Panic, LockLevel <= 2) {
+    var ids = [0u64; N];
+    for i in 0usize..N {
+        ids[i] = bs_surface_create(1u64, window(0u64), 10u64);
+        assert(ids[i] != 0u64);
+    }
+    assert_eq(bs_surface_create(1u64, window(0u64), 10u64), 0u64);
+    assert(bs_surface_destroy(ids[0]));
+    let replacement = bs_surface_create(1u64, window(0u64), 10u64);
+    assert(replacement > ids[127]);
+    assert(!bs_focus(ids[0]));
+    assert_eq(bs_surface_info(ids[0]).owner, 0u64);
+    assert(bs_surface_destroy(replacement));
+    assert_eq(bs_input_state().focus, ids[127]);
+    for i in 1usize..N { assert(bs_surface_destroy(ids[i])); }
+}
+
+static ACCEPTED: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn acknowledge(own ticket: u64) can(LockLevel <= 1) {
+    if bs_producer_join(ticket) { let _ = ACCEPTED.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@max_stack(4096)
+fn racing_joins(ticket: u64) can(Panic, LockLevel <= 1, Alloc, Block) {
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        match group.start::[u64](ticket, acknowledge) {
+            Ok(_) => {},
+            Err(_) => panic("join worker"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(ACCEPTED.load(Ordering.Acquire), 1u32);
+}
+
+// One irreversible boot session. Keep all users of the static table in
+// this test so the suite never depends on test order or a reset backdoor.
+@test
+@max_stack(4096)
+fn boot_to_retirement() can(Panic, LockLevel <= 2, Alloc, Block) {
+    routes();
+    pacing_path();
+    parallel_paints();
+    capacity();
+    assert(!bs_can_retire_gpu());
+    let old = bs_producer_start();
+    assert(bs_producer_join(old));
+    let a = bs_producer_start();
+    let b = bs_producer_start();
+    assert(old < a && a < b);
+    var tickets = [0u64; N];
+    for i in 2usize..N {
+        tickets[i] = bs_producer_start();
+        assert(tickets[i] > b);
+    }
+    assert_eq(bs_producer_start(), 0u64);
+    let h = bs_surface_create(9u64, window(0u64), 1u64);
+    assert(bs_capture(h, true));
+    bs_shutdown_begin();
+    bs_shutdown_begin();
+    assert_eq(bs_input_state().focus, 0u64);
+    assert_eq(bs_input_state().capture, 0u64);
+    assert_eq(bs_pointer_target(1i32, 1i32), 0u64);
+    assert_eq(bs_producer_start(), 0u64);
+    assert_eq(bs_surface_create(9u64, window(0u64), 1u64), 0u64);
+    assert_eq(bs_frame_request(h, 101u64, 100u64, rect(3u32)), 0u64);
+    assert(!bs_focus(h));
+    assert(bs_surface_destroy(h));
+    assert(!bs_producer_join(old));
+    assert(!bs_producer_join(0u64));
+    assert(!bs_can_retire_gpu());
+    racing_joins(b);
+    for i in 2usize..N { assert(bs_producer_join(tickets[i])); }
+    assert(!bs_producer_join(b));
+    assert(!bs_can_retire_gpu());
+    assert(bs_producer_join(a));
+    assert(bs_can_retire_gpu());
+}

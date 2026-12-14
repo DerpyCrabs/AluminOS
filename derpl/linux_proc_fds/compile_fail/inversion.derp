@@ -1,0 +1,9 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ lpf_fd_dup };
+static LOW: IrqOrderedMutex[usize, 1] = IrqOrderedMutex::[usize, 1].new(0usize);
+
+// DL4005. Readiness cannot acquire the descriptor lock.
+@max_stack(4096)
+fn invert() -> i32 can(LockLevel <= 2) {
+    return LOW.with::[i32](|inout fd| { return lpf_fd_dup(0usize, fd, 0usize, false); });
+}

@@ -1,0 +1,135 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import rules.{ WATCHES, advance };
+
+// The event stays in its original slot between firing and pop. A full
+// table can reject registration, but cannot reject a signal.
+struct Watch {
+    pid: u32 = 0u32,
+    hkey: u64 = 0u64,
+    node: usize = 0usize,
+    filter: u32 = 0u32,
+    subtree: bool = false,
+    event: u64 = 0u64,
+    gen: u64 = 0u64,
+    ready: bool = false,
+}
+struct List { slots: [Watch; WATCHES], used: usize, last: u64 }
+static EVENTS: IrqOrderedMutex[List, 1] =
+IrqOrderedMutex::[List, 1].new(List { slots: [Watch { ..default }; WATCHES], used: 0usize, last: 0u64 });
+
+@max_stack(4096)
+pub fn valid(filter: u32, event: u64) -> bool
+ensures(result == (event != 0u64 && (filter & 15u32) != 0u32 && (filter & ~0x1000000fu32) == 0u32)) {
+    return event != 0u64 && (filter & 15u32) != 0u32 && (filter & ~0x1000000fu32) == 0u32;
+}
+
+@max_stack(4096)
+pub fn arm(pid: u32, h: u64, node: usize, subtree: bool, filter: u32, event: u64) -> u64 can(LockLevel <= 1) {
+    return EVENTS.with::[u64](|inout q| {
+            if q.last == u64.MAX { return 0u64; }
+            for i in 0usize..WATCHES {
+                if q.slots[i].event == 0u64 {
+                    q.last = advance(q.last);
+                    q.slots[i] = Watch { pid: pid, hkey: h, node: node, subtree: subtree, filter: filter, event: event, gen: q.last, ..default };
+                    if i >= q.used { q.used = i + 1usize; }
+                    return q.last;
+                }
+            }
+            return 0u64;
+        });
+}
+
+@max_stack(4096)
+pub fn matches(filter: u32, change: u32, same: bool, subtree: bool, below: bool, removed: bool) -> bool
+ensures(result == (removed || ((filter & change) != 0u32 && (same || (subtree && below)))))
+ensures(removed || same || subtree || !result) {
+    return removed || ((filter & change) != 0u32 && (same || (subtree && below)));
+}
+
+// Each transition conserves the original event, either in the slot or
+// in the consumer's result. The vacant state absorbs late hits.
+struct Step { event: u64, ready: bool, signal: u64 }
+
+@max_stack(4096)
+fn step(event: u64, ready: bool, hit: bool, drain: bool) -> Step
+ensures(result.ready == (event != 0u64 && (ready || hit) && !drain))
+ensures((result.signal != 0u64) == (event != 0u64 && (ready || hit) && drain))
+ensures((result.signal == 0u64 && result.event == event) || (result.event == 0u64 && result.signal == event))
+ensures(!result.ready || result.event != 0u64) {
+    if event != 0u64 && (ready || hit) {
+        if drain { return Step { event: 0u64, ready: false, signal: event }; }
+        return Step { event: event, ready: true, signal: 0u64 };
+    }
+    return Step { event: event, ready: false, signal: 0u64 };
+}
+
+// Arbitrary repeated hits, including close after mutation, before and
+// after the first pop cannot result in a second signal.
+@max_stack(4096)
+pub fn once(event: u64, again: bool, late: bool) -> bool
+requires(event != 0u64)
+ensures(result) {
+    let a = step(event, false, true, false);
+    let b = step(a.event, a.ready, again, false);
+    let c = step(b.event, b.ready, false, true);
+    let d = step(c.event, c.ready, late, true);
+    return a.signal == 0u64 && b.signal == 0u64 && c.signal == event && d.signal == 0u64;
+}
+
+// Held below the tree lock. Closure observes the pre-unlink ancestry.
+@max_stack(4096)
+pub fn fire(hit: scoped fn(usize, bool, u32) -> bool) can(LockLevel <= 1) {
+    EVENTS.with::[()](|inout q| {
+            for i in 0usize..WATCHES {
+                if i >= q.used { break; }
+                let w = q.slots[i];
+                if w.event != 0u64 && !w.ready {
+                    q.slots[i].ready = step(w.event, w.ready, hit(w.node, w.subtree, w.filter), false).ready;
+                }
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn closing(pid: u32, h: u64) can(LockLevel <= 1) {
+    EVENTS.with::[()](|inout q| {
+            for i in 0usize..WATCHES {
+                if i >= q.used { break; }
+                let w = inout q.slots[i];
+                w.ready = step(w.event, w.ready, w.pid == pid && (h == 0u64 || h == w.hkey), false).ready;
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn empty() -> bool can(LockLevel <= 1) {
+    return EVENTS.with::[bool](|inout q| {
+            for i in 0usize..WATCHES {
+                if i >= q.used { break; }
+                if q.slots[i].event != 0u64 { return false; }
+            }
+            return true;
+        });
+}
+
+// Oldest ready registration first, even if a low slot keeps rearming.
+@max_stack(4096)
+pub fn pop() -> u64 can(LockLevel <= 1) {
+    return EVENTS.with::[u64](|inout q| {
+            var index = WATCHES;
+            var oldest = u64.MAX;
+            for i in 0usize..WATCHES {
+                if i >= q.used { break; }
+                let w = q.slots[i];
+                if w.ready && w.gen <= oldest {
+                    index = i;
+                    oldest = w.gen;
+                }
+            }
+            if index >= WATCHES { return 0u64; }
+            let w = q.slots[index];
+            let out = step(w.event, w.ready, false, true);
+            q.slots[index] = Watch { event: out.event, ready: out.ready, ..default };
+            return out.signal;
+        });
+}

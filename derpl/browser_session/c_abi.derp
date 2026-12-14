@@ -1,0 +1,367 @@
+import std.kernel.sync.{ IrqLinearOrderedMutex };
+import barrier.{ N, successor, start, join, close_gate, ready };
+import routing.{ Surface, Seat, eligible, hit, reconcile, select_top };
+import pacing.{ Damage, Frame, Presentation, empty, merge, complete, add_ns, earlier, vsync };
+
+pub linear struct SurfaceLease { handle: u64, owner: u64 }
+enum Slot { Empty, Live(SurfaceLease) }
+
+@repr(C)
+pub struct Info {
+    pub owner: u64 = 0,
+    pub z: u64 = 0,
+    pub surface: Surface,
+}
+
+struct Track {
+    queued: Frame,
+    flight: Frame,
+    period: u64 = 0,
+    next: u64 = 0,
+    submitted: u64 = 0,
+    presented: u64 = 0,
+}
+
+struct Session {
+    slots: [Slot; N],
+    surfaces: [Surface; N],
+    z: [u64; N],
+    tracks: [Track; N],
+    seat: Seat,
+    serial: u64,
+    sequence: u64,
+    stopping: bool,
+}
+
+impl Session {
+    pub fn dispose(own self) requires(self.serial == 0u64) {
+        let Session { slots, surfaces: _, z: _, tracks: _, seat: _, serial: _, sequence: _, stopping: _ } = move self;
+        for slot in move slots {
+            if let Slot.Live(lease) = move slot {
+                let SurfaceLease { handle: _, owner: _ } = move lease;
+            }
+        }
+    }
+}
+
+static SESSION: IrqLinearOrderedMutex[Session, 2] = IrqLinearOrderedMutex::[Session, 2].new(Session {
+        slots: [Slot.Empty; N], surfaces: [Surface { ..default }; N], z: [0u64; N],
+        tracks: [Track { queued: Frame { damage: Damage { ..default }, ..default },
+            flight: Frame { damage: Damage { ..default }, ..default }, ..default }; N],
+        seat: Seat { ..default }, serial: 0u64, sequence: 0u64, stopping: false,
+    });
+
+@max_stack(4096)
+fn find(s: Session, h: u64) -> usize
+ensures(result <= N) {
+    for i in 0usize..N {
+        if let Slot.Live(w) = s.slots[i] {
+            if w.handle == h { return i; }
+        }
+    }
+    return N;
+}
+
+@max_stack(4096)
+fn handle(s: Session, i: usize) -> u64
+ensures(i < N || result == 0u64) {
+    if i < N {
+        if let Slot.Live(w) = s.slots[i] { return w.handle; }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+fn repair(inout s: Session, workspace: u64) {
+    let i = select_top(s.surfaces, s.z, workspace, 0usize);
+    let top = if s.stopping { 0u64 } else { handle(s, i) };
+    s.seat = reconcile(s.seat, workspace, top);
+}
+
+@max_stack(4096)
+fn insert(inout s: Session, owner: u64, surface: Surface, period: u64) -> u64 {
+    if s.stopping || owner == 0u64 || period == 0u64 || surface.width == 0u32 || surface.height == 0u32 { return 0u64; }
+    let h = successor(s.serial);
+    if h == 0u64 { return 0u64; }
+    for i in 0usize..N {
+        let slot = inout s.slots[i];
+        match move slot {
+            Slot.Live(w) => { slot = Slot.Live(move w); },
+            Slot.Empty => {
+                slot = Slot.Live(SurfaceLease { handle: h, owner: owner });
+                s.serial = h;
+                s.z[i] = h;
+                s.surfaces[i] = surface;
+                s.tracks[i] = Track { queued: empty(), flight: empty(), period: period, ..default };
+                return h;
+            },
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_surface_create(owner: u64, surface: Surface, period_ns: u64) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            let h = insert(inout s, owner, surface, period_ns);
+            let workspace = s.seat.workspace;
+            if h != 0u64 { repair(inout s, workspace); }
+            return h;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_surface_info(h: u64) -> Info can(LockLevel <= 2) {
+    return SESSION.with::[Info](|inout s| {
+            let i = find(s, h);
+            if i < N {
+                if let Slot.Live(w) = s.slots[i] {
+                    return Info { owner: w.owner, z: s.z[i], surface: s.surfaces[i] };
+                }
+            }
+            return Info { surface: Surface { ..default }, ..default };
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_surface_configure(h: u64, surface: Surface) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, h);
+            if s.stopping || i >= N || surface.width == 0u32 || surface.height == 0u32 { return false; }
+            let old = s.surfaces[i];
+            if old.width != surface.width || old.height != surface.height {
+                s.tracks[i].queued = empty();
+            }
+            s.surfaces[i] = surface;
+            let workspace = s.seat.workspace;
+            repair(inout s, workspace);
+            if surface.fullscreen && s.seat.capture == h && s.seat.moving {
+                s.seat.capture = 0u64;
+                s.seat.moving = false;
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn remove(inout s: Session, i: usize) -> bool
+requires(i < N) {
+    let slot = inout s.slots[i];
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Live(w) => {
+            let SurfaceLease { handle: _, owner: _ } = move w;
+            slot = Slot.Empty;
+        },
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_surface_destroy(h: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, h);
+            if i >= N { return false; }
+            if !remove(inout s, i) { return false; }
+            s.z[i] = 0u64;
+            s.surfaces[i] = Surface { ..default };
+            s.tracks[i] = Track { queued: empty(), flight: empty(), ..default };
+            let workspace = s.seat.workspace;
+            repair(inout s, workspace);
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_workspace_switch(workspace: u64) -> Seat can(LockLevel <= 2) {
+    return SESSION.with::[Seat](|inout s| {
+            if !s.stopping { repair(inout s, workspace); }
+            return s.seat;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_input_state() -> Seat can(LockLevel <= 2) {
+    return SESSION.with::[Seat](|inout s| { return s.seat; });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_focus(h: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            let i = find(s, h);
+            if s.stopping || i >= N || !eligible(s.surfaces[i], s.seat.workspace) { return false; }
+            if s.seat.focus == h { return true; }
+            let z = successor(s.serial);
+            if z == 0u64 { return false; }
+            s.serial = z;
+            s.z[i] = z;
+            s.seat = reconcile(s.seat, s.seat.workspace, h);
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_pointer_target(x: i32, y: i32) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            if s.stopping { return 0u64; }
+            if s.seat.capture != 0u64 { return s.seat.capture; }
+            var high = 0u64;
+            var best = N;
+            for i in 0usize..N {
+                if s.z[i] > high && eligible(s.surfaces[i], s.seat.workspace) && hit(s.surfaces[i], x, y) {
+                    best = i;
+                    high = s.z[i];
+                }
+            }
+            return handle(s, best);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_capture(h: u64, moving: bool) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            if s.stopping || s.seat.focus != h || s.seat.capture != 0u64 { return false; }
+            let i = find(s, h);
+            if i >= N || (moving && s.surfaces[i].fullscreen) { return false; }
+            s.seat.capture = h;
+            s.seat.moving = moving;
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_drag_move(h: u64, x: i32, y: i32) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            if !s.seat.moving || s.seat.capture != h { return false; }
+            let i = find(s, h);
+            if i >= N { return false; }
+            s.surfaces[i].x = x;
+            s.surfaces[i].y = y;
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_release_capture(h: u64) -> bool can(LockLevel <= 2) {
+    return SESSION.with::[bool](|inout s| {
+            if h == 0u64 || s.seat.capture != h { return false; }
+            s.seat.capture = 0u64;
+            s.seat.moving = false;
+            return true;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_producer_start() -> u64 can(LockLevel <= 1) { return start(); }
+
+@max_stack(4096)
+@export("C")
+pub fn bs_shutdown_begin() can(LockLevel <= 2) {
+    SESSION.with::[()](|inout s| {
+            s.stopping = true;
+            s.seat = Seat { workspace: s.seat.workspace, ..default };
+            close_gate();
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_producer_join(ticket: u64) -> bool can(LockLevel <= 1) { return join(ticket); }
+
+@max_stack(4096)
+@export("C")
+pub fn bs_can_retire_gpu() -> bool can(LockLevel <= 1) { return ready(); }
+
+// A pending request may be superseded, but a submitted frame is immutable.
+// Acknowledge only its exact sequence. New damage then survives completion.
+@max_stack(4096)
+@export("C")
+pub fn bs_frame_request(h: u64, now: u64, input_ns: u64, damage: Damage) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            let i = find(s, h);
+            if s.stopping || i >= N || !eligible(s.surfaces[i], s.seat.workspace) || input_ns > now { return 0u64; }
+            if damage.left >= damage.right || damage.top >= damage.bottom ||
+            damage.right > s.surfaces[i].width || damage.bottom > s.surfaces[i].height { return 0u64; }
+            let last = s.sequence;
+            let prior = s.tracks[i].queued;
+            if last == u64.MAX || prior.sequence > last { return 0u64; }
+            var due = s.tracks[i].next;
+            if prior.sequence != 0u64 { due = prior.due; }
+            else if due < now { due = now; }
+            let frame = merge(prior, last, due, input_ns, damage);
+            s.sequence = frame.sequence;
+            s.tracks[i].queued = frame;
+            return frame.sequence;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_next_deadline(now: u64, renderer: u64, poll_ns: u64) -> u64 can(LockLevel <= 2) {
+    return SESSION.with::[u64](|inout s| {
+            var due = add_ns(now, poll_ns);
+            if s.stopping { return due; }
+            if renderer != 0u64 { due = earlier(now, due, renderer); }
+            var i = 0usize;
+            let limit = N;
+            while i < limit
+            invariant(i <= limit && limit == N && due >= now)
+            decreases(limit - i) {
+                if s.tracks[i].queued.sequence != 0u64 && s.tracks[i].flight.sequence == 0u64 &&
+                eligible(s.surfaces[i], s.seat.workspace) {
+                    due = earlier(now, due, s.tracks[i].queued.due);
+                }
+                i += 1usize;
+            }
+            return due;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_frame_take(h: u64, now: u64) -> Frame can(LockLevel <= 2) {
+    return SESSION.with::[Frame](|inout s| {
+            let i = find(s, h);
+            if s.stopping || i >= N || !eligible(s.surfaces[i], s.seat.workspace) { return empty(); }
+            let t = inout s.tracks[i];
+            let f = t.queued;
+            if t.flight.sequence != 0u64 || f.sequence <= t.presented || now < f.due || now < f.input_ns { return empty(); }
+            t.flight = f;
+            t.submitted = now;
+            t.queued = empty();
+            return f;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn bs_present_complete(h: u64, sequence: u64, now: u64) -> Presentation can(LockLevel <= 2) {
+    return SESSION.with::[Presentation](|inout s| {
+            let i = find(s, h);
+            if i >= N { return Presentation { ..default }; }
+            let t = inout s.tracks[i];
+            let f = t.flight;
+            let period = t.period;
+            if now < t.submitted || now < f.due || period == 0u64 { return Presentation { ..default }; }
+            let result_frame = complete(f, sequence, t.presented, now);
+            if result_frame.sequence != 0u64 {
+                t.presented = result_frame.sequence;
+                t.flight = empty();
+                t.next = vsync(f.due, now, period);
+                if t.queued.sequence != 0u64 && t.queued.due < t.next { t.queued.due = t.next; }
+            }
+            return result_frame;
+        });
+}

@@ -1,0 +1,352 @@
+import c_abi.{ lpf_fd_alloc, lpf_fd_info, lpf_fd_dup, lpf_fd_dup2, lpf_fd_dup3, lpf_fd_close, lpf_fd_exec_cloexec, lpf_fd_drain, lpf_fd_fork, lpf_fd_set_cloexec, lpf_epoll_ctl, lpf_epoll_wait, lpf_fd_ready, lpf_eventfd_write, lpf_eventfd_read, lpf_timerfd_set, lpf_timerfd_poll, lpf_clone, lpf_exit_group, lpf_thread_exiting, lpf_thread_exit, lpf_wait4 };
+import descriptors.{ Closed };
+import readiness.{ Batch, EVENT, TIMER, EPOLL };
+import std.linux.thread.{ ThreadGroup };
+
+const T: usize = 0usize;
+const E: usize = 0usize;
+const A: usize = 1usize;
+const B: usize = 2usize;
+const ET: u32 = 0x80000000u32;
+const ONE: u32 = 0x40000000u32;
+const MAXVAL: u64 = 18446744073709551614u64;
+
+@max_stack(4096)
+fn drain(table: usize) -> i32 can(LockLevel <= 2) {
+    var list = Closed { ids: [0u32; 256] };
+    return lpf_fd_drain(table, inout list);
+}
+
+@max_stack(4096)
+fn setup(kind: u32, semaphore: bool) can(LockLevel <= 2, Panic) {
+    assert_eq(lpf_fd_alloc(T, 10usize, false, EPOLL, 0u32, false), 0i32);
+    assert_eq(lpf_fd_alloc(T, 11usize, false, kind, 0u32, semaphore), 1i32);
+}
+
+@test
+@max_stack(4096)
+fn bounds_lowest_and_reuse() can(LockLevel <= 2, Panic) {
+    var last = 0u32;
+    assert_eq(lpf_fd_alloc(16usize, A, false, EVENT, 0u32, false), -22i32);
+    assert_eq(lpf_fd_alloc(T, 257usize, false, EVENT, 0u32, false), -22i32);
+    assert_eq(lpf_fd_alloc(T, A, true, EVENT, 3u32, false), 0i32);
+    assert_eq(lpf_fd_alloc(T, A, true, EVENT, 3u32, false), -17i32);
+    assert_eq(lpf_fd_dup(T, E, 256usize, true), -22i32);
+    assert_eq(lpf_fd_dup(T, E, 255usize, true), 255i32);
+    assert_eq(lpf_fd_dup(T, E, 255usize, false), -24i32);
+    assert_eq(lpf_fd_dup2(T, E, 256usize, inout last), -9i32);
+    assert_eq(lpf_fd_dup(T, E, A, false), 1i32);
+    assert_eq(lpf_fd_dup(T, E, E, false), 2i32);
+    assert_eq(lpf_fd_close(T, A, inout last), 0i32);
+    assert_eq(last, 0u32);
+    assert_eq(lpf_fd_dup(T, E, E, true), 1i32);
+    assert_eq(lpf_fd_info(T, A).refs, 4usize);
+    assert_eq(drain(T), 1i32);
+    assert_eq(lpf_fd_close(T, A, inout last), -9i32);
+}
+
+@test
+@max_stack(4096)
+fn dup_flags_and_atomic_replacement() can(LockLevel <= 2, Panic) {
+    setup(EVENT, false);
+    var last = 0u32;
+    assert_eq(lpf_fd_set_cloexec(T, A, true), 0i32);
+    assert_eq(lpf_fd_dup2(T, A, A, inout last), 1i32);
+    assert(lpf_fd_info(T, A).clo);
+    assert_eq(lpf_fd_dup3(T, A, A, 0u32, inout last), -22i32);
+    assert_eq(lpf_fd_dup3(T, A, E, 1u32, inout last), -22i32);
+    assert_eq(lpf_fd_dup2(T, B, E, inout last), -9i32);
+    assert_eq(lpf_fd_info(T, E).file, 10usize);
+    assert_eq(lpf_fd_dup2(T, A, E, inout last), 0i32);
+    assert_eq(last, 10u32);
+    assert(!lpf_fd_info(T, E).clo);
+    assert_eq(lpf_fd_dup3(T, A, E, 0x80000u32, inout last), 0i32);
+    assert_eq(last, 0u32);
+    assert(lpf_fd_info(T, E).clo);
+    assert_eq(lpf_fd_info(T, E).refs, 2usize);
+    assert_eq(drain(T), 1i32);
+}
+
+@test
+@max_stack(4096)
+fn fork_exec_close_batch() can(LockLevel <= 2, Panic) {
+    setup(EVENT, false);
+    assert_eq(lpf_fd_set_cloexec(T, E, true), 0i32);
+    assert_eq(lpf_fd_dup(T, A, B, true), 2i32);
+    assert_eq(lpf_fd_fork(T, A), 0i32);
+    assert_eq(lpf_fd_fork(T, A), -16i32);
+    assert_eq(lpf_fd_info(A, A).refs, 4usize);
+    var list = Closed { ids: [0u32; 256] };
+    assert_eq(lpf_fd_exec_cloexec(A, inout list), 0i32);
+    assert_eq(lpf_fd_info(A, E).file, 0usize);
+    assert_eq(lpf_fd_info(A, B).file, 0usize);
+    assert_eq(lpf_fd_info(A, A).refs, 3usize);
+    assert_eq(lpf_fd_exec_cloexec(T, inout list), 1i32);
+    assert_eq(list.ids[0], 10u32);
+    assert_eq(lpf_fd_exec_cloexec(T, inout list), 0i32);
+    assert_eq(drain(T), 0i32);
+    assert_eq(drain(A), 1i32);
+}
+
+@test
+@max_stack(4096)
+fn epoll_ctl_level_and_rearm() can(LockLevel <= 2, Panic) {
+    setup(0u32, false);
+    var out = Batch { events: [0u32; 64], data: [0u64; 64] };
+    assert_eq(lpf_epoll_ctl(T, E, 2u32, A, 0u32, 0u64), -2i32);
+    assert_eq(lpf_epoll_ctl(T, E, 3u32, A, 0u32, 0u64), -2i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, E, 1u32, 0u64), -22i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, B, 1u32, 0u64), -9i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, 0x2000u32, 44u64), 0i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, 1u32, 88u64), -17i32);
+    assert_eq(lpf_fd_ready(T, A, 0x2019u32), 0i32);
+    for i in 0usize..2usize {
+        assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+        assert_eq(out.events[0], 0x2018u32);
+        assert_eq(out.data[0], 44u64);
+    }
+    for i in 0usize..2usize {
+        assert_eq(lpf_epoll_ctl(T, E, 3u32, A, ONE | ET | 1u32, 12u64), 0i32);
+        assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+        assert_eq(out.data[0], 12u64);
+        assert_eq(lpf_fd_ready(T, A, 0u32), 0i32);
+        assert_eq(lpf_fd_ready(T, A, 1u32), 0i32);
+        assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 0i32);
+    }
+    assert_eq(lpf_epoll_ctl(T, E, 2u32, A, 0u32, 0u64), 0i32);
+    assert_eq(lpf_epoll_ctl(T, E, 2u32, A, 0u32, 0u64), -2i32);
+    assert_eq(drain(T), 2i32);
+}
+
+@test
+@max_stack(4096)
+fn aliases_survive_fd_reuse_until_final_close() can(LockLevel <= 2, Panic) {
+    setup(EVENT, false);
+    var out = Batch { events: [0u32; 64], data: [0u64; 64] };
+    var last = 0u32;
+    assert_eq(lpf_fd_dup(T, A, E, false), 2i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, 1u32, 11u64), 0i32);
+    assert_eq(lpf_fd_close(T, A, inout last), 0i32);
+    assert_eq(last, 0u32);
+    assert_eq(lpf_fd_alloc(T, 12usize, false, EVENT, 1u32, false), 1i32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 0i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, 1u32, 12u64), 0i32);
+    assert_eq(lpf_eventfd_write(T, B, 9u64), 0i32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    let first = out.data[0];
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    assert(first != out.data[0] && first + out.data[0] == 23u64);
+    assert_eq(lpf_fd_close(T, B, inout last), 0i32);
+    assert_eq(last, 11u32);
+    assert_eq(lpf_fd_alloc(T, 11usize, false, EVENT, 1u32, false), 2i32);
+    for i in 0usize..2usize {
+        assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+        assert_eq(out.data[0], 12u64);
+    }
+    assert_eq(drain(T), 3i32);
+}
+
+@test
+@max_stack(4096)
+fn eventfd_capacity_and_edges() can(LockLevel <= 2, Panic) {
+    setup(EVENT, false);
+    var out = Batch { events: [0u32; 64], data: [0u64; 64] };
+    var val = 99u64;
+    assert_eq(lpf_eventfd_read(T, A, inout val), -11i32);
+    assert_eq(val, 99u64);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, ET | 5u32, 0u64), 0i32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    assert_eq(out.events[0], 4u32);
+    assert_eq(lpf_eventfd_write(T, A, u64.MAX), -22i32);
+    assert_eq(lpf_eventfd_write(T, A, MAXVAL), 0i32);
+    assert_eq(lpf_eventfd_write(T, A, 1u64), -11i32);
+    assert_eq(lpf_eventfd_write(T, A, 0u64), 0i32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    assert_eq(out.events[0], 1u32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 0i32);
+    assert_eq(lpf_eventfd_read(T, A, inout val), 0i32);
+    assert_eq(val, MAXVAL);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    assert_eq(out.events[0], 4u32);
+    assert_eq(drain(T), 2i32);
+}
+
+@test
+@max_stack(4096)
+fn semaphore_and_alias_share_balance() can(LockLevel <= 2, Panic) {
+    setup(EVENT, true);
+    assert_eq(lpf_fd_dup(T, A, B, false), 2i32);
+    assert_eq(lpf_eventfd_write(T, A, 2u64), 0i32);
+    var val = 0u64;
+    assert_eq(lpf_eventfd_read(T, B, inout val), 0i32);
+    assert_eq(val, 1u64);
+    assert_eq(lpf_eventfd_read(T, A, inout val), 0i32);
+    assert_eq(val, 1u64);
+    assert_eq(lpf_eventfd_read(T, A, inout val), -11i32);
+    assert_eq(drain(T), 2i32);
+}
+
+@test
+@max_stack(4096)
+fn timer_catchup_oneshot_and_time_horizon() can(LockLevel <= 2, Panic) {
+    setup(TIMER, false);
+    var count = 0u64;
+    var out = Batch { events: [0u32; 64], data: [0u64; 64] };
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, ET | 1u32, 5u64), 0i32);
+    assert_eq(lpf_timerfd_set(T, A, 10u64, 3u64, 0u64), 0i32);
+    assert_eq(lpf_timerfd_poll(T, A, 9u64, false, inout count), -11i32);
+    assert_eq(lpf_timerfd_poll(T, A, 10u64, false, inout count), 0i32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    assert_eq(lpf_timerfd_poll(T, A, 20u64, true, inout count), 0i32);
+    assert_eq(count, 4u64);
+    assert_eq(lpf_timerfd_poll(T, A, 21u64, true, inout count), -11i32);
+    assert_eq(lpf_timerfd_poll(T, A, 22u64, true, inout count), 0i32);
+    assert_eq(count, 1u64);
+    assert_eq(lpf_timerfd_set(T, A, 30u64, 0u64, 31u64), 0i32);
+    assert_eq(lpf_epoll_wait(T, E, 1usize, inout out), 1i32);
+    assert_eq(lpf_timerfd_poll(T, A, 40u64, true, inout count), 0i32);
+    assert_eq(count, 1u64);
+    assert_eq(lpf_timerfd_poll(T, A, 41u64, true, inout count), -11i32);
+    assert_eq(lpf_timerfd_set(T, A, 1u64, 1u64, 1u64), 0i32);
+    assert_eq(lpf_timerfd_poll(T, A, u64.MAX, true, inout count), 0i32);
+    assert_eq(count, u64.MAX);
+    assert_eq(lpf_timerfd_poll(T, A, u64.MAX, true, inout count), -11i32);
+    assert_eq(drain(T), 2i32);
+}
+
+@test
+@max_stack(4096)
+fn group_exit_first_status_and_last_worker() can(LockLevel <= 3, Panic) {
+    var status = 123u32;
+    assert_eq(lpf_clone(1i32, 10i32, false), 10i32);
+    assert_eq(lpf_clone(10i32, 11i32, true), 11i32);
+    assert_eq(lpf_clone(1i32, 11i32, false), -11i32);
+    assert_eq(lpf_thread_exiting(10i32, 11i32), 0i32);
+    assert_eq(lpf_wait4(1i32, 11i32, 1u32, inout status), -10i32);
+    assert_eq(lpf_exit_group(10i32, 0u32), 0i32);
+    assert_eq(lpf_exit_group(10i32, 99u32), 0i32);
+    assert_eq(lpf_thread_exiting(10i32, 11i32), 1i32);
+    assert_eq(lpf_clone(10i32, 12i32, true), -3i32);
+    assert_eq(lpf_thread_exit(10i32, 10i32, 77u32), 0i32);
+    assert_eq(lpf_thread_exit(10i32, 10i32, 77u32), -3i32);
+    assert_eq(lpf_wait4(1i32, -1i32, 1u32, inout status), 0i32);
+    assert_eq(lpf_wait4(1i32, 10i32, 0u32, inout status), -11i32);
+    assert_eq(status, 123u32);
+    assert_eq(lpf_thread_exit(10i32, 11i32, 7u32), 1i32);
+    assert_eq(lpf_thread_exit(10i32, 11i32, 8u32), -3i32);
+    assert_eq(lpf_wait4(1i32, -1i32, 0u32, inout status), 10i32);
+    assert_eq(status, 0u32);
+    assert_eq(lpf_wait4(1i32, 10i32, 1u32, inout status), -10i32);
+}
+
+@test
+@max_stack(4096)
+fn leader_exit_keeps_siblings_alive() can(LockLevel <= 3, Panic) {
+    var status = 0u32;
+    assert_eq(lpf_clone(1i32, 20i32, false), 20i32);
+    assert_eq(lpf_clone(20i32, 21i32, true), 21i32);
+    assert_eq(lpf_thread_exit(20i32, 20i32, 259u32), 0i32);
+    assert_eq(lpf_thread_exiting(20i32, 21i32), 0i32);
+    assert_eq(lpf_wait4(1i32, 20i32, 1u32, inout status), 0i32);
+    assert_eq(lpf_thread_exit(20i32, 21i32, 4u32), 1i32);
+    assert_eq(lpf_wait4(1i32, 20i32, 0u32, inout status), 20i32);
+    assert_eq(status, 768u32);
+}
+
+@test
+@max_stack(4096)
+fn adopt_live_and_zombie_children() can(LockLevel <= 3, Panic) {
+    var status = 0u32;
+    assert_eq(lpf_clone(1i32, 30i32, false), 30i32);
+    assert_eq(lpf_clone(30i32, 31i32, false), 31i32);
+    assert_eq(lpf_clone(30i32, 32i32, false), 32i32);
+    assert_eq(lpf_thread_exit(32i32, 32i32, 9u32), 30i32);
+    assert_eq(lpf_wait4(1i32, 32i32, 1u32, inout status), -10i32);
+    assert_eq(lpf_thread_exit(30i32, 30i32, 1u32), 1i32);
+    assert_eq(lpf_wait4(30i32, -1i32, 1u32, inout status), -10i32);
+    assert_eq(lpf_wait4(1i32, 31i32, 1u32, inout status), 0i32);
+    assert_eq(lpf_wait4(1i32, 32i32, 0u32, inout status), 32i32);
+    assert_eq(status, 2304u32);
+    assert_eq(lpf_wait4(1i32, -1i32, 0u32, inout status), 30i32);
+    assert_eq(lpf_thread_exit(31i32, 31i32, 2u32), 1i32);
+    assert_eq(lpf_wait4(1i32, -1i32, 0u32, inout status), 31i32);
+    assert_eq(lpf_wait4(1i32, 0i32, 0u32, inout status), -22i32);
+    assert_eq(lpf_wait4(1i32, -1i32, 2u32, inout status), -22i32);
+}
+
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+static MISSES: AtomicU32 = AtomicU32.new(0u32);
+static START: AtomicBool = AtomicBool.new(false);
+
+@max_stack(4096)
+fn waiter(own target: i32) can(LockLevel <= 3) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    var status = 0u32;
+    let rc = lpf_wait4(1i32, target, 1u32, inout status);
+    if rc == 40i32 && status == 256u32 { let _ = WINS.fetch_add(1u32, Ordering.AcqRel); }
+    if rc == -10i32 { let _ = MISSES.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@test
+@max_stack(4096)
+fn competing_waiters_reap_once() can(LockLevel <= 3, Panic, Alloc, Block) {
+    assert_eq(lpf_clone(1i32, 40i32, false), 40i32);
+    assert_eq(lpf_thread_exit(40i32, 40i32, 1u32), 1i32);
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        let target = if i < 2usize { 40i32 } else { -1i32 };
+        match group.start::[i32](target, waiter) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Acquire), 1u32);
+    assert_eq(MISSES.load(Ordering.Acquire), 3u32);
+}
+
+@test
+@max_stack(4096)
+fn batch_distinguishes_aliases_and_sweeps_on_exec() can(LockLevel <= 2, Panic) {
+    setup(EVENT, false);
+    var out = Batch { events: [0u32; 64], data: [0u64; 64] };
+    assert_eq(lpf_fd_dup(T, A, E, true), 2i32);
+    assert_eq(lpf_fd_set_cloexec(T, A, true), 0i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, A, 4u32, 1u64), 0i32);
+    assert_eq(lpf_epoll_ctl(T, E, 1u32, B, 4u32, 2u64), 0i32);
+    assert_eq(lpf_epoll_wait(T, E, 0usize, inout out), -22i32);
+    assert_eq(lpf_epoll_wait(T, E, 64usize, inout out), 2i32);
+    assert_eq(out.data[0] + out.data[1], 3u64);
+    var list = Closed { ids: [0u32; 256] };
+    assert_eq(lpf_fd_exec_cloexec(T, inout list), 1i32);
+    assert_eq(list.ids[0], 11u32);
+    assert_eq(lpf_fd_alloc(T, 11usize, false, EVENT, 0u32, false), 1i32);
+    assert_eq(lpf_epoll_wait(T, E, 64usize, inout out), 0i32);
+    assert_eq(drain(T), 2i32);
+}
+
+@max_stack(4096)
+fn duplicate_worker(own minimum: usize) can(LockLevel <= 2) {
+    let _ = lpf_fd_dup(T, A, minimum, false);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_dup_claims_distinct_slots() can(LockLevel <= 2, Panic, Alloc, Block) {
+    setup(EVENT, false);
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        match group.start::[usize](B, duplicate_worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    for fd in 2usize..6usize {
+        let v = lpf_fd_info(T, fd);
+        assert_eq(v.file, 11usize);
+        assert_eq(v.refs, 5usize);
+    }
+    assert_eq(drain(T), 2i32);
+}

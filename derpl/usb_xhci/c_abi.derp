@@ -1,0 +1,137 @@
+import controller.{ open, halt, reset_confirmed, event, slot_state, bind, endpoint, dequeue, stopped, submit, publish, complete, pop };
+import lifecycle.{ ENABLED, ADDRESSED, CONFIGURED, DISABLED, RUNNING, STOPPING, HALTED, RESETTING, SET_DEQUEUE };
+import ring.{ EventCursor, Plan, TrbPosition, position };
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_controller_open(command: u64, events: u64) -> bool can(LockLevel <= 4) {
+    return open(command, events);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_controller_halt() -> bool can(LockLevel <= 4) {
+    return halt();
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_controller_reset_confirmed() -> bool can(LockLevel <= 4) {
+    return reset_confirmed();
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn xhci_event_consume(index: usize, cycle: bool) -> EventCursor can(LockLevel <= 4) {
+    return event(index, cycle);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_slot_enable(slot: usize) -> bool can(LockLevel <= 4) {
+    return slot_state(slot, ENABLED);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_slot_address(slot: usize) -> bool can(LockLevel <= 4) {
+    return slot_state(slot, ADDRESSED);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_slot_configure(slot: usize) -> bool can(LockLevel <= 4) {
+    return slot_state(slot, CONFIGURED);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_slot_disable(slot: usize) -> bool can(LockLevel <= 4) {
+    return slot_state(slot, DISABLED);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_ring_bind(q: usize, slot: usize, ep: usize, stream: usize, base: u64) -> bool can(LockLevel <= 4) {
+    return bind(q, slot, ep, stream, base);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_halted(slot: usize, ep: usize) -> bool can(LockLevel <= 4) {
+    return endpoint(slot, ep, HALTED);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_cancel(slot: usize, ep: usize) -> bool can(LockLevel <= 4) {
+    return endpoint(slot, ep, STOPPING);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_reset(slot: usize, ep: usize) -> bool can(LockLevel <= 4) {
+    return endpoint(slot, ep, RESETTING);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_quiesced(slot: usize, ep: usize) -> bool can(LockLevel <= 4) {
+    return endpoint(slot, ep, SET_DEQUEUE);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_resume(slot: usize, ep: usize) -> bool can(LockLevel <= 4) {
+    return endpoint(slot, ep, RUNNING);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_disable(slot: usize, ep: usize) -> bool can(LockLevel <= 4) {
+    return endpoint(slot, ep, DISABLED);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_dequeue(q: usize) -> u64 can(LockLevel <= 4) {
+    return dequeue(q);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_endpoint_stopped(slot: usize, ep: usize, dequeue_ptr: u64) -> bool can(LockLevel <= 4) {
+    return stopped(slot, ep, dequeue_ptr);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_submit(q: usize, tds: usize, width: usize) -> Plan can(LockLevel <= 4) {
+    return submit(q, tds, width);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_publish(q: usize, first_id: u64) -> bool can(LockLevel <= 4) {
+    return publish(q, first_id);
+}
+
+@export("C")
+@max_stack(4096)
+@irq_handler
+pub fn xhci_complete(q: usize, ticket: u64, observed: u64) -> u64 can(LockLevel <= 4) {
+    return complete(q, ticket, observed);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_pop_cancelled(q: usize) -> u64 can(LockLevel <= 4) {
+    return pop(q);
+}
+
+@export("C")
+@max_stack(4096)
+pub fn xhci_trb_at(p: Plan, offset: usize) -> TrbPosition {
+    return position(p, offset);
+}

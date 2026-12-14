@@ -1,0 +1,10 @@
+[package]
+name = "linux_proc_fds"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"
+
+[policy]
+max_trust_per_file = 0
+max_extern_per_file = 0
+max_discarded_results_per_file = 0

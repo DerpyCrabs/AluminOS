@@ -1,0 +1,135 @@
+import readiness.{ Batch };
+import descriptors.{ fd_alloc, fd_info, fd_dup, fd_dup2, fd_dup3, fd_close, fd_exec_cloexec, fd_drain, fd_fork, fd_set_cloexec, epoll_ctl, epoll_wait, fd_ready, eventfd_write, eventfd_read, timerfd_set, timerfd_poll, Info, Closed };
+import processes.{ clone, exit_group, thread_exiting, thread_exit, wait4 };
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_alloc(table: usize, file: usize, clo: bool, kind: u32, initial: u32, semaphore: bool) -> i32 can(LockLevel <= 2) {
+    return fd_alloc(table, file, clo, kind, initial, semaphore);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_info(table: usize, fd: usize) -> Info can(LockLevel <= 2) {
+    return fd_info(table, fd);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_dup(table: usize, src: usize, minimum: usize, clo: bool) -> i32 can(LockLevel <= 2) {
+    return fd_dup(table, src, minimum, clo);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_dup2(table: usize, src: usize, dst: usize, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return fd_dup2(table, src, dst, inout last);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_dup3(table: usize, src: usize, dst: usize, flags: u32, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return fd_dup3(table, src, dst, flags, inout last);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_close(table: usize, fd: usize, inout last: u32) -> i32 can(LockLevel <= 2) {
+    return fd_close(table, fd, inout last);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_exec_cloexec(table: usize, inout closed: Closed) -> i32 can(LockLevel <= 2) {
+    return fd_exec_cloexec(table, inout closed);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_drain(table: usize, inout closed: Closed) -> i32 can(LockLevel <= 2) {
+    return fd_drain(table, inout closed);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_fork(parent: usize, child: usize) -> i32 can(LockLevel <= 2) {
+    return fd_fork(parent, child);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_set_cloexec(table: usize, fd: usize, clo: bool) -> i32 can(LockLevel <= 2) {
+    return fd_set_cloexec(table, fd, clo);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_epoll_ctl(table: usize, ep: usize, op: u32, fd: usize, mask: u32, data: u64) -> i32 can(LockLevel <= 2) {
+    return epoll_ctl(table, ep, op, fd, mask, data);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_epoll_wait(table: usize, ep: usize, maximum: usize, inout out: Batch) -> i32 can(LockLevel <= 2) {
+    return epoll_wait(table, ep, maximum, inout out);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_fd_ready(table: usize, fd: usize, bits: u32) -> i32 can(LockLevel <= 2) {
+    return fd_ready(table, fd, bits);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_eventfd_write(table: usize, fd: usize, amount: u64) -> i32 can(LockLevel <= 2) {
+    return eventfd_write(table, fd, amount);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_eventfd_read(table: usize, fd: usize, inout value: u64) -> i32 can(LockLevel <= 2) {
+    return eventfd_read(table, fd, inout value);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_timerfd_set(table: usize, fd: usize, deadline: u64, interval: u64, now: u64) -> i32 can(LockLevel <= 2) {
+    return timerfd_set(table, fd, deadline, interval, now);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_timerfd_poll(table: usize, fd: usize, now: u64, consume: bool, inout count: u64) -> i32 can(LockLevel <= 2) {
+    return timerfd_poll(table, fd, now, consume, inout count);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_clone(parent: i32, id: i32, thread: bool) -> i32 can(LockLevel <= 3) {
+    return clone(parent, id, thread);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_exit_group(pid: i32, code: u32) -> i32 can(LockLevel <= 3) {
+    return exit_group(pid, code);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_thread_exiting(pid: i32, tid: i32) -> i32 can(LockLevel <= 3) {
+    return thread_exiting(pid, tid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_thread_exit(pid: i32, tid: i32, code: u32) -> i32 can(LockLevel <= 3) {
+    return thread_exit(pid, tid, code);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn lpf_wait4(parent: i32, target: i32, options: u32, inout status: u32) -> i32 can(LockLevel <= 3) {
+    return wait4(parent, target, options, inout status);
+}

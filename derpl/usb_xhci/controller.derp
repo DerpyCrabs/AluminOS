@@ -1,0 +1,370 @@
+import std.kernel.sync.{ IrqOrderedMutex, IrqLinearOrderedMutex };
+import ring.{ LINK, Plan, EventCursor, used, fits, writable, advance, retire, plan, batch_size, consume, address };
+import lifecycle.{ ACTIVE, QUARANTINE, RESET, DISABLED, ADDRESSED, CONFIGURED, RUNNING, STOPPED, SET_DEQUEUE, slot_step, transition, fenced, releasable };
+
+const RINGS: usize = 65usize;
+const CELLS: usize = 16575usize;
+
+pub linear struct TrbLease { id: u64, width: usize }
+enum Slot { Empty, Live(TrbLease) }
+struct Table { slots: [Slot; CELLS] }
+
+impl Table {
+    pub fn dispose(own self) can(Panic) {
+        panic("permanent xHCI DMA owners");
+    }
+}
+
+static OWNERS: IrqLinearOrderedMutex[Table, 3] =
+IrqLinearOrderedMutex::[Table, 3].new(Table { slots: [Slot.Empty; CELLS] });
+
+@max_stack(4096)
+fn cell(q: usize, pos: usize) -> usize
+requires(q < RINGS && pos < LINK)
+ensures(result == q * LINK + pos && result < CELLS)
+ensures(result >= q * LINK && result < (q + 1usize) * LINK) {
+    return q * LINK + pos;
+}
+
+@max_stack(4096)
+fn install(inout slot: Slot, id: u64, width: usize) -> bool
+requires(id != 0u64 && width > 0usize && width < LINK)
+{
+    match move slot {
+        Slot.Live(l) => { slot = Slot.Live(move l); return false; },
+        Slot.Empty => { let lease = TrbLease { id: id, width: width }; slot = Slot.Live(move lease); return true; },
+    }
+}
+
+// This private primitive also undoes unpublished reservations on conflict.
+@max_stack(4096)
+fn remove(inout slot: Slot, id: u64) -> bool
+ensures(!result || (match slot { Slot.Empty => true, Slot.Live(_) => false })) {
+    match move slot {
+        Slot.Empty => { slot = Slot.Empty; return false; },
+        Slot.Live(l) => {
+            if l.id != id { slot = Slot.Live(move l); return false; }
+            let TrbLease { id: _, width: _ } = move l;
+            slot = Slot.Empty;
+            return true;
+        },
+    }
+}
+
+@max_stack(4096)
+fn reserve(inout table: Table, q: usize, head: usize, tail: usize, first: u64, total: usize, width: usize) -> bool
+requires(q < RINGS && head < LINK && tail < LINK && total < LINK && used(head, tail) + total < LINK)
+requires(first > 0u64 && first <= u64.MAX - 254u64 && width > 0usize && width <= total)
+ensures(!result || total % width == 0usize) {
+    if total % width != 0usize { return false; }
+    let limit = 510usize;
+    var offset = 0usize;
+    var id = first;
+    while offset < total
+    invariant(limit == 510usize && offset < limit && id >= first && id - first <= (offset as u64))
+    invariant(q < RINGS && head < LINK && tail < LINK && total < LINK && used(head, tail) + total < LINK)
+    invariant(first > 0u64 && first <= u64.MAX - 254u64 && width > 0usize && width <= total)
+    decreases(limit - offset) {
+        let pos = writable(head, tail, total, offset);
+        let at = cell(q, pos);
+        if !install(inout table.slots[at], id, width) {
+            var undo = 0usize;
+            var ticket = first;
+            while undo < offset
+            invariant(limit == 510usize && undo < limit && ticket >= first && ticket - first <= (undo as u64))
+            invariant(offset < total && q < RINGS && head < LINK && tail < LINK && total < LINK && used(head, tail) + total < LINK)
+            invariant(first > 0u64 && first <= u64.MAX - 254u64 && width > 0usize && width <= total)
+            decreases(limit - undo) {
+                let previous = writable(head, tail, total, undo);
+                let prior = cell(q, previous);
+                let _ = remove(inout table.slots[prior], ticket);
+                undo += width;
+                ticket += 1u64;
+            }
+            return false;
+        }
+        offset += width;
+        id += 1u64;
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn claim(q: usize, head: usize, tail: usize, first: u64, total: usize, width: usize) -> bool can(LockLevel <= 3) {
+    return OWNERS.with::[bool](|inout table| {
+            if q >= RINGS || head >= LINK || tail >= LINK || total == 0usize || total >= LINK || !fits(head, tail, total) ||
+            first == 0u64 || first > u64.MAX - 254u64 || width == 0usize || width > total { return false; }
+            return reserve(inout table, q, head, tail, first, total, width);
+        });
+}
+
+struct Owner { id: u64 = 0u64, width: usize = 0usize }
+
+@max_stack(4096)
+fn front(q: usize, head: usize) -> Owner can(LockLevel <= 3) {
+    return OWNERS.with::[Owner](|inout table| {
+            if q >= RINGS || head >= LINK { return Owner { ..default }; }
+            match table.slots[cell(q, head)] {
+                Slot.Empty => return Owner { ..default },
+                Slot.Live(l) => return Owner { id: l.id, width: l.width },
+            }
+        });
+}
+
+@max_stack(4096)
+fn release(q: usize, head: usize, id: u64) -> bool can(LockLevel <= 3) {
+    return OWNERS.with::[bool](|inout table| {
+            if q >= RINGS || head >= LINK { return false; }
+            return remove(inout table.slots[cell(q, head)], id);
+        });
+}
+
+struct Ring {
+    slot: usize = 0usize,
+    ep: usize = 0usize,
+    stream: usize = 0usize,
+    base: u64 = 0u64,
+    head: usize = 0usize,
+    tail: usize = 0usize,
+    cycle: bool = false,
+    state: u32 = 0u32,
+    staged: u64 = 0u64,
+}
+
+struct Controller {
+    mode: u32,
+    last: u64,
+    events: EventCursor,
+    event_base: u64,
+    slots: [u32; 33],
+    rings: [Ring; RINGS],
+}
+
+static HC: IrqOrderedMutex[Controller, 4] = IrqOrderedMutex::[Controller, 4].new(Controller {
+        mode: 0, last: 0, events: EventCursor { ..default }, event_base: 0, slots: [0u32; 33],
+        rings: [Ring { ..default }; RINGS],
+    });
+
+@max_stack(4096)
+fn valid(base: u64) -> bool
+ensures(result == (base != 0u64 && base % 4096u64 == 0u64 && base <= u64.MAX - 4095u64)) {
+    return base != 0u64 && base % 4096u64 == 0u64 && base <= u64.MAX - 4095u64;
+}
+
+@max_stack(4096)
+pub fn open(command: u64, events: u64) -> bool can(LockLevel <= 4) {
+    if !valid(command) || !valid(events) || command == events { return false; }
+    return HC.with::[bool](|inout c| {
+            if c.mode != DISABLED && c.mode != RESET { return false; }
+            for q in 0usize..RINGS {
+                if c.rings[q].head != c.rings[q].tail { return false; }
+            }
+            for q in 1usize..RINGS { c.rings[q] = Ring { ..default }; }
+            for s in 1usize..33usize { c.slots[s] = DISABLED; }
+            c.rings[0] = Ring { base: command, cycle: true, state: RUNNING, ..default };
+            c.events = EventCursor { cycle: true, ..default };
+            c.event_base = events;
+            c.mode = ACTIVE;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn halt() -> bool can(LockLevel <= 4) {
+    return HC.with::[bool](|inout c| {
+            if c.mode != ACTIVE { return false; }
+            c.mode = QUARANTINE;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn reset_confirmed() -> bool can(LockLevel <= 4) {
+    return HC.with::[bool](|inout c| {
+            if c.mode != QUARANTINE { return false; }
+            c.mode = RESET;
+            for q in 0usize..RINGS {
+                if c.rings[q].state != DISABLED { c.rings[q].state = STOPPED; }
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn event(index: usize, cycle: bool) -> EventCursor can(LockLevel <= 4) {
+    return HC.with::[EventCursor](|inout c| {
+            if c.mode != ACTIVE || c.events.index > LINK { return EventCursor { ..default }; }
+            let cursor = consume(c.events.index, c.events.cycle, index, cycle);
+            c.events = cursor;
+            return cursor;
+        });
+}
+
+@max_stack(4096)
+pub fn slot_state(slot: usize, next: u32) -> bool can(LockLevel <= 4) {
+    if slot == 0usize || slot > 32usize { return false; }
+    return HC.with::[bool](|inout c| {
+            if c.mode != ACTIVE { return false; }
+            var bound = false;
+            for q in 1usize..RINGS {
+                if c.rings[q].slot == slot { bound = true; }
+            }
+            if !slot_step(c.slots[slot], next, bound) { return false; }
+            c.slots[slot] = next;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn matches(r: Ring, slot: usize, ep: usize) -> bool {
+    return r.state != DISABLED && r.slot == slot && r.ep == ep;
+}
+
+@max_stack(4096)
+pub fn bind(q: usize, slot: usize, ep: usize, stream: usize, base: u64) -> bool can(LockLevel <= 4) {
+    if q == 0usize || q >= RINGS || slot == 0usize || slot > 32usize || ep == 0usize || ep > 31usize ||
+    stream > 65535usize || (ep == 1usize && stream != 0usize) || !valid(base) { return false; }
+    return HC.with::[bool](|inout c| {
+            if c.mode != ACTIVE || c.rings[q].state != DISABLED || c.event_base == base ||
+            c.slots[slot] < ADDRESSED || (ep > 1usize && c.slots[slot] != CONFIGURED) { return false; }
+            for i in 0usize..RINGS {
+                let r = c.rings[i];
+                if r.base == base { return false; }
+                if matches(r, slot, ep) && (r.stream == stream || r.stream == 0usize || stream == 0usize ||
+                r.state != RUNNING) { return false; }
+            }
+            c.rings[q] = Ring { slot: slot, ep: ep, stream: stream, base: base, cycle: true, state: RUNNING, ..default };
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn endpoint(slot: usize, ep: usize, next: u32) -> bool can(LockLevel <= 4) {
+    if slot == 0usize || ep == 0usize { return false; }
+    return HC.with::[bool](|inout c| {
+            if c.mode != ACTIVE { return false; }
+            var found = false;
+            for q in 1usize..RINGS {
+                let r = c.rings[q];
+                if matches(r, slot, ep) {
+                    if !transition(r.state, next, r.head == r.tail) { return false; }
+                    found = true;
+                }
+            }
+            if !found { return false; }
+            for q in 1usize..RINGS {
+                if matches(c.rings[q], slot, ep) {
+                    if next == DISABLED { c.rings[q] = Ring { ..default }; }
+                    else { c.rings[q].state = next; }
+                }
+            }
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn pointer(r: Ring) -> u64
+ensures(result == 0u64 || (result >= r.base && result < r.base + 4080u64)) {
+    if r.base == 0u64 || r.base > u64.MAX - 4095u64 || r.tail >= LINK { return 0u64; }
+    return address(r.base, r.tail, r.cycle);
+}
+
+@max_stack(4096)
+pub fn dequeue(q: usize) -> u64 can(LockLevel <= 4) {
+    return HC.with::[u64](|inout c| {
+            if q >= RINGS || c.mode != ACTIVE { return 0u64; }
+            return pointer(c.rings[q]);
+        });
+}
+
+@max_stack(4096)
+pub fn stopped(slot: usize, ep: usize, dequeue_ptr: u64) -> bool can(LockLevel <= 4) {
+    return HC.with::[bool](|inout c| {
+            if c.mode != ACTIVE { return false; }
+            for q in 1usize..RINGS {
+                let r = c.rings[q];
+                if matches(r, slot, ep) && r.state == SET_DEQUEUE &&
+                fenced(r.state, pointer(r), dequeue_ptr) == STOPPED {
+                    c.rings[q].state = STOPPED;
+                    c.rings[q].staged = 0u64;
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+// A batch consists of equal-width TDs. The returned IDs are consecutive.
+// Zero indicates rejection and the caller must leave DMA untouched.
+@max_stack(4096)
+pub fn submit(q: usize, tds: usize, width: usize) -> Plan can(LockLevel <= 4) {
+    if q >= RINGS || (q == 0usize && width != 1usize) { return Plan { ..default }; }
+    let total = batch_size(tds, width);
+    if total == 0usize { return Plan { ..default }; }
+    return HC.with::[Plan](|inout c| {
+            let r = c.rings[q];
+            if c.mode != ACTIVE || r.state != RUNNING || r.head >= LINK || r.tail >= LINK ||
+            r.staged != 0u64 || c.last >= u64.MAX - 254u64 { return Plan { ..default }; }
+            let p = plan(r.head, r.tail, r.cycle, c.last + 1u64, total);
+            if p.first_id == 0u64 || !claim(q, r.head, r.tail, p.first_id, total, width) { return Plan { ..default }; }
+            c.last += tds as u64;
+            c.rings[q].staged = p.first_id;
+            c.rings[q].tail = p.next;
+            c.rings[q].cycle = p.next_cycle;
+            return p;
+        });
+}
+
+@max_stack(4096)
+pub fn publish(q: usize, first_id: u64) -> bool can(LockLevel <= 4) {
+    if q >= RINGS || first_id == 0u64 { return false; }
+    return HC.with::[bool](|inout c| {
+            if c.mode != ACTIVE || c.rings[q].state != RUNNING || c.rings[q].staged != first_id { return false; }
+            c.rings[q].staged = 0u64;
+            return true;
+        });
+}
+
+@max_stack(4096)
+fn all_stopped(c: Controller, r: Ring) -> bool {
+    for q in 1usize..RINGS {
+        let other = c.rings[q];
+        if matches(other, r.slot, r.ep) && other.state != STOPPED { return false; }
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn take(inout c: Controller, q: usize, cancelled: bool, ticket: u64, observed: u64) -> u64 can(LockLevel <= 3)
+requires(q < RINGS)
+ensures(result == 0u64 || (cancelled || result == ticket))
+ensures(result == 0u64 || c.mode != QUARANTINE)
+ensures(result == 0u64 || !cancelled || c.rings[q].state == STOPPED) {
+    let r = c.rings[q];
+    if r.head >= LINK || r.tail >= LINK || r.head == r.tail || r.base == 0u64 || r.base > u64.MAX - 4095u64 || c.mode == QUARANTINE ||
+    (cancelled && r.state != STOPPED) { return 0u64; }
+    let owner = front(q, r.head);
+    if owner.width == 0usize || owner.width > used(r.head, r.tail) { return 0u64; }
+    let last = advance(r.head, owner.width - 1usize);
+    let peers = cancelled && all_stopped(c, r);
+    let expected = address(r.base, last, false);
+    let allowed = releasable(c.mode, r.state, cancelled, peers, r.staged, owner.id, ticket,
+        expected, observed);
+    if !allowed { return 0u64; }
+    let next = retire(r.head, r.tail, owner.width);
+    if !release(q, r.head, owner.id) { return 0u64; }
+    c.rings[q].head = next;
+    return owner.id;
+}
+
+@max_stack(4096)
+pub fn complete(q: usize, ticket: u64, observed: u64) -> u64 can(LockLevel <= 4) {
+    if q >= RINGS || ticket == 0u64 { return 0u64; }
+    return HC.with::[u64](|inout c| { return take(inout c, q, false, ticket, observed); });
+}
+
+@max_stack(4096)
+pub fn pop(q: usize) -> u64 can(LockLevel <= 4) {
+    if q >= RINGS { return 0u64; }
+    return HC.with::[u64](|inout c| { return take(inout c, q, true, 0u64, 0u64); });
+}

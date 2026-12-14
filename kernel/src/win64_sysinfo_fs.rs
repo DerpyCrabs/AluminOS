@@ -1487,7 +1487,15 @@ pub(crate) fn K32GetProcessMemoryInfo(_proc: u64, counters: u64, cb: u32) -> u32
 }
 
 pub(crate) fn HeapSetInformation(_heap: u64, _class: u32, _info: u64, _len: usize) -> u32 { 1 }
-pub(crate) fn HeapValidate(_heap: u64, _flags: u32, _mem: u64) -> u32 { 1 }
+pub(crate) fn HeapValidate(_heap: u64, _flags: u32, mem: u64) -> u32 {
+    if mem == 0 {
+        return 1;
+    }
+    if crate::derpl_bridge::wh_chunk_lookup(mem) != 0 {
+        return u32::from(crate::win64_heap::size(mem).is_some());
+    }
+    1
+}
 pub(crate) fn HeapCompact(_heap: u64, _flags: u32) -> usize { 4096 }
 pub(crate) fn FlushInstructionCache(_proc: u64, _base: u64, _size: usize) -> u32 {
     fence(Ordering::SeqCst);

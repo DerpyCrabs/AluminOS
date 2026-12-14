@@ -1,0 +1,60 @@
+pub const ACTIVE: u32 = 1u32;
+pub const QUARANTINE: u32 = 2u32;
+pub const RESET: u32 = 3u32;
+
+pub const ENABLED: u32 = 1u32;
+pub const ADDRESSED: u32 = 2u32;
+pub const CONFIGURED: u32 = 3u32;
+
+pub const DISABLED: u32 = 0u32;
+pub const RUNNING: u32 = 1u32;
+pub const STOPPING: u32 = 2u32;
+pub const HALTED: u32 = 3u32;
+pub const RESETTING: u32 = 4u32;
+pub const SET_DEQUEUE: u32 = 5u32;
+pub const STOPPED: u32 = 6u32;
+
+@max_stack(4096)
+pub fn slot_step(state: u32, next: u32, bound: bool) -> bool
+ensures(result == ((state == DISABLED && next == ENABLED) ||
+    (state == ENABLED && next == ADDRESSED) || (state == ADDRESSED && next == CONFIGURED) ||
+    (state >= ENABLED && state <= CONFIGURED && next == DISABLED && !bound))) {
+    if next == DISABLED { return !bound && state >= ENABLED && state <= CONFIGURED; }
+    return state < CONFIGURED && next == state + 1u32;
+}
+
+@max_stack(4096)
+pub fn transition(state: u32, next: u32, empty: bool) -> bool
+ensures(result == ((state == RUNNING && (next == HALTED || next == STOPPING)) ||
+    (state == HALTED && next == RESETTING) ||
+    ((state == STOPPING || state == RESETTING) && next == SET_DEQUEUE) ||
+    (state == STOPPED && empty && (next == RUNNING || next == DISABLED)))) {
+    if state == STOPPED { return empty && (next == RUNNING || next == DISABLED); }
+    if state == RUNNING { return next == HALTED || next == STOPPING; }
+    if state == HALTED { return next == RESETTING; }
+    return (state == STOPPING || state == RESETTING) && next == SET_DEQUEUE;
+}
+
+@max_stack(4096)
+pub fn fenced(state: u32, expected: u64, confirmed: u64) -> u32
+ensures((result == STOPPED) == (state == STOPPED ||
+    (state == SET_DEQUEUE && expected != 0u64 && confirmed == expected)))
+ensures(result == state || result == STOPPED) {
+    if state == SET_DEQUEUE && expected != 0u64 && confirmed == expected { return STOPPED; }
+    return state;
+}
+
+// A hardware completion transfers only the named, published TD. No
+// cancellation is authorized by a transfer event or by a failed stop.
+@max_stack(4096)
+pub fn releasable(mode: u32, state: u32, cancelled: bool, peers_stopped: bool,
+    staged: u64, owner: u64, ticket: u64, expected: u64, observed: u64) -> bool
+ensures(!result || (owner != 0u64 && mode != QUARANTINE && state != DISABLED))
+ensures(!result || !cancelled || mode == RESET ||
+    (mode == ACTIVE && state == STOPPED && peers_stopped))
+ensures(!result || cancelled || (mode == ACTIVE && state == RUNNING &&
+    staged == 0u64 && owner == ticket && expected == observed)) {
+    if owner == 0u64 || state == DISABLED { return false; }
+    if cancelled { return mode == RESET || (mode == ACTIVE && state == STOPPED && peers_stopped); }
+    return mode == ACTIVE && state == RUNNING && staged == 0u64 && owner == ticket && expected == observed;
+}

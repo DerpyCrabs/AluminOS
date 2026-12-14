@@ -1,0 +1,199 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+const GROUPS: usize = 128usize;
+const THREADS: usize = 512usize;
+const INIT: i32 = 1i32;
+
+struct Group {
+    pid: i32 = 0,
+    parent: i32 = 0,
+    live: usize = 0,
+    exiting: bool = false,
+    zombie: bool = false,
+    status: u32 = 0,
+}
+struct Thread { pid: i32 = 0, tid: i32 = 0 }
+struct Family { groups: [Group; GROUPS], threads: [Thread; THREADS] }
+
+static FAMILY: IrqOrderedMutex[Family, 3] = IrqOrderedMutex::[Family, 3].new(Family {
+        groups: [Group { ..default }; GROUPS], threads: [Thread { ..default }; THREADS],
+    });
+
+@max_stack(4096)
+fn find(f: Family, pid: i32) -> usize
+ensures(result <= GROUPS)
+ensures(result == GROUPS || f.groups[result].pid == pid) {
+    for i in 0usize..GROUPS {
+        if f.groups[i].pid == pid { return i; }
+    }
+    return GROUPS;
+}
+
+@max_stack(4096)
+fn reserve(f: Family, tid: i32) -> usize
+requires(tid > INIT)
+ensures(result <= THREADS)
+ensures(result == THREADS || f.threads[result].tid == 0i32) {
+    if find(f, tid) < GROUPS { return THREADS; }
+    var free = THREADS;
+    let n = THREADS;
+    var i = 0usize;
+    while i < n
+    invariant(i <= n && n == THREADS && free <= n)
+    invariant(free == n || f.threads[free].tid == 0i32)
+    decreases(n - i) {
+        if f.threads[i].tid == tid { return THREADS; }
+        if f.threads[i].tid == 0i32 && free == THREADS { free = i; }
+        i += 1usize;
+    }
+    return free;
+}
+
+@max_stack(4096)
+fn running(g: Group) -> bool
+ensures(result == (g.pid > INIT && !g.zombie && !g.exiting && g.live > 0usize)) {
+    return g.pid > INIT && !g.zombie && !g.exiting && g.live > 0usize;
+}
+
+// PID 1 is permanent. A process clone creates its leader in the same commit.
+// A thread clone adds a TID to an existing group, never another waitable child.
+@max_stack(4096)
+pub fn clone(parent: i32, id: i32, thread: bool) -> i32 can(LockLevel <= 3) {
+    return FAMILY.with::[i32](|inout f| {
+            if parent < INIT || id <= INIT || (thread && parent == INIT) { return -22i32; }
+            let p = find(f, parent);
+            if parent != INIT && (p >= GROUPS || !running(f.groups[p])) { return -3i32; }
+            let slot = reserve(f, id);
+            if slot >= THREADS { return -11i32; }
+            if thread {
+                if p >= GROUPS || f.groups[p].live >= THREADS { return -11i32; }
+                f.groups[p].live += 1usize;
+                f.threads[slot] = Thread { pid: parent, tid: id };
+            } else {
+                let child = find(f, 0i32);
+                if child >= GROUPS { return -11i32; }
+                f.groups[child] = Group { pid: id, parent: parent, live: 1usize, ..default };
+                f.threads[slot] = Thread { pid: id, tid: id };
+            }
+            return id;
+        });
+}
+
+@max_stack(4096)
+fn stop(g: Group, code: u32) -> Group
+requires(g.live > 0usize && !g.zombie)
+ensures(result.exiting && !result.zombie && result.live == g.live)
+ensures(result.pid == g.pid && result.parent == g.parent)
+ensures(g.exiting || result.status == ((code & 255u32) << 8u32))
+ensures(!g.exiting || result.status == g.status) {
+    if g.exiting { return g; }
+    return Group { pid: g.pid, parent: g.parent, live: g.live, exiting: true, status: (code & 255u32) << 8u32, ..default };
+}
+
+@max_stack(4096)
+pub fn exit_group(pid: i32, code: u32) -> i32 can(LockLevel <= 3) {
+    return FAMILY.with::[i32](|inout f| {
+            let i = find(f, pid);
+            if i >= GROUPS || f.groups[i].zombie || f.groups[i].live == 0usize { return -3i32; }
+            f.groups[i] = stop(f.groups[i], code);
+            return 0i32;
+        });
+}
+
+// One shared bit covers all siblings, including those still starting.
+@max_stack(4096)
+pub fn thread_exiting(pid: i32, tid: i32) -> i32 can(LockLevel <= 3) {
+    return FAMILY.with::[i32](|inout f| {
+            let i = find(f, pid);
+            if pid <= INIT || i >= GROUPS { return -3i32; }
+            for j in 0usize..THREADS {
+                if f.threads[j].pid == pid && f.threads[j].tid == tid {
+                    if f.groups[i].exiting { return 1i32; }
+                    return 0i32;
+                }
+            }
+            return -3i32;
+        });
+}
+
+@max_stack(4096)
+fn retire(g: Group, leader: bool, code: u32) -> Group
+requires(g.live > 0usize && !g.zombie)
+ensures(result.pid == g.pid && result.parent == g.parent)
+ensures(result.live + 1usize == g.live)
+ensures(result.zombie == (g.live == 1usize))
+ensures(result.zombie == (result.live == 0usize))
+ensures(!(g.exiting || !leader) || result.status == g.status)
+ensures(g.exiting || !leader || result.status == ((code & 255u32) << 8u32)) {
+    let status = if leader && !g.exiting { (code & 255u32) << 8u32 } else { g.status };
+    return Group { pid: g.pid, parent: g.parent, live: g.live - 1usize, status: status,
+        exiting: g.exiting, zombie: g.live == 1usize };
+}
+
+@max_stack(4096)
+fn adopt(parent: i32, dead: i32) -> i32
+requires(dead > INIT)
+ensures(result != dead)
+ensures(parent == dead || result == parent)
+ensures(parent != dead || result == INIT) {
+    if parent == dead { return INIT; }
+    return parent;
+}
+
+@max_stack(4096)
+pub fn thread_exit(pid: i32, tid: i32, code: u32) -> i32 can(LockLevel <= 3) {
+    return FAMILY.with::[i32](|inout f| {
+            let i = find(f, pid);
+            if pid <= INIT || i >= GROUPS { return -3i32; }
+            let g = f.groups[i];
+            if g.live == 0usize || g.zombie { return -3i32; }
+            for j in 0usize..THREADS {
+                if f.threads[j].pid == pid && f.threads[j].tid == tid {
+                    f.threads[j] = Thread { ..default };
+                    let next = retire(g, tid == pid, code);
+                    f.groups[i] = next;
+                    if !next.zombie { return 0i32; }
+                    for k in 0usize..GROUPS {
+                        f.groups[k].parent = adopt(f.groups[k].parent, pid);
+                    }
+                    return next.parent;
+                }
+            }
+            return -3i32;
+        });
+}
+
+@max_stack(4096)
+fn matches_child(g: Group, parent: i32, target: i32) -> bool
+ensures(result == (g.pid > INIT && g.parent == parent && (target == -1i32 || target == g.pid))) {
+    return g.pid > INIT && g.parent == parent && (target == -1i32 || target == g.pid);
+}
+
+@max_stack(4096)
+fn reap(inout g: Group, pid: i32, status: u32, inout out: u32) -> i32
+requires(g.zombie && g.live == 0usize && g.pid == pid && g.status == status && pid > INIT)
+ensures(result == pid && out == status && g.pid == 0i32 && !g.zombie && g.live == 0usize) {
+    out = status;
+    g = Group { ..default };
+    return pid;
+}
+
+@max_stack(4096)
+pub fn wait4(parent: i32, target: i32, options: u32, inout status: u32) -> i32 can(LockLevel <= 3) {
+    return FAMILY.with::[i32](|inout f| {
+            if parent < INIT || (target <= 0i32 && target != -1i32) || options > 1u32 { return -22i32; }
+            var found = false;
+            for i in 0usize..GROUPS {
+                let g = f.groups[i];
+                if matches_child(g, parent, target) {
+                    found = true;
+                    if g.zombie && g.live == 0usize {
+                        return reap(inout f.groups[i], g.pid, g.status, inout status);
+                    }
+                }
+            }
+            if !found { return -10i32; }
+            if options == 1u32 { return 0i32; }
+            return -11i32;
+        });
+}

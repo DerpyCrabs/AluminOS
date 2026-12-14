@@ -1,0 +1,266 @@
+import c_abi.{ wh_generation, wh_size_class, wh_chunk_register, wh_chunk_lookup, wh_chunk_retire, wh_subpage_claim, wh_subpage_release, wh_validate_ptr, wh_contains_range, wh_slot_alloc, wh_slot_free, wh_slot_recycle, wh_reset_process };
+import bounds.{ CHUNK, PAGE };
+import std.linux.thread.{ ThreadGroup };
+
+@test
+@max_stack(4096)
+fn lifecycle() can(Panic, LockLevel <= 2) {
+    let epoch = wh_generation();
+    let chunk = wh_chunk_register(epoch, CHUNK);
+    assert(chunk != 0u64);
+    assert_eq(wh_chunk_lookup(CHUNK + 1u64), chunk);
+    let page = wh_subpage_claim(chunk, CHUNK, 2);
+    assert(page != 0u64);
+    assert(!wh_validate_ptr(CHUNK).valid);
+    assert(wh_slot_alloc(page, CHUNK).ok);
+    assert(wh_validate_ptr(CHUNK).valid);
+    assert(!wh_subpage_release(page, CHUNK));
+    assert(!wh_chunk_retire(chunk, CHUNK));
+    assert(wh_slot_free(page, CHUNK).subpage_empty);
+    assert(!wh_slot_free(page, CHUNK).ok);
+    assert(!wh_slot_alloc(page, CHUNK).ok);
+    assert(wh_slot_recycle(page, CHUNK));
+    assert(wh_subpage_release(page, CHUNK));
+    assert(wh_chunk_retire(chunk, CHUNK));
+    assert(wh_reset_process(epoch));
+}
+
+@test
+@max_stack(4096)
+fn all_classes() can(Panic, LockLevel <= 2) {
+    let sizes = [16u64, 32u64, 48u64, 64u64, 80u64, 96u64, 112u64, 128u64,
+        160u64, 192u64, 224u64, 256u64, 320u64, 384u64, 512u64, 640u64,
+        768u64, 1024u64, 1280u64, 1536u64, 2048u64, 3072u64, 4096u64, 6144u64,
+        8192u64, 12288u64, 16384u64, 32768u64, 65536u64, 131072u64, 262144u64, 524288u64];
+    assert_eq(wh_size_class(0), 0usize);
+    assert_eq(wh_size_class(u64.MAX), 32usize);
+    let e = wh_generation();
+    let chunk = wh_chunk_register(e, CHUNK);
+    var prev = 0u64;
+    for cls in 0usize..32usize {
+        let n = sizes[cls];
+        assert_eq(wh_size_class(prev + 1u64), cls);
+        assert_eq(wh_size_class((n + prev + 1u64) / 2u64), cls);
+        assert_eq(wh_size_class(n), cls);
+        assert_eq(wh_size_class(n + 1u64), cls + 1usize);
+        let page = wh_subpage_claim(chunk, CHUNK, cls);
+        assert(page != 0u64);
+        let count = if n > PAGE { 1u64 } else { PAGE / n };
+        let last = CHUNK + (count - 1u64) * n;
+        assert(wh_slot_alloc(page, last).ok);
+        let v = wh_validate_ptr(last);
+        assert(v.valid);
+        assert_eq(v.size_class, cls);
+        assert_eq(v.slot_size, n);
+        assert_eq(v.chunk_base, CHUNK);
+        assert_eq(v.slot_index, (count - 1u64) as usize);
+        assert(!wh_slot_alloc(page, last + n).ok);
+        assert(!wh_validate_ptr(last + 1u64).valid);
+        assert(wh_contains_range(e, last, n));
+        assert(!wh_contains_range(e, last, n + 1u64));
+        assert(wh_slot_free(page, last).subpage_empty);
+        assert(wh_subpage_release(page, CHUNK));
+        prev = n;
+    }
+    assert(wh_reset_process(e));
+}
+
+@test
+@max_stack(4096)
+fn registration_and_probe_chain() can(Panic, LockLevel <= 2) {
+    let e = wh_generation();
+    assert_eq(wh_chunk_register(e, 0), 0u64);
+    assert_eq(wh_chunk_register(e, CHUNK + PAGE), 0u64);
+    assert_eq(wh_chunk_register(e, u64.MAX - CHUNK + 1u64), 0u64);
+    assert_eq(wh_chunk_register(e + 1u64, CHUNK), 0u64);
+    // Both keys hash to bucket 966.
+    let a = 4u64 * CHUNK;
+    let b = 991u64 * CHUNK;
+    let x = wh_chunk_register(e, a);
+    let y = wh_chunk_register(e, b);
+    assert(x != 0u64 && y != 0u64 && x != y);
+    assert_eq(wh_chunk_lookup(a + CHUNK - 1u64), x);
+    assert_eq(wh_chunk_lookup(a + CHUNK), 0u64);
+    assert(!wh_chunk_retire(x, b));
+    assert(!wh_chunk_retire(x, a + 1u64));
+    assert(wh_chunk_retire(x, a));
+    assert_eq(wh_chunk_lookup(b), y);
+    assert_eq(wh_chunk_register(e, b), 0u64);
+    let z = wh_chunk_register(e, a);
+    assert(z != 0u64 && z != x);
+    assert(!wh_chunk_retire(x, a));
+    assert_eq(wh_subpage_claim(x, a, 0), 0u64);
+    assert_eq(wh_chunk_lookup(b), y);
+    assert(wh_reset_process(e));
+}
+
+@test
+@max_stack(4096)
+fn small_interior_tail_and_range() can(Panic, LockLevel <= 2) {
+    let e = wh_generation();
+    let chunk = wh_chunk_register(e, CHUNK);
+    assert_eq(wh_subpage_claim(chunk, CHUNK, 32), 0u64);
+    assert_eq(wh_subpage_claim(chunk, CHUNK + 16u64, 2), 0u64);
+    assert_eq(wh_subpage_claim(chunk, CHUNK * 2u64, 2), 0u64);
+    let p = wh_subpage_claim(chunk, CHUNK, 2);
+    assert(!wh_validate_ptr(0).valid && !wh_validate_ptr(u64.MAX).valid);
+    assert(!wh_slot_free(p, CHUNK).ok && !wh_slot_recycle(p, CHUNK));
+    assert(wh_slot_alloc(p, CHUNK).ok);
+    assert(!wh_slot_alloc(p, CHUNK).ok && !wh_slot_recycle(p, CHUNK));
+    assert(wh_slot_alloc(p, CHUNK + 48u64).ok);
+    assert(!wh_validate_ptr(CHUNK + 16u64).valid);
+    assert(!wh_slot_free(p, CHUNK + 16u64).ok);
+    assert(!wh_slot_alloc(p, CHUNK + PAGE - 16u64).ok);
+    assert(!wh_slot_alloc(p, CHUNK + PAGE).ok);
+    assert(!wh_slot_free(0, CHUNK).ok);
+    assert(!wh_slot_free(chunk, CHUNK).ok);
+    assert(!wh_subpage_release(p, CHUNK + 48u64));
+    assert(wh_contains_range(e, CHUNK + 1u64, 47));
+    assert(!wh_contains_range(e, CHUNK + 1u64, 48));
+    assert(!wh_contains_range(e, CHUNK, 0));
+    assert(!wh_contains_range(e, CHUNK, u64.MAX));
+    assert(!wh_contains_range(e, CHUNK + 96u64, 1));
+    let a = wh_slot_free(p, CHUNK);
+    assert(a.ok && !a.subpage_empty && a.live_count == 1usize);
+    assert(!wh_validate_ptr(CHUNK).valid && !wh_contains_range(e, CHUNK, 1));
+    let b = wh_slot_free(p, CHUNK);
+    assert(!b.ok && !b.subpage_empty);
+    assert(wh_slot_free(p, CHUNK + 48u64).subpage_empty);
+    assert(wh_slot_recycle(p, CHUNK));
+    assert(!wh_slot_recycle(p, CHUNK));
+    assert(wh_slot_alloc(p, CHUNK).ok);
+    assert(!wh_slot_alloc(p, CHUNK + 48u64).ok);
+    assert(wh_reset_process(e));
+}
+
+@test
+@max_stack(4096)
+fn multi_page_alignment_and_overlap() can(Panic, LockLevel <= 2) {
+    let e = wh_generation();
+    let c = wh_chunk_register(e, CHUNK);
+    let start = CHUNK + 65536u64;
+    assert_eq(wh_subpage_claim(c, CHUNK + PAGE, 27), 0u64);
+    assert_eq(wh_subpage_claim(c, CHUNK + 32768u64, 28), 0u64);
+    assert_eq(wh_subpage_claim(c, 2u64 * CHUNK - 65536u64, 31), 0u64);
+    let blocker = wh_subpage_claim(c, start + 31u64 * PAGE, 0);
+    assert_eq(wh_subpage_claim(c, start, 31), 0u64);
+    assert(wh_subpage_release(blocker, start + 31u64 * PAGE));
+    let p = wh_subpage_claim(c, start, 31);
+    assert(wh_slot_alloc(p, start).ok);
+    for k in 1u64..32u64 {
+        let interior = start + k * PAGE;
+        assert_eq(wh_subpage_claim(c, interior, 0), 0u64);
+        assert(!wh_validate_ptr(interior).valid);
+        assert(!wh_slot_free(p, interior).ok);
+        assert(!wh_subpage_release(p, interior));
+    }
+    let last = start + 524287u64;
+    assert(wh_contains_range(e, last, 1));
+    assert(!wh_contains_range(e, last, 2));
+    assert(wh_slot_free(p, start).subpage_empty);
+    assert(wh_subpage_release(p, start));
+    assert(wh_subpage_claim(c, start + 31u64 * PAGE, 0) != 0u64);
+    assert(wh_reset_process(e));
+}
+
+@test
+@max_stack(4096)
+fn reset_and_same_address_reuse() can(Panic, LockLevel <= 2) {
+    let e = wh_generation();
+    let c = wh_chunk_register(e, CHUNK);
+    let p = wh_subpage_claim(c, CHUNK, 0);
+    assert(wh_slot_alloc(p, CHUNK).ok);
+    assert(wh_slot_alloc(p, CHUNK + 16u64).ok);
+    assert(wh_slot_free(p, CHUNK + 16u64).ok);
+    assert(wh_reset_process(e));
+    assert_eq(wh_generation(), e + 1u64);
+    assert(!wh_validate_ptr(CHUNK).valid && wh_chunk_lookup(CHUNK) == 0u64);
+    assert_eq(wh_chunk_register(e, CHUNK), 0u64);
+    let c2 = wh_chunk_register(e + 1u64, CHUNK);
+    let p2 = wh_subpage_claim(c2, CHUNK, 0);
+    assert(!wh_reset_process(e));
+    assert(!wh_slot_alloc(p, CHUNK).ok);
+    assert(wh_slot_alloc(p2, CHUNK).ok && wh_slot_alloc(p2, CHUNK + 16u64).ok);
+    assert(!wh_slot_free(p, CHUNK).ok);
+    assert(!wh_contains_range(e, CHUNK, 1));
+    assert(wh_slot_free(p2, CHUNK).ok && wh_slot_free(p2, CHUNK + 16u64).subpage_empty);
+    assert(wh_subpage_release(p2, CHUNK));
+    let p3 = wh_subpage_claim(c2, CHUNK, 0);
+    assert(p3 != p2 && !wh_subpage_release(p2, CHUNK));
+    assert(wh_slot_alloc(p3, CHUNK).ok);
+    assert(wh_reset_process(e + 1u64));
+}
+
+@test
+@max_stack(4096)
+fn all_bitmap_words() can(Panic, LockLevel <= 2) {
+    let e = wh_generation();
+    let chunk = wh_chunk_register(e, CHUNK);
+    let base = CHUNK + 127u64 * PAGE;
+    let page = wh_subpage_claim(chunk, base, 0);
+    for i in 0usize..1024usize {
+        let r = wh_slot_alloc(page, base + (i as u64) * 16u64);
+        assert(r.ok && !r.subpage_empty && r.live_count == i + 1usize);
+    }
+    assert(!wh_slot_alloc(page, CHUNK * 2u64).ok);
+    for i in 0usize..1024usize {
+        let j = (i * 73usize) % 1024usize;
+        let addr = base + (j as u64) * 16u64;
+        let r = wh_slot_free(page, addr);
+        assert(r.ok && r.live_count == 1023usize - i);
+        assert_eq(r.subpage_empty, i == 1023usize);
+    }
+    assert(!wh_slot_alloc(page, base).ok);
+    assert(wh_subpage_release(page, base));
+    assert(wh_reset_process(e));
+}
+
+static WINS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn remote_free(own page: u64) can(Block, Alloc, Ffi, LockLevel <= 2) {
+    let r = wh_slot_free(page, CHUNK);
+    if r.ok && r.subpage_empty { let _ = WINS.fetch_add(1u32, Ordering.Relaxed); }
+}
+
+@test
+@max_stack(4096)
+fn one_winning_remote_free() can(Panic, Block, Alloc, Ffi, LockLevel <= 2) {
+    let e = wh_generation();
+    let chunk = wh_chunk_register(e, CHUNK);
+    let page = wh_subpage_claim(chunk, CHUNK, 3);
+    assert(wh_slot_alloc(page, CHUNK).ok);
+    WINS.store(0u32, Ordering.Relaxed);
+    var group = ThreadGroup.new();
+    for i in 0usize..4usize {
+        assert(group.start::[u64](page, remote_free) == Ok(()));
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WINS.load(Ordering.Relaxed), 1u32);
+    assert(!wh_validate_ptr(CHUNK).valid);
+    assert(wh_slot_recycle(page, CHUNK));
+    assert(wh_slot_alloc(page, CHUNK).ok);
+    assert(wh_reset_process(e));
+}
+
+@test
+@max_stack(4096)
+fn full_directory() can(Panic, LockLevel <= 2) {
+    let e = wh_generation();
+    for i in 1u64..1025u64 {
+        let addr = i * CHUNK;
+        let id = wh_chunk_register(e, addr);
+        assert(id != 0u64 && wh_chunk_lookup(addr) == id);
+    }
+    let base = 1024u64 * CHUNK;
+    let last = base + CHUNK - PAGE;
+    let c = wh_chunk_lookup(last);
+    let p = wh_subpage_claim(c, last, 26);
+    assert(wh_slot_alloc(p, last).ok);
+    assert_eq(wh_chunk_register(e, base + CHUNK), 0u64);
+    assert(wh_chunk_retire(wh_chunk_lookup(CHUNK), CHUNK));
+    assert(wh_chunk_register(e, base + CHUNK) != 0u64);
+    assert(wh_validate_ptr(last).valid);
+    assert(wh_reset_process(e));
+    assert(!wh_validate_ptr(last).valid);
+}

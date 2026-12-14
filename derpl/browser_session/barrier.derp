@@ -1,0 +1,104 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+pub const N: usize = 128usize;
+
+@max_stack(4096)
+pub fn successor(last: u64) -> u64
+ensures((result == 0u64) == (last == u64.MAX))
+ensures(result == 0u64 || (result > last && result == last + 1u64)) {
+    if last == u64.MAX { return 0u64; }
+    return last + 1u64;
+}
+
+// No count to drift out of sync. Each ticket denotes one join obligation,
+// independent of the lifetime of any windows the producer happened to own.
+struct Gate {
+    closed: bool,
+    last: u64,
+    outstanding: [u64; N],
+}
+
+static GATE: IrqOrderedMutex[Gate, 1] = IrqOrderedMutex::[Gate, 1].new(
+    Gate { closed: false, last: 0u64, outstanding: [0u64; N] });
+
+// A successful admission publishes its fresh ticket before returning.
+// Occupied slots survive every admission, including a full table.
+@max_stack(4096)
+fn reserve(inout pending: [u64; N], closed: bool, last: u64, witness: usize, before: u64) -> usize
+requires(witness < N && pending[witness] == before)
+ensures(result <= N)
+ensures(result == N || (!closed && last < u64.MAX && pending[result] == last + 1u64 && pending[result] > last))
+ensures(before == 0u64 || pending[witness] == before)
+ensures(result == witness || pending[witness] == before) {
+    if closed || last == u64.MAX { return N; }
+    for i in 0usize..N {
+        if pending[i] == 0u64 {
+            pending[i] = last + 1u64;
+            return i;
+        }
+    }
+    return N;
+}
+
+@max_stack(4096)
+pub fn start() -> u64 can(LockLevel <= 1) {
+    return GATE.with::[u64](|inout g| {
+            let before = g.outstanding[0];
+            let i = reserve(inout g.outstanding, g.closed, g.last, 0usize, before);
+            if i >= N { return 0u64; }
+            g.last = g.outstanding[i];
+            return g.last;
+        });
+}
+
+@max_stack(4096)
+pub fn close_gate() can(LockLevel <= 1) {
+    GATE.with::[()](|inout g| { g.closed = true; });
+}
+
+@max_stack(4096)
+fn acknowledge(inout pending: [u64; N], ticket: u64, witness: usize, before: u64) -> bool
+requires(witness < N && pending[witness] == before && ticket != 0u64)
+ensures(before == ticket || pending[witness] == before)
+ensures(result || pending[witness] == before) {
+    for i in 0usize..N {
+        if pending[i] == ticket {
+            pending[i] = 0u64;
+            return true;
+        }
+    }
+    return false;
+}
+
+@max_stack(4096)
+pub fn join(ticket: u64) -> bool can(LockLevel <= 1) {
+    return GATE.with::[bool](|inout g| {
+            if ticket == 0u64 { return false; }
+            let before = g.outstanding[0];
+            return acknowledge(inout g.outstanding, ticket, 0usize, before);
+        });
+}
+
+// The scan never consults witness. Its postcondition holds for every slot.
+@max_stack(4096)
+pub fn drained(closed: bool, pending: [u64; N], witness: usize) -> bool
+requires(witness < N)
+ensures(!result || (closed && pending[witness] == 0u64))
+ensures(closed || !result) {
+    if !closed { return false; }
+    var i = 0usize;
+    let limit = N;
+    while i < limit
+    invariant(i <= limit && limit == N)
+    invariant(i <= witness || pending[witness] == 0u64)
+    decreases(limit - i) {
+        if pending[i] != 0u64 { return false; }
+        i += 1usize;
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn ready() -> bool can(LockLevel <= 1) {
+    return GATE.with::[bool](|inout g| { return drained(g.closed, g.outstanding, 0usize); });
+}

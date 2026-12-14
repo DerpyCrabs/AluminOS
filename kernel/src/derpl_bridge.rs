@@ -78,6 +78,31 @@ mod intel_mem_ffi {
     include!(concat!(env!("OUT_DIR"), "/intel_mem_ffi.rs"));
 }
 
+#[allow(dead_code, non_camel_case_types)]
+mod browser_session_ffi {
+    include!(concat!(env!("OUT_DIR"), "/browser_session_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_registry_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_registry_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_heap_slab_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_heap_slab_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod usb_xhci_ffi {
+    include!(concat!(env!("OUT_DIR"), "/usb_xhci_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod linux_proc_fds_ffi {
+    include!(concat!(env!("OUT_DIR"), "/linux_proc_fds_ffi.rs"));
+}
+
 pub(crate) use scheduler_sync_ffi::{Apc, Entity as SchedEntity, WakeList as SchedWakeList};
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
@@ -125,6 +150,21 @@ pub(crate) use intel_mem_ffi::{
     Completion as ImCompletion, Descriptor as ImDescriptor, Plan as ImPlan, Reply as ImReply,
     Request as ImRequest, State as ImState, Va as ImVa, Word as ImWord,
 };
+#[allow(unused_imports)]
+pub(crate) use browser_session_ffi::{
+    Damage as BsDamage, Frame as BsFrame, Info as BsInfo, Presentation as BsPresentation,
+    Seat as BsSeat, Surface as BsSurface,
+};
+#[allow(unused_imports)]
+pub(crate) use win64_registry_ffi::KeyInfo as WregKeyInfo;
+#[allow(unused_imports)]
+pub(crate) use win64_heap_slab_ffi::{Pointer as WhPointer, Update as WhUpdate};
+#[allow(unused_imports)]
+pub(crate) use usb_xhci_ffi::{
+    EventCursor as XhciEventCursor, Plan as XhciPlan, TrbPosition as XhciTrbPosition,
+};
+#[allow(unused_imports)]
+pub(crate) use linux_proc_fds_ffi::{Batch as LpfBatch, Closed as LpfClosed, Info as LpfInfo};
 
 /// Non-returning trap entry required by freestanding DerpL libraries.
 /// Terminates via the kernel's non-allocating, non-unwinding fatal path.
@@ -1681,4 +1721,516 @@ pub(crate) fn im_ct_stop(q: usize, epoch: u64, fenced: bool) -> bool {
 #[allow(dead_code)]
 pub(crate) fn im_ct_drain(q: usize, epoch: u64) -> ImCompletion {
     intel_mem_ffi::im_ct_drain(q, epoch)
+}
+
+// ============================================================================
+// browser_session: IRQ-safe DerpL compositor surface, grab & deadline core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn bs_surface_create(owner: u64, surface: BsSurface, period_ns: u64) -> u64 {
+    browser_session_ffi::bs_surface_create(owner, surface, period_ns)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_surface_info(h: u64) -> BsInfo {
+    browser_session_ffi::bs_surface_info(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_surface_configure(h: u64, surface: BsSurface) -> bool {
+    browser_session_ffi::bs_surface_configure(h, surface)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_surface_destroy(h: u64) -> bool {
+    browser_session_ffi::bs_surface_destroy(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_workspace_switch(workspace: u64) -> BsSeat {
+    browser_session_ffi::bs_workspace_switch(workspace)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_input_state() -> BsSeat {
+    browser_session_ffi::bs_input_state()
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_focus(h: u64) -> bool {
+    browser_session_ffi::bs_focus(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_pointer_target(x: i32, y: i32) -> u64 {
+    browser_session_ffi::bs_pointer_target(x, y)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_capture(h: u64, moving: bool) -> bool {
+    browser_session_ffi::bs_capture(h, moving)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_drag_move(h: u64, x: i32, y: i32) -> bool {
+    browser_session_ffi::bs_drag_move(h, x, y)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_release_capture(h: u64) -> bool {
+    browser_session_ffi::bs_release_capture(h)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_producer_start() -> u64 {
+    browser_session_ffi::bs_producer_start()
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_shutdown_begin() {
+    browser_session_ffi::bs_shutdown_begin()
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_producer_join(ticket: u64) -> bool {
+    browser_session_ffi::bs_producer_join(ticket)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_can_retire_gpu() -> bool {
+    browser_session_ffi::bs_can_retire_gpu()
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_frame_request(h: u64, now: u64, input_ns: u64, damage: BsDamage) -> u64 {
+    browser_session_ffi::bs_frame_request(h, now, input_ns, damage)
+}
+
+pub(crate) fn bs_next_deadline(now: u64, renderer: u64, poll_ns: u64) -> u64 {
+    browser_session_ffi::bs_next_deadline(now, renderer, poll_ns)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_frame_take(h: u64, now: u64) -> BsFrame {
+    browser_session_ffi::bs_frame_take(h, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn bs_present_complete(h: u64, sequence: u64, now: u64) -> BsPresentation {
+    browser_session_ffi::bs_present_complete(h, sequence, now)
+}
+
+// ============================================================================
+// win64_registry: IRQ-safe DerpL Win64 HKEY leases, pending-delete & watch core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn wreg_open_key(
+    pid: u32,
+    parent: u64,
+    name: u64,
+    access: u32,
+    create: bool,
+) -> WregKeyInfo {
+    win64_registry_ffi::wreg_open_key(pid, parent, name, access, create)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_resolve(pid: u32, hkey: u64, need: u32) -> WregKeyInfo {
+    win64_registry_ffi::wreg_resolve(pid, hkey, need)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_close_key(pid: u32, hkey: u64) -> u32 {
+    win64_registry_ffi::wreg_close_key(pid, hkey)
+}
+
+pub(crate) fn wreg_retire_process(pid: u32) -> u32 {
+    win64_registry_ffi::wreg_retire_process(pid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_mutate(pid: u32, hkey: u64, change: u32) -> u32 {
+    win64_registry_ffi::wreg_mutate(pid, hkey, change)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_delete_key(pid: u32, hkey: u64, recursive: bool) -> u32 {
+    win64_registry_ffi::wreg_delete_key(pid, hkey, recursive)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_rename_key(pid: u32, hkey: u64, name: u64) -> u32 {
+    win64_registry_ffi::wreg_rename_key(pid, hkey, name)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_watch(
+    pid: u32,
+    hkey: u64,
+    subtree: bool,
+    filter: u32,
+    event_handle: u64,
+) -> u32 {
+    win64_registry_ffi::wreg_watch(pid, hkey, subtree, filter, event_handle)
+}
+
+pub(crate) fn wreg_pop_signal_event() -> u64 {
+    win64_registry_ffi::wreg_pop_signal_event()
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_epoch() -> u64 {
+    win64_registry_ffi::wreg_epoch()
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_dirty() -> bool {
+    win64_registry_ffi::wreg_dirty()
+}
+
+#[allow(dead_code)]
+pub(crate) fn wreg_mark_persisted(snapshot: u64) -> bool {
+    win64_registry_ffi::wreg_mark_persisted(snapshot)
+}
+
+pub(crate) fn wreg_clear_session() -> bool {
+    win64_registry_ffi::wreg_clear_session()
+}
+
+// ============================================================================
+// win64_heap_slab: IRQ-safe DerpL Win64 out-of-line chunk/subpage/slot core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn wh_size_class(bytes: u64) -> usize {
+    win64_heap_slab_ffi::wh_size_class(bytes)
+}
+
+pub(crate) fn wh_generation() -> u64 {
+    win64_heap_slab_ffi::wh_generation()
+}
+
+pub(crate) fn wh_chunk_register(epoch: u64, base: u64) -> u64 {
+    win64_heap_slab_ffi::wh_chunk_register(epoch, base)
+}
+
+pub(crate) fn wh_chunk_lookup(addr: u64) -> u64 {
+    win64_heap_slab_ffi::wh_chunk_lookup(addr)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_chunk_retire(chunk: u64, base: u64) -> bool {
+    win64_heap_slab_ffi::wh_chunk_retire(chunk, base)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_subpage_claim(chunk: u64, addr: u64, cls: usize) -> u64 {
+    win64_heap_slab_ffi::wh_subpage_claim(chunk, addr, cls)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_subpage_release(page: u64, addr: u64) -> bool {
+    win64_heap_slab_ffi::wh_subpage_release(page, addr)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_validate_ptr(addr: u64) -> WhPointer {
+    win64_heap_slab_ffi::wh_validate_ptr(addr)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_contains_range(epoch: u64, addr: u64, len: u64) -> bool {
+    win64_heap_slab_ffi::wh_contains_range(epoch, addr, len)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_slot_alloc(page: u64, addr: u64) -> WhUpdate {
+    win64_heap_slab_ffi::wh_slot_alloc(page, addr)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_slot_free(page: u64, addr: u64) -> WhUpdate {
+    win64_heap_slab_ffi::wh_slot_free(page, addr)
+}
+
+#[allow(dead_code)]
+pub(crate) fn wh_slot_recycle(page: u64, addr: u64) -> bool {
+    win64_heap_slab_ffi::wh_slot_recycle(page, addr)
+}
+
+pub(crate) fn wh_reset_process(epoch: u64) -> bool {
+    win64_heap_slab_ffi::wh_reset_process(epoch)
+}
+
+// ============================================================================
+// usb_xhci: IRQ-safe DerpL xHCI TRB rings, cycle state & cancel fence core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn xhci_controller_open(command: u64, events: u64) -> bool {
+    usb_xhci_ffi::xhci_controller_open(command, events)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_controller_halt() -> bool {
+    usb_xhci_ffi::xhci_controller_halt()
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_controller_reset_confirmed() -> bool {
+    usb_xhci_ffi::xhci_controller_reset_confirmed()
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_event_consume(index: usize, cycle: bool) -> XhciEventCursor {
+    usb_xhci_ffi::xhci_event_consume(index, cycle)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_slot_enable(slot: usize) -> bool {
+    usb_xhci_ffi::xhci_slot_enable(slot)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_slot_address(slot: usize) -> bool {
+    usb_xhci_ffi::xhci_slot_address(slot)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_slot_configure(slot: usize) -> bool {
+    usb_xhci_ffi::xhci_slot_configure(slot)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_slot_disable(slot: usize) -> bool {
+    usb_xhci_ffi::xhci_slot_disable(slot)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_ring_bind(
+    q: usize,
+    slot: usize,
+    ep: usize,
+    stream: usize,
+    base: u64,
+) -> bool {
+    usb_xhci_ffi::xhci_ring_bind(q, slot, ep, stream, base)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_halted(slot: usize, ep: usize) -> bool {
+    usb_xhci_ffi::xhci_endpoint_halted(slot, ep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_cancel(slot: usize, ep: usize) -> bool {
+    usb_xhci_ffi::xhci_endpoint_cancel(slot, ep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_reset(slot: usize, ep: usize) -> bool {
+    usb_xhci_ffi::xhci_endpoint_reset(slot, ep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_quiesced(slot: usize, ep: usize) -> bool {
+    usb_xhci_ffi::xhci_endpoint_quiesced(slot, ep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_resume(slot: usize, ep: usize) -> bool {
+    usb_xhci_ffi::xhci_endpoint_resume(slot, ep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_disable(slot: usize, ep: usize) -> bool {
+    usb_xhci_ffi::xhci_endpoint_disable(slot, ep)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_dequeue(q: usize) -> u64 {
+    usb_xhci_ffi::xhci_dequeue(q)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_endpoint_stopped(slot: usize, ep: usize, dequeue_ptr: u64) -> bool {
+    usb_xhci_ffi::xhci_endpoint_stopped(slot, ep, dequeue_ptr)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_submit(q: usize, tds: usize, width: usize) -> XhciPlan {
+    usb_xhci_ffi::xhci_submit(q, tds, width)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_publish(q: usize, first_id: u64) -> bool {
+    usb_xhci_ffi::xhci_publish(q, first_id)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_complete(q: usize, ticket: u64, observed: u64) -> u64 {
+    usb_xhci_ffi::xhci_complete(q, ticket, observed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_pop_cancelled(q: usize) -> u64 {
+    usb_xhci_ffi::xhci_pop_cancelled(q)
+}
+
+#[allow(dead_code)]
+pub(crate) fn xhci_trb_at(p: XhciPlan, offset: usize) -> XhciTrbPosition {
+    usb_xhci_ffi::xhci_trb_at(p, offset)
+}
+
+// ============================================================================
+// linux_proc_fds: IRQ-safe DerpL Linux FD/OFD, epoll/eventfd & wait4 core
+// ============================================================================
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_alloc(
+    table: usize,
+    file: usize,
+    clo: bool,
+    kind: u32,
+    initial: u32,
+    semaphore: bool,
+) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_alloc(table, file, clo, kind, initial, semaphore)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_info(table: usize, slot: usize) -> LpfInfo {
+    linux_proc_fds_ffi::lpf_fd_info(table, slot)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_dup(table: usize, src: usize, minimum: usize, clo: bool) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_dup(table, src, minimum, clo)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_dup2(table: usize, src: usize, dst: usize, last: &mut u32) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_dup2(table, src, dst, last)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_dup3(
+    table: usize,
+    src: usize,
+    dst: usize,
+    flags: u32,
+    last: &mut u32,
+) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_dup3(table, src, dst, flags, last)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_close(table: usize, slot: usize, last: &mut u32) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_close(table, slot, last)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_exec_cloexec(table: usize, closed: &mut LpfClosed) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_exec_cloexec(table, closed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_drain(table: usize, closed: &mut LpfClosed) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_drain(table, closed)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_fork(parent: usize, child: usize) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_fork(parent, child)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_set_cloexec(table: usize, slot: usize, clo: bool) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_set_cloexec(table, slot, clo)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_epoll_ctl(
+    table: usize,
+    ep: usize,
+    op: u32,
+    slot: usize,
+    mask: u32,
+    data: u64,
+) -> i32 {
+    linux_proc_fds_ffi::lpf_epoll_ctl(table, ep, op, slot, mask, data)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_epoll_wait(
+    table: usize,
+    ep: usize,
+    maximum: usize,
+    out: &mut LpfBatch,
+) -> i32 {
+    linux_proc_fds_ffi::lpf_epoll_wait(table, ep, maximum, out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_fd_ready(table: usize, slot: usize, bits: u32) -> i32 {
+    linux_proc_fds_ffi::lpf_fd_ready(table, slot, bits)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_eventfd_write(table: usize, slot: usize, amount: u64) -> i32 {
+    linux_proc_fds_ffi::lpf_eventfd_write(table, slot, amount)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_eventfd_read(table: usize, slot: usize, value: &mut u64) -> i32 {
+    linux_proc_fds_ffi::lpf_eventfd_read(table, slot, value)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_timerfd_set(
+    table: usize,
+    slot: usize,
+    deadline: u64,
+    interval: u64,
+    now: u64,
+) -> i32 {
+    linux_proc_fds_ffi::lpf_timerfd_set(table, slot, deadline, interval, now)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_timerfd_poll(
+    table: usize,
+    slot: usize,
+    now: u64,
+    consume: bool,
+    count: &mut u64,
+) -> i32 {
+    linux_proc_fds_ffi::lpf_timerfd_poll(table, slot, now, consume, count)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_clone(parent: i32, id: i32, thread: bool) -> i32 {
+    linux_proc_fds_ffi::lpf_clone(parent, id, thread)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_exit_group(pid: i32, code: u32) -> i32 {
+    linux_proc_fds_ffi::lpf_exit_group(pid, code)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_thread_exiting(pid: i32, tid: i32) -> i32 {
+    linux_proc_fds_ffi::lpf_thread_exiting(pid, tid)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_thread_exit(pid: i32, tid: i32, code: u32) -> i32 {
+    linux_proc_fds_ffi::lpf_thread_exit(pid, tid, code)
+}
+
+#[allow(dead_code)]
+pub(crate) fn lpf_wait4(parent: i32, target: i32, options: u32, status: &mut u32) -> i32 {
+    linux_proc_fds_ffi::lpf_wait4(parent, target, options, status)
 }

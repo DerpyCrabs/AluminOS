@@ -1,0 +1,271 @@
+import c_abi.{ xhci_trb_at, xhci_controller_open, xhci_controller_halt, xhci_controller_reset_confirmed, xhci_event_consume, xhci_slot_enable, xhci_slot_address, xhci_slot_configure, xhci_slot_disable, xhci_ring_bind, xhci_endpoint_halted, xhci_endpoint_cancel, xhci_endpoint_reset, xhci_endpoint_quiesced, xhci_endpoint_resume, xhci_endpoint_disable, xhci_dequeue, xhci_endpoint_stopped, xhci_submit, xhci_publish, xhci_complete, xhci_pop_cancelled };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn start() can(Panic, LockLevel <= 4) {
+    assert(xhci_controller_open(4096u64, 8192u64));
+    assert(xhci_slot_enable(1usize));
+    assert(xhci_slot_address(1usize));
+    assert(xhci_slot_configure(1usize));
+}
+
+@max_stack(4096)
+fn shutdown() can(Panic, LockLevel <= 4) {
+    assert(xhci_controller_halt());
+    assert(xhci_controller_reset_confirmed());
+}
+
+@test
+@max_stack(4096)
+fn slot_order_and_segment_identity() can(Panic, LockLevel <= 4) {
+    assert(!xhci_controller_open(4096u64, 4096u64));
+    assert(!xhci_controller_open(4097u64, 8192u64));
+    assert(xhci_controller_open(4096u64, 8192u64));
+    assert(!xhci_slot_enable(33usize));
+    assert(!xhci_slot_enable(0usize));
+    assert(!xhci_slot_address(32usize));
+    assert(xhci_slot_enable(32usize));
+    assert(!xhci_slot_configure(32usize));
+    assert(!xhci_ring_bind(1usize, 32usize, 1usize, 0usize, 12288u64));
+    assert(xhci_slot_address(32usize));
+    assert(xhci_ring_bind(1usize, 32usize, 1usize, 0usize, 12288u64));
+    assert(!xhci_ring_bind(2usize, 32usize, 2usize, 0usize, 16384u64));
+    assert(xhci_slot_configure(32usize));
+    assert(!xhci_ring_bind(2usize, 32usize, 1usize, 0usize, 16384u64));
+    assert(!xhci_ring_bind(2usize, 32usize, 2usize, 0usize, 12288u64));
+    assert(!xhci_ring_bind(2usize, 32usize, 2usize, 0usize, 8192u64));
+    assert(!xhci_ring_bind(2usize, 32usize, 2usize, 0usize, 4096u64));
+    assert(!xhci_slot_disable(32usize));
+    assert(!xhci_endpoint_disable(32usize, 1usize));
+    assert(xhci_endpoint_cancel(32usize, 1usize));
+    assert(xhci_endpoint_quiesced(32usize, 1usize));
+    assert(xhci_endpoint_stopped(32usize, 1usize, 12289u64));
+    assert(xhci_endpoint_disable(32usize, 1usize));
+    assert(xhci_slot_disable(32usize));
+    assert(xhci_slot_enable(32usize));
+    shutdown();
+}
+
+@test
+@max_stack(4096)
+fn events_use_every_entry() can(Panic, LockLevel <= 4) {
+    start();
+    assert(!xhci_event_consume(1usize, true).accepted);
+    for lap in 0usize..2usize {
+        let bit = lap == 0usize;
+        for i in 0usize..256usize {
+            let stale = xhci_event_consume(i, !bit);
+            assert(!stale.accepted && stale.index == i && stale.cycle == bit);
+            let e = xhci_event_consume(i, bit);
+            assert(e.accepted && e.index == (i + 1usize) % 256usize);
+            assert_eq(e.cycle != bit, i == 255usize);
+        }
+    }
+    shutdown();
+}
+
+@test
+@max_stack(4096)
+fn commands_full_fifo_and_link() can(Panic, LockLevel <= 4) {
+    start();
+    assert_eq(xhci_submit(0usize, 1usize, 2usize).first_id, 0u64);
+    let p = xhci_submit(0usize, 254usize, 1usize);
+    assert(p.first_id != 0u64 && p.cycle && !p.link && p.next == 254usize);
+    assert(!xhci_publish(0usize, p.first_id + 1u64));
+    assert_eq(xhci_complete(0usize, p.first_id, 4096u64), 0u64);
+    assert(xhci_publish(0usize, p.first_id));
+    assert_eq(xhci_submit(0usize, 1usize, 1usize).first_id, 0u64);
+    assert_eq(xhci_complete(0usize, p.first_id + 1u64, 4112u64), 0u64);
+    assert_eq(xhci_complete(0usize, p.first_id, 4096u64), p.first_id);
+    assert_eq(xhci_submit(0usize, 2usize, 1usize).first_id, 0u64);
+    let link = xhci_submit(0usize, 1usize, 1usize);
+    assert(link.link && link.cycle && !link.next_cycle && link.start == 254usize && link.next == 0usize);
+    assert(xhci_publish(0usize, link.first_id));
+    assert_eq(xhci_dequeue(0usize), 4096u64);
+    for i in 1u64..255u64 {
+        assert_eq(xhci_complete(0usize, p.first_id + i, 4096u64 + i * 16u64), p.first_id + i);
+    }
+    let fresh = xhci_submit(0usize, 1usize, 1usize);
+    assert(!fresh.cycle && fresh.start == 0usize);
+    assert(xhci_publish(0usize, fresh.first_id));
+    assert_eq(xhci_complete(0usize, p.first_id, 4096u64), 0u64);
+    assert_eq(xhci_complete(0usize, fresh.first_id, 4096u64), fresh.first_id);
+    shutdown();
+}
+
+@test
+@max_stack(4096)
+fn wrapped_control_and_atomic_rejection() can(Panic, LockLevel <= 4) {
+    start();
+    assert(xhci_ring_bind(1usize, 1usize, 1usize, 0usize, 12288u64));
+    assert_eq(xhci_submit(1usize, usize.MAX, 2usize).first_id, 0u64);
+    assert_eq(xhci_submit(1usize, 0usize, 3usize).first_id, 0u64);
+    let fill = xhci_submit(1usize, 1usize, 253usize);
+    assert(xhci_publish(1usize, fill.first_id));
+    assert_eq(xhci_submit(1usize, 1usize, 3usize).first_id, 0u64);
+    assert_eq(xhci_complete(1usize, fill.first_id, 16320u64), fill.first_id);
+    let control = xhci_submit(1usize, 1usize, 3usize);
+    assert(control.start == 253usize && control.link && control.next == 1usize && !control.next_cycle);
+    let setup = xhci_trb_at(control, 0usize);
+    let data = xhci_trb_at(control, 1usize);
+    let status = xhci_trb_at(control, 2usize);
+    assert(setup.valid && setup.index == 253usize && setup.cycle && !setup.link_after);
+    assert(data.valid && data.index == 254usize && data.cycle && data.link_after);
+    assert(status.valid && status.index == 0usize && !status.cycle && !status.link_after);
+    assert(!xhci_trb_at(control, 3usize).valid);
+    assert(xhci_publish(1usize, control.first_id));
+    assert_eq(xhci_dequeue(1usize), 12304u64);
+    assert_eq(xhci_complete(1usize, control.first_id, 16352u64), 0u64);
+    assert_eq(xhci_complete(1usize, control.first_id, 16368u64), 0u64);
+    assert_eq(xhci_complete(1usize, control.first_id, 12288u64), control.first_id);
+    assert_eq(xhci_complete(1usize, control.first_id, 12288u64), 0u64);
+    shutdown();
+}
+
+@test
+@max_stack(4096)
+fn stream_group_fence() can(Panic, LockLevel <= 4) {
+    start();
+    assert(xhci_ring_bind(1usize, 1usize, 3usize, 1usize, 12288u64));
+    assert(xhci_ring_bind(64usize, 1usize, 3usize, 2usize, 16384u64));
+    assert(!xhci_ring_bind(2usize, 1usize, 3usize, 2usize, 20480u64));
+    assert(!xhci_ring_bind(2usize, 1usize, 3usize, 0usize, 20480u64));
+    let a = xhci_submit(1usize, 2usize, 2usize);
+    let b = xhci_submit(64usize, 1usize, 1usize);
+    assert(xhci_publish(1usize, a.first_id));
+    assert(xhci_publish(64usize, b.first_id));
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert(!xhci_endpoint_quiesced(1usize, 3usize));
+    assert(xhci_endpoint_cancel(1usize, 3usize));
+    assert_eq(xhci_complete(1usize, a.first_id, 12304u64), 0u64);
+    assert_eq(xhci_submit(64usize, 1usize, 1usize).first_id, 0u64);
+    assert(!xhci_endpoint_stopped(1usize, 3usize, 12353u64));
+    assert(xhci_endpoint_quiesced(1usize, 3usize));
+    assert(!xhci_endpoint_stopped(1usize, 3usize, 12352u64));
+    assert(!xhci_endpoint_stopped(1usize, 4usize, 12353u64));
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert(xhci_endpoint_stopped(1usize, 3usize, 12353u64));
+    assert(!xhci_endpoint_stopped(1usize, 3usize, 12353u64));
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert(xhci_endpoint_stopped(1usize, 3usize, 16401u64));
+    assert(!xhci_endpoint_disable(1usize, 3usize));
+    assert_eq(xhci_pop_cancelled(1usize), a.first_id);
+    assert_eq(xhci_pop_cancelled(1usize), a.first_id + 1u64);
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert(!xhci_endpoint_resume(1usize, 3usize));
+    assert_eq(xhci_pop_cancelled(64usize), b.first_id);
+    assert(xhci_endpoint_resume(1usize, 3usize));
+    shutdown();
+}
+
+@test
+@max_stack(4096)
+fn halted_requires_reset() can(Panic, LockLevel <= 4) {
+    start();
+    assert(xhci_ring_bind(1usize, 1usize, 2usize, 0usize, 12288u64));
+    let p = xhci_submit(1usize, 1usize, 1usize);
+    assert(xhci_publish(1usize, p.first_id));
+    assert(!xhci_endpoint_reset(1usize, 2usize));
+    assert(xhci_endpoint_halted(1usize, 2usize));
+    assert(!xhci_endpoint_cancel(1usize, 2usize));
+    assert_eq(xhci_complete(1usize, p.first_id, 12288u64), 0u64);
+    assert(xhci_endpoint_reset(1usize, 2usize));
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert(xhci_endpoint_quiesced(1usize, 2usize));
+    assert(xhci_endpoint_stopped(1usize, 2usize, xhci_dequeue(1usize)));
+    assert_eq(xhci_pop_cancelled(1usize), p.first_id);
+    assert(xhci_endpoint_resume(1usize, 2usize));
+    shutdown();
+}
+
+@test
+@max_stack(4096)
+fn quarantine_retains_published_and_staged() can(Panic, LockLevel <= 4) {
+    start();
+    assert(xhci_ring_bind(1usize, 1usize, 1usize, 0usize, 12288u64));
+    let p = xhci_submit(1usize, 1usize, 3usize);
+    assert(p.first_id > 0u64);
+    assert(xhci_endpoint_cancel(1usize, 1usize));
+    let cmd = xhci_submit(0usize, 1usize, 1usize);
+    assert(xhci_publish(0usize, cmd.first_id));
+    assert(!xhci_controller_reset_confirmed());
+    assert(xhci_controller_halt());
+    assert(!xhci_endpoint_quiesced(1usize, 1usize));
+    assert(!xhci_controller_open(4096u64, 8192u64));
+    assert_eq(xhci_complete(0usize, cmd.first_id, 4096u64), 0u64);
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert_eq(xhci_pop_cancelled(0usize), 0u64);
+    assert(xhci_controller_reset_confirmed());
+    assert_eq(xhci_pop_cancelled(0usize), cmd.first_id);
+    assert(!xhci_controller_open(4096u64, 8192u64));
+    assert_eq(xhci_pop_cancelled(1usize), p.first_id);
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    start();
+    let fresh = xhci_submit(0usize, 1usize, 1usize);
+    assert(fresh.first_id > cmd.first_id);
+    shutdown();
+    assert_eq(xhci_pop_cancelled(0usize), fresh.first_id);
+}
+
+@test
+@max_stack(4096)
+fn all_transfer_rings() can(Panic, LockLevel <= 4) {
+    start();
+    var first = 0u64;
+    for q in 1usize..65usize {
+        assert(xhci_ring_bind(q, 1usize, 3usize, q, 8192u64 + (q as u64) * 4096u64));
+        let p = xhci_submit(q, 1usize, 1usize);
+        if q == 1usize { first = p.first_id; }
+        assert(xhci_publish(q, p.first_id));
+    }
+    assert(!xhci_ring_bind(65usize, 1usize, 3usize, 65usize, 274432u64));
+    shutdown();
+    for q in 1usize..65usize {
+        assert_eq(xhci_pop_cancelled(q), first + (q as u64) - 1u64);
+    }
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static RELEASED: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn compete(own ticket: u64) can(LockLevel <= 4) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    if ticket == 0u64 {
+        let _ = xhci_endpoint_cancel(1usize, 3usize);
+    } else {
+        if xhci_complete(1usize, ticket, 12288u64) == ticket {
+            let _ = RELEASED.fetch_add(1u32, Ordering.AcqRel);
+        }
+    }
+}
+
+@test
+@max_stack(4096)
+fn cancellation_races_two_completions() can(Panic, Alloc, Block, LockLevel <= 4) {
+    start();
+    assert(xhci_ring_bind(1usize, 1usize, 3usize, 0usize, 12288u64));
+    let p = xhci_submit(1usize, 1usize, 1usize);
+    assert(xhci_publish(1usize, p.first_id));
+    var group = ThreadGroup.new();
+    for i in 0usize..3usize {
+        let ticket = if i == 1usize { 0u64 } else { p.first_id };
+        match group.start::[u64](ticket, compete) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    assert(xhci_endpoint_quiesced(1usize, 3usize));
+    assert(xhci_endpoint_stopped(1usize, 3usize, 12305u64));
+    let cancelled = xhci_pop_cancelled(1usize);
+    if cancelled != 0u64 {
+        assert_eq(cancelled, p.first_id);
+        let _ = RELEASED.fetch_add(1u32, Ordering.AcqRel);
+    }
+    assert_eq(RELEASED.load(Ordering.Acquire), 1u32);
+    assert_eq(xhci_pop_cancelled(1usize), 0u64);
+    shutdown();
+}

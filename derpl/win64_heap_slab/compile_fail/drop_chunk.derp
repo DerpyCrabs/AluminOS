@@ -1,0 +1,4 @@
+import registry.{ ChunkLease };
+// DL3101. Teardown must consume the registration.
+@max_stack(4096)
+fn lose(own chunk: ChunkLease) {}

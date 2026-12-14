@@ -1,0 +1,7 @@
+import controller.{ TrbLease };
+
+// DL3102. Completion and cancellation cannot both consume a lease.
+@max_stack(4096)
+fn twice(own lease: TrbLease) -> (TrbLease, TrbLease) {
+    return (move lease, move lease);
+}

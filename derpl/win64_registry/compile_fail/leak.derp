@@ -1,0 +1,5 @@
+import registry.{ KeyHandleLease };
+
+// DL3101. Every live lease must be consumed.
+@max_stack(4096)
+fn leak(own k: KeyHandleLease) {}

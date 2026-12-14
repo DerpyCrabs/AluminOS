@@ -1,0 +1,321 @@
+import c_abi.{ wreg_open_key, wreg_resolve, wreg_close_key, wreg_retire_process, wreg_mutate,
+    wreg_rename_key, wreg_delete_key, wreg_watch, wreg_pop_signal_event, wreg_epoch,
+    wreg_dirty, wreg_mark_persisted, wreg_clear_session };
+import rules.{ ALL, ROOT, BASE, DEPTH, NODES, ROOTS, HANDLES, WATCHES, INVALID, ARG, MISSING, FULL, EXISTS, DENIED, DELETED, issue, release };
+import watches.{ once };
+import std.linux.thread.{ ThreadGroup };
+
+const P: u32 = 19u32;
+const Q: u32 = 27u32;
+
+@max_stack(4096)
+fn make(parent: u64, name: u64) -> u64 can(LockLevel <= 2, Panic) {
+    let a = wreg_open_key(P, parent, name, ALL, true);
+    assert_eq(a.error, 0u32);
+    assert(a.created && a.hkey > BASE && a.node_id > 8u64);
+    return a.hkey;
+}
+
+@max_stack(4096)
+fn finish() can(LockLevel <= 2, Panic) {
+    let _ = wreg_retire_process(P);
+    let _ = wreg_retire_process(Q);
+    assert_eq(wreg_pop_signal_event(), 0u64);
+    assert(wreg_mark_persisted(wreg_epoch()));
+    assert(wreg_clear_session());
+    assert(!wreg_dirty());
+}
+
+@test
+@max_stack(4096)
+fn roots_and_serial() can(LockLevel <= 2, Panic) {
+    assert_eq(issue(0xfffffffeu64), 0x574bffffffffu64);
+    assert_eq(issue(0xffffffffu64), 0u64);
+    assert_eq(issue(u64.MAX), 0u64);
+    for i in 0u64..8u64 {
+        let h = ROOT + i;
+        let sign = 0xffffffff00000000u64 | h;
+        assert_eq(wreg_resolve(P, sign, ALL).node_id, i + 1u64);
+        assert_eq(wreg_resolve(P, sign, ALL).hkey, h);
+        assert_eq(wreg_delete_key(P, sign, true), DENIED);
+        assert_eq(wreg_rename_key(P, h, 1u64), DENIED);
+        assert_eq(wreg_close_key(P, h), 0u32);
+        assert_eq(wreg_resolve(Q, h, ALL).error, 0u32);
+    }
+    assert_eq(wreg_resolve(P, ROOT + 8u64, 0u32).error, INVALID);
+    assert_eq(wreg_resolve(P, 0x180000000u64, 0u32).error, INVALID);
+    assert_eq(wreg_resolve(0u32, ROOT, 0u32).error, INVALID);
+    let h = wreg_open_key(P, ROOT, 0u64, ALL, false).hkey;
+    assert(h > BASE);
+    assert(!wreg_clear_session());
+    assert_eq(wreg_close_key(P, h), 0u32);
+    assert_eq(wreg_close_key(P, h), INVALID);
+    finish();
+    let next = wreg_open_key(P, ROOT, 0u64, ALL, false);
+    assert(next.hkey > h && next.node_id == 1u64);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn rights_and_owner() can(LockLevel <= 2, Panic) {
+    let h = make(ROOT, 1u64);
+    let r = wreg_open_key(Q, ROOT, 1u64, 1u32, false);
+    assert_eq(r.error, 0u32);
+    assert_eq(r.node_id, wreg_resolve(P, h, ALL).node_id);
+    assert_eq(wreg_resolve(Q, r.hkey, 1u32).access, 1u32);
+    assert_eq(wreg_mutate(Q, h, 4u32), INVALID);
+    assert_eq(wreg_close_key(Q, h), INVALID);
+    assert_eq(wreg_resolve(Q, r.hkey, 2u32).error, DENIED);
+    assert_eq(wreg_open_key(Q, r.hkey, 0u64, ALL, false).error, DENIED);
+    assert_eq(wreg_open_key(Q, r.hkey, 2u64, 1u32, true).error, DENIED);
+    assert_eq(wreg_open_key(P, ROOT, 1u64, 0x80000000u32, false).error, DENIED);
+    assert_eq(wreg_mutate(Q, r.hkey, 4u32), DENIED);
+    assert_eq(wreg_mutate(Q, r.hkey, 8u32), DENIED);
+    assert_eq(wreg_delete_key(Q, r.hkey, false), DENIED);
+    assert_eq(wreg_rename_key(Q, r.hkey, 2u64), DENIED);
+    assert_eq(wreg_watch(Q, r.hkey, false, 1u32, 1u64), DENIED);
+    assert_eq(wreg_retire_process(Q), 1u32);
+    assert_eq(wreg_retire_process(Q), 0u32);
+    assert_eq(wreg_resolve(P, h, ALL).error, 0u32);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn delete_recreate_keeps_aliases_separate() can(LockLevel <= 2, Panic) {
+    let h = make(ROOT, 1u64);
+    let alias = wreg_open_key(Q, ROOT, 1u64, ALL, false);
+    assert_eq(wreg_watch(Q, alias.hkey, false, 8u32, 55u64), 0u32);
+    assert_eq(wreg_delete_key(P, h, false), 0u32);
+    assert_eq(wreg_pop_signal_event(), 55u64);
+    assert_eq(wreg_open_key(P, ROOT, 1u64, 1u32, false).error, MISSING);
+    assert_eq(wreg_close_key(P, h), 0u32);
+    let other = make(ROOT, 1u64);
+    let old = wreg_resolve(Q, alias.hkey, 0u32);
+    assert(old.pending && old.node_id == alias.node_id);
+    assert(wreg_resolve(P, other, ALL).node_id != old.node_id);
+    assert_eq(wreg_open_key(Q, alias.hkey, 2u64, ALL, true).error, DELETED);
+    assert_eq(wreg_mutate(Q, alias.hkey, 4u32), DELETED);
+    assert_eq(wreg_watch(Q, alias.hkey, false, 2u32, 1u64), DELETED);
+    assert_eq(wreg_delete_key(Q, alias.hkey, false), DELETED);
+    assert_eq(wreg_close_key(Q, alias.hkey), 0u32);
+    assert_eq(wreg_resolve(Q, alias.hkey, 0u32).error, INVALID);
+    assert_eq(wreg_mutate(P, other, 4u32), 0u32);
+    assert(release(1usize, true) && !release(2usize, true) && !release(1usize, false));
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn rename_and_recursive_delete() can(LockLevel <= 2, Panic) {
+    let parent = make(ROOT, 1u64);
+    let sibling = make(ROOT, 2u64);
+    let middle = make(parent, 3u64);
+    let leaf = make(middle, 4u64);
+    assert_eq(wreg_close_key(P, middle), 0u32);
+    assert_eq(wreg_watch(P, ROOT, false, 1u32, 11u64), 0u32);
+    assert_eq(wreg_watch(P, parent, true, 4u32, 12u64), 0u32);
+    assert_eq(wreg_watch(P, leaf, false, 2u32, 13u64), 0u32);
+    assert_eq(wreg_delete_key(P, parent, false), DENIED);
+    assert_eq(wreg_rename_key(P, parent, 2u64), EXISTS);
+    assert_eq(wreg_rename_key(P, parent, 1u64), 0u32);
+    assert_eq(wreg_pop_signal_event(), 0u64);
+    assert_eq(wreg_rename_key(P, parent, 5u64), 0u32);
+    assert_eq(wreg_pop_signal_event(), 11u64);
+    assert_eq(wreg_open_key(P, ROOT, 1u64, ALL, false).error, MISSING);
+    assert_eq(wreg_open_key(P, ROOT, 5u64, ALL, false).node_id, wreg_resolve(P, parent, ALL).node_id);
+    assert_eq(wreg_mutate(P, leaf, 4u32), 0u32);
+    assert_eq(wreg_pop_signal_event(), 12u64);
+    assert_eq(wreg_delete_key(P, parent, true), 0u32);
+    assert_eq(wreg_pop_signal_event(), 13u64);
+    assert(wreg_resolve(P, leaf, 0u32).pending);
+    assert_eq(wreg_mutate(P, sibling, 2u32), 0u32);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn watch_filters_and_alias_close() can(LockLevel <= 2, Panic) {
+    let h = make(ROOT, 1u64);
+    let alias = wreg_open_key(Q, ROOT, 1u64, ALL, false).hkey;
+    assert_eq(wreg_watch(P, h, false, 0u32, 1u64), ARG);
+    assert_eq(wreg_watch(P, h, false, 17u32, 1u64), ARG);
+    assert_eq(wreg_watch(P, h, false, 1u32, 0u64), ARG);
+    assert_eq(wreg_watch(P, h, false, 1u32, 10u64), 0u32);
+    let gen = wreg_resolve(P, h, 0u32).watch_gen;
+    assert(gen > 0u64);
+    assert_eq(wreg_watch(P, h, false, 4u32, 20u64), 0u32);
+    assert(wreg_resolve(P, h, 0u32).watch_gen > gen);
+    assert_eq(wreg_watch(Q, alias, true, 0x10000004u32, 30u64), 0u32);
+    let child = make(h, 2u64);
+    assert_eq(wreg_pop_signal_event(), 10u64);
+    assert_eq(wreg_mutate(P, child, 4u32), 0u32);
+    assert_eq(wreg_pop_signal_event(), 30u64);
+    assert_eq(wreg_mutate(Q, alias, 4u32), 0u32);
+    assert_eq(wreg_mutate(Q, alias, 4u32), 0u32);
+    assert_eq(wreg_watch(P, h, false, 8u32, 40u64), 0u32);
+    assert_eq(wreg_close_key(Q, alias), 0u32);
+    assert_eq(wreg_pop_signal_event(), 20u64);
+    assert_eq(wreg_pop_signal_event(), 0u64);
+    assert_eq(wreg_close_key(P, h), 0u32);
+    assert_eq(wreg_pop_signal_event(), 40u64);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn root_watch_retirement_and_masks() can(LockLevel <= 2, Panic) {
+    assert_eq(wreg_watch(P, ROOT, true, 8u32, 1u64), 0u32);
+    assert_eq(wreg_watch(Q, ROOT, false, 2u32, 2u64), 0u32);
+    assert_eq(wreg_watch(P, 0xffffffff80000000u64, false, 4u32, 3u64), 0u32);
+    assert_eq(wreg_mutate(P, ROOT, 2u32), 0u32);
+    assert_eq(wreg_pop_signal_event(), 2u64);
+    assert_eq(wreg_mutate(Q, ROOT, 8u32), 0u32);
+    assert_eq(wreg_pop_signal_event(), 1u64);
+    assert_eq(wreg_close_key(P, ROOT), 0u32);
+    assert_eq(wreg_pop_signal_event(), 3u64);
+    let h = make(ROOT, 6u64);
+    assert_eq(wreg_watch(P, h, false, 15u32, 4u64), 0u32);
+    assert_eq(wreg_watch(P, ROOT, false, 1u32, 5u64), 0u32);
+    assert_eq(wreg_retire_process(P), 1u32);
+    assert_eq(wreg_retire_process(P), 0u32);
+    assert_eq(wreg_pop_signal_event(), 4u64);
+    assert_eq(wreg_pop_signal_event(), 5u64);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn snapshot_race() can(LockLevel <= 2, Panic) {
+    let before = wreg_epoch();
+    let h = make(ROOT, 1u64);
+    let snap = wreg_epoch();
+    assert(snap > before && wreg_dirty());
+    assert(!wreg_mark_persisted(before));
+    assert(wreg_mark_persisted(snap));
+    assert(!wreg_dirty());
+    assert_eq(wreg_mutate(P, h, 1u32), ARG);
+    assert(!wreg_open_key(P, ROOT, 1u64, ALL, true).created);
+    assert_eq(wreg_watch(P, h, false, 4u32, 1u64), 0u32);
+    assert_eq(wreg_epoch(), snap);
+    assert_eq(wreg_mutate(P, h, 4u32), 0u32);
+    assert(!wreg_mark_persisted(snap));
+    assert(wreg_dirty());
+    assert_eq(wreg_retire_process(P), 2u32);
+    assert(wreg_mark_persisted(wreg_epoch()));
+    assert(!wreg_clear_session());
+    assert_eq(wreg_pop_signal_event(), 1u64);
+    assert_eq(wreg_mutate(Q, ROOT, 4u32), 0u32);
+    assert(!wreg_clear_session());
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn depth_bound_and_root_ancestry() can(LockLevel <= 2, Panic) {
+    var parent = ROOT;
+    assert_eq(wreg_watch(P, ROOT, true, 4u32, 99u64), 0u32);
+    for i in 0usize..DEPTH {
+        let next = make(parent, 1u64);
+        if i != 0usize { assert_eq(wreg_close_key(P, parent), 0u32); }
+        parent = next;
+    }
+    assert_eq(wreg_open_key(P, parent, 1u64, ALL, true).error, FULL);
+    assert_eq(wreg_mutate(P, parent, 4u32), 0u32);
+    assert_eq(wreg_pop_signal_event(), 99u64);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn handle_pressure_is_atomic() can(LockLevel <= 2, Panic) {
+    let before = wreg_epoch();
+    for i in 0usize..HANDLES {
+        assert_eq(wreg_open_key(P, ROOT, 0u64, ALL, false).error, 0u32);
+    }
+    assert_eq(wreg_open_key(Q, ROOT, 2u64, ALL, true).error, FULL);
+    assert_eq(wreg_epoch(), before);
+    assert_eq(wreg_retire_process(P), HANDLES as u32);
+    assert_eq(wreg_open_key(Q, ROOT, 2u64, ALL, false).error, MISSING);
+    let _ = make(ROOT, 2u64);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn no_lost_wakes_at_capacity() can(LockLevel <= 2, Panic) {
+    assert(once(u64.MAX, true, true));
+    let h = make(ROOT, 1u64);
+    for i in 0usize..WATCHES {
+        assert_eq(wreg_watch(P, h, false, 4u32, (i as u64) + 1u64), 0u32);
+    }
+    assert_eq(wreg_watch(P, h, true, 1u32, 999u64), FULL);
+    assert_eq(wreg_mutate(P, h, 4u32), 0u32);
+    assert_eq(wreg_watch(P, h, true, 1u32, 999u64), FULL);
+    assert_eq(wreg_pop_signal_event(), 1u64);
+    assert_eq(wreg_watch(P, h, true, 1u32, 999u64), 0u32);
+    assert_eq(wreg_close_key(P, h), 0u32);
+    for i in 1usize..WATCHES {
+        assert_eq(wreg_pop_signal_event(), (i as u64) + 1u64);
+    }
+    assert_eq(wreg_pop_signal_event(), 999u64);
+    finish();
+}
+
+struct Job { op: u32, h: u64 }
+static START: AtomicBool = AtomicBool.new(false);
+static SIGNALS: AtomicU32 = AtomicU32.new(0u32);
+
+@max_stack(4096)
+fn race(own job: Job) can(LockLevel <= 2) {
+    while !START.load(Ordering.Acquire) { spin_loop_hint(); }
+    if job.op == 0u32 { let _ = wreg_close_key(P, job.h); }
+    if job.op == 1u32 { let _ = wreg_retire_process(P); }
+    if job.op == 2u32 { let _ = wreg_mutate(Q, job.h, 4u32); }
+    if wreg_pop_signal_event() == 47u64 { let _ = SIGNALS.fetch_add(1u32, Ordering.AcqRel); }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_close_write_retire_and_drain() can(LockLevel <= 2, Panic, Alloc, Block) {
+    let h = make(ROOT, 1u64);
+    let other = wreg_open_key(Q, ROOT, 1u64, ALL, false);
+    assert_eq(other.error, 0u32);
+    assert_eq(wreg_watch(P, h, false, 4u32, 47u64), 0u32);
+    START.store(false, Ordering.Release);
+    SIGNALS.store(0u32, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        let key = if i == 2u32 { other.hkey } else { h };
+        match group.start::[Job](Job { op: i, h: key }, race) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    START.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert_eq(SIGNALS.load(Ordering.Acquire), 1u32);
+    assert_eq(wreg_resolve(P, h, 0u32).error, INVALID);
+    assert_eq(wreg_resolve(Q, other.hkey, ALL).error, 0u32);
+    finish();
+}
+
+@test
+@max_stack(4096)
+fn final_close_reclaims_only_pending_slot() can(LockLevel <= 2, Panic) {
+    let a = make(ROOT, 1u64);
+    let b = wreg_open_key(Q, ROOT, 1u64, ALL, false);
+    assert_eq(b.error, 0u32);
+    for i in 1usize..(NODES - ROOTS) {
+        let h = make(ROOT, (i as u64) + 1u64);
+        assert_eq(wreg_close_key(P, h), 0u32);
+    }
+    assert_eq(wreg_delete_key(P, a, false), 0u32);
+    assert_eq(wreg_close_key(P, a), 0u32);
+    assert_eq(wreg_open_key(P, ROOT, 1u64, ALL, true).error, FULL);
+    assert_eq(wreg_retire_process(Q), 1u32);
+    let new_key = make(ROOT, 1u64);
+    assert(wreg_resolve(P, new_key, ALL).node_id > b.node_id);
+    finish();
+}

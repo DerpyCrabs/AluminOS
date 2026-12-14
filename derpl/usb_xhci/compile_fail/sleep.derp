@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+
+static LOW: IrqOrderedMutex[u32, 3] = IrqOrderedMutex::[u32, 3].new(0u32);
+
+// DL4003. Never wait for Stop Endpoint in an IRQ critical section.
+@irq_handler
+@max_stack(4096)
+fn wait(park: fn() -> u32 can(Block)) -> u32 can(Block, LockLevel <= 3) {
+    return LOW.with::[u32](|inout n| { return park(); });
+}
