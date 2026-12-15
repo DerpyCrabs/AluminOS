@@ -2,7 +2,7 @@
 use alloc::{boxed::Box,sync::Arc};
 use core::{ptr,sync::atomic::{AtomicBool,AtomicPtr,AtomicU64,Ordering}};
 use aluminos_acpi::host::Host;
-use aluminos_scheduler::{home::Homes,wait::{Notify,WaitDomain},Error,Scheduler,RunResult,Thread};
+use aluminos_scheduler::{home::Homes,wait::{Notify,WaitDomain},Error,Scheduler,RunResult,Thread,TransferLease};
 use crate::{arch,acpi_host::BootstrapHost,derpl_bridge as bridge,frame_owner::Frames,local_lock::LocalLock,thread_runtime::ClockIrq};
 pub(crate) trait HomeService {
     /// Capture before before_run drains a device notification. Idle rechecks
@@ -69,7 +69,6 @@ impl Home {
 
 // Reserve before publication. Quiesce takes the same lock, so it cannot
 // observe a successful reservation before it is counted for the drain.
-#[allow(dead_code)]
 pub(crate) fn begin_transfer(cpu: usize) -> Result<(u64, u64), Error> {
     let home = HOMES.get(cpu).ok_or(Error::UnknownThread)?;
     home.with(|home| {
@@ -89,7 +88,6 @@ pub(crate) fn begin_transfer(cpu: usize) -> Result<(u64, u64), Error> {
 }
 
 // The lifecycle home stays fixed even when the execution CPU changes.
-#[allow(dead_code)]
 pub(crate) fn finish_transfer(cpu: usize, generation: u64, ticket: u64) {
     checked(bridge::smph_finish(cpu, generation, ticket));
     TRANSFERS.fetch_sub(1, Ordering::Release);
@@ -163,11 +161,49 @@ pub(crate) fn cpu_time(cpu: usize, host: &BootstrapHost) -> Option<aluminos_nati
         aluminos_native_services::CpuTime { cpu, observed_ns, idle_ns: time.completed_ns + ongoing }
     }))
 }
+fn wake_epoch(cpu: usize) -> u64 {
+    HOMES[cpu].with(|home| {
+        if home.generation == 0 { return 0; }
+        checked(bridge::smph_observe(cpu, home.generation)).epoch
+    })
+}
+
 struct Wake;
+impl aluminos_scheduler::eevdf::RunQueueOps for Wake {
+    fn enqueue(&self, cpu: usize, tid: u64, e: &aluminos_scheduler::entity::SchedEntity) -> bool {
+        // Wake/steal placement is already visible to the preemption timer.
+        // Preserve those coordinates when admitting or rebuilding the queue.
+        bridge::rq_enqueue(cpu, bridge::SchedEntity {
+            tid, runtime: e.vruntime, due: e.deadline, credit: e.vlag,
+            weight: e.weight, inverse: e.inv_weight, slice_ns: e.slice_ns,
+            class_id: u32::from(e.class),
+        }, false)
+    }
+
+    fn pick(&self, cpu: usize, critical_budget: bool) -> u64 {
+        bridge::rq_pick(cpu, critical_budget)
+    }
+
+    fn finish(&self, cpu: usize, elapsed_ns: u64, sleep: bool) -> aluminos_scheduler::eevdf::Charge {
+        let e = bridge::rq_finish(cpu, elapsed_ns, sleep);
+        aluminos_scheduler::eevdf::Charge {
+            tid: e.tid, runtime: e.runtime, deadline: e.due, credit: e.credit,
+        }
+    }
+}
+
 impl Notify for Wake {
+    fn wake_epoch(&self) -> Option<fn(usize) -> u64> { Some(wake_epoch) }
+    fn runqueue(&self) -> Option<&'static dyn aluminos_scheduler::eevdf::RunQueueOps> { Some(&Wake) }
+
+    fn begin_transfer(&self, cpu: usize) -> Result<Option<TransferLease>, Error> {
+        let (generation, ticket) = begin_transfer(cpu)?;
+        Ok(Some(TransferLease::new(cpu, generation, ticket, finish_transfer)))
+    }
+
     fn notify(&self, cpu: usize) {
-        // WaitDomain has already advanced its own epoch and released its
-        // locks. Do not let the first sender get preempted before the kick.
+        // Publish the home epoch after the wait lock is released. Do not
+        // let the first sender get preempted before the kick.
         arch::runtime::with_local_interrupts_masked(|| {
             let kick = HOMES[cpu].with(|home| home.wake_target(cpu));
             if let Some(target) = kick { arch::smp::notify_cpu(target); }
@@ -197,7 +233,7 @@ pub(crate) fn dispatcher_stack()->Option<(usize,usize)> {
     if homes().current().ok()?.current_id().get()!=DISPATCHERS[cpu].load(Ordering::Acquire){return None;}
     arch::smp::dispatcher_stack()
 }
-fn install(cpu:usize) -> u64 {
+fn install(cpu:usize) {
     let s=state();
     // SAFETY: current admitted fixed CPU, real Host, no foreign execution yet;
     // handlers count only, no context switch or unwind under scheduler locks.
@@ -210,18 +246,16 @@ fn install(cpu:usize) -> u64 {
     let generation = checked(bridge::smph_admit(cpu)).generation;
     HOMES[cpu].with(|home| home.generation = generation);
     READY.fetch_or(1<<cpu,Ordering::Release);
-    generation
 }
 fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     crate::smp_host_probe::secondary(cpu,host,frames);
-    let generation = install(cpu);
+    install(cpu);
     let s=state();let scheduler=require(s.homes.current());
     let mut service = (s.hooks.service)(scheduler, frames);
     loop {
         arch::runtime::sync_cpu_power_profile(cpu);
         let observed=s.domain.epoch(cpu);
         if STOP.load(Ordering::Acquire) { break; }
-        let seen = checked(bridge::smph_observe(cpu, generation)).epoch;
         let mut irq_observed=service.irq_observations();
         let observed_all=irq_observed.merge(crate::completion_event::observations(cpu));
         service.before_run();
@@ -254,12 +288,12 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
             // unmasked entry and repeat the domain/device/deadline checks
             // under their own Host mask immediately before hardware sleep.
             let armed = HOMES[cpu].with(|home| {
-                if s.domain.epoch(cpu) != observed || !irq_observed.is_current()
+                if !irq_observed.is_current()
                     || next_deadline.is_some_and(|due| due <= host.now_ns())
                 {
                     return false;
                 }
-                home.park(cpu, seen)
+                home.park(cpu, observed)
             });
             if armed {
                 idle_wait(cpu, host, || {
@@ -330,9 +364,7 @@ pub(crate) fn stop_joined(){
         arch::runtime::with_local_interrupts_masked(|| {
             let close = HOMES[cpu].with(|home| checked(bridge::smph_quiesce(cpu, home.generation)));
             if close.needs_ipi {
-                // Publish to the architecture's final predicate before the
-                // IPI. The target may still be between arm and masked entry.
-                s.domain.notify_cpu(close.cpu);
+                // Quiesce already advanced the epoch checked by arch idle.
                 arch::smp::notify_cpu(close.cpu);
             }
         });
@@ -372,7 +404,12 @@ pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>,irq_observed:impl I
     let mut irq_observed=irq_observed.into();
     if !irq_observed.merge(crate::completion_event::observations(0)){return;}
     crate::completion_event::service(0);
-    idle_wait(0, s.host, || { require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake,irq_observed)); });
+    if !HOMES[0].with(|home| home.park(0, observed)) { return; }
+    idle_wait(0, s.host, || {
+        let result = arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake,irq_observed);
+        HOMES[0].with(|home| home.resume(0));
+        require(result);
+    });
 }
 
 /// Enter the primary dispatcher on the same owned-stack contract as APs.
@@ -405,12 +442,13 @@ mod tests {
             home.resume(cpu);
             assert_eq!(home.wake_target(cpu), Some(cpu));
         });
-        let (owner, ticket) = begin_transfer(cpu).unwrap();
-        assert_eq!(owner, generation);
+        let lease = Wake.begin_transfer(cpu).unwrap().unwrap();
+        let seen = wake_epoch(cpu);
         checked(bridge::smph_quiesce(cpu, generation));
-        assert_eq!(begin_transfer(cpu), Err(Error::Busy));
+        assert_ne!(wake_epoch(cpu), seen);
+        assert!(matches!(Wake.begin_transfer(cpu), Err(Error::Busy)));
         assert_eq!(bridge::smph_retire(cpu, generation).status, 2); // BUSY
-        finish_transfer(cpu, generation, ticket);
+        drop(lease);
         checked(bridge::smph_retire(cpu, generation));
         HOMES[cpu].with(|home| home.generation = 0);
         assert_eq!(begin_transfer(cpu), Err(Error::UnknownThread));

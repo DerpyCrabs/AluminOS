@@ -45,14 +45,6 @@ impl NativeBus {
         Error::Adapter(operation, offset)
     }
 
-    fn check_capture_stop(&mut self, result: Result<()>) {
-        // A stale generation was already removed by a successful Disable Slot.
-        // Every other failed stop leaves the recording and its DMA outstanding.
-        if !matches!(result, Ok(()) | Err(Error::Disconnected)) {
-            self.owner.quarantine();
-        }
-    }
-
     fn reset_owner(&mut self) -> Result<()> {
         // Use the same HCRST, Intel post-reset delay and CNR checks as PCI
         // admission. HCHalted on its own does not retire the verified leases.
@@ -87,6 +79,9 @@ impl Drop for NativeBus {
 }
 
 impl Bus for NativeBus {
+    fn ring_owner(&mut self) -> Option<&mut dyn aluminos_usb::controller::RingOwner> {
+        Some(&mut self.owner)
+    }
     fn timeout(&self, operation: &'static str, location: usize, detail: u32) -> Error {
         Error::HardwareTimeout(operation, location, detail)
     }
@@ -158,9 +153,6 @@ impl Bus for NativeBus {
         record(format_args!("USB discovery stage={stage} slot={slot} port={port} error={error:?}"));
     }
     fn failed_event(&mut self,event:aluminos_usb::ring::Trb) {
-        // Failed commands include Stop, Set Dequeue and endpoint drop. A
-        // class-specific transfer error can still have a recovery path.
-        if event.kind() == 33 { self.owner.quarantine(); }
         record(format_args!("USB xHCI event rejected kind={} slot={} endpoint={} code={} trb={:#x} residual={}",event.kind(),event.slot(),event.endpoint(),event.completion(),event.parameter,event.status & 0x00ff_ffff));
     }
     fn hid_report_rejected(&mut self,slot:u8,endpoint:u8,completion:u8,bytes:&[u8]) {record(format_args!("USB HID rejected slot={slot} endpoint={endpoint} completion={completion} bytes={bytes:02x?}"));}
@@ -456,7 +448,6 @@ impl NativeUsb {
         if let Some(token) = sample.session { cameras::aluminos_camera_v1_close(token); }
         let elapsed = self.host.now_ns() - sample.began;
         let stopped = self.controller.stop_capture(sample.id);
-        self.controller.bus_mut().check_capture_stop(stopped);
         if stopped.is_ok() && sample.restore_dynamic_rate {
             let restored = self.controller.set_dynamic_frame_rate(sample.id, true);
             record(format_args!("USB camera exposure dynamic-rate restore={restored:?}"));
@@ -495,7 +486,6 @@ impl NativeUsb {
         }
         if failure.is_some() || self.host.now_ns()>=sample.deadline {
             let stopped=self.controller.stop_capture(sample.id);
-            self.controller.bus_mut().check_capture_stop(stopped);
             record(format_args!("USB microphone samples={} peak={} error={failure:?} stop={stopped:?}",sample.samples,sample.peak));
             self.level=None;
         }
@@ -690,7 +680,6 @@ impl NativeUsb {
         if self.controller.bus_mut().owner.active() { self.finish_camera(Ok(0)); }
         if !self.controller.bus_mut().owner.released() {
             self.controller.bus_mut().shutting_down = true;
-            self.controller.bus_mut().owner.quarantine();
             self.controller.shutdown()?;
             self.controller.bus_mut().reset_owner()?;
         }

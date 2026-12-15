@@ -4,7 +4,11 @@ use alloc::{collections::VecDeque,vec::Vec};
 use aluminos_input::{Capabilities,Event,InputSink,Led};
 use crate::control::{ControlTd,PendingControl};
 use crate::{hub,topology::Route};
-use crate::{Error,Result,descriptors::{hid_interfaces,interval},hid::{Keyboard,Pointer},ring::{Producer,Consumer,Trb}};
+use crate::{Error,Result,descriptors::{hid_interfaces,interval},hid::{Keyboard,Pointer},ring::Trb};
+mod rings;
+#[cfg(test)]
+mod tests;
+mod model;
 mod storage;
 mod bulk_regions;
 mod audio;
@@ -55,10 +59,34 @@ fn retained_slot_dma_regions_do_not_overlap(){
     assert!(regions.iter().all(|&(start,end)|start<end && end<=MEMORY_BYTES));
     assert!(DCBAA+(SLOTS+1)*8<=ERST);
 }
+/// Exclusive authority for command and transfer leases, event consumption and
+/// endpoint fences. No method holds a lock across a bus operation. A rejected
+/// completion never grants the driver permission to recycle a payload.
+pub trait RingOwner {
+    fn freeze(&mut self);
+    fn preflight(&self, additional: usize) -> Result<()>;
+    fn enable(&mut self, slot: u8) -> Result<()>;
+    fn address(&mut self, slot: u8) -> Result<()>;
+    fn bind(&mut self, slot: u8, endpoint: u8, stream: u16, base: u64) -> Result<()>;
+    fn disable_slot(&mut self, slot: u8) -> Result<()>;
+    fn submit(&mut self, base: u64, tds: usize, width: usize) -> Result<()>;
+    fn position(&self, base: u64, offset: usize) -> Result<(usize, bool, bool)>;
+    fn published(&mut self, base: u64) -> Result<()>;
+    fn complete(&mut self, slot: u8, endpoint: u8, observed: u64) -> Result<()>;
+    fn event(&mut self, index: usize, cycle: bool) -> Result<(usize, bool)>;
+    fn bindings(&self, slot: u8) -> Result<Vec<(u8, u16)>>;
+    fn begin_stop(&mut self, slot: u8, endpoint: u8, halted: bool) -> Result<()>;
+    fn quiesced(&mut self, slot: u8, endpoint: u8) -> Result<()>;
+    fn dequeue(&self, slot: u8, endpoint: u8, stream: u16) -> Result<u64>;
+    fn stopped(&mut self, slot: u8, endpoint: u8, stream: u16, ptr: u64) -> Result<()>;
+    fn retire(&mut self, slot: u8, endpoint: u8, disable: bool) -> Result<()>;
+}
+
 /// Adapter owns and retains an exclusive BAR and zeroed coherent DMA memory.
 /// Word operations are volatile; acquire/publish implement ISA DMA barriers.
 /// Storage must remain allocated even if controller initialization fails.
 pub trait Bus {
+    fn ring_owner(&mut self) -> Option<&mut dyn RingOwner> { None }
     fn timeout(&self, _operation: &'static str, _location: usize, _detail: u32) -> Error { Error::Timeout }
     fn base(&self)->u64;
     fn read_reg(&mut self,offset:usize)->Result<u32>;
@@ -83,8 +111,8 @@ pub trait Bus {
 struct Hub {descriptor:hub::Descriptor,changes:u16,superspeed:bool}
 enum Hid {Consumer(crate::hid::ConsumerButtons),Keyboard(Keyboard),Pointer(Pointer),Wacom(crate::wacom::Pen),Hub(Hub)}
 const POINTER_RECEIVE_DEPTH: usize = 16;
-struct HidChannel {reports:u64,rejected:u64,interface:u8,endpoint:u8,packet:u16,interrupt:Producer,pending:VecDeque<(u64,usize)>,next_buffer:usize,depth:usize,state:Hid}
-struct Slot {speed:u8,translator:u32,identity:Option<(u16,u16)>,generation:u64,capture_region:Option<usize>,recording:Option<capture::Stream>,capture:Vec<crate::audio::CaptureProfile>,video_config:Option<alloc::sync::Arc<[u8]>>,video:Vec<(u8,Vec<crate::video::Mode>)>,audio:Option<audio::Audio>,storage:Vec<Storage>,route:Route,parent:Option<u8>,failed:bool,control:Producer,hid:Vec<HidChannel>}
+struct HidChannel {reports:u64,rejected:u64,interface:u8,endpoint:u8,packet:u16,pending:VecDeque<(u64,usize)>,next_buffer:usize,depth:usize,state:Hid}
+struct Slot {speed:u8,translator:u32,identity:Option<(u16,u16)>,generation:u64,capture_region:Option<usize>,recording:Option<capture::Stream>,capture:Vec<crate::audio::CaptureProfile>,video_config:Option<alloc::sync::Arc<[u8]>>,video:Vec<(u8,Vec<crate::video::Mode>)>,audio:Option<audio::Audio>,storage:Vec<Storage>,route:Route,parent:Option<u8>,failed:bool,hid:Vec<HidChannel>}
 struct Collect<'a>(&'a mut VecDeque<Event>);
 impl InputSink for Collect<'_> {fn batch(&mut self,e:&[Event]) {self.0.extend(e.iter().copied());}}
 pub struct Controller<B:Bus> {
@@ -92,8 +120,10 @@ pub struct Controller<B:Bus> {
     bus:B,op:usize,runtime:usize,doorbell:usize,context:usize,ports:u8,slot_limit:usize,
     network_selection:crate::ethernet::Selection,
     bulk_regions:bulk_regions::Pool,
-    commands:Producer,events:Consumer,slots:[Option<Slot>;SLOTS+1],
-    command_wait:Option<u64>,command_result:Option<Trb>,control_wait:Option<PendingControl>,control_result:Option<Result<usize>>,
+    model:Option<alloc::boxed::Box<model::Host>>,
+    events:(usize,bool), fencing:Option<(u8,u8)>,
+    slots:[Option<Slot>;SLOTS+1],
+    command_wait:Option<(u64,u8)>,command_result:Option<Trb>,control_wait:Option<PendingControl>,control_result:Option<Result<usize>>,
     pending_ports:u64,output:VecDeque<Event>,failed:bool,interrupts:bool,stopped:bool,
     connected:u64,disconnected:u64,leds:u8,next_generation:u64,bulk_sequence:u64,max_streams:u16,bulk_wait:Vec<PendingBulk>,audio_wait:Vec<audio::Wait>,
 }
@@ -111,6 +141,11 @@ impl<B:Bus> Controller<B> {
         let identity=NEXT_CONTROLLER.try_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Bounds)?;
         let base=bus.base();
         if base%4096!=0 || base.checked_add(MEMORY_BYTES as u64).is_none() {return Err(Error::Bounds);}
+        // Select the owner once. A missing native owner later is a fault,
+        // never a reason to create a fresh cursor for a live segment.
+        let model = if bus.ring_owner().is_none() {
+            Some(alloc::boxed::Box::new(model::Host::new(base + COMMAND as u64)?))
+        } else { None };
         let cap=bus.read_reg(0)?;
         let op=(cap&255) as usize;
         if op<0x20 || op>0x100 || cap>>16<0x100 {return Err(Error::Unsupported);}
@@ -123,7 +158,7 @@ impl<B:Bus> Controller<B> {
         let context=if hcc&4!=0 {64}else{32};
         let runtime=(bus.read_reg(0x18)?&!31) as usize+0x20;
         let doorbell=(bus.read_reg(0x14)?&!3) as usize;
-        let mut c=Self {identity,bus,network_selection,bulk_regions:bulk_regions::Pool::new(),op,runtime,doorbell,context,ports,slot_limit:((hcs&255) as usize).min(SLOTS),commands:Producer::new(base+COMMAND as u64,ENTRIES)?,events:Consumer::new(ENTRIES)?,slots:core::array::from_fn(|_|None),command_wait:None,command_result:None,control_wait:None,control_result:None,pending_ports:0,output:VecDeque::new(),failed:false,interrupts:false,stopped:false,connected:0,disconnected:0,leds:0,next_generation:1,bulk_sequence:0,max_streams:if hcc&0xf000==0{0}else{((1u32<<(((hcc>>12)&15).min(4)+1))-1).min(16) as u16},bulk_wait:Vec::new(),audio_wait:Vec::new()};
+        let mut c=Self {identity,bus,network_selection,bulk_regions:bulk_regions::Pool::new(),op,runtime,doorbell,context,ports,slot_limit:((hcs&255) as usize).min(SLOTS),model,events:(0,true),fencing:None,slots:core::array::from_fn(|_|None),command_wait:None,command_result:None,control_wait:None,control_result:None,pending_ports:0,output:VecDeque::new(),failed:false,interrupts:false,stopped:false,connected:0,disconnected:0,leds:0,next_generation:1,bulk_sequence:0,max_streams:if hcc&0xf000==0{0}else{((1u32<<(((hcc>>12)&15).min(4)+1))-1).min(16) as u16},bulk_wait:Vec::new(),audio_wait:Vec::new()};
         if reset_proved {
             if c.bus.read_reg(op)? & 3 != 0 || c.bus.read_reg(op+4)? & ((1<<11)|1) != 1 {
                 return Err(Error::Controller);
@@ -180,78 +215,138 @@ impl<B:Bus> Controller<B> {
         self.write64(offset,trb.parameter)?;self.bus.write_word(offset+8,trb.status)?;
         self.bus.publish();self.bus.write_word(offset+12,trb.control)
     }
-    fn publish_submission(&mut self,base:usize,s:crate::ring::Submission)->Result<u64> {
-        // Publish the link before the final data TRB can expose it to hardware.
-        if let Some((offset,trb))=s.link {self.write_trb(base+offset,trb)?;}
-        self.write_trb(base+s.offset,s.trb)?;self.bus.publish();Ok(self.bus.base()+(base+s.offset) as u64)
-    }
-    fn command(&mut self,trb:Trb)->Result<Trb> {
-        if self.command_wait.is_some() {return Err(Error::Busy);}
-        let s=self.commands.submit(trb)?;
-        self.command_wait=Some(self.publish_submission(COMMAND,s)?);self.command_result=None;
-        self.bus.write_reg(self.doorbell,0)?;
-        let start=self.bus.now_ns();
+    fn command(&mut self, trb: Trb) -> Result<Trb> {
+        if self.failed || self.stopped { return Err(Error::Controller); }
+        if self.command_wait.is_some() { return Err(Error::Busy); }
+        self.publish_batch(COMMAND, 0, 0, 1, 1, |c, _, address| {
+            c.command_wait = Some((address,trb.slot()));
+            c.command_result = None;
+            Ok(trb)
+        }).inspect_err(|_|self.freeze())?;
+        let start = self.bus.now_ns();
         for _ in 0..2_000_000 {
             self.drain(ENTRIES)?;
-            if let Some(event)=self.command_result.take() {
-                self.command_wait=None;self.commands.complete(1)?;
-                if event.completion()!=1 {self.bus.failed_event(event);return Err(Error::Completion);}return Ok(event);
+            if let Some(event) = self.command_result.take() {
+                if event.completion() != 1 {
+                    self.bus.failed_event(event);
+                    self.freeze();
+                    return Err(Error::Completion);
+                }
+                self.command_wait = None;
+                return Ok(event);
             }
-            if self.bus.now_ns().saturating_sub(start)>1_000_000_000 {break;}
+            if self.bus.now_ns().saturating_sub(start) > 1_000_000_000 { break; }
         }
-        self.failed=true;Err(self.bus.timeout("command", self.doorbell, trb.control))
+        self.freeze();
+        Err(self.bus.timeout("command", self.doorbell, trb.control))
     }
-    fn drain(&mut self,budget:usize)->Result<usize> {
-        let mut count=0;
-        for _ in 0..budget {
-            let offset=self.events.offset();let control=self.bus.read_word(offset+12)?;
-            if !self.events.ready(control) {break;}
-            self.bus.acquire();
-            let parameter=u64::from(self.bus.read_word(offset)?)|(u64::from(self.bus.read_word(offset+4)?)<<32);
-            let event=Trb{parameter,status:self.bus.read_word(offset+8)?,control};
-            self.events.advance();count+=1;
-            match event.kind() {
-                33=>{if self.command_wait!=Some(parameter) || self.command_result.is_some(){return Err(Error::Completion);}self.command_result=Some(event);},
-                34=>{let port=(parameter>>24) as u8;if port==0||port>self.ports{return Err(Error::Completion);}self.pending_ports|=1<<port;},
-                32=>if let Err(error)=self.transfer_event(event) {self.bus.failed_event(event);return Err(error);},
-                37=>return Err(Error::Controller),
-                _=>return Err(Error::Unsupported),
+
+    fn dispatch(&mut self, event: Trb) -> Result<()> {
+        match event.kind() {
+            33 => {
+                if !self.command_wait.is_some_and(|(address,slot)| address == event.parameter
+                    && (slot == 0 || slot == event.slot())) || self.command_result.is_some() {
+                    return Err(Error::Completion);
+                }
+                if event.completion() == 1 {
+                    self.owner()?.complete(0, 0, event.parameter)?;
+                }
+                self.command_result = Some(event);
             }
+            34 => {
+                let port = (event.parameter >> 24) as u8;
+                if port == 0 || port > self.ports { return Err(Error::Completion); }
+                self.pending_ports |= 1 << port;
+            }
+            32 => self.transfer_event(event).inspect_err(|_| self.bus.failed_event(event))?,
+            37 => return Err(Error::Controller),
+            _ => return Err(Error::Unsupported),
         }
-        if count!=0 {
-            // Acknowledge the consumed notification before releasing EHB.
-            // Clearing IP after EHB can erase a new notification raised by
-            // hardware as soon as it sees the updated dequeue pointer.
-            self.bus.write_reg(self.op+4,1<<3)?;
-            self.bus.write_reg(self.runtime,1|if self.interrupts{2}else{0})?;
-            self.reg64(self.runtime+0x18,self.bus.base()+self.events.offset() as u64|8)?;
-        }
-        if self.bus.read_reg(self.op+4)?&((1<<2)|(1<<12))!=0 {return Err(Error::Controller);}
-        Ok(count)
+        Ok(())
+    }
+
+    fn drain(&mut self, budget: usize) -> Result<usize> {
+        if self.failed || self.stopped { return Err(Error::Controller); }
+        let mut count = 0;
+        let mut cursor = self.events;
+        let dispatch = (|| {
+            for _ in 0..budget {
+                let offset = cursor.0 * 16;
+                let control = self.bus.read_word(offset + 12)?;
+                let cycle = control & 1 != 0;
+                if cycle != cursor.1 { break; }
+                self.bus.acquire();
+                let parameter = u64::from(self.bus.read_word(offset)?)
+                    | (u64::from(self.bus.read_word(offset + 4)?) << 32);
+                let event = Trb { parameter, status: self.bus.read_word(offset + 8)?, control };
+                self.dispatch(event)?;
+                cursor = self.owner()?.event(cursor.0, cycle)?;
+                count += 1;
+            }
+            Ok(())
+        })();
+        // Commit only the dispatched prefix, even if the next event failed.
+        // IP must clear before releasing EHB or we can erase a new interrupt.
+        let result = (|| {
+            if count != 0 {
+                self.bus.write_reg(self.op + 4, 1 << 3)?;
+                self.bus.write_reg(self.runtime, 1 | if self.interrupts { 2 } else { 0 })?;
+                self.reg64(self.runtime + 0x18, (self.bus.base() + (cursor.0 * 16) as u64) | 8)?;
+                self.events = cursor;
+            }
+            dispatch?;
+            if self.bus.read_reg(self.op + 4)? & ((1 << 2) | (1 << 12)) != 0 {
+                return Err(Error::Controller);
+            }
+            Ok(count)
+        })();
+        if result.is_err() { self.freeze(); }
+        result
     }
     fn transfer_event(&mut self,e:Trb)->Result<()> {
         let slot=e.slot();let index=usize::from(slot);
         if index==0 || index>self.slot_limit {return Err(Error::Completion);}
+        if e.control & 4 != 0 || e.endpoint() == 0 { return Err(Error::Completion); }
+        let retiring = self.fencing == Some((slot, e.endpoint()))
+            || self.slots[index].as_ref().is_some_and(|s| s.failed);
+        // Idle endpoints (including idle UAS streams) can report the empty
+        // next position with no outstanding class receipt to dispatch.
+        if retiring && matches!(e.completion(),26..=28) {
+            for (_,stream) in self.owner()?.bindings(slot)?.into_iter().filter(|b| b.0 == e.endpoint()) {
+                if e.parameter == self.owner()?.dequeue(slot,e.endpoint(),stream)? & !1 { return Ok(()); }
+            }
+        }
         if e.endpoint()==1 {
+            if retiring {
+                return self.control_wait.as_ref().ok_or(Error::Completion)?.during_stop(e);
+            }
             if self.control_result.is_some() {return Err(Error::Completion);}
-            self.control_result=self.control_wait.as_mut().ok_or(Error::Completion)?.accept(e)?;
+            let result=self.control_wait.as_mut().ok_or(Error::Completion)?.accept(e)?;
+            if matches!(result, Some(Ok(_))) { self.owner()?.complete(slot,1,e.parameter)?; }
+            self.control_result=result;
             return Ok(());
         }
-        if self.slots[index].as_ref().and_then(|s|s.recording.as_ref()).is_some_and(|s|s.endpoint()==e.endpoint()) {return self.capture_event(e);}
-        if self.audio_wait.iter().any(|p|p.slot==slot && p.endpoint==e.endpoint()) || self.slots[index].as_ref().and_then(|s|s.audio.as_ref()).is_some_and(|a|a.profile.endpoint.context_index()==e.endpoint()) {return self.audio_event(e);}
+        if self.slots[index].as_ref().and_then(|s|s.recording.as_ref()).is_some_and(|s|s.endpoint()==e.endpoint()) {return self.capture_event(e, retiring);}
+        if self.audio_wait.iter().any(|p|p.slot==slot && p.endpoint==e.endpoint()) || self.slots[index].as_ref().and_then(|s|s.audio.as_ref()).is_some_and(|a|a.profile.endpoint.context_index()==e.endpoint()) {return self.audio_event(e, retiring);}
         if self.bulk_wait.iter().any(|p|p.slot==slot && p.endpoint==e.endpoint()) {
-            return self.bulk_event(e);
+            return self.bulk_event(e, retiring);
         }
         let s=self.slots[index].as_mut().ok_or(Error::Completion)?;
         let channel=s.hid.iter().position(|h|h.endpoint==e.endpoint()).ok_or(Error::Completion)?;
-        let h=&mut s.hid[channel];
+        let h=&s.hid[channel];
+        if retiring {
+            let owned = h.pending.iter().any(|&(address,_)| address == e.parameter);
+            if owned { return Ok(()); }
+            return Err(Error::Completion);
+        }
         let &(expected,payload)=h.pending.front().ok_or(Error::Completion)?;
-        if (e.control & 4) != 0 || expected!=e.parameter {return Err(Error::Completion);}
-        h.pending.pop_front();
-        h.interrupt.complete(1)?;
+        let residual=e.status&0x00ff_ffff;
+        if expected!=e.parameter || residual>u32::from(h.packet) || (e.completion()==1 && residual!=0) {
+            return Err(Error::Completion);
+        }
         // An unplugged port can complete its outstanding TD with USB transaction
         // error; the port change path disables the slot before any memory reuse.
-        if !matches!(e.completion(),1|13) {
+        if e.completion()==4 {
             let port=s.route.root_port();
             if let Some(parent)=s.parent {
                 let child=s.route.port();s.failed=true;
@@ -260,14 +355,16 @@ impl<B:Bus> Controller<B> {
             if self.bus.read_reg(self.op+0x400+(usize::from(port)-1)*16)?&1==0 {self.pending_ports|=1<<port;return Ok(());}
             return Err(Error::Completion);
         }
-        let residual=e.status&0x00ff_ffff;
-        if residual>u32::from(h.packet){return Err(Error::Completion);}
+        if !matches!(e.completion(),1|13) { return Err(Error::Completion); }
         let n=usize::from(h.packet)-residual as usize;let mut bytes=[0;64];
+        if n!=0 { self.bus.read_bytes(payload,&mut bytes[..n])?; }
+        self.owner()?.complete(slot,e.endpoint(),e.parameter)?;
+        let h=&mut self.slots[index].as_mut().unwrap().hid[channel];
+        h.pending.pop_front();
         // A terminating zero-length USB packet is not an empty HID report.
         // usb-host can expose it after an exact-maxpacket gadget transfer.
         // Retire/rearm this TD without changing held keys or pointer state.
         if n==0 && e.completion()==13 {return self.submit_interrupt(slot,channel);}
-        self.bus.read_bytes(payload,&mut bytes[..n])?;
         h.reports = h.reports.saturating_add(1);
         let mut sink=Collect(&mut self.output);
         let result=match &mut h.state {
@@ -298,35 +395,35 @@ impl<B:Bus> Controller<B> {
         if self.control_wait.is_some() {return Err(Error::Busy);}
         let base=slot_base(slot);let data=self.bus.base()+(base+CONTROL_BUFFER) as u64;
         let td=ControlTd::new(setup,data,payload.len().min(CONTROL_CAPACITY))?;
-        if self.slots[usize::from(slot)].as_ref().ok_or(Error::Disconnected)?.control.available()<td.entries() {return Err(Error::Busy);}
+        self.slots[usize::from(slot)].as_ref().ok_or(Error::Disconnected)?;
         let mut retired_timeout = false;
         let result=(|| {
-            if !td.incoming && td.length!=0 {self.bus.write_bytes(base+CONTROL_BUFFER,&payload[..td.length])?;}
-            let s=self.slots[usize::from(slot)].as_mut().unwrap().control.submit(td.setup)?;
-            let setup_address=self.publish_submission(base+0x2000,s)?;
-            let data_address=if let Some(trb)=td.data {
-                let s=self.slots[usize::from(slot)].as_mut().unwrap().control.submit(trb)?;
-                Some(self.publish_submission(base+0x2000,s)?)
-            }else{None};
-            let s=self.slots[usize::from(slot)].as_mut().unwrap().control.submit(td.status)?;
-            let status_address=self.publish_submission(base+0x2000,s)?;
-            self.control_wait=Some(PendingControl::new(slot,td,setup_address,data_address,status_address)?);
-            self.control_result=None;
-            self.bus.write_reg(self.doorbell+usize::from(slot)*4,1)?;
+            let ring = base + 0x2000;
+            self.publish_batch(ring,slot,1,1,td.entries(),|c,offset,address| {
+                if offset == 0 {
+                    let dma = c.bus.base() + ring as u64;
+                    let owner = c.owner()?;
+                    let stage = |i| owner.position(dma,i).map(|p| dma + (p.0*16) as u64);
+                    let data = td.data.map(|_| stage(1)).transpose()?;
+                    let status = stage(td.entries()-1)?;
+                    c.control_wait = Some(PendingControl::new(slot,td,address,data,status)?);
+                    c.control_result = None;
+                    if !td.incoming && td.length!=0 {c.bus.write_bytes(base+CONTROL_BUFFER,&payload[..td.length])?;}
+                    Ok(td.setup)
+                } else if offset == 1 { Ok(td.data.unwrap_or(td.status)) }
+                else { Ok(td.status) }
+            })?;
             let start=self.bus.now_ns();
             for _ in 0..2_000_000 {
                 self.drain(ENTRIES)?;
                 if let Some(result)=self.control_result.take() {
                     if result==Err(Error::Stall) {
-                        let dequeue=self.slots[usize::from(slot)].as_ref().unwrap().control.dequeue();
-                        self.reset_endpoint(slot,1,dequeue)?;
+                        self.fence_endpoint(slot,1,Some(2),false)?;
                         self.control_wait=None;
-                        self.slots[usize::from(slot)].as_mut().unwrap().control.complete(td.entries())?;
                         return Err(Error::Stall);
                     }
                     let transferred=result?;
                     self.control_wait=None;
-                    self.slots[usize::from(slot)].as_mut().unwrap().control.complete(td.entries())?;
                     if td.incoming && transferred!=0 {self.bus.read_bytes(base+CONTROL_BUFFER,&mut payload[..transferred])?;}
                     return Ok(transferred);
                 }
@@ -335,11 +432,7 @@ impl<B:Bus> Controller<B> {
             let timeout = self.bus.timeout("control", usize::from(slot), u32::from_le_bytes([setup[0],setup[1],setup[2],setup[3]]));
             // Stop EP0 before skipping its timed-out TD. Both commands drain
             // events, so keep PendingControl alive until the dequeue is set.
-            let flags = u32::from(slot) << 24 | 1 << 16;
-            self.command(Trb::new(15, 0, 0, flags))?;
-            let dequeue = self.slots[usize::from(slot)].as_ref().unwrap().control.dequeue();
-            self.command(Trb::new(16, dequeue, 0, flags))?;
-            self.slots[usize::from(slot)].as_mut().unwrap().control.complete(td.entries())?;
+            self.fence_endpoint(slot,1,Some(1),false)?;
             self.control_wait = None;
             self.control_result = None;
             retired_timeout = true;
@@ -348,7 +441,7 @@ impl<B:Bus> Controller<B> {
         // Any error after publication retains ownership. Endpoint recovery must
         // explicitly retire/reset this TD before another request can reuse it.
         if let Err(error) = result { self.bus.control_failed(slot, setup, error); }
-        if result.is_err() && result!=Err(Error::Stall) && !retired_timeout {self.failed=true;}
+        if result.is_err() && result!=Err(Error::Stall) && !retired_timeout {self.freeze();}
         result
     }
     fn descriptor(&mut self,slot:u8,kind:u8,index:u16,bytes:&mut[u8])->Result<()> {
@@ -382,8 +475,10 @@ impl<B:Bus> Controller<B> {
         self.configure_device(Route::root(port)?,None,speed)
     }
     fn configure_device(&mut self,route:Route,parent:Option<u8>,speed:u8)->Result<()> {
+        self.owner()?.preflight(1)?;
         let slot=self.command(Trb::new(9,0,0,0))?.slot();
-        if slot==0 || usize::from(slot)>self.slot_limit || self.slots[usize::from(slot)].is_some() {return Err(Error::Completion);}
+        if slot==0 || usize::from(slot)>self.slot_limit || self.slots[usize::from(slot)].is_some() {self.freeze();return Err(Error::Completion);}
+        self.owner()?.enable(slot)?;
         let base=slot_base(slot);
         self.bus.write_bytes(base,&[0;0x5000])?;
         let translator = match parent.and_then(|id| self.slots[usize::from(id)].as_ref().map(|hub| (id, hub))) {
@@ -391,7 +486,7 @@ impl<B:Bus> Controller<B> {
             Some((_, hub)) if speed <= 2 => hub.translator,
             _ => 0,
         };
-        self.slots[usize::from(slot)]=Some(Slot{speed,translator,identity:None,generation:self.next_generation,capture_region:None,recording:None,capture:Vec::new(),video_config:None,video:Vec::new(),audio:None,storage:Vec::new(),route,parent,failed:false,control:Producer::new(self.bus.base()+(base+0x2000) as u64,ENTRIES)?,hid:Vec::new()});
+        self.slots[usize::from(slot)]=Some(Slot{speed,translator,identity:None,generation:self.next_generation,capture_region:None,recording:None,capture:Vec::new(),video_config:None,video:Vec::new(),audio:None,storage:Vec::new(),route,parent,failed:false,hid:Vec::new()});
         self.next_generation=self.next_generation.checked_add(1).ok_or(Error::Bounds)?;
         self.write64(DCBAA+usize::from(slot)*8,self.bus.base()+base as u64)?;
         let input=self.input_context(slot,3)?;
@@ -403,6 +498,8 @@ impl<B:Bus> Controller<B> {
         self.bus.write_word(ep+4,initial_packet<<16|4<<3|3<<1)?;
         self.write64(ep+8,(self.bus.base()+(base+0x2000) as u64)|1)?;self.bus.write_word(ep+16,8)?;
         self.bus.publish();self.command(Trb::new(11,self.bus.base()+input as u64,0,u32::from(slot)<<24))?;
+        self.owner()?.address(slot)?;
+        self.bind(slot,1,0,base+0x2000)?;
         let mut first=[0;8];self.descriptor(slot,1,0,&mut first)?;
         if first[0]!=18 || first[1]!=1 || (if speed>=4{first[7]!=9}else{!matches!(first[7],8|16|32|64)}) {return Err(Error::Descriptor);}
         let packet=if speed>=4{512}else{u32::from(first[7])};
@@ -503,6 +600,7 @@ impl<B:Bus> Controller<B> {
             alloc::vec![crate::descriptors::HidInterface{configuration:h.configuration,interface:0,protocol:255,boot:false,endpoint:h.endpoint,packet:h.packet,interval:h.interval,report_bytes:0}]
         }else{hid};
         if interfaces.len()>15{return Err(Error::Unsupported);}
+        self.owner()?.preflight(interfaces.len())?;
         for iface in &interfaces {
             let channel = self.slots[usize::from(slot)].as_ref().ok_or(Error::Controller)?.hid.len();
             let (ring,_)=hid_dma(slot,channel);
@@ -570,9 +668,10 @@ impl<B:Bus> Controller<B> {
             self.write64(ep+8,(self.bus.base()+ring as u64)|1)?;
             self.bus.write_word(ep+16,u32::from(iface.packet)|(u32::from(iface.packet)<<16))?;
             self.bus.publish();self.command(Trb::new(12,self.bus.base()+input as u64,0,u32::from(slot)<<24))?;
+            self.bind(slot,endpoint,0,ring)?;
             let s=self.slots[usize::from(slot)].as_mut().unwrap();
             let depth=if matches!(hid,Hid::Pointer(_)) {POINTER_RECEIVE_DEPTH}else{1};
-            s.hid.push(HidChannel{reports:0,rejected:0,interface:iface.interface,endpoint,packet:iface.packet,state:hid,interrupt:Producer::new(self.bus.base()+ring as u64,ENTRIES)?,pending:VecDeque::with_capacity(depth),next_buffer:0,depth});
+            s.hid.push(HidChannel{reports:0,rejected:0,interface:iface.interface,endpoint,packet:iface.packet,state:hid,pending:VecDeque::with_capacity(depth),next_buffer:0,depth});
             if iface.protocol==1 {
                 match self.keyboard_report(slot,iface.interface,self.leds) {
                     Ok(()) | Err(Error::Stall) => {},
@@ -590,18 +689,14 @@ impl<B:Bus> Controller<B> {
         let h=self.slots[index].as_mut().and_then(|s|s.hid.get_mut(channel)).ok_or(Error::Controller)?;
         if h.pending.len()==h.depth {return Err(Error::Busy);}
         let endpoint=h.endpoint;
-        loop {
-            let h=&mut self.slots[index].as_mut().unwrap().hid[channel];
-            // Each armed TD owns a distinct buffer, including across ring wrap.
+        let count=h.depth-h.pending.len();
+        self.publish_batch(ring,slot,u32::from(endpoint),count,1,|c,_,address| {
+            let h=&mut c.slots[index].as_mut().unwrap().hid[channel];
             let payload=base+h.next_buffer*64;
-            let submission=h.interrupt.submit(Trb::new(1,dma+payload as u64,u32::from(h.packet),(1<<5)|(1<<2)))?;
-            let trb=self.publish_submission(ring,submission)?;
-            let h=&mut self.slots[index].as_mut().unwrap().hid[channel];
-            h.pending.push_back((trb,payload));
+            h.pending.push_back((address,payload));
             h.next_buffer=(h.next_buffer+1)%h.depth;
-            if h.pending.len()==h.depth {break;}
-        }
-        self.bus.write_reg(self.doorbell+index*4,u32::from(endpoint))
+            Ok(Trb::new(1,dma+payload as u64,u32::from(h.packet),(1<<5)|(1<<2)))
+        })
     }
     fn service_ports(&mut self)->Result<()> {
         let pending=core::mem::take(&mut self.pending_ports);
@@ -626,8 +721,14 @@ impl<B:Bus> Controller<B> {
         if self.failed || self.stopped { return Err(Error::Controller); }
         self.drain(ENTRIES).inspect_err(|&error| self.bus.discovery_failed("events",0,0,error))?;
         for port in 1..=self.ports { self.pending_ports |= 1 << port; }
-        self.service_ports().inspect_err(|&error| self.bus.discovery_failed("root ports",0,0,error))?;
-        self.service_hubs().inspect_err(|&error| self.bus.discovery_failed("hubs",0,0,error))
+        self.service_ports().inspect_err(|&error| {
+            self.bus.discovery_failed("root ports",0,0,error);
+            self.freeze();
+        })?;
+        self.service_hubs().inspect_err(|&error| {
+            self.bus.discovery_failed("hubs",0,0,error);
+            self.freeze();
+        })
     }
     fn initialize_hub(&mut self,slot:u8,packet:u16,speed:u8,qemu:bool)->Result<Hub> {
         let descriptor_request = |length| {
@@ -669,9 +770,7 @@ impl<B:Bus> Controller<B> {
         for depth in (route.depth()..=5).rev() {
             for index in 1..=SLOTS {
                 if !self.slots[index].as_ref().is_some_and(|s|s.route.depth()==depth && (s.route==route || s.route.below(route))) {continue;}
-                for p in self.bulk_wait.iter_mut().filter(|p|usize::from(p.slot)==index) {p.retiring=true;p.result=None;}
-                for p in self.audio_wait.iter_mut().filter(|p|usize::from(p.slot)==index){p.retiring=true;p.result=None;}
-                let fence=self.command(Trb::new(10,0,0,(index as u32)<<24)).map(|_|());
+                let fence=self.disable_slot(index as u8);
                 self.bulk_regions.retire(index as u8,fence)?;
                 for p in self.audio_wait.iter_mut().filter(|p|usize::from(p.slot)==index){p.result=Some(Err(Error::Disconnected));}
                 for p in self.bulk_wait.iter_mut().filter(|p|usize::from(p.slot)==index) {p.result=Some(Err(Error::Disconnected));}
@@ -770,7 +869,7 @@ impl<B:Bus> Controller<B> {
         if self.failed || self.stopped{return Err(Error::Controller);}
         let result=(||{let n=self.drain(budget.min(ENTRIES))?;self.service_ports()?;self.service_hubs()?;
             let events:Vec<_>=self.output.drain(..).collect();if !events.is_empty(){sink.batch(&events);}Ok(n)})();
-        if result.is_err(){self.failed=true;sink.batch(&[Event::Resynchronize]);}result
+        if result.is_err(){self.freeze();sink.batch(&[Event::Resynchronize]);}result
     }
     pub fn enable_interrupts(&mut self)->Result<()> {
         self.bus.write_reg(self.runtime,3)?;self.bus.write_reg(self.op,5)?;self.interrupts=true;Ok(())
@@ -779,14 +878,21 @@ impl<B:Bus> Controller<B> {
         if self.failed || self.stopped{return Err(Error::Controller);}
         let capture_ready = self.slots.iter().flatten().any(|slot|
             slot.recording.as_ref().is_some_and(capture::Stream::has_ready_packets));
-        let ready=capture_ready || self.audio_wait.iter().any(|p|p.result.is_some()) || self.bulk_wait.iter().any(|p|p.result.is_some()) || self.pending_ports!=0 || self.slots.iter().flatten().flat_map(|s|&s.hid).any(|h|matches!(&h.state,Hid::Hub(h) if h.changes!=0)) || !self.output.is_empty() || self.events.ready(self.bus.read_word(self.events.offset()+12)?);
+        let ready=capture_ready || self.audio_wait.iter().any(|p|p.result.is_some()) || self.bulk_wait.iter().any(|p|p.result.is_some()) || self.pending_ports!=0 || self.slots.iter().flatten().flat_map(|s|&s.hid).any(|h|matches!(&h.state,Hid::Hub(h) if h.changes!=0)) || !self.output.is_empty() || (self.bus.read_word(self.events.0*16+12)? & 1 != 0)==self.events.1;
         self.bus.acquire();Ok(ready)
     }
     pub fn shutdown(&mut self)->Result<()> {
         if self.stopped{return Ok(());}
-        self.bus.write_reg(self.runtime,1)?;self.bus.write_reg(self.op,0)?;self.wait_register(self.op+4,1,1)?;
-        for p in &mut self.bulk_wait {p.retiring=true;p.result=Some(Err(Error::Disconnected));}
-        for p in &mut self.audio_wait{p.retiring=true;p.result=Some(Err(Error::Disconnected));}
+        // Quarantine before the first fallible shutdown write. HCHalted
+        // suffices for disconnected receipts. Only HCRST drains native leases.
+        if let Some(owner)=self.bus.ring_owner() { owner.freeze(); }
+        let halt = self.bus.write_reg(self.runtime,1)
+            .and_then(|_|self.bus.write_reg(self.op,0))
+            .and_then(|_|self.wait_register(self.op+4,1,1));
+        halt.inspect_err(|_|self.failed=true)?;
+        self.bus.acquire();
+        for p in &mut self.bulk_wait {p.result=Some(Err(Error::Disconnected));}
+        for p in &mut self.audio_wait{p.result=Some(Err(Error::Disconnected));}
         self.interrupts=false;self.stopped=true;Ok(())
     }
     pub fn video_devices(&self) -> impl Iterator<Item=(DeviceId, &[crate::video::Mode])> {

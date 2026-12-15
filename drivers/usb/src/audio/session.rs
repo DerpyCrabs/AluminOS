@@ -80,19 +80,23 @@ impl Session{
    self.jobs.push_back(Job{bytes,submitted:0,completed:0,tokens:VecDeque::new(),deadline:now.saturating_add(100_000_000)});
   }
   let packet=usize::from(self.device.profile.packet_bytes());
-  let mut published=false;
-  'submit:for job in &mut self.jobs{
-   for _ in 0..10{
-    if job.submitted==job.bytes.len(){break;}
-    let bytes=&job.bytes[job.submitted..job.submitted+packet];
-    match c.queue_audio(self.device.id,bytes){
-     Ok(token)=>{job.tokens.push_back(token);job.submitted+=packet;work+=1;published=true;},
-     Err(Error::Busy)=>break 'submit,Err(e)=>return Err(e)
+  let mut packets=[&[][..];MAX_PERIODS*10];
+  let mut count=0;
+  for pcm in self.jobs.iter().flat_map(|job|job.bytes[job.submitted..].chunks_exact(packet)){
+   packets[count]=pcm;
+   count+=1;
+  }
+  if count!=0{
+   let mut tokens=match c.submit_audio_batch(self.device.id,&packets[..count]){
+    Ok(tokens)=>tokens,Err(Error::Busy)=>return Ok(work),Err(e)=>return Err(e),
+   };
+   for job in &mut self.jobs {
+    while job.submitted<job.bytes.len(){
+     let Some(token)=tokens.next() else{return Ok(work);};
+     job.tokens.push_back(token);job.submitted+=packet;work+=1;
     }
    }
   }
-  // Publish the whole available batch before waking an empty endpoint.
-  if published{c.kick_audio(self.device.id)?;}
   Ok(work)
  }
  fn stop<B:Bus>(&mut self,c:&mut Controller<B>)->Result<()>{

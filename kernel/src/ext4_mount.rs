@@ -98,6 +98,18 @@ fn mount_with_progress<T:BlockDevice>(device:T,host:&'static BootstrapHost,cache
         })?;
         if let Some(session)=polled{
             let mut writable=session.into_writable().map_err(|_|"ext4 writable mount")?;
+            use crate::ext4_service as owner;
+            writable.install_journal_hooks(&aluminos_ext4::JournalExtentHooks {
+                journal_begin: owner::journal_begin,
+                journal_body_durable: owner::journal_body_durable,
+                journal_commit_durable: owner::journal_commit_durable,
+                journal_checkpoint: owner::journal_checkpoint,
+                journal_abort: owner::journal_abort,
+                reserve_blocks: owner::reserve_blocks,
+                reserve_inode: owner::reserve_inode,
+                rollback_allocations: owner::rollback_allocations,
+                validate_extents: owner::validate_extents,
+            }).map_err(|_| "ext4 transaction hooks")?;
             writable.enable_compound_transactions();
             writable.enable_metadata_readahead();
             let owner = aluminos_ext4::owner::Owner::new(writable).map_err(|_|"ext4 owner")?;

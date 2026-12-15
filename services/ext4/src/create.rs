@@ -6,6 +6,7 @@ use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use crate::{Error,Inode,InspectFile,FileEvent,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
+use crate::ledger::{Claim, Claims, validate_leaf};
 use super::{Reading,JournalLease,valid};
 unsafe extern "C" {
     fn aluminos_ext4_symlink_inode(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,uid:u32,gid:u32,generation:u32,seconds:u64,ns:u32,target:*const c_void,tlen:usize,physical:u64,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
@@ -154,6 +155,9 @@ impl<D:BlockDevice> Create<D>{
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{
         let result=self.step();
+        if result.is_err() && self.commit.is_none() && self.stage<254 {
+            Claims::rollback(self.ranges.as_ref().and_then(|r|r.hooks),self.journal.as_mut())?;
+        }
         if (self.stage<8||matches!(self.stage,10..=14))&&!self.pending&&self.device.is_some()&&matches!(result,Err(Error::Unsupported|Error::NoSpace|Error::Exists|Error::TooManyLinks)){self.stage=254}
         else if result.is_err()||matches!(result,Ok(Some(_))){self.stage=255;self.device.take();self.open.take();self.reader.take();self.writer.take();self.commit.take();}
         result
@@ -230,6 +234,7 @@ impl<D:BlockDevice> Create<D>{
                 self.last_inode_group=Some(self.group);
                 self.inode_group_hint=self.group;
                 let per=u32::from_le_bytes(self.superpage[1064..1068].try_into().unwrap());let relative=(self.number-1)%per;
+                Claim::Inode(self.group,relative).admit(self.ranges.as_ref().ok_or(Error::State)?.hooks,self.journal.as_mut())?;
                 self.table+=u64::from(relative/16);self.table_offset=(relative%16) as usize*256;
                 let parent=self.parent.as_ref().ok_or(Error::State)?;let mut chosen=None;
                 for i in 0..self.directory_pages{
@@ -277,6 +282,7 @@ impl<D:BlockDevice> Create<D>{
                     status(unsafe{aluminos_ext4_directory_inode(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.number,self.pages[ni].bytes[self.table_offset..self.table_offset+256].as_mut_ptr().cast(),256,o.mode,o.uid,o.gid,o.generation,o.seconds,o.nanoseconds,self.child,valid,owner)})?;
                     let mut identity=[0;2];let mut tree=[0;60];
                     status(unsafe{aluminos_ext4_inode_tree(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.number,self.pages[ni].bytes[self.table_offset..self.table_offset+256].as_ptr().cast(),256,identity.as_mut_ptr(),tree.as_mut_ptr())})?;
+                    validate_leaf(self.ranges.as_ref().ok_or(Error::State)?.hooks,&tree)?;
                     let mut block=[0;4096];status(unsafe{aluminos_ext4_directory_new(block.as_mut_ptr().cast(),4096,identity[0],self.inodes,self.number,parent_number)})?;
                     self.add(self.child,&block)?;
                     status(unsafe{aluminos_ext4_directory_parent(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,parent_number,self.pages[pi].bytes[parent_offset..parent_offset+256].as_mut_ptr().cast(),256,o.seconds,o.nanoseconds)})?;
@@ -293,7 +299,7 @@ impl<D:BlockDevice> Create<D>{
                 let primary=core::mem::take(&mut self.superpage);self.add(0,&primary)?;
                 let device=self.device.take().ok_or(Error::State)?;
                 if let Some(j)=self.journal.take(){self.commit=Some(j.bind(device).commit(&self.pages,o.seconds,o.nanoseconds)?);self.pages=Vec::new();self.stage=9;}
-                else{self.writer=Some(OpenJournal::start(device)?);self.stage=8;}
+                else{self.writer=Some(OpenJournal::for_mount(device,self.ranges.as_ref().ok_or(Error::State)?.hooks)?);self.stage=8;}
             },
             // Block allocation shares staged descriptor pages with the inode
             // allocator: never reread and overwrite its uncommitted counters.
@@ -344,6 +350,7 @@ impl<D:BlockDevice> Create<D>{
                 let per=u32::from_le_bytes(self.superpage[1056..1060].try_into().unwrap());
                 let first=u32::try_from(self.physical-u64::from(self.group)*u64::from(per)).map_err(|_|Error::Corrupt)?;
                 status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,bitmap.as_mut_ptr().cast(),4096,first,1,1,valid,owner)})?;
+                Claim::Blocks(self.group,first,1).admit(self.ranges.as_ref().ok_or(Error::State)?.hooks,self.journal.as_mut())?;
                 if let Some(page)=self.pages.iter_mut().find(|p|p.block==self.bitmap_block){page.bytes.copy_from_slice(&bitmap)}else{self.add(self.bitmap_block,&bitmap)?;}
                 let block=1+u64::from(self.group)/64;
                 if let Some(page)=self.pages.iter_mut().find(|p|p.block==block){page.bytes.copy_from_slice(&self.descriptor)}else{let data=core::mem::take(&mut self.descriptor);self.descriptor_block=None;self.add(block,&data)?;}
@@ -359,6 +366,7 @@ impl<D:BlockDevice> Create<D>{
                 }
                 let rc=unsafe{aluminos_ext4_extent_insert(self.leaf.as_mut_ptr().cast(),self.leaf.len(),self.leaf_key,1u64<<32,parent.seed,(parent.size/4096) as u32,self.extension,1,0,valid,owner)};
                 if rc==-95&&self.leaf_block.is_none(){self.group=if self.groups>0{self.block_group_hint%self.groups}else{0};self.groups_scanned=0;self.unsupported=false;self.stage=10;return Ok(None)}status(rc)?;
+                validate_leaf(self.ranges.as_ref().ok_or(Error::State)?.hooks,&self.leaf)?;
                 let seed=parent.seed;let flags=parent.flags;
                 if let Some(block)=self.leaf_block{let data=core::mem::take(&mut self.leaf);self.add(block,&data)?;}else{self.root.copy_from_slice(&self.leaf);}
                 let mut page=[0;4096];status(unsafe{aluminos_ext4_directory_empty(page.as_mut_ptr().cast(),4096,seed)})?;

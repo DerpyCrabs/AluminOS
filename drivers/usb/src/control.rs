@@ -37,6 +37,22 @@ impl PendingControl {
             || data.is_some_and(|a|a%16!=0 || a==setup || a==status) {return Err(Error::Bounds);}
         Ok(Self {slot,setup,data,status,length:td.length,incoming:td.incoming,short:None,finished:false})
     }
+    /// Late notifications during Stop/Reset cannot retire this TD, including
+    /// a Status event arriving between Stop and Set TR Dequeue.
+    pub(crate) fn during_stop(&self, event: Trb) -> Result<()> {
+        if event.slot() != self.slot || event.control & 4 != 0
+            || ![Some(self.setup),self.data,Some(self.status)].contains(&Some(event.parameter)) {
+            return Err(Error::Completion);
+        }
+        let residual = (event.status & 0x00ff_ffff) as usize;
+        match event.completion() {
+            26..=28 | 4 | 6 => Ok(()),
+            1 if event.parameter == self.status && residual == 0 => Ok(()),
+            13 if self.incoming && Some(event.parameter) == self.data && residual <= self.length => Ok(()),
+            _ => Err(Error::Completion),
+        }
+    }
+
     /// Short data completion does not release the TD: its status stage must
     /// complete too. Errors retain all entries until endpoint recovery/reset.
     pub fn accept(&mut self,event:Trb)->Result<Option<Result<usize>>> {
@@ -56,6 +72,7 @@ impl PendingControl {
                 if event.parameter!=self.status || event.status&0x00ff_ffff!=0 {return Err(Error::Completion);}
                 self.finished=true;Ok(Some(Ok(self.short.unwrap_or(self.length))))
             },
+            26..=28=>Err(Error::Completion),
             6=>{self.finished=true;Ok(Some(Err(Error::Stall)))},
             _=>{self.finished=true;Ok(Some(Err(Error::Completion)))},
         }

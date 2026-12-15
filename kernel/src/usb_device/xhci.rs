@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 use crate::derpl_bridge as core_usb;
 use alloc::{collections::VecDeque, vec::Vec};
-use aluminos_usb::{Error, Result};
+use aluminos_usb::{Error, Result, controller::RingOwner};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -151,8 +151,7 @@ impl Owner {
 // DeviceId, payload and class-level receipt until this owner authorizes reuse.
 // Slot and endpoint transitions follow the corresponding successful hardware
 // command, except begin_stop which must precede Stop/Reset Endpoint.
-#[cfg_attr(not(test), allow(dead_code))]
-impl Owner {
+impl RingOwner for Owner {
     fn freeze(&mut self) {
         self.quarantine();
     }

@@ -122,14 +122,16 @@ pub fn peek_due_timer(
 }
 
 pub(crate) fn retire_timers(hwnd: Option<u64>, tid: u64) {
+    if let Some(h) = hwnd { WINDOW_PROPS.lock().retain(|(owner, _), _| *owner != h); }
     let mut timers = WIN32_TIMERS.lock();
     timers.retain(|_, t| hwnd.map_or(t.owner_tid != tid, |h| h != t.hwnd));
     HAS_ACTIVE_TIMERS.store(!timers.is_empty(), Ordering::Release);
 }
 
 pub(crate) fn set_timer(hwnd: u64, id: u64, elapse: u32, cb: u64, tolerance: u32) -> u64 {
-    let tid = rt::tid();
-    if hwnd != 0 && rt::window_owner(hwnd).is_none_or(|(owner, _)| owner != tid) {
+    let owner_tid = rt::full_tid();
+    if !rt::user_queue() { return u64::from(fail(8)); }
+    if hwnd != 0 && !rt::owns_window(hwnd, owner_tid) {
         return u64::from(fail(1400));
     }
     let period = elapse.clamp(10, 0x7fff_ffff);
@@ -139,7 +141,6 @@ pub(crate) fn set_timer(hwnd: u64, id: u64, elapse: u32, cb: u64, tolerance: u32
     // Deliver at the start of the permitted coalescing interval.
     let period_ns = u64::from(period) * 1_000_000;
     let next_fire_ns = rt::now_ns().saturating_add(period_ns);
-    let owner_tid = u64::from(tid);
     let mut timers = WIN32_TIMERS.lock();
     let id = if hwnd == 0 && !timers.get(&(0, id)).is_some_and(|t| t.owner_tid == owner_tid) {
         NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed)
@@ -375,9 +376,13 @@ fn GetLastInputInfo(info: u64) -> u32 {
     1
 }
 fn GetQueueStatus(flags: u32) -> u32 {
-    rt::queue_status(flags)
+    kernel(|_| rt::queue_status(flags))
 }
-fn IsGUIThread(_convert: u32) -> u32 { 1 }
+fn IsGUIThread(convert: u32) -> u32 {
+    kernel(|_| u32::from(if convert != 0 { rt::user_queue() } else {
+        crate::derpl_bridge::ww_has_queue(rt::pid(), rt::full_tid())
+    }))
+}
 fn InSendMessage() -> u32 { 0 }
 fn InSendMessageEx(_res: u64) -> u32 { 0 }
 fn ReplyMessage(_res: i64) -> u32 { 0 }
@@ -415,26 +420,7 @@ fn PtInRect(r: u64, pt: u64) -> u32 {
     u32::from(x >= rc[0] && x < rc[2] && y >= rc[1] && y < rc[3])
 }
 pub(crate) fn GetWindow(hwnd: u64, command: u32) -> u64 {
-    let next = |parent, after| rt::find_window(parent, after, 0, 0, true);
-    if hwnd == aluminos_win64::window::DESKTOP_WINDOW && command == 5 { return next(0, 0); }
-    let Some((_, owner)) = rt::window_owner(hwnd) else { return fail(1400) as u64 };
-    let child = rt::window_long(hwnd, -16) & 0x4000_0000 != 0 || owner == (-3i64) as u64;
-    let parent = if child { owner } else { 0 };
-    match command {
-        0 => next(parent, 0),
-        1 | 3 => {
-            let mut last = 0;
-            loop {
-                let item = next(parent, last);
-                if item == 0 || (command == 3 && item == hwnd) { break last; }
-                last = item;
-            }
-        }
-        2 => next(parent, hwnd),
-        4 => if child { 0 } else { owner },
-        5 => next(hwnd, 0),
-        _ => fail(87) as u64,
-    }
+    kernel(|_| rt::related_window(hwnd, command)).unwrap_or_else(|e| u64::from(fail(e)))
 }
 fn CharLowerW(s:u64)->u64 { crate::win64_extended::case_string(s,false) }
 fn wsprintfW(dst: u64, fmt: u64) -> i32 {
@@ -497,10 +483,10 @@ fn GetAutoRotationState(state: u64) -> u32 {
     1
 }
 fn SetTimer(hwnd: u64, id: u64, elapse: u32, cb: u64) -> u64 {
-    set_timer(hwnd, id, elapse, cb, 0)
+    kernel(|_| set_timer(hwnd, id, elapse, cb, 0))
 }
 fn KillTimer(hwnd: u64, id: u64) -> u32 {
-    let tid = u64::from(rt::tid());
+    let tid = rt::full_tid();
     let mut timers = WIN32_TIMERS.lock();
     let removed = timers.get(&(hwnd, id)).is_some_and(|t| t.owner_tid == tid)
         && timers.remove(&(hwnd, id)).is_some();
@@ -548,8 +534,15 @@ fn GetClassLongPtrW(_hwnd: u64, _idx: i32) -> u64 { 0 }
 fn SetClassLongPtrW(_hwnd: u64, _idx: i32, _val: u64) -> u64 { 0 }
 fn GetClassWord(_hwnd: u64, _idx: i32) -> u16 { 0 }
 fn GetAncestor(hwnd: u64, flags: u32) -> u64 { kernel(|_| rt::ancestor(hwnd, flags)) }
-fn EnableWindow(_hwnd: u64, _en: u32) -> u32 { 0 }
-fn IsWindowEnabled(_hwnd: u64) -> u32 { 1 }
+fn EnableWindow(hwnd: u64, enable: u32) -> u32 {
+    let old = rt::window_long(hwnd, -16);
+    let new = if enable == 0 { old | 0x0800_0000 } else { old & !0x0800_0000 };
+    if new != old { rt::set_window_long_ptr(hwnd, -16, new); }
+    u32::from(old & 0x0800_0000 != 0)
+}
+fn IsWindowEnabled(hwnd: u64) -> u32 {
+    u32::from(rt::window_exists(hwnd) != 0 && rt::window_long(hwnd, -16) & 0x0800_0000 == 0)
+}
 fn IsIconic(_hwnd: u64) -> u32 { 0 }
 fn IsChild(parent: u64, child: u64) -> u32 { kernel(|_| u32::from(rt::child_of(parent, child))) }
 fn BringWindowToTop(hwnd: u64) -> u32 { kernel(|_| rt::raise_window(hwnd)) }
@@ -574,8 +567,16 @@ fn GetIconInfo(_h: u64, info: u64) -> u32 {
 fn LoadImageW(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
 fn CreateSyntheticPointerDevice(_ty: u32, _max: u32, _mode: u32) -> u64 { 0 }
 fn InjectSyntheticPointerInput(_dev: u64, _info: u64, _cnt: u32) -> u32 { 0 }
-fn EnumChildWindows(_parent: u64, _cb: u64, _lparam: u64) -> u32 { 1 }
-fn EnumThreadWindows(_tid: u32, _cb: u64, _lparam: u64) -> u32 { 1 }
+fn EnumChildWindows(parent: u64, cb: u64, lparam: u64) -> u32 {
+    if cb == 0 { return fail(87); }
+    kernel(|teb| u32::from(rt::enum_windows(parent, None).into_iter().all(|h|
+        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0)))
+}
+fn EnumThreadWindows(tid: u32, cb: u64, lparam: u64) -> u32 {
+    if cb == 0 { return fail(87); }
+    kernel(|teb| u32::from(rt::enum_windows(0, Some(tid)).into_iter().all(|h|
+        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0)))
+}
 fn FindWindowW(class:u64,title:u64)->u64 { FindWindowExW(0,0,class,title) }
 fn FindWindowExW(parent:u64,after:u64,class:u64,title:u64)->u64 { kernel(|_|rt::find_window(parent,after,class,title,true)) }
 fn FlashWindowEx(_info: u64) -> u32 { 0 }
@@ -584,15 +585,13 @@ fn GetClipboardFormatNameW(_fmt: u32, _buf: u64, _max: i32) -> i32 { 0 }
 fn GetClipboardSequenceNumber() -> u32 { 1 }
 fn GetOpenClipboardWindow() -> u64 { 0 }
 fn GetDlgItem(_dlg: u64, _id: i32) -> u64 { 0 }
-fn GetGUIThreadInfo(_tid: u32, info: u64) -> u32 {
-    if info != 0 {
-        let cb = get::<u32>(info).unwrap_or(0) as usize;
-        if cb >= 4 && cb <= 128 {
-            let z = alloc::vec![0u8; cb - 4];
-            copy(info + 4, &z);
-        }
-    }
-    0
+fn GetGUIThreadInfo(tid: u32, info: u64) -> u32 {
+    if get::<u32>(info) != Some(72) || info.checked_add(72).is_none() { return fail(87); }
+    let Some(handles) = kernel(|_| rt::gui_thread_input(tid)) else { return fail(1444) };
+    put(info + 4, 0u32);
+    copy(info + 8, &handles);
+    copy(info + 32, &[0u8; 40]);
+    1
 }
 fn GetGestureInfo(_h: u64, _info: u64) -> u32 { 0 }
 fn SetGestureConfig(_hwnd: u64, _res: u32, _cnt: u32, _cfg: u64, _cb: u32) -> u32 { 1 }

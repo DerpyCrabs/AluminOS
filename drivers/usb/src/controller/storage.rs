@@ -15,11 +15,11 @@ pub struct StorageDevice {pub id:DeviceId,pub interface:bot::Interface}
 pub struct UasDevice {pub id:DeviceId,pub interface:uas::Interface}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct EthernetDevice {pub id:DeviceId,pub interface:ethernet::Interface}
-pub(super) struct Storage {function:u8,region:usize,ethernet:Option<ethernet::Interface>,interface:Option<bot::Interface>,uas:Option<uas::Interface>,endpoints:Vec<Endpoint>,rings:Vec<Vec<Producer>>,streams:Vec<u16>,halted:Vec<bool>}
+pub(super) struct Storage {function:u8,region:usize,ethernet:Option<ethernet::Interface>,interface:Option<bot::Interface>,uas:Option<uas::Interface>,endpoints:Vec<Endpoint>,streams:Vec<u16>,halted:Vec<bool>}
 /// Receipt identity. Reusing a ring address or USB slot never reuses a token.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct BulkToken {controller:u64,id:DeviceId,sequence:u64}
-pub(super) struct PendingBulk {pub slot:u8,pub endpoint:u8,address:u64,length:usize,incoming:bool,index:usize,lane:usize,stream:u16,pub retiring:bool,pub result:Option<Result<TransferResult>>,token:BulkToken,start:u64,timeout_ns:u64,observed:bool,persistent:bool}
+pub(super) struct PendingBulk {pub slot:u8,pub endpoint:u8,address:u64,length:usize,incoming:bool,index:usize,lane:usize,pub stream:u16,pub result:Option<Result<TransferResult>>,token:BulkToken,start:u64,timeout_ns:u64,observed:bool,persistent:bool}
 pub struct BulkTransport<'a,B:Bus> {controller:&'a mut Controller<B>,id:DeviceId}
 impl<B:Bus> Controller<B> {
     pub fn storage_devices(&self)->Vec<StorageDevice> {
@@ -97,24 +97,27 @@ impl<B:Bus> Controller<B> {
         let state=self.slots[usize::from(slot)].as_ref().ok_or(Error::Disconnected)?;
         if state.storage.iter().any(|s|s.function==function || s.endpoints.iter().any(|old|endpoints.iter().any(|new|old.address==new.address))) {return Err(Error::Descriptor);}
         self.slots[usize::from(slot)].as_mut().unwrap().storage.try_reserve(1).map_err(|_|Error::Bounds)?;
-        // Reserve before publishing any context. A failed configuration retains
-        // this region until the owning slot's Disable Slot fence succeeds.
-        let allocation=self.bulk_regions.reserve(slot)?;
-        let region=arena(allocation);let mut rings=Vec::new();let mut streams=Vec::new();
-        for (index,e) in endpoints.iter().enumerate(){
+        let mut streams=Vec::with_capacity(endpoints.len());
+        for e in &endpoints {
             let count=if e.companion.is_some_and(|c|c.attributes!=0){
                 match uas.map(|u|u.mode){Some(uas::Mode::SuperSpeed{streams})=>streams,_=>return Err(Error::Unsupported)}
             }else{0};
+            streams.push(count);
+        }
+        self.owner()?.preflight(streams.iter().map(|&s| usize::from(s.max(1))).sum())?;
+        // Reserve before publishing any context. A failed configuration retains
+        // this region until the owning slot's Disable Slot fence succeeds.
+        let region=arena(self.bulk_regions.reserve(slot)?);
+        for (index,&count) in streams.iter().enumerate(){
             let start=region+index*0x22000;
             let lanes=usize::from(count.max(1));
             for offset in (0..0x1000+lanes*0x2000).step_by(0x1000){self.bus.write_bytes(start+offset,&[0;0x1000])?;}
-            let mut endpoint_rings=Vec::new();
-            for lane in 0..lanes {
-                let ring=Producer::new(self.bus.base()+(start+0x1000+lane*0x2000) as u64,ENTRIES)?;
-                if count!=0{self.write64(start+(lane+1)*16,ring.dequeue()|2)?;}
-                endpoint_rings.push(ring);
+            if count!=0 {
+                for lane in 0..lanes {
+                    let base=self.bus.base()+(start+0x1000+lane*0x2000) as u64;
+                    self.write64(start+(lane+1)*16,base|3)?;
+                }
             }
-            rings.push(endpoint_rings);streams.push(count);
         }
         if let Some(n)=ethernet {if n.alternate!=0 {
             self.control(slot,[1,11,n.alternate,0,n.data,0,0,0],&mut[])?;
@@ -136,46 +139,53 @@ impl<B:Bus> Controller<B> {
                 let max_pstreams=entries.trailing_zeros()-1;
                 self.bus.write_word(at,(max_pstreams<<10)|(1<<15))?;
                 self.write64(at+8,self.bus.base()+(region+index*0x22000) as u64)?;
-            }else{self.write64(at+8,rings[index][0].dequeue())?;}
+            }else{self.write64(at+8,(self.bus.base()+(region+index*0x22000+0x1000) as u64)|1)?;}
             let interval_bytes = if interrupt { e.companion.map_or(e.packet, |c| c.bytes_per_interval) } else { 0 };
             self.bus.write_word(at+16,u32::from(e.packet)|(u32::from(interval_bytes)<<16))?;
         }
         self.bus.publish();self.command(Trb::new(12,self.bus.base()+input as u64,0,u32::from(slot)<<24))?;
-        let halted=alloc::vec![false;endpoints.len()];
-        self.slots[usize::from(slot)].as_mut().unwrap().storage.push(Storage{function,region,ethernet,interface,uas,endpoints,rings,streams,halted});
-        Ok(())
-    }
-    pub(super) fn reset_endpoint(&mut self,slot:u8,endpoint:u8,dequeue:u64)->Result<()> {
-        let flags=(u32::from(slot)<<24)|(u32::from(endpoint)<<16);
-        self.command(Trb::new(14,0,0,flags))?;
-        self.command(Trb::new(16,dequeue,0,flags))?;Ok(())
-    }
-    pub(super) fn bulk_event(&mut self,event:Trb)->Result<()> {
-        // Stop Endpoint can report the controller's dequeue position after
-        // the last completed TD. This event acknowledges no transfer. Only
-        // accept that position on a ring currently being fenced.
-        if matches!(event.completion(),26..=28) && event.control&4==0 {
-            for pending in self.bulk_wait.iter().filter(|p|p.retiring && p.slot==event.slot() && p.endpoint==event.endpoint()) {
-                if pending.address == event.parameter { return Ok(()); }
-                let storage = self.storage_slot(pending.token.id)?;
-                let dequeue = storage.rings[pending.index][pending.lane].dequeue() & !1;
-                if event.parameter == dequeue { return Ok(()); }
+        for (index, ep) in endpoints.iter().enumerate() {
+            for lane in 0..streams[index].max(1) {
+                let stream = if streams[index] == 0 { 0 } else { lane+1 };
+                self.bind(slot,ep.context_index(),stream,region+index*0x22000+0x1000+usize::from(lane)*0x2000)?;
             }
         }
-        let p=self.bulk_wait.iter_mut().find(|p|p.slot==event.slot() && p.endpoint==event.endpoint() && p.address==event.parameter).ok_or(Error::Completion)?;
-        if event.control&4!=0 {return Err(Error::Completion);}
-        // Disable Slot is the ownership fence while retiring a removed disk.
-        // Any already queued event for this exact TD is consumed, not reused.
-        if p.retiring {return Ok(());}
-        if p.result.is_some(){return Err(Error::Completion);}
-        let residual=(event.status&0xffffff) as usize;
-        if residual>p.length {return Err(Error::Completion);}
-        let stalled=match event.completion() {
-            1 if residual==0=>false,13 if p.incoming=>false,6=>true,
-            4=>{p.result=Some(Err(Error::Completion));return Ok(());},
-            _=>return Err(Error::Completion),
+        let halted=alloc::vec![false;endpoints.len()];
+        self.slots[usize::from(slot)].as_mut().unwrap().storage.push(Storage{function,region,ethernet,interface,uas,endpoints,streams,halted});
+        Ok(())
+    }
+    pub(super) fn bulk_event(&mut self, event: Trb, retiring: bool) -> Result<()> {
+        let (slot, ep) = (event.slot(), event.endpoint());
+        let index = self.bulk_wait.iter().position(|p|
+            p.slot == slot && p.endpoint == ep && p.address == event.parameter
+        ).ok_or(Error::Completion)?;
+        let p = &self.bulk_wait[index];
+        if retiring || matches!(p.result,Some(Err(Error::Cancelled | Error::Disconnected))) {
+            return Ok(());
+        }
+        if p.result.is_some() || matches!(event.completion(),26..=28) { return Err(Error::Completion); }
+        self.storage_slot(p.token.id)?;
+        let residual = (event.status & 0xffffff) as usize;
+        if residual > p.length { return Err(Error::Completion); }
+        let bytes = p.length - residual;
+        let result = match event.completion() {
+            1 if residual == 0 => Ok(TransferResult { bytes, stalled:false }),
+            13 if p.incoming => Ok(TransferResult { bytes, stalled:false }),
+            6 => Ok(TransferResult { bytes, stalled:true }),
+            4 => Err(Error::Completion),
+            _ => return Err(Error::Completion),
         };
-        p.result=Some(Ok(TransferResult{bytes:p.length-residual,stalled}));Ok(())
+        if let Ok(receipt) = &result {
+            if receipt.stalled {
+                // A halt affects every stream even before the client polls.
+                let (id, pipe) = (p.token.id, p.index);
+                self.storage_slot_mut(id)?.halted[pipe] = true;
+            } else {
+                self.owner()?.complete(slot,ep,event.parameter)?;
+            }
+        }
+        self.bulk_wait[index].result = Some(result);
+        Ok(())
     }
     /// Publish one bounded IN TD without waiting. CPU output is acquired only
     /// by poll_bulk after the matching completion and DMA acquire.
@@ -205,17 +215,13 @@ impl<B:Bus> Controller<B> {
         self.bulk_sequence=sequence;let token=BulkToken{controller:self.identity,id,sequence};
         self.bulk_wait.try_reserve(1).map_err(|_|Error::Bounds)?;
         let slot=id.slot;let region=base+index*0x22000+0x1000+lane*0x2000;let payload=region+0x1000;
-        let result=(|| {
-            if let Some(bytes)=bytes {self.bus.write_bytes(payload,bytes)?;}
-            let dma_base=self.bus.base();
-            let s=self.storage_slot_mut(id)?;
-            let submission=s.rings[index][lane].submit(Trb::new(1,dma_base+payload as u64,length as u32,(1<<5)|if incoming{1<<2}else{0}))?;
-            let address=self.publish_submission(region,submission)?;
-            self.bulk_wait.push(PendingBulk{slot,endpoint:e.context_index(),address,length,incoming,index,lane,stream,retiring:false,result:None,token,start:self.bus.now_ns(),timeout_ns,observed:false,persistent:false});
-            self.bus.write_reg(self.doorbell+usize::from(slot)*4,u32::from(e.context_index())|(u32::from(stream)<<16))?;
-            Ok(token)
-        })();
-        if result.is_err(){self.failed=true;}result
+        let target = u32::from(e.context_index()) | (u32::from(stream)<<16);
+        self.publish_batch(region,slot,target,1,1,|c,_,address| {
+            c.bulk_wait.push(PendingBulk{slot,endpoint:e.context_index(),address,length,incoming,index,lane,stream,result:None,token,start:c.bus.now_ns(),timeout_ns,observed:false,persistent:false});
+            if let Some(bytes)=bytes {c.bus.write_bytes(payload,bytes)?;}
+            Ok(Trb::new(1,c.bus.base()+payload as u64,length as u32,(1<<5)|if incoming{1<<2}else{0}))
+        }).inspect_err(|_|self.freeze())?;
+        Ok(token)
     }
     fn pending_bulk(&self,token:BulkToken)->Result<&PendingBulk> {
         self.bulk_wait.iter().find(|p|p.token==token).ok_or(Error::Bounds)
@@ -254,9 +260,7 @@ impl<B:Bus> Controller<B> {
                     Ok(completed)=>completed,
                     Err(error)=>{self.quiesce_bulk(token,index)?;recoverable=true;return Err(error);},
                 };
-                let s=self.storage_slot_mut(token.id)?;
-                if completed.stalled {s.halted[index]=true;}else{s.rings[index][lane].complete(1)?;}
-                let region=s.region;
+                let region=self.storage_slot(token.id)?.region;
                 self.bulk_wait.retain(|p|p.token!=token);
                 if incoming {self.bus.read_bytes(region+index*0x22000+0x2000+lane*0x2000,&mut output[..completed.bytes])?;}
                 return Ok(Some(completed));
@@ -269,7 +273,7 @@ impl<B:Bus> Controller<B> {
             }
             Ok(None)
         })();
-        if result.is_err() && result!=Err(Error::Disconnected) && !recoverable {self.failed=true;}result
+        if result.is_err() && result!=Err(Error::Disconnected) && !recoverable {self.freeze();}result
     }
     /// No successful receipt or IN payload is published for a cancelled TD.
     /// Reuse is permitted only after Stop/Reset Endpoint + Set TR Dequeue.
@@ -278,7 +282,7 @@ impl<B:Bus> Controller<B> {
         if matches!(self.pending_bulk(token)?.result,Some(Err(Error::Disconnected|Error::Cancelled))) {self.bulk_wait.retain(|p|p.token!=token);return Ok(());}
         self.storage_slot(token.id)?;
         let result=self.quiesce_bulk(token,index);
-        if result.is_err() && result!=Err(Error::Disconnected){self.failed=true;}result
+        if result.is_err() && result!=Err(Error::Disconnected){self.freeze();}result
     }
     fn bulk(&mut self,id:DeviceId,endpoint:u8,data:Data<'_>)->Result<TransferResult> {
         let (token,output)=match data {
@@ -293,28 +297,13 @@ impl<B:Bus> Controller<B> {
     }
     fn quiesce_bulk(&mut self,token:BulkToken,index:usize)->Result<()> {
         let p=self.pending_bulk(token)?;let slot=p.slot;let endpoint=p.endpoint;
-        // Stop/Reset Endpoint fences every stream on this endpoint. Retain
-        // explicit cancelled receipts for peers instead of inventing success.
-        let affected:Vec<_>=self.bulk_wait.iter().filter(|p|p.slot==slot && p.endpoint==endpoint && !p.retiring).map(|p|(p.token,p.lane,p.stream)).collect();
-        for p in self.bulk_wait.iter_mut().filter(|p|affected.iter().any(|(t,_,_)|*t==p.token)){p.retiring=true;p.result=None;}
-        let flags=(u32::from(slot)<<24)|(u32::from(endpoint)<<16);
-        self.bus.acquire();
-        let state=self.bus.read_word(slot_base(slot)+usize::from(endpoint)*self.context)?&7;
-        match state {
-            1=>{self.command(Trb::new(15,0,0,flags))?;},
-            2=>{self.command(Trb::new(14,0,0,flags))?;},
-            3=>{},
-            _=>return Err(Error::Controller),
-        }
+        self.fence_endpoint(slot,endpoint,None,false)?;
         if self.root_removed(slot)? {return self.retire_removed(token).map(|_|());}
-        for &(_,lane,stream) in &affected {
-            let dequeue=self.storage_slot(token.id)?.rings[index][lane].dequeue();
-            self.command(Trb::new(16,dequeue,u32::from(stream)<<16,flags))?;
+        self.storage_slot_mut(token.id)?.halted[index]=false;
+        // Only a completed group fence can expose cancellation to peer clients.
+        for p in self.bulk_wait.iter_mut().filter(|p|p.token.id==token.id && p.endpoint==endpoint) {
+            p.result=Some(Err(Error::Cancelled));
         }
-        let s=self.storage_slot_mut(token.id)?;
-        for &(_,lane,_) in &affected{s.rings[index][lane].complete(1)?;}
-        s.halted[index]=false;
-        for p in self.bulk_wait.iter_mut().filter(|p|affected.iter().any(|(t,_,_)|*t==p.token)){p.result=Some(Err(Error::Cancelled));}
         self.bulk_wait.retain(|p|p.token!=token);
         self.bus.bulk_recovered(slot,endpoint);Ok(())
     }
@@ -335,26 +324,18 @@ impl<B:Bus> Controller<B> {
     fn clear_bulk_halt(&mut self,id:DeviceId,endpoint:u8)->Result<()> {
         let s=self.storage_slot(id)?;
         let index=s.endpoints.iter().position(|e|e.address==endpoint).ok_or(Error::Bounds)?;
-        let halted=s.halted[index];let stream_count=s.streams[index];
+        let halted=s.halted[index];
         let context=s.endpoints[index].context_index();
         if self.bulk_wait.iter().any(|p|p.slot==id.slot && p.endpoint==context){return Err(Error::Busy);}
         let result=(|| {
             self.control(id.slot,[2,1,0,0,endpoint,0,0,0],&mut[])?;
             if halted {
-                let flags=(u32::from(id.slot)<<24)|(u32::from(context)<<16);
-                self.command(Trb::new(14,0,0,flags))?;
-                for lane in 0..usize::from(stream_count.max(1)) {
-                    let ring=&self.storage_slot(id)?.rings[index][lane];
-                    let dequeue=ring.dequeue();let pending=ENTRIES-2-ring.available();
-                    let stream=if stream_count==0{0}else{lane as u32+1};
-                    self.command(Trb::new(16,dequeue,stream<<16,flags))?;
-                    if pending!=0{self.storage_slot_mut(id)?.rings[index][lane].complete(pending)?;}
-                }
+                self.fence_endpoint(id.slot,context,Some(2),false)?;
                 self.storage_slot_mut(id)?.halted[index]=false;
             }
             Ok(())
         })();
-        if result.is_err(){self.failed=true;}result
+        if result.is_err(){self.freeze();}result
     }
 }
 impl<B:Bus> Transport for BulkTransport<'_,B> {

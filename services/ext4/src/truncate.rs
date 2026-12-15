@@ -38,6 +38,7 @@ pub struct Truncate<D:BlockDevice> {
     nodes:Vec<Node>,cursor:usize,stage:u8,expected:u64,blocks:Vec<JournalBlock>,
     allocations:Vec<(u64,u32)>,free:Vec<(u64,u32)>,next:usize,released:u32,tail:Option<u64>,
     allow_partial:bool,partial_mode:bool,partial_remaining:bool,exceeded_single_tx:bool,
+    retained_next:[usize;6],
     namespace_page_count:usize,branch:Vec<Node>,partial_leaves_trimmed:usize,partial_groups:Vec<u32>,partial_descs:Vec<u64>,
     namespace_inodes:Vec<Inode>,namespace:Option<(Vec<JournalBlock>,Inode)>,orphan:Option<Vec<u8>>,predecessor:Option<Inode>,journal:Option<(super::JournalLease,bool)>,
     open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
@@ -115,7 +116,7 @@ impl<D:BlockDevice> Truncate<D> {
         let depth=u32::from(u16at(&inode.root,6));
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes=Vec::new();if inode.mode&0xf000!=0xa000{push(&mut nodes,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&inode.root)?,changed:false})?;}
-        Ok(Truncate{device:Some(device),inode,ranges,size,commit_size:size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,allow_partial:false,partial_mode:false,partial_remaining:false,exceeded_single_tx:false,namespace_page_count:0,branch:Vec::new(),partial_leaves_trimmed:0,partial_groups:Vec::new(),partial_descs:Vec::new(),namespace_inodes:Vec::new(),namespace:None,orphan:None,predecessor:None,journal:None,open:None,commit:None})
+        Ok(Truncate{device:Some(device),inode,ranges,size,commit_size:size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,allow_partial:false,partial_mode:false,partial_remaining:false,exceeded_single_tx:false,retained_next:[0;6],namespace_page_count:0,branch:Vec::new(),partial_leaves_trimmed:0,partial_groups:Vec::new(),partial_descs:Vec::new(),namespace_inodes:Vec::new(),namespace:None,orphan:None,predecessor:None,journal:None,open:None,commit:None})
     }
     pub(super) fn namespace_inodes(mut self,inodes:Vec<Inode>)->Self{self.namespace_inodes=inodes;self}
     pub(super) fn reclaim(device:D,inode:Inode,ranges:ReservedRanges,pages:Vec<JournalBlock>,parent:Inode,sec:u64,ns:u32)->Result<Self,Error>{
@@ -209,9 +210,63 @@ impl<D:BlockDevice> Truncate<D> {
         self.branch.clear();
         self.partial_groups.clear();
         self.partial_descs.clear();
-        self.stage=4;
+        if self.free.is_empty() || u16at(&self.inode.root,2)==0 {
+            self.stage=4;
+            return Ok(());
+        }
+        // The rightmost path cannot establish ownership in a sibling leaf.
+        // Walk the resulting tree before stage 4 can change *any* bitmap.
+        let depth=u32::from(u16at(&self.inode.root,6));
+        push(&mut self.branch,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&self.inode.root)?,changed:false})?;
+        self.stage=22;
         Ok(())
     }
+
+    fn check_retained(&self, block:u64, len:u32)->Result<(),Error>{
+        let end=block.checked_add(u64::from(len)).ok_or(Error::Corrupt)?;
+        let index=self.free.partition_point(|&(start,count)| start+u64::from(count)<=block);
+        if self.free.get(index).is_some_and(|&(start,_)| start<end) {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    // One node per poll, with at most the root and five children resident.
+    fn verify_retained(&mut self)->Result<(),Error>{
+        let Some(node)=self.branch.last() else {self.stage=4;return Ok(())};
+        let level=self.branch.len()-1;
+        let next=self.retained_next[level];
+        if next==0 {
+            validate_extent_node(self.branch[0].depth,node,self.inode.seed,&self.ranges,None)?;
+        }
+        let count=u16at(&node.data,2) as usize;
+        if node.depth==0 {
+            for i in 0..count {
+                let at=12+i*12;
+                let encoded=u16at(&node.data,at+4);
+                let len=if encoded>32768 {encoded-32768} else {encoded};
+                let block=u64::from(u32at(&node.data,at+8))|(u64::from(u16at(&node.data,at+6))<<32);
+                self.check_retained(block,u32::from(len))?;
+            }
+        } else if next<count {
+            let at=12+next*12;
+            let block=u64::from(u32at(&node.data,at+4))|(u64::from(u16at(&node.data,at+8))<<32);
+            self.check_retained(block,1)?;
+            let key=u32at(&node.data,at);
+            let limit=if next+1<count {u64::from(u32at(&node.data,at+12))} else {node.limit};
+            let depth=node.depth-1;
+            let data=if let Some(index)=self.index(block) {copy(&self.blocks[index].bytes)?} else {Vec::new()};
+            let read=data.is_empty();
+            self.retained_next[level]+=1;
+            push(&mut self.branch,Node{block:Some(block),up:level,depth,key,limit,data,changed:false})?;
+            if read {self.submit(block,23)?;}
+            return Ok(());
+        }
+        self.retained_next[level]=0;
+        self.branch.pop();
+        Ok(())
+    }
+
     fn partial_step(&mut self)->Result<(),Error>{
         loop {
             let top_idx=self.branch.len().checked_sub(1).ok_or(Error::State)?;
@@ -329,6 +384,13 @@ impl<D:BlockDevice> Truncate<D> {
         for &(block,count) in &self.allocations {if block<end||self.blocks.iter().any(|p|p.block>=block&&p.block<block+u64::from(count)){return Err(Error::Corrupt)}end=block+u64::from(count);total+=u64::from(count);}
         let sectors=u64::from(u32at(&self.inode.raw,28))|(u64::from(u16at(&self.inode.raw,116))<<32);
         if total*8!=sectors{return Err(Error::Corrupt)}
+        if let Some(hooks)=self.ranges.hooks {
+            let mut runs=crate::ledger::Runs::default();
+            for node in self.nodes.iter().filter(|n|n.depth==0) {
+                runs.add_leaf(&node.data)?;
+            }
+            runs.validate(hooks,(self.size<=self.inode.size).then_some(self.size.div_ceil(4096)))?;
+        }
         if self.size>self.inode.size{
             self.commit_size=self.size;self.partial_remaining=false;
             self.nodes=Vec::new();self.allocations=Vec::new();return Ok(false);
@@ -404,6 +466,11 @@ impl<D:BlockDevice> Truncate<D> {
                 if physical!=0{if self.blocks.iter().any(|p|p.block==physical){return Err(Error::Corrupt)}push(&mut self.free,(physical,1))?;self.released=1;}self.stage=4;return Ok(None)
             }if self.cursor==self.nodes.len(){if !self.prepare()?{self.stage=4;}}else if self.nodes[self.cursor].data.is_empty(){self.submit(self.nodes[self.cursor].block.ok_or(Error::State)?,3)?;}else{if !self.inspect()?{self.cursor+=1;}}},
             3=>if let Some(data)=self.read()?{self.nodes[self.cursor].data=data;if !self.inspect()?{self.cursor+=1;self.stage=2;}},
+            22=>self.verify_retained()?,
+            23=>if let Some(data)=self.read()?{
+                self.branch.last_mut().ok_or(Error::State)?.data=data;
+                self.stage=22;
+            },
             20=>self.partial_step()?,
             21=>if let Some(data)=self.read()?{
                 let root_depth=self.branch[0].depth;
@@ -516,12 +583,96 @@ impl<D:BlockDevice> Truncate<D> {
                     self.blocks[0].bytes[1024..2048].copy_from_slice(&dirty);
                     let (journal,_)=self.journal.take().ok_or(Error::State)?;
                     self.commit=Some(journal.bind(self.device.take().ok_or(Error::State)?).commit(&self.blocks,self.sec,self.ns)?);self.blocks=Vec::new();self.free=Vec::new();self.stage=9;
-                }else{self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=8;}
+                }else{self.open=Some(OpenJournal::for_mount(self.device.take().ok_or(Error::State)?,self.ranges.hooks)?);self.stage=8;}
             },
             7=>if let Some(data)=self.read()?{self.stage_block(self.expected/8,&data)?;self.stage=6;},
             8=>if let Some(writer)=self.open.as_mut().ok_or(Error::State)?.poll()?{self.commit=Some(writer.commit(&self.blocks,self.sec,self.ns)?);self.open=None;self.blocks=Vec::new();self.free=Vec::new();self.stage=9;},
             9=>return self.commit.as_mut().ok_or(Error::State)?.poll(),
             _=>return Err(Error::State),
         }Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger_tests::Disk;
+
+    fn header(page: &mut [u8], depth: u16, count: u16, max: u16) {
+        for (pair, value) in page.chunks_exact_mut(2).zip([0xf30a, count, max, depth]) {
+            pair.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn checksum(page: &mut [u8]) {
+        let mut crc = 0u32;
+        for &byte in &page[..4092] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0x82f63b78 } else { 0 };
+            }
+        }
+        page[4092..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn partial_release_checks_every_retained_sibling_before_bitmap_edits() {
+        // Root -> one index -> 64 distinct leaves. Only the last leaf is
+        // removed. Its mapping may alias the first leaf's data or node.
+        for (last, alias) in [(900u32, false), (800, true), (701, true)] {
+            let mut disk = Disk::new(alloc::vec![0; 1024 * 4096]);
+            let mut root = [0; 60];
+            header(&mut root, 2, 1, 4);
+            root[16..20].copy_from_slice(&700u32.to_le_bytes());
+            let mut index = [0; 4096];
+            header(&mut index, 1, 64, 340);
+            for i in 0..64u32 {
+                let at = 12 + i as usize * 12;
+                let block = 701 + i;
+                index[at..at + 4].copy_from_slice(&i.to_le_bytes());
+                index[at + 4..at + 8].copy_from_slice(&block.to_le_bytes());
+                let leaf = &mut disk.data[block as usize * 4096..][..4096];
+                header(leaf, 0, 1, 340);
+                leaf[12..16].copy_from_slice(&i.to_le_bytes());
+                leaf[16..18].copy_from_slice(&1u16.to_le_bytes());
+                let physical = if i == 63 { last } else { 800 + i };
+                leaf[20..24].copy_from_slice(&physical.to_le_bytes());
+                checksum(leaf);
+            }
+            checksum(&mut index);
+            disk.data[700 * 4096..701 * 4096].copy_from_slice(&index);
+            let mut raw = [0; 256];
+            raw[28..32].copy_from_slice(&(129u32 * 8).to_le_bytes());
+            let inode = Inode {
+                metadata: crate::metadata::from_values(12, [0; 16]), number: 12, mode: 0o100644,
+                size: 64 * 4096, root, seed: 0, flags: 0x80000, disk_block: 10, disk_offset: 0, raw,
+            };
+            let mut op = Truncate::new(disk, inode, ReservedRanges::lookup_fixture(), 63 * 4096, 1, 0)
+                .unwrap().with_partial();
+            // Start immediately after layout admission. No group descriptor
+            // or bitmap should even be fetched before the alias check.
+            let mut primary = [0; 4096];
+            primary[1056..1060].copy_from_slice(&1024u32.to_le_bytes());
+            op.stage_block(0, &primary).unwrap();
+            op.stage = 2;
+            let mut finished = false;
+            for _ in 0..512 {
+                if op.stage == 4 {
+                    assert!(!alias);
+                    finished = true;
+                    break;
+                }
+                if let Err(e) = op.step() {
+                    assert!(alias);
+                    assert_eq!((op.stage, e), (22, Error::Corrupt));
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(finished && op.is_partial_mode());
+            assert_eq!(op.released, 2);
+            assert_eq!(op.next, 0);
+            assert!(op.blocks.iter().all(|b| matches!(b.block, 0 | 700)));
+        }
     }
 }

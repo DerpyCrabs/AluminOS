@@ -85,16 +85,28 @@ impl<H: Host> Homes<H> {
     }
     /// Ownership stays with the caller on rejection. Allocate and dispose owners
     /// under their usual Host masks; no queue guard spans notify/spawn/drop.
-    pub fn submit(&self,cpu:usize,package:TaskTransfer<'static>)->Result<(),(Error,TaskTransfer<'static>)>{
+    pub fn submit(&self,cpu:usize,mut package:TaskTransfer<'static>)->Result<(),(Error,TaskTransfer<'static>)>{
         if self.cpu().is_err() {return Err((Error::UnknownThread,package));}
         let target=match self.target(cpu){Ok(t)=>t,Err(e)=>return Err((e,package))};
         if package.prepared.owner!=target.owner {return Err((Error::UnknownThread,package));}
+        let lease = match self.domain.begin_transfer(cpu) {
+            Ok(lease) => lease,
+            Err(error) => return Err((error, package)),
+        };
+        let previous;
         {
             let mut pending=self.slots[cpu].pending.lock();
-            if pending.len()==self.capacity {return Err((Error::Capacity,package));}
+            if pending.len()==self.capacity {
+                drop(pending);
+                drop(lease);
+                return Err((Error::Capacity,package));
+            }
+            previous = core::mem::replace(&mut package.lease, lease);
             pending.push_back(package);
             self.slots[cpu].pending_count.store(pending.len(), Ordering::Release);
         }
+        // A package taken and submitted again may already own a reservation.
+        drop(previous);
         self.domain.notify_cpu(cpu);
         Ok(())
     }
@@ -158,6 +170,97 @@ mod tests {
         let scheduler = unsafe { Scheduler::new_on_cpu(ModelHost(id), 1, domain, id) }.unwrap();
         Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) })
     }
+    #[test]
+    fn lease_rollback_and_join_follow_payload_ownership() {
+        use crate::{Exit, State, TransferLease, queues::RqItem};
+        use core::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static FINISHED: AtomicU64 = AtomicU64::new(0);
+        static DESTROYED: AtomicU64 = AtomicU64::new(0);
+        static EPOCH: AtomicU64 = AtomicU64::new(17);
+        struct Publisher;
+        impl crate::wait::Notify for Publisher {
+            fn wake_epoch(&self) -> Option<fn(usize) -> u64> {
+                Some(|_| EPOCH.load(Ordering::Acquire))
+            }
+            fn notify(&self, _: usize) { EPOCH.fetch_add(1, Ordering::Release); }
+            fn begin_transfer(&self, cpu: usize) -> Result<Option<TransferLease>, Error> {
+                let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+                if ticket > 4 { return Err(Error::Busy); }
+                Ok(Some(TransferLease::new(cpu, 99, ticket, |cpu, generation, ticket| {
+                    assert_eq!((cpu, generation), (0, 99));
+                    let bit = 1 << ticket;
+                    if ticket != 2 {
+                        assert_ne!(DESTROYED.load(Ordering::Acquire) & bit, 0);
+                    }
+                    assert_eq!(FINISHED.fetch_or(bit, Ordering::Release) & bit, 0);
+                })))
+            }
+        }
+        struct Payload(u64);
+        impl Drop for Payload {
+            fn drop(&mut self) { DESTROYED.fetch_or(1 << self.0, Ordering::Release); }
+        }
+        let domain = WaitDomain::new(2, 2, Arc::new(Publisher)).unwrap();
+        let homes = make_homes(domain.clone(), 1);
+        for id in 0..2 {
+            CPU.set(Some(id));
+            homes.install(make_scheduler(id, domain.clone())).unwrap();
+        }
+        homes.set_migration_enabled(true);
+        let target = homes.target(0).unwrap();
+        let owned = |ticket| {
+            let mut p = package(target);
+            let payload = Payload(ticket);
+            p.task = crate::SendTask::new(move |_| { drop(payload); Exit(0) });
+            p
+        };
+        assert_eq!(homes.submit(1, package(target)).err().unwrap().0, Error::UnknownThread);
+        assert_eq!(NEXT.load(Ordering::Relaxed), 1);
+        assert!(homes.submit(0, owned(1)).is_ok());
+        let (error, returned) = homes.submit(0, package(target)).err().unwrap();
+        assert_eq!(error, Error::Capacity);
+        assert!(returned.lease.is_none());
+        assert_eq!(FINISHED.load(Ordering::Acquire), 1 << 2);
+        assert_eq!(domain.epoch(0), 18);
+
+        CPU.set(Some(0));
+        let s = homes.current().unwrap();
+        let mut pinned = s.spawn_package(homes.take().unwrap().unwrap()).unwrap();
+        assert!(homes.submit(0, owned(3)).is_ok());
+        assert!(matches!(s.spawn_package(homes.take().unwrap().unwrap()), Err(Error::Capacity)));
+        assert_eq!(FINISHED.load(Ordering::Acquire), 0b1100);
+        s.locked(|c| {
+            let (RqItem::Pinned(i, id), _) = homes.queues.with_rq(0, 0, |rq| {
+                let next = rq.pick_next(0).unwrap();
+                rq.finish_curr(true);
+                next
+            }) else { panic!() };
+            assert_eq!(id, pinned.id());
+            c.slots[i].as_mut().unwrap().as_local_mut().unwrap().set_state(State::Exited(Exit(1)));
+        });
+        assert_eq!(s.try_join(&mut pinned), Ok(Some(Exit(1))));
+        assert_eq!(FINISHED.load(Ordering::Acquire), 0b1110);
+        assert!(homes.submit(0, owned(4).with_migratable(2, 0)).is_ok());
+        let mut migrating = s.spawn_package(homes.take().unwrap().unwrap()).unwrap();
+        CPU.set(Some(1));
+        let (RqItem::Mig(mut m), _) = homes.queues.with_rq(1, 0, |rq| {
+            let next = rq.pick_next(0).unwrap();
+            rq.finish_curr(true);
+            next
+        }) else { panic!() };
+        m.set_state(State::Exited(Exit(4)));
+        homes.queues.push_zombie(m.lifecycle_home, m);
+        CPU.set(Some(0));
+        assert!(s.is_exited(migrating.id()));
+        assert_eq!(FINISHED.load(Ordering::Acquire), 0b1110);
+        assert_eq!(s.try_join(&mut migrating), Ok(Some(Exit(4))));
+        assert_eq!(FINISHED.load(Ordering::Acquire), 0b11110);
+        assert_eq!(homes.submit(0, package(target)).err().unwrap().0, Error::Busy);
+        assert!(!homes.has_pending(0));
+        CPU.set(None);
+    }
+
     #[test]
     fn concurrent_homes_never_expose_a_peer_scheduler() {
         let domain=crate::wait::WaitDomain::new(4,4,Arc::new(Notify)).unwrap();

@@ -102,6 +102,8 @@ mod recovery;
 pub use file::{InspectJournal,JournalImage};
 pub use recovery::{recover_for_mount,ReplayPlan,ReplayWrite,ReplayDurable,FinishRecovery,Recovered,FinishCheckpoint,DirtyCheckpoint};
 
+mod ledger;
+pub use ledger::{ExtentRun, JournalExtentHooks};
 pub mod journal;
 mod commit;
 pub use commit::{OpenJournal,WriteJournal,Commit,Committed,AsyncHomeWrite};
@@ -149,3 +151,6 @@ mod progress_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ledger_tests;

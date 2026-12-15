@@ -19,6 +19,7 @@ pub(crate) fn group_count_supported(groups: u64) -> bool {
 /// volume. This does not replace inode ownership or bitmap allocation checks.
 #[derive(Debug)]
 pub struct ReservedRanges {
+    pub(crate) hooks:crate::ledger::Hooks,
     pub(crate) journal:u32,
     pub(crate) inodes:u32,
     pub(crate) inodes_per_group:u32,
@@ -30,11 +31,12 @@ pub struct ReservedRanges {
 impl ReservedRanges {
     #[cfg(test)]
     pub(crate) fn lookup_fixture()->Self {
-        Self{journal:8,inodes:128,inodes_per_group:128,blocks:1024,initial_free_blocks:512,ranges:Arc::new(Vec::new()),inode_tables:Arc::new(Vec::new())}
+        Self{hooks:None,journal:8,inodes:128,inodes_per_group:128,blocks:1024,initial_free_blocks:512,ranges:Arc::new(Vec::new()),inode_tables:Arc::new(Vec::new())}
     }
 
     pub(crate) fn try_copy(&self)->Result<Self,Error>{
         Ok(Self{
+            hooks:self.hooks,
             journal:self.journal,
             inodes:self.inodes,
             inodes_per_group:self.inodes_per_group,
@@ -156,6 +158,7 @@ impl<D:BlockDevice> InspectLayout<D> {
         let free_hi = u32::from_le_bytes(self.superblock[344..348].try_into().unwrap());
         let initial_free_blocks = (u64::from(free_lo) | (u64::from(free_hi) << 32)).min(self.blocks);
         Ok(Some(ReservedRanges{
+            hooks:None,
             journal:self.journal,
             inodes:u32::from_le_bytes(self.superblock[..4].try_into().unwrap()),
             inodes_per_group,
@@ -172,7 +175,7 @@ mod tests {
     use super::*;
     #[test]
     fn read_snapshots_share_protection_map_and_admission_cannot_mutate_them(){
-        let original=ReservedRanges{journal:8,inodes:128,inodes_per_group:128,blocks:1024,initial_free_blocks:512,ranges:Arc::new(alloc::vec![(1,10),(100,120)]),inode_tables:Arc::new(alloc::vec![(10,8)])};
+        let original=ReservedRanges{hooks:None,journal:8,inodes:128,inodes_per_group:128,blocks:1024,initial_free_blocks:512,ranges:Arc::new(alloc::vec![(1,10),(100,120)]),inode_tables:Arc::new(alloc::vec![(10,8)])};
         let snapshot=original.try_copy().unwrap();assert!(Arc::ptr_eq(&original.ranges,&snapshot.ranges));
         let extended=original.include_journal(&[(200,220)]).unwrap();
         assert!(snapshot.permits_data(200,20));assert!(!extended.permits_data(200,20));

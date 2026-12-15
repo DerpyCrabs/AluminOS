@@ -149,6 +149,8 @@ pub(crate) struct MSlot {
     pub(crate) shared_wait: bool,
     pub(crate) preemption_tail: bool,
     pub(crate) domain: Arc<WaitDomain>,
+    // Last even when returned to the lifecycle home as a zombie.
+    pub(crate) _lease: Option<crate::TransferLease>,
 }
 
 impl MSlot {
@@ -169,11 +171,11 @@ impl Drop for MSlot {
 
 /// Entry stored in a CPU's shared EEVDF steal runqueue.
 ///
-/// Pinned entries store only the index into the owning CPU's private `Core.slots`
+/// Pinned entries store their stable ID and index into the owning CPU's `Core.slots`
 /// and are never stolen by peers. Migratable entries transfer full ownership of
 /// a Ready, non-running `Box<MSlot>`.
 pub(crate) enum RqItem {
-    Pinned(usize),
+    Pinned(usize, ThreadId),
     Mig(Box<MSlot>),
 }
 
@@ -250,7 +252,14 @@ impl SharedQueues {
         let slots: [CachePadded<CpuQueues>; 64] = core::array::from_fn(|i| {
             let mut q = CpuQueues::new();
             if i < cpus {
-                *q.rq.get_mut() = RunQueue::with_capacity(rq_cap);
+                let rq = q.rq.get_mut();
+                *rq = RunQueue::with_capacity(rq_cap);
+                if let Some(ops) = domain.runqueue() {
+                    rq.bind(i, ops, |item| match item {
+                        RqItem::Pinned(_, id) => id.get(),
+                        RqItem::Mig(m) => m.id.get(),
+                    });
+                }
                 *q.zombies.get_mut() = Vec::with_capacity(capacity);
             }
             CachePadded(q)
@@ -655,7 +664,7 @@ impl SharedQueues {
                 self.steals.fetch_add(1, Ordering::Relaxed);
                 Some((mslot, entity))
             }
-            (RqItem::Pinned(_), _) => {
+            (RqItem::Pinned(..), _) => {
                 unreachable!("steal_migratable must never return a Pinned entry");
             }
         }

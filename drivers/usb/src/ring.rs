@@ -1,4 +1,4 @@
-//! xHCI 1.2 §4.9/6.4: software producer and event consumer cycle state.
+//! xHCI 1.2 §4.9/6.4 wire records and host-only cursor model.
 //! Callers publish the parameter/status before the cycle bit, and acquire DMA
 //! after observing an event cycle. Numeric addresses alone grant no DMA access.
 use crate::{Error, Result};

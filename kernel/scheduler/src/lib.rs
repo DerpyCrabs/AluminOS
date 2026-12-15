@@ -259,6 +259,23 @@ impl SendTask<'static> {
         }
     }
 }
+/// A single reservation at the task's lifecycle home, independent of where it runs.
+pub struct TransferLease {
+    cpu: usize,
+    generation: u64,
+    ticket: u64,
+    finish: fn(usize, u64, u64),
+}
+impl TransferLease {
+    pub fn new(cpu: usize, generation: u64, ticket: u64, finish: fn(usize, u64, u64)) -> Self {
+        Self { cpu, generation, ticket, finish }
+    }
+}
+impl Drop for TransferLease {
+    fn drop(&mut self) {
+        (self.finish)(self.cpu, self.generation, self.ticket);
+    }
+}
 /// Entire pre-run ownership package; fixed target is checked by the receiver.
 pub struct TaskTransfer<'a> {
     prepared: PreparedThread,
@@ -266,10 +283,11 @@ pub struct TaskTransfer<'a> {
     tls: Box<dyn Tls + Send + 'a>,
     task: SendTask<'a>,
     migratable: Option<(u64, u32)>,
+    lease: Option<TransferLease>,
 }
 impl<'a> TaskTransfer<'a> {
     pub fn new(prepared: PreparedThread, stack: Box<dyn Stack + Send + 'a>, tls: Box<dyn Tls + Send + 'a>, task: SendTask<'a>) -> Self {
-        Self { prepared, stack, tls, task, migratable: None }
+        Self { prepared, stack, tls, task, migratable: None, lease: None }
     }
     /// Mark this transfer package as eligible for Ready-only cross-CPU migration
     /// within `allowed` CPU mask, carrying `tag` for `Host::migrated_in`.
@@ -410,6 +428,8 @@ struct Slot<'a> {
     shared_wait: bool,
     preemption_tail: bool,
     domain: Option<Arc<wait::WaitDomain>>,
+    // Drop last, after unregister, task, stack and TLS destruction.
+    _lease: Option<TransferLease>,
 }
 impl Slot<'_> {
     fn set_state(&mut self, state: State) {
@@ -641,7 +661,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 while let Some((idx, entity)) = c.local_rq.pick_next(now) {
                     let _ = c.local_rq.finish_curr(false);
                     q.with_rq(cpu, now, |rq| {
-                        rq.enqueue(queues::RqItem::Pinned(idx), entity, false);
+                        rq.enqueue(queues::RqItem::Pinned(idx, c.slots[idx].as_ref().unwrap().id()), entity, false);
                     });
                 }
             }
@@ -720,13 +740,23 @@ impl<'a, H: Host> Scheduler<'a, H> {
     /// Receive a uniquely owned Send package on its fixed home CPU. The same
     /// caller allocation/drop mask obligations as spawn_prepared apply.
     pub fn spawn_transfer(&self, package: TaskTransfer<'a>) -> Result<JoinHandle, Error> {
-        self.spawn_prepared(package.prepared, package.stack, package.tls, package.task.into_local())
+        self.spawn_local(package.prepared, package.lease, package.stack, package.tls, package.task.into_local())
     }
     /// Publish owners with their previously assigned identity. Capacity is
     /// checked here; caller retains the existing setup/drop masking obligations.
     pub fn spawn_prepared(
         &self,
         prepared: PreparedThread,
+        stack: Box<dyn Stack + 'a>,
+        tls: Box<dyn Tls + 'a>,
+        task: Task<'a>,
+    ) -> Result<JoinHandle, Error> {
+        self.spawn_local(prepared, None, stack, tls, task)
+    }
+    fn spawn_local(
+        &self,
+        prepared: PreparedThread,
+        lease: Option<TransferLease>,
         stack: Box<dyn Stack + 'a>,
         tls: Box<dyn Tls + 'a>,
         task: Task<'a>,
@@ -741,7 +771,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
         // Capture only a borrow of these owners in locked. On capacity failure
         // they must drop after Core/Enter are released: stack disposal may read
         // current_id for admission. The caller's allocation mask still applies.
-        let mut owners = Some((stack, tls, task));
+        let mut owners = Some((stack, tls, task, lease));
         self.locked(|c| {
             let index = c
                 .slots
@@ -750,7 +780,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 .ok_or(Error::Capacity)?;
             let id = prepared.id;
             if let Some((domain, cpu)) = &self.shared { domain.register(id, *cpu)?; }
-            let (stack, tls, task) = owners.take().unwrap();
+            let (stack, tls, task, lease) = owners.take().unwrap();
             let context = self.init_context(bottom, top, tls.thread_pointer());
             let now = self.host.now_ns();
             let home_cpu = self.home_cpu();
@@ -778,10 +808,11 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 shared_wait: false,
                 preemption_tail: false,
                 domain: self.shared.as_ref().map(|(domain, _)| Arc::clone(domain)),
+                _lease: lease,
             })));
             let preempt = if let Some(q) = self.queues.get() {
                 q.with_rq(home_cpu, now, |rq| {
-                    rq.enqueue_and_check_preempt(queues::RqItem::Pinned(index), entity, true, now)
+                    rq.enqueue_and_check_preempt(queues::RqItem::Pinned(index, id), entity, true, now)
                 })
             } else {
                 c.local_rq.enqueue_and_check_preempt(index, entity, true, now)
@@ -859,16 +890,19 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let Some(Current::Mig(m)) = c.current.as_mut() else {
                     return (false, false);
                 };
+                let cpu = this.home_cpu();
+                let excluded = (effective & (1u64 << cpu)) == 0;
+                if excluded && !q.migration_enabled() {
+                    return (false, false);
+                }
                 m.entity.allowed = effective;
                 let can_migrate = m.entity.is_migratable();
-                let cpu = this.home_cpu();
                 let now = this.host.now_ns();
                 q.with_rq(cpu, now, |rq| {
                     if let Some(curr) = rq.curr_mut() {
                         curr.allowed = effective;
                     }
                 });
-                let excluded = (effective & (1u64 << cpu)) == 0;
                 if excluded {
                     this.need_resched.store(true, Ordering::Release);
                 }
@@ -983,7 +1017,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let preempt = if let Some(q) = this.queues.get() {
                     q.with_rq(cpu, now, |rq| {
                         rq.update_queued_priority(
-                            |item| matches!(item, queues::RqItem::Pinned(idx) if *idx == i),
+                            |item| matches!(item, queues::RqItem::Pinned(idx, _) if *idx == i),
                             class,
                             nice,
                             now,
@@ -1204,7 +1238,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let ent = s.entity;
                 if let Some(q) = self.queues.get() {
                     q.with_rq(cpu, now, |rq| {
-                        if rq.enqueue_and_check_preempt(queues::RqItem::Pinned(idx), ent, true, now) {
+                        if rq.enqueue_and_check_preempt(queues::RqItem::Pinned(idx, s.id), ent, true, now) {
                             preempt = true;
                         }
                     });
@@ -1256,7 +1290,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let ent = s.entity;
                 if let Some(q) = self.queues.get() {
                     q.with_rq(cpu, now, |rq| {
-                        if rq.enqueue_and_check_preempt(queues::RqItem::Pinned(idx), ent, true, now) {
+                        if rq.enqueue_and_check_preempt(queues::RqItem::Pinned(idx, s.id), ent, true, now) {
                             preempt = true;
                         }
                     });
@@ -1331,7 +1365,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let ent = s.entity;
                 if let Some(q) = self.queues.get() {
                     q.with_rq(cpu, now, |rq| {
-                        if rq.enqueue_and_check_preempt(queues::RqItem::Pinned(idx), ent, true, now) {
+                        if rq.enqueue_and_check_preempt(queues::RqItem::Pinned(idx, s.id), ent, true, now) {
                             preempt = true;
                         }
                     });
@@ -1427,10 +1461,10 @@ impl<'a, H: Host> Scheduler<'a, H> {
                 let picked = if let Some(q) = self.queues.get() {
                     q.with_rq(cpu, now, |rq| rq.pick_next(now))
                 } else {
-                    c.local_rq.pick_next(now).map(|(i, e)| (queues::RqItem::Pinned(i), e))
+                    c.local_rq.pick_next(now).map(|(i, e)| (queues::RqItem::Pinned(i, c.slots[i].as_ref().unwrap().id()), e))
                 };
                 match picked {
-                    Some((queues::RqItem::Pinned(i), entity)) => {
+                    Some((queues::RqItem::Pinned(i, _), entity)) => {
                         self.need_resched.store(false, Ordering::Release);
                         c.current = Some(Current::Pinned(i));
                         let s = c.slots[i].as_mut().unwrap().as_local_mut().unwrap();
@@ -1557,16 +1591,13 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             if let Some(clock) = &s.cpu_clock { clock.stop(s.dispatch_time.completed_ns); }
                             let d = returned_ns.saturating_sub(s.last_account_ns);
                             s.last_account_ns = returned_ns;
-                            (s.state, core::mem::replace(&mut s.yielded, false), s.id.0, d)
+                            (s.state, core::mem::replace(&mut s.yielded, false), s.id, d)
                         };
                         let voluntary_sleep = matches!(state, State::Waiting(_, _) | State::Exited(_));
                         let updated_entity = if let Some(q) = self.queues.get() {
                             let cap = q.cpu_capacity(cpu);
                             q.with_rq(cpu, returned_ns, |rq| {
-                                if delta > 0 {
-                                    let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
-                                }
-                                let ent = rq.finish_curr(voluntary_sleep).map(|mut e| {
+                                let ent = rq.finish_dispatch(delta, returned_ns, cap, freq_q10, voluntary_sleep).map(|mut e| {
                                     if state == State::Ready && yielded {
                                         rq.yield_entity(&mut e);
                                     }
@@ -1574,7 +1605,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                                 });
                                 if state == State::Ready {
                                     let e = ent.unwrap_or_else(|| c.slots[i].as_ref().unwrap().as_local().unwrap().entity);
-                                    rq.enqueue(queues::RqItem::Pinned(i), e, false);
+                                    rq.enqueue(queues::RqItem::Pinned(i, id), e, false);
                                     Some(e)
                                 } else {
                                     ent
@@ -1603,7 +1634,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                         }
                         if matches!(state, State::Exited(_)) {
                             self.exited_epoch.fetch_add(1, Ordering::Release);
-                            let _ = self.wake_local_waiters(c, id, true, returned_ns);
+                            let _ = self.wake_local_waiters(c, id.0, true, returned_ns);
                         }
                         None
                     }
@@ -1617,19 +1648,16 @@ impl<'a, H: Host> Scheduler<'a, H> {
                         let voluntary_sleep = matches!(state, State::Waiting(_, _) | State::Exited(_));
                         let q = self.queues.get().expect("migratable task requires SharedQueues");
                         let cap = q.cpu_capacity(cpu);
+                        q.with_rq(cpu, returned_ns, |rq| {
+                            if let Some(mut ent) = rq.finish_dispatch(delta, returned_ns, cap, freq_q10, voluntary_sleep) {
+                                if state == State::Ready && yielded {
+                                    rq.yield_entity(&mut ent);
+                                }
+                                m.entity = ent;
+                            }
+                        });
                         match state {
                             State::Ready => {
-                                q.with_rq(cpu, returned_ns, |rq| {
-                                    if delta > 0 {
-                                        let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
-                                    }
-                                    if let Some(mut ent) = rq.finish_curr(false) {
-                                        if yielded {
-                                            rq.yield_entity(&mut ent);
-                                        }
-                                        m.entity = ent;
-                                    }
-                                });
                                 q.apply_foreground_boost(&mut m.entity, returned_ns);
                                 // Cooperative misfit up-migration or affinity-mask enforcement:
                                 // hand `m` directly to a higher-capacity requester or allowed CPU
@@ -1669,26 +1697,10 @@ impl<'a, H: Host> Scheduler<'a, H> {
                                 }
                             }
                             State::Waiting(_, _) => {
-                                q.with_rq(cpu, returned_ns, |rq| {
-                                    if delta > 0 {
-                                        let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
-                                    }
-                                    if let Some(ent) = rq.finish_curr(true) {
-                                        m.entity = ent;
-                                    }
-                                });
                                 c.waiting_mig.push(m);
                                 None
                             }
                             State::Exited(_) => {
-                                q.with_rq(cpu, returned_ns, |rq| {
-                                    if delta > 0 {
-                                        let _ = rq.account_curr(delta, returned_ns, cap, freq_q10);
-                                    }
-                                    if let Some(ent) = rq.finish_curr(voluntary_sleep) {
-                                        m.entity = ent;
-                                    }
-                                });
                                 if m.lifecycle_home == cpu {
                                     let id = m.id;
                                     let idx = c
@@ -2064,7 +2076,7 @@ impl<H: Host> Scheduler<'static, H> {
         }
         let home_cpu = *home_cpu;
         let domain = Arc::clone(domain);
-        let mut owners = Some((package.stack, package.tls, package.task));
+        let mut owners = Some((package.stack, package.tls, package.task, package.lease));
         let (id, mslot) = self.locked(|c| {
             let index = c
                 .slots
@@ -2073,7 +2085,7 @@ impl<H: Host> Scheduler<'static, H> {
                 .ok_or(Error::Capacity)?;
             let id = package.prepared.id;
             domain.register(id, home_cpu)?;
-            let (stack, tls, task) = owners.take().unwrap();
+            let (stack, tls, task, lease) = owners.take().unwrap();
             let context = self.init_context(bottom, top, tls.thread_pointer());
             let now = self.host.now_ns();
             let mut entity = entity::SchedEntity::new(
@@ -2107,6 +2119,7 @@ impl<H: Host> Scheduler<'static, H> {
                     shared_wait: false,
                     preemption_tail: false,
                     domain,
+                    _lease: lease,
                 }),
             ))
         })?;

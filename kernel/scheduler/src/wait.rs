@@ -1,12 +1,18 @@
 //! Cross-CPU condition arbitration; execution contexts remain home-CPU owned.
 #![forbid(unsafe_code)]
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
-use crate::{Error, ThreadId, WaitResult, WaitToken};
+use crate::{Error, ThreadId, TransferLease, WaitResult, WaitToken};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Bounded native CPU notification, invoked after the domain lock is released.
 /// Implementations must not block, allocate, dispatch, unwind or call foreign code.
-pub trait Notify: Send + Sync { fn notify(&self, cpu: usize); }
+pub trait Notify: Send + Sync {
+    fn notify(&self, cpu: usize);
+    /// A native publisher can supply its own epoch, advanced by notify before the IPI.
+    fn wake_epoch(&self) -> Option<fn(usize) -> u64> { None }
+    fn runqueue(&self) -> Option<&'static dyn crate::eevdf::RunQueueOps> { None }
+    fn begin_transfer(&self, _cpu: usize) -> Result<Option<TransferLease>, Error> { Ok(None) }
+}
 
 enum WaitTokens {
     Empty,
@@ -112,10 +118,15 @@ fn detach_waiter(waiters: &mut BTreeMap<u64, WaiterBucket>, thread_key: u64, tok
     }
 }
 
+enum Epochs {
+    Local(alloc::boxed::Box<[AtomicU64]>),
+    Native(fn(usize) -> u64),
+}
+
 pub struct WaitDomain {
     state: spin::Mutex<State>,
     cpus: usize,
-    epochs: [AtomicU64; 64],
+    epochs: Epochs,
     pending_wakes: [AtomicU64; 64],
     notify: Arc<dyn Notify>,
 }
@@ -126,18 +137,30 @@ impl WaitDomain {
         Ok(Arc::new(Self {
             state: spin::Mutex::new(state),
             cpus,
-            epochs: [const { AtomicU64::new(0) }; 64],
+            epochs: match notify.wake_epoch() {
+                Some(read) => Epochs::Native(read),
+                None => Epochs::Local((0..cpus).map(|_| AtomicU64::new(0)).collect()),
+            },
             pending_wakes: [const { AtomicU64::new(0) }; 64],
             notify,
         }))
     }
     pub fn cpu_count(&self) -> usize { self.cpus }
+    pub(crate) fn runqueue(&self) -> Option<&'static dyn crate::eevdf::RunQueueOps> {
+        self.notify.runqueue()
+    }
+    pub(crate) fn begin_transfer(&self, cpu: usize) -> Result<Option<TransferLease>, Error> {
+        self.notify.begin_transfer(cpu)
+    }
     pub fn capacity(&self) -> usize { self.state.lock().capacity }
     /// Snapshot before dispatch; recheck after masking IRQs before WFI. A changed
     /// epoch forces another dispatch even if an early IPI was already serviced.
     pub fn epoch(&self, cpu: usize) -> u64 {
         assert!(cpu < self.cpus, "unknown CPU");
-        self.epochs[cpu].load(Ordering::Acquire)
+        match &self.epochs {
+            Epochs::Native(read) => read(cpu),
+            Epochs::Local(epochs) => epochs[cpu].load(Ordering::Acquire),
+        }
     }
     pub(crate) fn register(&self, id: ThreadId, cpu: usize) -> Result<(), Error> {
         if cpu >= self.cpus { return Err(Error::Capacity); }
@@ -254,7 +277,9 @@ impl WaitDomain {
     /// checks this epoch even when an early notification has already arrived.
     pub fn notify_cpu(&self, cpu:usize) {
         assert!(cpu < self.cpus, "unknown CPU");
-        self.epochs[cpu].try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1)).expect("wake epoch exhausted");
+        if let Epochs::Local(epochs) = &self.epochs {
+            epochs[cpu].try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1)).expect("wake epoch exhausted");
+        }
         self.notify.notify(cpu);
     }
     /// Allocation/deallocation-free wake check for asynchronous preemption tails:

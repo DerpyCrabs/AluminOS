@@ -50,7 +50,7 @@ impl<D:BlockDevice> Chmod<D>{
                     let journal=self.journal.take().ok_or(Error::State)?;
                     self.state=State::Commit(journal.bind(device).commit(&self.pages,self.seconds,self.ns)?);
                     self.pages=Vec::new();
-                }else{self.state=State::Journal(OpenJournal::start(device)?)}
+                }else{self.state=State::Journal(OpenJournal::for_mount(device,self.ranges.hooks)?)}
             }
             State::Journal(mut open)=>{
                 if let Some(writer)=open.poll()?{

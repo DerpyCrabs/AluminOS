@@ -13,6 +13,7 @@ use core::ffi::{c_int,c_void};
 use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limit};
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
+use crate::ledger::{Claim, Claims, validate_leaf};
 use crate::owner::WriteBytes;
 const SMALL_JOURNAL_DATA_BLOCKS:usize=8;
 unsafe extern "C" {
@@ -714,7 +715,7 @@ impl<D:BlockDevice> Append<D> {
             self.commit=Some(commit);
             self.blocks=Vec::new();self.stage=8;
         }else{
-            self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);
+            self.open=Some(OpenJournal::for_mount(self.device.take().ok_or(Error::State)?,self.ranges.hooks)?);
             self.stage=7;
         }
         Ok(())
@@ -928,7 +929,10 @@ impl<D:BlockDevice> Append<D> {
                 }
             }
         }
-        for (blk,bytes) in to_stage { self.metadata_block(blk,&bytes)?; }
+        for (blk,bytes) in to_stage {
+            if bytes[6..8]==[0,0] { validate_leaf(self.ranges.hooks,&bytes)?; }
+            self.metadata_block(blk,&bytes)?;
+        }
         self.allocated=self.allocated.checked_add(meta_count as u32).ok_or(Error::Unsupported)?;
         self.meta_blocks.clear();
         self.meta_needed=0;
@@ -1011,6 +1015,9 @@ impl<D:BlockDevice> Append<D> {
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
+        if result.is_err() && self.commit.is_none() && self.stage<254 {
+            Claims::rollback(self.ranges.hooks,self.journal.as_mut().map(|(j,_)|j))?;
+        }
         if matches!(self.stage,0..=6|10|11|14..=17)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
             // All preparation reads have completed and no write was submitted.
             // Keep only the exclusive transport/ranges recoverable; staged inode,
@@ -1100,6 +1107,7 @@ impl<D:BlockDevice> Append<D> {
                     }
                 };
                 status(chg_rc)?;
+                Claim::Blocks(self.group,first,count).admit(self.ranges.hooks,self.journal.as_mut().map(|(j,_)|j))?;
                 self.allocated+=count;
                 if inserted==-95 {
                     let needed=self.count_meta_blocks_needed()?;
@@ -1120,6 +1128,8 @@ impl<D:BlockDevice> Append<D> {
                         };
                         if r==-28 { break; }
                         status(r)?;
+                        let bit=(blk-u64::from(self.group)*u64::from(per_group)) as u32;
+                        Claim::Blocks(self.group,bit,1).admit(self.ranges.hooks,self.journal.as_mut().map(|(j,_)|j))?;
                         self.meta_blocks.push(blk);
                     }
                     let descriptor=core::mem::take(&mut self.descriptor);
@@ -1137,6 +1147,7 @@ impl<D:BlockDevice> Append<D> {
                     }
                 } else {
                     status(inserted)?;
+                    validate_leaf(self.ranges.hooks,&self.leaf)?;
                     if let Some(block)=self.leaf_block {
                         let leaf=core::mem::take(&mut self.leaf);
                         self.metadata_block(block,&leaf)?;
@@ -1396,6 +1407,7 @@ impl<D:BlockDevice> Append<D> {
                         let Some(bit)=blk.checked_sub(u64::from(self.meta_group)*u64::from(per_group)).and_then(|d|u32::try_from(d).ok()) else { err=-22; break; };
                         let chg_rc=aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.meta_group,self.meta_desc[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,mowner);
                         if chg_rc!=0 { err=chg_rc; break; }
+                        Claim::Blocks(self.meta_group,bit,1).admit(self.ranges.hooks,self.journal.as_mut().map(|(j,_)|j))?;
                         self.meta_blocks.push(blk);
                         allocated_any=true;
                     }

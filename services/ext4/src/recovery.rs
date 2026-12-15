@@ -118,7 +118,12 @@ impl<D:BlockDevice> ReplayWrite<D> {
         let image=self.image.as_mut().ok_or(Error::State)?;
         if self.flushing {
             return match image.device.poll().map_err(Error::Io)? {
-                None=>Ok(None),Some(Completion::Flush)=>Ok(Some(ReplayDurable{image:self.image.take().ok_or(Error::State)?,count:self.blocks.len(),resume:self.resume})),_=>Err(Error::Corrupt),
+                None=>Ok(None),
+                Some(Completion::Flush)=>{
+                    image.home_durable()?;
+                    Ok(Some(ReplayDurable{image:self.image.take().ok_or(Error::State)?,count:self.blocks.len(),resume:self.resume}))
+                },
+                _=>Err(Error::Corrupt),
             };
         }
         if !self.pending.is_empty() {

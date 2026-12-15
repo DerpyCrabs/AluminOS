@@ -77,6 +77,7 @@ fn slot<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<Box<Slot<'a>>> {
         shared_wait: false,
         preemption_tail: false,
         domain: None,
+        _lease: None,
     }))
 }
 fn slot_entry<'a>(state: State, drops: &Rc<Cell<usize>>) -> Option<SlotEntry<'a>> {

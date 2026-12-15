@@ -185,6 +185,14 @@ impl<D:BlockDevice> core::ops::DerefMut for WriteSession<D> {
 }
 impl<D:BlockDevice> WriteSession<D> {
     pub fn release(self)->Result<D,Self> {self.session.release().map_err(|session|Self{session})}
+    /// Install once on the serialized volume owner before its first mutation.
+    pub fn install_journal_hooks(&mut self, hooks: &'static crate::JournalExtentHooks) -> Result<(), Error> {
+        if !self.idle() || self.journal.is_some() || self.mux.ranges.hooks.is_some() {
+            return Err(Error::State);
+        }
+        self.mux.ranges.hooks = Some(hooks);
+        Ok(())
+    }
     /// Enable lazy checkpointing and active-ring journal reuse. Home blocks
     /// are written asynchronously into the block cache and flushed lazily on
     /// ring high-watermark (>75%), idle timeout, or explicit clean checkpoint.
@@ -241,6 +249,7 @@ impl<D:BlockDevice> WriteSession<D> {
                 Err(e) => {
                     s.mux.close_foreground();
                     s.state = State::Failed;
+                    s.abort_journal();
                     s.mux.mark_failed(e);
                     return Err(e);
                 }
@@ -272,11 +281,13 @@ impl<D:BlockDevice> WriteSession<D> {
                 j.pending_has_freed || j.pending_tx_len() >= 64
             }
             crate::owner::Request::Close(f) if self.session.is_final_orphan_close(*f) => true,
-            crate::owner::Request::WriteBatch { .. } => {
-                j.pending_has_freed || j.pending_tx_len() >= 64
+            crate::owner::Request::WriteBatch { entries, .. } => {
+                // Leave room for the incoming runs and a full extent path split.
+                let runs=entries.iter().map(|e|e.runs.len()).sum::<usize>();
+                j.pending_has_freed || j.pending_tx_len() >= 64 || j.claims.needs_flush(runs+6)
             }
             crate::owner::Request::Write { .. } => {
-                j.pending_has_freed || j.pending_tx_len() >= 64
+                j.pending_has_freed || j.pending_tx_len() >= 64 || j.claims.needs_flush(1+6)
             }
             crate::owner::Request::Remove { .. }
             | crate::owner::Request::RemoveChecked { .. }
@@ -289,8 +300,13 @@ impl<D:BlockDevice> WriteSession<D> {
             | crate::owner::Request::CreateOpenChecked { .. }
             | crate::owner::Request::OpenOrCreateChecked { .. }
             | crate::owner::Request::OpenOrCreatePathChecked { .. }
-            | crate::owner::Request::Symlink { .. }
-            | crate::owner::Request::RenameNoReplace { .. }
+            | crate::owner::Request::Symlink { .. } => {
+                // A delete may have freed an inode still reserved by this
+                // batch. Retire that ticket before reusing the bitmap bit.
+                j.pending_tx_len() >= 200 || j.claims.needs_flush(4)
+                    || (self.mux.ranges.hooks.is_some() && j.pending_has_freed)
+            }
+            crate::owner::Request::RenameNoReplace { .. }
             | crate::owner::Request::Link { .. }
             | crate::owner::Request::Chmod { .. } => j.pending_tx_len() >= 200,
             _ => false,
@@ -313,6 +329,7 @@ impl<D:BlockDevice> WriteSession<D> {
             Err(e) => {
                 s.mux.close_foreground();
                 s.state = State::Failed;
+                s.abort_journal();
                 s.mux.mark_failed(e);
                 return Err(e);
             }
@@ -506,6 +523,7 @@ impl<D:BlockDevice> WriteSession<D> {
                 Err(e) => {
                     s.mux.close_foreground();
                     s.state = State::Failed;
+                    s.abort_journal();
                     s.mux.mark_failed(e);
                     return Err(e);
                 }
@@ -745,7 +763,14 @@ impl<D:BlockDevice> ReadSession<D> {
     pub(crate) fn demand_read_on_inode(&self,inode:u32)->bool{self.mux.demand_read_on_inode(inode)}
     pub(crate) fn demand_read_on_file(&self,id:FileId)->bool{self.mux.demand_read_on_file(id)}
     pub(crate) fn has_demand_reads(&self)->bool{self.mux.has_demand_reads()}
-    pub(crate) fn mux_pump(&mut self)->Result<PumpResult,Error>{self.mux.pump()}
+    pub(crate) fn abort_journal(&mut self) {
+        if let Some(hooks)=self.mux.ranges.hooks.take() {
+            (hooks.journal_abort)();
+        }
+    }
+    pub(crate) fn mux_pump(&mut self)->Result<PumpResult,Error>{
+        self.mux.pump().inspect_err(|_| self.abort_journal())
+    }
     pub(crate) fn ra_stats(&self)->(u64,u64){(self.read_ahead.total_issued_pages,self.read_ahead.total_consumed_pages)}
 
     fn prefetch_inode_chunk(&mut self, inode: u32) {
@@ -1334,6 +1359,7 @@ impl<D:BlockDevice> ReadSession<D> {
         let res=self.poll_foreground_inner();
         if let Err(e)=&res {
             if matches!(self.state,State::Failed) {
+                self.abort_journal();
                 self.mux.mark_failed(*e);
             }
         }
@@ -1810,6 +1836,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if matches!(self.state, State::Sync(_, _, _, false)) {
             let _ = self.poll_foreground()?;
             if let Err(e) = self.mux.submit_pending() {
+                self.abort_journal();
                 self.state = State::Failed;
                 return Err(e);
             }
@@ -1840,7 +1867,7 @@ impl<D:BlockDevice> ReadSession<D> {
         for _ in 0..max_steps {
             if let Some(ev)=self.poll_foreground()? {return Ok(Some(ev))}
             if matches!(self.state,State::Idle|State::Failed) {return Ok(None)}
-            match self.mux.pump() {
+            match self.mux_pump() {
                 Ok(PumpResult::Foreground) => {
                     if max_steps == 1 {
                         return self.poll_foreground();

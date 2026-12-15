@@ -3,6 +3,9 @@
 //! Memory-backed direct-call IPv4/TCP service. Requires an allocator and periodic polling.
 extern crate alloc;
 mod adapter;
+mod tcp_state;
+pub use tcp_state::{TcpInput, TcpReport, TcpStateMachine};
+use tcp_state::{Lifecycle, TimeWait};
 pub mod dns_answer;
 mod sntp;
 pub mod wifi;
@@ -103,10 +106,8 @@ pub enum ReceiveStatus {
 struct Entry {
     id: Connection,
     socket: SocketHandle,
-    deadline: Option<u64>,
-    established: bool,
-    closing: bool,
-    failed: bool,
+    connect_by: Option<u64>,
+    life: Lifecycle,
 }
 struct UdpEntry {
     id: UdpSocket,
@@ -126,6 +127,8 @@ pub struct Network {
     dhcp: Option<SocketHandle>,
     lease_dns: Option<[u8; 4]>,
     entries: Vec<Entry>,
+    tcp_machine: Option<&'static dyn TcpStateMachine>,
+    time_wait: Vec<TimeWait>,
     free_tcp_sockets: Vec<tcp::Socket<'static>>,
     udp_entries: Vec<UdpEntry>,
     next_udp: u64,
@@ -314,6 +317,8 @@ impl Network {
             time_client: None, service: None, service_at: None, interface, sockets, adapter, dhcp,
             lease_dns: None,
             entries: Vec::new(),
+            tcp_machine: None,
+            time_wait: Vec::new(),
             free_tcp_sockets: Vec::new(),
             udp_entries: Vec::new(),
             next_udp: 1,
@@ -345,6 +350,8 @@ impl Network {
     pub fn needs_background_poll(&self) -> bool {
         self.dhcp.is_some()
             || self.has_service()
+            || !self.time_wait.is_empty()
+            || self.tcp_machine.is_some() && self.entries.iter().any(|e| matches!(e.life, Lifecycle::Live(_)))
             || self.time_client.is_some()
             || !self.udp_entries.is_empty()
     }
@@ -514,7 +521,8 @@ impl Network {
             let socket = self.sockets.get::<tcp::Socket>(entry.socket);
             socket.state() == tcp::State::Closed && socket.recv_queue() == 0
         }).ok_or(Error::Capacity)?;
-        let retired = self.entries.remove(idle);
+        let mut retired = self.entries.remove(idle);
+        retired.life.retire(self.now, State::Failed);
         self.recycle_tcp_socket(retired.socket);
         Ok(())
     }
@@ -527,8 +535,8 @@ impl Network {
         let mut socket = self.new_tcp_socket()?;
         socket.listen(port).map_err(|_| Error::InvalidEndpoint)?;
         let id = Connection(self.next);
-        self.entries.push(Entry { id, socket: self.sockets.add(socket), deadline: None,
-            established: false, closing: false, failed: false });
+        let life = self.open_tcp(true)?;
+        self.entries.push(Entry { id, socket: self.sockets.add(socket), connect_by: None, life });
         self.next = next;
         Ok(id)
     }
@@ -543,7 +551,8 @@ impl Network {
         self.admit_connection()?;
         let local=IpAddress::Ipv4(Ipv4Address::from(self.config.address));
         let port = available_port(&mut self.next_port, |port|
-            tcp_port_occupied(&self.sockets,local,endpoint,port)).ok_or(Error::WouldBlock)?;
+            tcp_port_occupied(&self.sockets,local,endpoint,port)
+                || self.time_wait.iter().any(|wait| wait.occupies(local,endpoint,port))).ok_or(Error::WouldBlock)?;
         self.entries.try_reserve(1).map_err(|_| Error::Capacity)?;
         let mut socket = self.new_tcp_socket()?;
         socket.set_timeout((self.config.connect_timeout_ms != 0).then(||
@@ -555,17 +564,16 @@ impl Network {
                 port,
             )
             .map_err(|_| Error::InvalidEndpoint)?;
+        let life = self.open_tcp(false)?;
         let id = Connection(self.next);
         self.next = next;
         let handle = self.sockets.add(socket);
         self.entries.push(Entry {
             id,
             socket: handle,
-            deadline: (self.config.connect_timeout_ms != 0).then(||
+            connect_by: (self.config.connect_timeout_ms != 0).then(||
                 now_ms + self.config.connect_timeout_ms as u64),
-            established: false,
-            closing: false,
-            failed: false,
+            life,
         });
         Ok(id)
     }
@@ -616,22 +624,7 @@ impl Network {
     pub fn state(&self, id: Connection) -> Result<State, Error> {
         let e = &self.entries[self.index(id)?];
         let s = self.sockets.get::<tcp::Socket>(e.socket);
-        Ok(if e.failed {
-            State::Failed
-        } else {
-            match s.state() {
-                tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived => State::Connecting,
-                tcp::State::Established => State::Connected,
-                tcp::State::Closed => {
-                    if e.closing {
-                        State::Closed
-                    } else {
-                        State::Failed
-                    }
-                }
-                _ => State::Closing,
-            }
-        })
+        Ok(e.life.state(s))
     }
     /// Readiness hint only: no queue mutation, delivery claim or buffer transfer.
     pub fn write_ready(&self, id: Connection, bytes: usize) -> Result<bool, Error> {
@@ -655,7 +648,7 @@ impl Network {
             return Ok(Some(now_ms));
         }
         Ok(self.interface.poll_at(now, &self.sockets)
-            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.dns_entries.iter().filter_map(dns_answer::Query::next_wake)).chain(self.service_at).chain(self.time_client.as_ref().map(|client| client.next_ms)).min())
+            .map(|at| at.total_millis().max(0) as u64).into_iter().chain(self.tcp_wake()).chain(self.dns_entries.iter().filter_map(dns_answer::Query::next_wake)).chain(self.service_at).chain(self.time_client.as_ref().map(|client| client.next_ms)).min())
     }
     /// All-or-nothing local enqueue, not a delivery acknowledgement. Failure retains ownership.
     pub fn write(&mut self, id: Connection, bytes: Vec<u8>) -> Result<(), WriteError> {
@@ -687,7 +680,7 @@ impl Network {
         let i = self.index(id)?;
         let s = self.sockets.get_mut::<tcp::Socket>(self.entries[i].socket);
         if s.can_recv() {
-            return s
+            let received = s
                 .recv(|bytes| {
                     let n = bytes.len().min(limit);
                     let mut received = Vec::new();
@@ -697,9 +690,13 @@ impl Network {
                     received.extend_from_slice(&bytes[..n]);
                     (n, Ok(Received::Bytes(received)))
                 })
-                .map_err(|_| Error::Closed)?;
+                .map_err(|_| Error::Closed)??;
+            if let Received::Bytes(bytes) = &received {
+                self.entries[i].life.drain(self.now, bytes.len());
+            }
+            return Ok(received);
         }
-        if self.entries[i].failed {
+        if matches!(self.entries[i].life, Lifecycle::Terminal(State::Failed)) {
             return Err(Error::Closed);
         }
         if matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
@@ -739,9 +736,10 @@ impl Network {
                 }
                 total += taken;
             }
+            self.entries[i].life.drain(self.now, total);
             return Ok(ReceiveStatus::Bytes(total));
         }
-        if self.entries[i].failed {
+        if matches!(self.entries[i].life, Lifecycle::Terminal(State::Failed)) {
             return Err(Error::Closed);
         }
         if matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
@@ -755,22 +753,31 @@ impl Network {
     }
     /// Immediately abandon and remove a connection and its TCP buffers. No FIN
     /// or RST delivery guarantee; frames already queued in the adapter/device
-    /// cannot be recalled. The ID remains spent; the Closed port can be reused.
+    /// cannot be recalled. The ID remains spent. A retained TIME_WAIT
+    /// tuple remains reserved until its protocol deadline.
     /// Caller serializes
     /// access and holds its allocator/IRQ mask across this call and its drops.
     pub fn release(&mut self, id: Connection) -> Result<(), Error> {
         let index = self.index(id)?;
-        let entry = self.entries.remove(index);
+        let mut entry = self.entries.remove(index);
+        entry.life.retire(self.now, State::Failed);
         self.recycle_tcp_socket(entry.socket);
         Ok(())
     }
     /// Initiate graceful FIN after queued bytes; continue polling until terminal state.
     pub fn close(&mut self, id: Connection) -> Result<(), Error> {
         let i = self.index(id)?;
-        self.entries[i].closing = true;
-        self.sockets
-            .get_mut::<tcp::Socket>(self.entries[i].socket)
-            .close();
+        let entry = &mut self.entries[i];
+        let socket = self.sockets.get_mut::<tcp::Socket>(entry.socket);
+        entry.connect_by = None;
+        if matches!(socket.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
+            entry.life.retire(self.now, State::Closed);
+            socket.abort();
+        } else {
+            // DerpL commits CLOSE when the device accepts the FIN.
+            if matches!(entry.life, Lifecycle::Stack) { entry.life = Lifecycle::StackClosing; }
+            socket.close();
+        }
         Ok(())
     }
     fn udp_index(&self, id: UdpSocket) -> Result<usize, Error> {
@@ -882,6 +889,7 @@ impl Network {
         if device.mac_address() != self.mac {
             return Err(Error::InvalidConfig);
         }
+        self.tick_tcp();
         self.adapter.offload = device.checksum_offload();
         let queued=self.adapter.rx.len();
         device
@@ -892,9 +900,7 @@ impl Network {
         }
         for frame in self.adapter.rx.iter().skip(queued) {observe(false,frame.as_ref().bytes());}
         for query in &mut self.dns_entries { query.poll(&mut self.sockets, now_ms); }
-        self.adapter.remaining = WORK;
-        self.interface
-            .poll(now, &mut self.adapter, &mut self.sockets);
+        self.poll_stack(now);
         for query in &mut self.dns_entries { query.poll(&mut self.sockets, now_ms); }
         self.update_lease()?;
         if let Some(client) = self.time_client.as_mut() {
@@ -905,9 +911,7 @@ impl Network {
             self.service = Some(service);
             // Packetize any challenge or control response queued by `service.drive()`
             // into `self.adapter.tx` immediately so it goes out in this same poll.
-            self.adapter.remaining = WORK;
-            self.interface
-                .poll(now, &mut self.adapter, &mut self.sockets);
+            self.poll_stack(now);
         }
         // Apply after service.drive: the mode can change during this poll,
         // with outbound frames from other sockets already queued.
@@ -935,6 +939,7 @@ impl Network {
                         socket.set_retry_config(retry);
                     }
                     observe(true,frame.as_ref().bytes());
+                    self.tcp_transmitted();
                     self.adapter.tx.pop_front();
                 }
                 Err(aluminos_net::Error::Busy) => break,
@@ -943,19 +948,6 @@ impl Network {
         }
         if sent_any {
             device.flush_tx().map_err(Error::Device)?;
-        }
-        for e in &mut self.entries {
-            let s = self.sockets.get_mut::<tcp::Socket>(e.socket);
-            if s.state() == tcp::State::Established {
-                e.established = true;
-            }
-            if !e.established && !e.closing && e.deadline.is_some_and(|deadline| now_ms >= deadline) {
-                s.abort();
-                e.failed = true;
-            }
-            if s.state() == tcp::State::Closed && !e.closing {
-                e.failed = true;
-            }
         }
         Ok(())
     }

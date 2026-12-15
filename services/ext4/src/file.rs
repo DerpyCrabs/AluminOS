@@ -364,18 +364,20 @@ pub(crate) struct ActiveRing {
 /// Owns the original dirty metadata and device. This is not a clean volume or
 /// permission to write replay output; recovery must retain this ownership.
 pub struct JournalImage<D:BlockDevice> {
+    pub(crate) tid:Option<u64>,pub(crate) claims:crate::ledger::Claims,
     pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) disk_superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
     pub(crate) compound_tx:bool,pub(crate) pending_tx:Vec<crate::journal::JournalBlock>,pub(crate) pending_ts:(u64,u32),pub(crate) pending_has_freed:bool,
 }
 // A session temporarily lends its sole device to a read operation while
 // retaining authenticated journal state. Neither half is publicly constructible.
 pub(crate) struct JournalLease {
+    pub(crate) claims:crate::ledger::Claims,
     pub(crate) superblock:Vec<u8>,pub(crate) disk_superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,journal_reserved:Vec<(u64,u64)>,pub(crate) active_ring:Option<ActiveRing>,pub(crate) journaled_blocks:Vec<u64>,
     pub(crate) compound_tx:bool,pub(crate) pending_tx:Vec<crate::journal::JournalBlock>,pub(crate) pending_ts:(u64,u32),pub(crate) pending_has_freed:bool,
 }
 impl JournalLease {
     pub(crate) fn bind<D:BlockDevice>(self,device:D)->crate::DirtyCheckpoint<D>{
-        crate::DirtyCheckpoint{image:JournalImage{device,superblock:self.superblock,disk_superblock:self.disk_superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks,compound_tx:self.compound_tx,pending_tx:self.pending_tx,pending_ts:self.pending_ts,pending_has_freed:self.pending_has_freed}}
+        crate::DirtyCheckpoint{image:JournalImage{tid:None,claims:self.claims,device,superblock:self.superblock,disk_superblock:self.disk_superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks,compound_tx:self.compound_tx,pending_tx:self.pending_tx,pending_ts:self.pending_ts,pending_has_freed:self.pending_has_freed}}
     }
     pub(crate) fn has_pending_tx(&self)->bool{!self.pending_tx.is_empty()}
     pub(crate) fn pending_tx_len(&self)->usize{self.pending_tx.len()}
@@ -386,8 +388,15 @@ impl JournalLease {
     }
 }
 impl<D:BlockDevice> JournalImage<D> {
+    pub(crate) fn home_durable(&mut self)->Result<(),Error>{
+        if let Some(tid)=self.tid {
+            (self.ranges.hooks.ok_or(Error::State)?.journal_checkpoint)(tid)?;
+            self.tid=None;
+        }
+        Ok(())
+    }
     pub(crate) fn lease(self)->(D,JournalLease){
-        (self.device,JournalLease{superblock:self.superblock,disk_superblock:self.disk_superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks,compound_tx:self.compound_tx,pending_tx:self.pending_tx,pending_ts:self.pending_ts,pending_has_freed:self.pending_has_freed})
+        (self.device,JournalLease{claims:self.claims,superblock:self.superblock,disk_superblock:self.disk_superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved,active_ring:self.active_ring,journaled_blocks:self.journaled_blocks,compound_tx:self.compound_tx,pending_tx:self.pending_tx,pending_ts:self.pending_ts,pending_has_freed:self.pending_has_freed})
     }
     pub(crate) fn can_merge_pending(&self,blocks:&[crate::journal::JournalBlock])->bool {
         let mut extra=0usize;
@@ -475,7 +484,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                 let physical=reader.journal_start.ok_or(Error::Corrupt)?;
                 let ranges=reader.ranges.include_journal(&reader.reserved)?;
                 reader.device.try_read(physical*8,8).map_err(Error::Io)?;
-                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),disk_superblock:Vec::new(),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved,active_ring:None,journaled_blocks:Vec::new(),compound_tx:false,pending_tx:Vec::new(),pending_ts:(0,0),pending_has_freed:false};
+                let image=JournalImage{tid:None,claims:Default::default(),device:reader.device,superblock:core::mem::take(&mut self.superblock),disk_superblock:Vec::new(),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved,active_ring:None,journaled_blocks:Vec::new(),compound_tx:false,pending_tx:Vec::new(),pending_ts:(0,0),pending_has_freed:false};
                 self.state=JournalState::Read(image,0,physical,8);Ok(None)
             },
             JournalState::Read(mut image,logical,physical,sectors)=>{

@@ -14,6 +14,74 @@ use crate::pelt::{PeltUtil, UTIL_SCALE};
 use crate::placement::{pick_steal_action, select_cpu, StealAction};
 use crate::topology::{CpuSnapshot, CpuTier, Topology};
 
+#[test]
+fn native_pick_owns_selection_and_charges_ticks_once_across_queue_edits() {
+    use crate::eevdf::{Charge, RunQueueOps};
+    use crate::entity::SchedClass;
+
+    // Deliberately use LIFO and a distinctive charge so selecting or charging
+    // again in the scheduler would produce a different result.
+    struct Policy {
+        ready: spin::Mutex<Vec<(u64, u64)>>,
+        current: spin::Mutex<Option<(u64, u64)>>,
+    }
+    impl RunQueueOps for Policy {
+        fn enqueue(&self, cpu: usize, tid: u64, e: &SchedEntity) -> bool {
+            assert_eq!(cpu, 1);
+            let mut ready = self.ready.lock();
+            assert!(ready.len() < 256 && !ready.iter().any(|&(id, _)| id == tid));
+            ready.push((tid, e.vruntime));
+            true
+        }
+        fn pick(&self, cpu: usize, _: bool) -> u64 {
+            assert_eq!(cpu, 1);
+            let mut current = self.current.lock();
+            assert!(current.is_none());
+            *current = self.ready.lock().pop();
+            current.map_or(0, |(id, _)| id)
+        }
+        fn finish(&self, cpu: usize, elapsed: u64, sleep: bool) -> Charge {
+            assert_eq!(cpu, 1);
+            let (tid, start) = self.current.lock().take().unwrap();
+            let runtime = start + 2 * elapsed;
+            Charge { tid, runtime, deadline: runtime + 99, credit: if sleep { 7 } else { -5 } }
+        }
+    }
+    let ops = std::boxed::Box::leak(std::boxed::Box::new(Policy {
+        ready: spin::Mutex::new(Vec::new()),
+        current: spin::Mutex::new(None),
+    }));
+    let mut rq = RunQueue::with_capacity(257);
+    rq.bind(1, ops, |id| *id);
+    let e = SchedEntity::new(Affinity::Migratable { allowed: 3 }, 1, 0);
+    rq.enqueue(1, e, true);
+    rq.enqueue(2, e, true);
+    assert_eq!(rq.pick_next(0).unwrap().0, 2);
+    rq.account_curr(3, 3, 1024, 1024);
+    let done = rq.finish_dispatch(4, 7, 1024, 1024, true).unwrap();
+    assert_eq!((done.vruntime, done.deadline, done.vlag), (14, 113, 7));
+    assert_eq!(rq.avg_vruntime(), 0);
+    rq.enqueue(3, e, true);
+    rq.update_queued_priority(|&id| id == 1, SchedClass::Idle, 0, 7);
+    assert_eq!(rq.pick_next(7).unwrap().0, 3);
+    rq.update_curr_priority(SchedClass::Fair, 5);
+    assert_eq!(rq.steal_migratable(0, false, 8).unwrap().0, 1);
+    rq.finish_dispatch(1, 8, 1024, 1024, false).unwrap();
+    assert!(rq.pick_next(8).is_none());
+    assert!(ops.ready.lock().is_empty());
+
+    // A migrated 257th task must participate even at the ABI limit.
+    for tid in 1..=257 { rq.enqueue(tid, e, true); }
+    rq.update_queued_priority(|&id| id == 257, SchedClass::Critical, 0, 8);
+    assert_eq!(rq.pick_next(8).unwrap().0, 257);
+    rq.finish_curr(false);
+    for expected in (1..=256).rev() {
+        assert_eq!(rq.pick_next(9).unwrap().0, expected);
+        rq.finish_curr(false);
+    }
+    assert!(ops.ready.lock().is_empty());
+}
+
 fn arrow_lake_topology() -> Topology {
     // Mind 2s: Intel Core Ultra 7 255H (6P + 8E + 2LP-E), with favored P-cores 2, 3.
     Topology::from_ranks(16, |cpu| match cpu {

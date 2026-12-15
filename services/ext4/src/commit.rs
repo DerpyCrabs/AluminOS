@@ -17,12 +17,14 @@ unsafe extern "C" {
     fn aluminos_ext4_begin_write(input:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
     fn aluminos_jbd2_activate(input:*const c_void,length:usize,sequence:u32,start:u32,output:*mut c_void)->c_int;
 }
-pub struct OpenJournal<D:BlockDevice> {capture:InspectJournal<D>}
+pub struct OpenJournal<D:BlockDevice> {capture:InspectJournal<D>,hooks:crate::ledger::Hooks}
 pub struct WriteJournal<D:BlockDevice> {image:JournalImage<D>}
 impl<D:BlockDevice> OpenJournal<D> {
-    pub fn start(device:D)->Result<Self,Error>{Ok(Self{capture:InspectJournal::start_writer(device)?})}
+    pub fn start(device:D)->Result<Self,Error>{Self::for_mount(device,None)}
+    pub(crate) fn for_mount(device:D,hooks:crate::ledger::Hooks)->Result<Self,Error>{
+        Ok(Self{capture:InspectJournal::start_writer(device)?,hooks})}
     pub fn poll(&mut self)->Result<Option<WriteJournal<D>>,Error> {
-        Ok(self.capture.poll()?.map(|image|WriteJournal{image}))
+        Ok(self.capture.poll()?.map(|mut image|{image.ranges.hooks=self.hooks;WriteJournal{image}}))
     }
 }
 fn ring_pos(start:u64,offset:u64,first:u64,maxlen:u64)->u64 {
@@ -44,7 +46,8 @@ impl<D:BlockDevice> Committed<D> {
     pub fn checkpoint(self)->Result<ReplayWrite<D>,Error> {
         ReplayPlan{image:self.image,blocks:self.blocks,resume:self.resume}.apply()
     }
-    /// Write home blocks with `IoClass::Async` and no trailing FLUSH.
+    /// Write home blocks with `IoClass::Async`. A single-batch ledger
+    /// requires a home FLUSH before allowing the next transaction.
     /// Crash safety (C3) holds because the transaction commit is already durable
     /// in the active JBD2 ring; read coherence (C4) holds because `Cache` serves
     /// dirty home blocks directly on RAW hits.
@@ -54,12 +57,12 @@ impl<D:BlockDevice> Committed<D> {
         let depth=self.image.device.queue_depth().min(32);
         if depth==0{return Err(Error::Unsupported);}
         let mut pending=Vec::new();pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(AsyncHomeWrite{image:Some(self.image),blocks:self.blocks,next:0,pending,depth,terminal:false})
+        Ok(AsyncHomeWrite{image:Some(self.image),blocks:self.blocks,next:0,pending,depth,flushing:false,terminal:false})
     }
 }
-/// Asynchronous lazy-checkpoint home-block writer (no FLUSH barrier).
+/// Asynchronous home-block writer for the active journal ring.
 pub struct AsyncHomeWrite<D:BlockDevice> {
-    image:Option<JournalImage<D>>,blocks:Vec<JournalBlock>,next:usize,pending:Vec<u64>,depth:usize,terminal:bool,
+    image:Option<JournalImage<D>>,blocks:Vec<JournalBlock>,next:usize,pending:Vec<u64>,depth:usize,flushing:bool,terminal:bool,
 }
 impl<D:BlockDevice> AsyncHomeWrite<D> {
     pub fn poll(&mut self)->Result<Option<JournalImage<D>>,Error> {
@@ -70,6 +73,12 @@ impl<D:BlockDevice> AsyncHomeWrite<D> {
     }
     fn step(&mut self)->Result<Option<JournalImage<D>>,Error> {
         let image=self.image.as_mut().ok_or(Error::State)?;
+        if self.flushing {
+            let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None)};
+            if !matches!(done,Completion::Flush){return Err(Error::Corrupt)}
+            image.home_durable()?;
+            return Ok(self.image.take());
+        }
         if !self.pending.is_empty() {
             let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
             let Completion::Write{sector,sectors:8}=done else {return Err(Error::Corrupt);};
@@ -87,6 +96,12 @@ impl<D:BlockDevice> AsyncHomeWrite<D> {
             }
         }
         if self.next==self.blocks.len()&&self.pending.is_empty() {
+            if image.tid.is_some() {
+                image.device.set_io_class(aluminos_block::IoClass::Sync);
+                image.device.try_flush().map_err(Error::Io)?;
+                self.flushing=true;
+                return Ok(None);
+            }
             return Ok(Some(self.image.take().ok_or(Error::State)?));
         }
         Ok(None)
@@ -203,6 +218,7 @@ impl<D:BlockDevice> WriteJournal<D> {
                         self.image.superblock=after;
                     }
                     self.image.merge_pending(&owned,seconds,nanoseconds)?;
+                    self.image.claims.defer();
                     return Ok(Commit{image:Some(self.image),encoded:EncodedTransaction::empty(),blocks:owned,
                         primary_before:None,primary_after:None,pending:Vec::new(),next:0,depth,stage:200,start,
                         resume:[0,0],already_dirty,header_submitted:true,fua_commit:false,next_ring:ring,deferred:true});
@@ -228,6 +244,9 @@ impl<D:BlockDevice> WriteJournal<D> {
         if primary_after.is_some(){primary_before=Some(original);}
         let next_block=ring_pos(start,tx_blocks,first,maxlen);
         let next_ring=crate::file::ActiveRing{next_block,last_seq:sequence,used_blocks:used_after};
+        if let Some(hooks)=self.image.ranges.hooks {
+            self.image.tid=Some((hooks.journal_begin)()?);
+        }
         Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,
             stage:if primary_after.is_some()&&!skip_block0_verify{9}else if already_dirty{5}else{0},start,primary_before,primary_after,already_dirty,
             header_submitted:!write_header,fua_commit:false,next_ring,deferred:false,
@@ -242,6 +261,10 @@ impl<D:BlockDevice> Commit<D> {
     }
     fn finish_committed(&mut self)->Result<Option<Committed<D>>,Error> {
         let mut image=self.image.take().ok_or(Error::State)?;
+        if let Some(hooks)=image.ranges.hooks {
+            (hooks.journal_commit_durable)(image.tid.ok_or(Error::State)?)?;
+            image.claims=Default::default();
+        }
         if let Some(after)=self.primary_after.take(){image.superblock=after;}
         let mut saved=buffer(1024)?;
         saved.copy_from_slice(&image.superblock);
@@ -319,6 +342,9 @@ impl<D:BlockDevice> Commit<D> {
             6=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 if !matches!(done,Completion::Flush){return Err(Error::Corrupt);}
+                if let Some(hooks)=image.ranges.hooks {
+                    (hooks.journal_body_durable)(image.tid.ok_or(Error::State)?)?;
+                }
                 let logical=ring_pos(self.start,self.encoded.body_blocks() as u64,image.parameters[2],image.parameters[1]);
                 let sector=image.sector(logical)?;
                 image.device.set_io_class(aluminos_block::IoClass::Sync);

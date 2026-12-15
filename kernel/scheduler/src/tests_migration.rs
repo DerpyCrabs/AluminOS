@@ -80,6 +80,7 @@ fn make_mslot(
         shared_wait: false,
         preemption_tail: false,
         domain,
+        _lease: None,
     })
 }
 
@@ -181,7 +182,7 @@ fn steal_owner_race_every_task_in_exactly_one_place() {
                         mslot.id
                     );
                 }
-                Some((RqItem::Pinned(_), _)) => panic!("unexpected pinned task"),
+                Some((RqItem::Pinned(..), _)) => panic!("unexpected pinned task"),
                 None => break,
             }
         }
@@ -1013,9 +1014,20 @@ fn win64_affinity_mask_maps_to_allowed() {
     });
     assert!(!s0.need_resched.load(Ordering::Acquire));
 
+    homes.set_migration_enabled(false);
+    assert!(s0.set_current_allowed(0b0011));
+    assert!(!s0.set_current_allowed(0b0100));
+    assert!(!s0.need_resched.load(Ordering::Acquire));
+    s0.locked(|c| {
+        assert_eq!(c.current_entity_mut().unwrap().allowed, 0b0011);
+        s0.queues.get().unwrap().with_rq(0, 100, |rq| {
+            assert_eq!(rq.curr().unwrap().allowed, 0b0011);
+        });
+    });
+    homes.set_migration_enabled(true);
     // Narrow affinity to CPU 2 only (excluding current CPU 0): must arm need_resched
     // and update the entity's allowed mask to 0b0100.
-    s0.set_current_allowed(0b0100);
+    assert!(s0.set_current_allowed(0b0100));
     assert!(s0.need_resched.load(Ordering::Acquire), "excluding current CPU must set need_resched");
     let mut mslot = s0.locked(|c| {
         let Some(crate::Current::Mig(m)) = c.current.take() else { panic!() };
@@ -1165,7 +1177,7 @@ fn pinned_and_disallowed_misfit_never_triggers_pull_ipi() {
         q.with_rq(2, 1_000_000, |rq| {
             let mut ent = crate::entity::SchedEntity::new(crate::entity::Affinity::Pinned(2), 2, 1_000_000);
             ent.util = crate::pelt::PeltUtil::new_fork(900, 1_000_000);
-            rq.enqueue(RqItem::Pinned(0), ent, true);
+            rq.enqueue(RqItem::Pinned(0, ThreadId(crate::identity().unwrap())), ent, true);
             let _ = rq.pick_next(1_000_000);
             let _ = rq.account_curr(2_000_000, 3_000_000, lpe_cap, 1024);
         });

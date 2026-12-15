@@ -64,6 +64,42 @@ impl Entropy for Random {
         crate::arch::entropy::fill(bytes).map_err(|_| EntropyError)
     }
 }
+struct TcpCore;
+
+fn tcp_report(r: crate::derpl_bridge::TcpReport) -> aluminos_network::TcpReport {
+    aluminos_network::TcpReport {
+        due: r.due, status: r.status, state: r.state, una: r.una, nxt: r.nxt,
+        rcv_nxt: r.rcv_nxt, snd_wnd: r.snd_wnd, cwnd: r.cwnd,
+    }
+}
+
+impl aluminos_network::TcpStateMachine for TcpCore {
+    fn open(&self, iss: u32, capacity: u32, backlog: u32, keep_ms: u32, now: u64) -> u64 {
+        crate::derpl_bridge::tcp_open(iss, capacity, backlog, keep_ms, now)
+    }
+    fn syn(&self, listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 {
+        crate::derpl_bridge::tcp_syn(listener, iss, seq, wnd, now)
+    }
+    fn accept(&self, listener: u64, child: u64) -> bool {
+        crate::derpl_bridge::tcp_accept(listener, child)
+    }
+    fn inspect(&self, tag: u64) -> aluminos_network::TcpReport {
+        tcp_report(crate::derpl_bridge::tcp_inspect(tag))
+    }
+    fn step(&self, tag: u64, e: aluminos_network::TcpInput) -> aluminos_network::TcpReport {
+        tcp_report(crate::derpl_bridge::tcp_step(tag, crate::derpl_bridge::TcpInput {
+            now: e.now, kind: e.kind, seq: e.seq, ack: e.ack, wnd: e.wnd, bytes: e.bytes,
+        }))
+    }
+    fn tick(&self, tag: u64, now: u64) -> aluminos_network::TcpReport {
+        tcp_report(crate::derpl_bridge::tcp_tick(tag, now))
+    }
+}
+
+pub(crate) fn install_tcp_state_machine(network: &mut aluminos_network::Network) {
+    network.install_tcp_state_machine(&TcpCore);
+}
+
 pub(crate) enum Net {
     Virtio(FixedNet),
     Wifi { device: aluminos_usb::ethernet::channel::Client, home: usize, network:Option<Box<aluminos_network::Network>> },
@@ -77,6 +113,7 @@ impl Net{
             Self::Virtio(_) => aluminos_network::Network::new(config, self, now).map_err(|_| Failed)?,
             Self::Wifi { .. } | Self::Usb { .. } => aluminos_network::Network::new_dhcp(config, self, now).map_err(|_| Failed)?,
         };
+        install_tcp_state_machine(&mut network);
         network.set_tcp_buffer_allocator(crate::heap_growth::byte_buffer);
         if let Some(&peer) = TIME_SERVER.get() { network.enable_sntp(peer, ntp_cookie, publish_time).map_err(|_| Failed)?; }
         if !network.has_service() { crate::remote_control::attach(&mut network); }

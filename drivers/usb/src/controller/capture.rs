@@ -5,6 +5,10 @@ use crate::{audio::CaptureProfile, isochronous::{full_speed_in, Pending, Schedul
 
 const DEPTH: usize = 16;
 struct Packet { address:u64, buffer:usize }
+struct Refill {
+    buffers: [usize; 64],
+    count: usize,
+}
 struct VideoCapture {
     frames: crate::video::FrameAssembler,
     mode: crate::video::Mode,
@@ -16,7 +20,6 @@ pub(super) struct Stream {
     pcm_frame_bytes:Option<u16>,
     video:Option<VideoCapture>,
     region:usize,
-    ring:Producer,
     submitted:VecDeque<Packet>,
     gap_pending:bool,
     stopping:bool,
@@ -24,7 +27,7 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub(super) fn has_ready_packets(&self) -> bool { !self.ready.is_empty() }
+    pub(super) fn has_ready_packets(&self) -> bool { !self.stopping && !self.ready.is_empty() }
     pub(super) fn endpoint(&self)->u8 {self.ep.context_index()}
 }
 
@@ -72,37 +75,46 @@ impl<B:Bus> Controller<B> {
             }
         };
         self.bus.write_bytes(region,&[0;4096])?;
-        let ring=Producer::new(self.bus.base()+region as u64,ENTRIES)?;
-        self.configure_iso(id.slot,ep,&ring)?;
+        self.configure_iso(id.slot,ep,region)?;
         let depth=if pcm_frame_bytes.is_some(){DEPTH}else{64};
         self.slots[slot].as_mut().unwrap().recording=Some(Stream {
-            ep,interface:id.interface,pcm_frame_bytes,video:None,region,ring,submitted:VecDeque::with_capacity(depth),gap_pending:false,stopping:false,ready:VecDeque::with_capacity(depth)
+            ep,interface:id.interface,pcm_frame_bytes,video:None,region,submitted:VecDeque::with_capacity(depth),gap_pending:false,stopping:false,ready:VecDeque::with_capacity(depth)
         });
         let result=(|| {
             activate(self)?;
-            for buffer in 0..depth {self.queue_capture(id.slot,buffer)?;}
-            self.bus.write_reg(self.doorbell+slot*4,u32::from(ep.context_index()))
+            let buffers: [usize; 64] = core::array::from_fn(|i|i);
+            self.queue_capture(id.slot,&buffers[..depth])
         })();
-        if result.is_err(){self.stop_capture(id)?;}
+        if result.is_err() && !self.failed {self.stop_capture(id)?;}
         result
     }
 
-    fn queue_capture(&mut self,slot:u8,buffer:usize)->Result<()> {
-        let stream=self.slots[usize::from(slot)].as_mut().unwrap().recording.as_mut().unwrap();
+    fn queue_capture(&mut self, slot:u8, buffers:&[usize])->Result<()> {
+        let stream=self.slots[usize::from(slot)].as_ref().unwrap().recording.as_ref().unwrap();
+        if stream.stopping { return Err(Error::Controller); }
         let region=stream.region;
-        let data=self.bus.base()+(region+4096+buffer*4096) as u64;
-        let td=if stream.pcm_frame_bytes.is_some(){full_speed_in(data,stream.ep.packet,Schedule::Asap)?}
-            else {crate::isochronous::high_speed_in(data,stream.ep.packet,stream.ep.transactions,Schedule::Asap)?};
-        let submission=stream.ring.submit(td)?;
-        stream.submitted.push_back(Packet{address:self.bus.base()+(region+submission.offset) as u64,buffer});
-        self.publish_submission(region,submission).map(|_|())
+        let endpoint=stream.endpoint();
+        self.publish_batch(region,slot,u32::from(endpoint),buffers.len(),1,|c,i,address| {
+            let buffer = buffers[i];
+            let stream=c.slots[usize::from(slot)].as_mut().unwrap().recording.as_mut().unwrap();
+            let data=c.bus.base()+(region+4096+buffer*4096) as u64;
+            stream.submitted.push_back(Packet{address,buffer});
+            if stream.pcm_frame_bytes.is_some(){full_speed_in(data,stream.ep.packet,Schedule::Asap)}
+            else {crate::isochronous::high_speed_in(data,stream.ep.packet,stream.ep.transactions,Schedule::Asap)}
+        })
     }
 
-    pub(super) fn capture_event(&mut self,event:Trb)->Result<()> {
+    pub(super) fn capture_event(&mut self,event:Trb,retiring:bool)->Result<()> {
         let stream=self.slots[usize::from(event.slot())].as_mut().unwrap().recording.as_mut().unwrap();
-        // A stopped event can point at the next dequeued TRB, including an
-        // empty ring. Stop Endpoint command completion is the DMA fence.
-        if stream.stopping && matches!(event.completion(),26..=28) { return Ok(()); }
+        if stream.stopping || retiring {
+            let base=self.bus.base()+stream.region as u64;
+            if event.completion()==27 && event.parameter==0 { return Ok(()); }
+            if event.parameter%16==0 && (base..base+4096).contains(&event.parameter) {
+                return Ok(());
+            }
+            return Err(Error::Completion);
+        }
+        if matches!(event.completion(),26..=28) { return Err(Error::Completion); }
         if event.completion()==15 {
             // Ring overrun identifies the empty IN dequeue position. It has
             // no payload and cannot return a buffer to the consumer.
@@ -117,7 +129,8 @@ impl<B:Bus> Controller<B> {
         let packet=stream.submitted.front().ok_or(Error::Completion)?;
         let pending=Pending::input(packet.address,stream.ep.packet*u16::from(stream.ep.transactions),event.slot(),stream.endpoint())?;
         if packet.address!=event.parameter || event.control&4!=0 {return Err(Error::Completion);}
-        let result=pending.receipt(event).and_then(|n|{
+        let receipt=pending.receipt(event);
+        let result=receipt.and_then(|n|{
             if stream.pcm_frame_bytes.is_none_or(|bytes|n%bytes==0) {Ok(n)} else {Err(Error::Completion)}
         });
         // Delivery of a failed receipt is deferred to the reader; preserve
@@ -125,8 +138,11 @@ impl<B:Bus> Controller<B> {
         if matches!(result, Err(Error::Completion | Error::Stall)) {
             self.bus.failed_event(event);
         }
+        if matches!(receipt,Ok(_) | Err(Error::Timeout | Error::IsochronousTransaction)) {
+            self.owner()?.complete(event.slot(),event.endpoint(),event.parameter)?;
+        }
+        let stream=self.slots[usize::from(event.slot())].as_mut().unwrap().recording.as_mut().unwrap();
         let packet=stream.submitted.pop_front().unwrap();
-        stream.ring.complete(1)?;
         stream.ready.push_back((packet.buffer,result,core::mem::take(&mut stream.gap_pending)));
         Ok(())
     }
@@ -138,20 +154,23 @@ impl<B:Bus> Controller<B> {
     }
 
     fn with_capture_refill<T>(&mut self, id: DeviceId,
-        read: impl FnOnce(&mut Self, &mut Option<u8>) -> Result<T>) -> Result<T> {
-        let mut endpoint = None;
-        let result = read(self, &mut endpoint);
+        read: impl FnOnce(&mut Self, &mut Refill) -> Result<T>) -> Result<T> {
+        let mut refill = Refill { buffers:[0;64], count:0 };
+        let result = read(self, &mut refill);
         // A subsequent bad packet must not strand buffers already returned to the ring.
-        if let Some(endpoint) = endpoint {
-            self.bus.write_reg(self.doorbell + usize::from(id.slot)*4, u32::from(endpoint))?;
+        if refill.count != 0 {
+            self.queue_capture(id.slot,&refill.buffers[..refill.count]).inspect_err(|_| {
+                self.slots[usize::from(id.slot)].as_mut().unwrap().recording.as_mut().unwrap().stopping=true;
+            })?;
         }
         result
     }
 
-    fn read_ready_capture(&mut self,id:DeviceId,out:&mut [u8], refill:&mut Option<u8>)->Result<Option<usize>> {
+    fn read_ready_capture(&mut self,id:DeviceId,out:&mut [u8], refill:&mut Refill)->Result<Option<usize>> {
         let stream=self.slots.get_mut(usize::from(id.slot)).and_then(Option::as_mut)
             .filter(|s|s.generation==id.generation).and_then(|s|s.recording.as_mut())
             .filter(|s|s.interface==id.interface).ok_or(Error::Disconnected)?;
+        if stream.stopping { return Err(Error::Controller); }
         let Some(&(buffer,result,gap_before))=stream.ready.front() else {return Ok(None);};
         match result {
             Ok(bytes) => {
@@ -167,10 +186,9 @@ impl<B:Bus> Controller<B> {
         if gap_before {
             if let Some(video) = &mut stream.video { video.frames.discontinuity(); }
         }
-        let endpoint=stream.endpoint();
         stream.ready.pop_front();
-        self.queue_capture(id.slot,buffer)?;
-        *refill = Some(endpoint);
+        refill.buffers[refill.count]=buffer;
+        refill.count+=1;
         result.map(|size| Some(usize::from(size)))
     }
 
@@ -197,6 +215,7 @@ impl<B:Bus> Controller<B> {
         let stream = self.slots.get(usize::from(id.slot)).and_then(Option::as_ref)
             .filter(|s| s.generation == id.generation).and_then(|s| s.recording.as_ref())
             .filter(|s| s.interface == id.interface).ok_or(Error::Disconnected)?;
+        if stream.stopping { return Err(Error::Controller); }
         if stream.video.is_none() { return Err(Error::Unsupported); }
         if self.failed || self.stopped { return Err(Error::Controller); }
         self.drain(ENTRIES)?;
@@ -208,7 +227,7 @@ impl<B:Bus> Controller<B> {
         Ok(Some(consume(capture.frames.completed_bytes())))
     }
 
-    fn assemble_video_frame(&mut self, id: DeviceId, endpoint: &mut Option<u8>) -> Result<bool> {
+    fn assemble_video_frame(&mut self, id: DeviceId, endpoint: &mut Refill) -> Result<bool> {
         let mut packet = [0; 3072];
         for _ in 0..64 {
             let read = self.read_ready_capture(id, &mut packet, endpoint);
@@ -232,16 +251,22 @@ impl<B:Bus> Controller<B> {
         let stream=self.slots.get(usize::from(id.slot)).and_then(Option::as_ref)
             .filter(|s|s.generation==id.generation).and_then(|s|s.recording.as_ref())
             .filter(|s|s.interface==id.interface).ok_or(Error::Disconnected)?;
+        if self.failed || self.stopped { return Err(Error::Controller); }
         let endpoint=stream.endpoint();
         self.slots[usize::from(id.slot)].as_mut().unwrap().recording.as_mut().unwrap().stopping=true;
-        let flags=u32::from(id.slot)<<24 | u32::from(endpoint)<<16;
-        self.command(Trb::new(15,0,0,flags))?;
-        self.control(id.slot,[1,11,0,0,id.interface,0,0,0],&mut[])?;
-        let input=self.input_context(id.slot,0)?;
-        self.bus.write_word(input,1<<endpoint)?;
-        self.bus.publish();
-        self.command(Trb::new(12,self.bus.base()+input as u64,0,u32::from(id.slot)<<24))?;
-        self.slots[usize::from(id.slot)].as_mut().unwrap().recording=None;
-        Ok(())
+        let result=(|| {
+            self.fence_endpoint(id.slot,endpoint,Some(1),true)?;
+            self.control(id.slot,[1,11,0,0,id.interface,0,0,0],&mut[])?;
+            let input=self.input_context(id.slot,0)?;
+            self.bus.write_word(input,1<<endpoint)?;
+            self.bus.publish();
+            self.command(Trb::new(12,self.bus.base()+input as u64,0,u32::from(id.slot)<<24))?;
+            self.bus.acquire();
+            self.owner()?.retire(id.slot,endpoint,true)?;
+            self.slots[usize::from(id.slot)].as_mut().unwrap().recording=None;
+            Ok(())
+        })();
+        if result.is_err() { self.freeze(); }
+        result
     }
 }

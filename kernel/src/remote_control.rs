@@ -116,6 +116,7 @@ struct ControlServer {
 }
 
 pub(crate) fn attach(net: &mut Network) {
+    crate::native_http::install_tcp_state_machine(net);
     if let Some(config) = CONFIG.get() {
         net.install_service(alloc::boxed::Box::new(ControlServer {
             config, listeners: Vec::new(), active: Vec::new(),

@@ -643,6 +643,7 @@ impl<D:BlockDevice> Owner<D> {
     }
 
     fn poison_all(&mut self, err: Error) {
+        self.session.abort_journal();
         self.failure.get_or_insert(("device or read lanes", err));
         self.coalesced_first = None;
         self.coalesce_fallback.clear();

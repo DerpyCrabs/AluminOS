@@ -7,9 +7,18 @@ use smoltcp::{
 
 pub(crate) const FRAMES: usize = 256;
 pub(crate) const WORK: usize = 512;
+pub(crate) struct Outbound {
+    frame: Frame,
+    // Preserve the generation across driver Busy and owner callbacks.
+    pub tcp: Option<crate::tcp_state::Transmission>,
+}
+impl Outbound {
+    pub fn as_ref(&self) -> FrameRef<'_> { self.frame.as_ref() }
+}
+
 pub(crate) struct Adapter {
     pub rx: VecDeque<Frame>,
-    pub tx: VecDeque<Frame>,
+    pub tx: VecDeque<Outbound>,
     pub remaining: usize,
     pub offload: ChecksumOffload,
 }
@@ -19,11 +28,11 @@ impl Adapter {
         Self::with_offload(ChecksumOffload::default())
     }
     pub fn with_offload(offload: ChecksumOffload) -> Result<Self, crate::Error> {
-        let queue = || -> Result<VecDeque<Frame>, crate::Error> {
+        fn queue<T>() -> Result<VecDeque<T>, crate::Error> {
             let mut queue = VecDeque::new();
             queue.try_reserve_exact(FRAMES).map_err(|_| crate::Error::Capacity)?;
             Ok(queue)
-        };
+        }
         Ok(Self { rx: queue()?, tx: queue()?, remaining: 0, offload })
     }
 }
@@ -54,14 +63,14 @@ impl RxToken for Rx {
         f(self.0.as_ref().bytes())
     }
 }
-pub(crate) struct Tx<'a>(&'a mut VecDeque<Frame>);
+pub(crate) struct Tx<'a>(&'a mut VecDeque<Outbound>);
 impl TxToken for Tx<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
         let (frame, result) = Frame::from_writer(len, f).expect("smoltcp Ethernet MTU");
-        self.0.push_back(frame);
+        self.0.push_back(Outbound { frame, tcp: None });
         result
     }
 }

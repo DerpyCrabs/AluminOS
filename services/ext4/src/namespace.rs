@@ -310,7 +310,7 @@ impl<D:BlockDevice> Change<D> {
                         }
                         self.state=State::Reclaim(if let Some(journal)=self.journal.take(){op.with_journal(journal,false)}else{op});
                     }else if self.orphaned {device.try_read(0,8).map_err(Error::Io)?;self.state=State::Primary(device);}
-                    else if self.journal.is_some(){self.commit_owned(device)?;}else{self.state=State::Journal(OpenJournal::start(device)?);}
+                    else if self.journal.is_some(){self.commit_owned(device)?;}else{self.state=State::Journal(OpenJournal::for_mount(device,self.ranges.as_ref().ok_or(Error::State)?.hooks)?);}
                 }else{self.state=State::Inodes(device,index);}
             },
             State::Primary(mut device)=>{
@@ -318,7 +318,7 @@ impl<D:BlockDevice> Change<D> {
                     let Completion::Read{sector:0,data}=done else{return Err(Error::Corrupt)};
                     if data.len()!=4096||self.pages.iter().any(|p|p.block==0){return Err(Error::Corrupt)}
                     self.pages.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                    self.pages.push(JournalBlock{block:0,bytes:data[..].try_into().unwrap()});if self.journal.is_some(){self.commit_owned(device)?}else{self.state=State::Journal(OpenJournal::start(device)?);}
+                    self.pages.push(JournalBlock{block:0,bytes:data[..].try_into().unwrap()});if self.journal.is_some(){self.commit_owned(device)?}else{self.state=State::Journal(OpenJournal::for_mount(device,self.ranges.as_ref().ok_or(Error::State)?.hooks)?);}
                 }else{self.state=State::Primary(device)}
             },
             State::Journal(mut open)=>{
