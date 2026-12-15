@@ -585,22 +585,71 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
                 shutil.copyfile(profile_path, esp/'wifi-profile')
                 with (esp/'limine.conf').open('a') as cfg:
                     cfg.write('    module_path: boot():/wifi-profile\n    module_string: aluminos-wifi-profile-v1\n')
-            volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
             media_backend = None
-            if os.environ.get('ALUMINOS_DESKTOP_MEDIA_FIXTURE') == '1':
-                from desktop_media_fixture import serve
-                media_backend = assignment.enter_context(serve(root,directory))
-                volume.desktop_media_origin = 'https://aluminos.test'
-            volume.workload=workload
-            v.stage_sntp(esp)
-            if intel:
-                lock = assignment.enter_context(open('/run/lock/aluminos-vfio.lock', 'w'))
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                assignment.enter_context(igd.assignment(directory, timeout))
-                v.dma_environment()
-                igd.stage_wiring(esp)
-            volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
-            disk_args = volume.arguments()
+            root_snapshot = os.environ.get('ALUMINOS_VM_ROOT_SNAPSHOT')
+            if root_snapshot:
+                if not interactive:
+                    raise ValueError('ALUMINOS_VM_ROOT_SNAPSHOT requires interactive mode')
+                v.stage_sntp(esp)
+                if intel:
+                    lock = assignment.enter_context(open('/run/lock/aluminos-vfio.lock', 'w'))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assignment.enter_context(igd.assignment(directory, timeout))
+                    v.dma_environment()
+                    igd.stage_wiring(esp)
+                nbd_sock = directory/'snapshot-disk.nbd'
+                snap_esp = directory/'snapshot-esp.raw'
+                snap_cmd = [
+                    sys.executable, str(root/'toolchains/boot/snapshot_disk.py'),
+                    '--fat', str(esp), '--root', root_snapshot,
+                    '--socket', str(nbd_sock), '--esp-image', str(snap_esp),
+                    '--arch', 'BOOTX64.EFI' if x86 else 'BOOTAA64.EFI',
+                ]
+                use_sudo = not os.access(root_snapshot, os.R_OK)
+                if use_sudo:
+                    snap_cmd = ['sudo', '-n', *snap_cmd, '--chown-uid', str(os.getuid()), '--chown-gid', str(os.getgid())]
+                snap_proc = subprocess.Popen(snap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                def _stop_snap(p=snap_proc, s=use_sudo):
+                    if p.poll() is None:
+                        if s:
+                            subprocess.run(['sudo', '-n', 'kill', '-TERM', str(p.pid)], check=False)
+                        else:
+                            p.terminate()
+                        try:
+                            p.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            if s:
+                                subprocess.run(['sudo', '-n', 'kill', '-KILL', str(p.pid)], check=False)
+                            else:
+                                p.kill()
+                assignment.callback(_stop_snap)
+                ready_line = snap_proc.stdout.readline().strip()
+                if ready_line != 'READY':
+                    err_out = snap_proc.stderr.read()
+                    raise RuntimeError(f'snapshot_disk failed: {ready_line!r} {err_out}')
+                volume = None
+                disk_args = [
+                    '-drive', f'if=none,format=raw,snapshot=on,file=nbd+unix:///?socket={nbd_sock},id=rootfs',
+                    '-device', 'virtio-blk-pci,drive=rootfs,disable-legacy=on,disable-modern=off',
+                ]
+                outcome['publish_root'] = False
+            else:
+                volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic,usb_root=usb_image)
+                media_backend = None
+                if os.environ.get('ALUMINOS_DESKTOP_MEDIA_FIXTURE') == '1':
+                    from desktop_media_fixture import serve
+                    media_backend = assignment.enter_context(serve(root,directory))
+                    volume.desktop_media_origin = 'https://aluminos.test'
+                volume.workload=workload
+                v.stage_sntp(esp)
+                if intel:
+                    lock = assignment.enter_context(open('/run/lock/aluminos-vfio.lock', 'w'))
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assignment.enter_context(igd.assignment(directory, timeout))
+                    v.dma_environment()
+                    igd.stage_wiring(esp)
+                volume.prepare_boot(esp, directory, boot_arch='BOOTX64.EFI' if x86 else 'BOOTAA64.EFI')
+                disk_args = volume.arguments()
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
         if x86:
             subprocess.run([sys.executable, str(root/'toolchains/qemu/slirp/rom-snapshot.py'),
@@ -608,7 +657,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         else:
             (directory/'roms').mkdir()
             shutil.copyfile(inputs['rom'], directory/'roms/vgabios-ramfb.bin')
-        if not boot_media:
+        if not boot_media and volume is not None:
             fixture_log = assignment.enter_context((directory/'https.log').open('w'))
             if diagnostic in BENCHMARK_DIAGNOSTICS:
                 distribution = Path('/home/crab/Projects/AluminOS-runs/speedometer-2.0-67c14ad5-complete01/Speedometer2.0')
@@ -933,7 +982,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
             else:
                 outcome['interaction'] = exercise(qmp, capture, directory,
                 (fixture_dir/'https-nonce').read_text().strip(), deadline, progress)
-            if not boot_media and volume.desktop_media_origin:
+            if not boot_media and volume is not None and volume.desktop_media_origin:
                 from desktop_media_fixture import exercise_launcher
                 outcome['desktop_media'] = exercise_launcher(qmp,capture,directory,deadline,progress)
                 if diagnostic == 'shell-input':
@@ -1105,7 +1154,7 @@ def run(root, config, application, timeout, journal_peer=None, physical_hub=Fals
         outcome['usb_audio']=usb_input.verify_audio(directory)
         outcome['usb_storage']=usb_input.verify_storage(directory)
         outcome['nvme']=nvme_fixture.verify(directory, (directory/'serial.log').read_text())
-        if not boot_media:
+        if not boot_media and volume is not None:
             if diagnostic == 'derpbird-engine':
                 volume.verify(directory)
                 from browser_volume import debug

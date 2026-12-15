@@ -53,6 +53,38 @@ def guard_mount(image):
             raise ValueError(f'refusing to modify mounted {image}')
 
 
+def local_ipv4_addresses():
+    try:
+        out = subprocess.run(['ip', '-4', '-o', 'addr', 'show'], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    return {m.group(1) for m in re.finditer(r'\binet\s+(\d+\.\d+\.\d+\.\d+)/', out)}
+
+
+def guard_journal_peer(host):
+    addr = ipaddress.IPv4Address(host)
+    if addr.is_loopback or str(addr) in local_ipv4_addresses():
+        raise ValueError(f'journal-peer {addr} is a local address on this machine; pass the collector IP or omit --journal-peer')
+
+
+def guard_esp_mount(root):
+    root = root.resolve(strict=True)
+    vfat_mounts = []
+    for line in MOUNTS.read_text().splitlines():
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        mountpoint = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), fields[1])
+        fstype = fields[2]
+        if fstype in ('vfat', 'msdos'):
+            resolved = Path(mountpoint).resolve()
+            vfat_mounts.append(str(resolved))
+            if resolved == root:
+                return
+    hint = f' (mounted vfat: {", ".join(vfat_mounts)})' if vfat_mounts else ''
+    raise ValueError(f'ESP root {root} is not a mounted vfat filesystem{hint}')
+
+
 def inventory(image):
     files, dirs = {}, {}
     pending = ['']
@@ -278,6 +310,7 @@ def install(args, esp, root):
         host, port = args.journal_peer.rsplit(':', 1)
         if not 1 <= int(port) <= 65535:
             raise ValueError('invalid journal peer port')
+        guard_journal_peer(host)
         peer = ipaddress.IPv4Address(host).packed + int(port).to_bytes(2, 'big')
     elif (esp/'journal-peer').exists():
         peer = (esp/'journal-peer').read_bytes()
@@ -396,6 +429,8 @@ def main(argv=None):
         esp = args.esp.resolve()
         root = (args.esp_root or next((p.parent for p in esp.parents if p.name.lower() == 'efi'), esp.parent)).resolve(strict=True)
         esp.relative_to(root)
+        if not args.esp_root:
+            guard_esp_mount(root)
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH if args.verify_only else fcntl.LOCK_EX)

@@ -2747,7 +2747,7 @@ fn directory_unsupported_layout_releases_foreground_and_preserves_handles() {
     let disk = clean_disk(disk);
     let (session, file) = ReadSession::from_handle(open_file(disk)).unwrap();
     let mut session = session.into_writable().ok().unwrap();
-    patch_named_inode(&state, "/", 2, |raw| raw[33] |= 0x10); // EXT4_INDEX_FL
+    patch_named_inode(&state, "/", 2, |raw| raw[33] |= 0x08); // EXT4_ENCRYPT_FL
     // Inode opens, unlike path walks, can encounter an indexed directory
     // for the first time at enumeration.
     session.open_inode(2).unwrap();

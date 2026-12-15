@@ -140,7 +140,7 @@ impl<D:BlockDevice> Change<D> {
                 if let Some(handle)=open.poll_open_kind(true)? {
                     self.inodes=u32::from_le_bytes(open.superblock[..4].try_into().unwrap());
                     let mut reader=handle.reader;
-                    if reader.inode.size>64*4096{self.ranges=Some(reader.ranges);self.state=State::Rejected(reader.device);return Err(Error::Unsupported);}
+                    if reader.inode.size>64*4096||reader.inode.flags&0x1000!=0{self.ranges=Some(reader.ranges);self.state=State::Rejected(reader.device);return Err(Error::Unsupported);}
                     // Reserve for the admitted directory size, not the maximum
                     // supported size. Three extra pages cover distinct inode tables.
                     self.pages.try_reserve_exact((reader.inode.size/4096) as usize+3).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;

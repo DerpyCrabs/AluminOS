@@ -446,6 +446,14 @@ mod namespace {
         result
     }
 
+    pub(crate) fn discard_virtual(vino: u32) {
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let mut index = INDEX.lock();
+        if let Some(ticket) = index.find(vino).map(|b| b.ticket) {
+            index.unlink(ticket);
+        }
+    }
+
     /// The channel alone has the owner's last-alias and generation proof.
     /// A removed directory entry or rename victim number is insufficient.
     #[allow(dead_code)]
@@ -1118,6 +1126,7 @@ struct MaterializeJob {
     closed: bool,
     committed: bool,
     failed: bool,
+    permanent_fail: bool,
     in_flight: Option<MatAction>,
     pending: Option<(MatAction, aluminos_ext4::owner::Request)>,
 }
@@ -1127,6 +1136,7 @@ impl MaterializeJob {
         let claim = MaterializeClaim::new(&step).ok();
         Self {
             failed: claim.is_none(),
+            permanent_fail: false,
             claim,
             step,
             generation: crate::ext4_channel::next_materialize_generation(),
@@ -1239,6 +1249,16 @@ impl MaterializeJob {
                         "AluminOS: ext4-mat-err action=create parent={} vino={} err={e:?}",
                         self.step.parent_real_ino, self.step.vino
                     ));
+                    if matches!(
+                        e,
+                        Error::Unsupported
+                            | Error::Exists
+                            | Error::NotFound
+                            | Error::NotDirectory
+                            | Error::TooManyLinks
+                    ) {
+                        self.permanent_fail = true;
+                    }
                     self.failed = true;
                 }
                 Ok(_) => {
@@ -1257,7 +1277,12 @@ impl MaterializeJob {
     fn finish_if_aborted(&mut self) {
         if !self.committed {
             drop(self.claim.take());
-            crate::vfs_cache::abort_materializing(self.step.mount, self.step.vino);
+            if self.permanent_fail {
+                namespace::discard_virtual(self.step.vino);
+                crate::vfs_cache::discard_unmaterializable(self.step.mount, self.step.vino);
+            } else {
+                crate::vfs_cache::abort_materializing(self.step.mount, self.step.vino);
+            }
         }
     }
 

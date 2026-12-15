@@ -24,6 +24,11 @@ class PhysicalInstall(unittest.TestCase):
         self.root = Path(temporary.name)
         self.esp = self.root/'EFI/AluminOS'
         self.esp.mkdir(parents=True)
+        self.mounts = self.root/'mounts'
+        self.mounts.write_text(f'/dev/fake {self.root} vfat rw 0 0\n')
+        patcher = patch.object(installer, 'MOUNTS', self.mounts)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.fat = self.root/'deployment/fat'
         self.fat.mkdir(parents=True)
         for name in ['kernel', *installer.MODULES]:
@@ -101,6 +106,17 @@ class PhysicalInstall(unittest.TestCase):
                 installer.sync_ext4_resources(image, bundle)
                 self.assertEqual(installer.read_journal_header(image)[2:], (0, after, 4))
                 installer.verify_ext4(image, files)
+
+    def test_rejects_local_journal_peer(self):
+        with patch.object(installer, 'local_ipv4_addresses', return_value={'192.168.8.170'}):
+            result = self.invoke('--no-compress-kernel', '--journal-peer', '192.168.8.170:48162', ok=False)
+        self.assertIn('local address on this machine', result['error'])
+
+    def test_rejects_non_vfat_esp_root(self):
+        self.mounts.write_text('/dev/nvme0n1p7 /efi vfat rw 0 0\n/dev/nvme0n1p8 / btrfs rw 0 0\n')
+        result = self.invoke('--no-compress-kernel', ok=False)
+        self.assertIn('not a mounted vfat filesystem', result['error'])
+        self.assertIn('/efi', result['error'])
 
     def test_pruning(self):
         for name in ['BOOTX64.EFI', *installer.SHARED]:

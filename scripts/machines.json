@@ -1,6 +1,6 @@
 {
-  "mind": {"arch": "x86_64", "graphics": "nvidia", "runner": "mind"},
-  "thinkpad": {"arch": "x86_64", "graphics": "virtio", "runner": "thinkpad"},
+  "mind": {"arch": "x86_64", "graphics": "nvidia", "runner": "mind", "physical": {"ext4": "/dev/nvme0n1p4", "esp": "/boot/EFI/AluminOS"}},
+  "thinkpad": {"arch": "x86_64", "graphics": "virtio", "runner": "thinkpad", "physical": {"ext4": "/dev/nvme0n1p6", "esp": "/efi/EFI/AluminOS", "bootnext": "0004"}},
   "spark-1": {"arch": "aarch64", "graphics": "virtio", "runner": "spark-1"},
   "spark-2": {"arch": "aarch64", "graphics": "virtio", "runner": "spark-2"},
   "spark-3": {"arch": "aarch64", "graphics": "virtio", "runner": "spark-3"}

@@ -25,6 +25,14 @@ def configuration(name):
 if __name__ == '__main__':
     try:
         value = configuration(sys.argv[1])
-        print(value[sys.argv[2]] if len(sys.argv) == 3 else json.dumps(value))
+        if len(sys.argv) == 3:
+            key = sys.argv[2]
+            if '.' in key:
+                section, field = key.split('.', 1)
+                print(value.get(section, {}).get(field, ''))
+            else:
+                print(value[key])
+        else:
+            print(json.dumps(value))
     except (ValueError, KeyError, IndexError) as error:
         raise SystemExit(str(error))

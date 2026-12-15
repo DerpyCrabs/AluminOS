@@ -170,7 +170,7 @@ impl<D:BlockDevice> Create<D>{
             0=>if let Some(handle)=self.open.as_mut().ok_or(Error::State)?.poll_open_kind(true)?{
                 self.inodes=self.open.as_ref().ok_or(Error::State)?.directory_context()?.2;
                 let mut reader=handle.reader;
-                if reader.inode.size>64*4096{self.adopt(reader);return Err(Error::Unsupported)}
+                if reader.inode.size>64*4096||reader.inode.flags&0x1000!=0{self.adopt(reader);return Err(Error::Unsupported)}
                 reader.full_blocks=true;self.reader=Some(reader);self.open=None;self.stage=1;
             },
             1=>{

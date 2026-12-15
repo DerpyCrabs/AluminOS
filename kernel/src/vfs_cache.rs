@@ -1817,6 +1817,24 @@ pub fn abort_materializing(mount: u64, vino: u32) {
     PENDING_NS.write().abort_materializing(mount, vino);
 }
 
+pub fn discard_unmaterializable(mount: u64, vino: u32) {
+    let discarded = {
+        let mut ns = PENDING_NS.write();
+        let d = ns.discard_unmaterializable(mount, vino);
+        PENDING_COUNT.store(ns.len(), Ordering::Release);
+        d
+    };
+    if let Some(d) = discarded {
+        bump_namespace_gen();
+        if d.kind != EntryKind::Regular {
+            bump_dir_tree_epoch();
+        }
+        invalidate_inode(mount, vino);
+        invalidate_dentry(mount, d.parent_ino, d.name.as_bytes());
+        invalidate_dir_stat(mount, d.parent_ino);
+    }
+}
+
 pub fn commit_materialized(
     mount: u64,
     vino: u32,

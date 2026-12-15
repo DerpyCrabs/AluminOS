@@ -34,7 +34,33 @@ def check(lib,image):
     test(original,b'absent',-2)
     for i in range(4096):
         data=bytearray(original);data[i]^=1;test(data)
-    for flags in (0x1000,0x800,0x40000000,0x10000000):test(original,flags=flags,expected=-95)
+    for flags in (0x800,0x40000000,0x10000000):test(original,flags=flags,expected=-95)
+    # EXT4_INDEX_FL (0x1000) allows read-only lookup on checksummed leaves, dx_root, and dx_node.
+    test(original,b'extent-probe',0,12,flags=0x1000)
+    dx_root=bytearray(4096)
+    struct.pack_into('<IHBB',dx_root,0,2,12,1,2);dx_root[8:9]=b'.'
+    struct.pack_into('<IHBB',dx_root,12,2,4084,2,2);dx_root[20:22]=b'..'
+    struct.pack_into('<IBBBB',dx_root,24,0,1,8,0,0)
+    struct.pack_into('<HH',dx_root,32,507,1)
+    dx_csum=crc(seed,bytes(dx_root[:40]),40);dx_csum=crc(dx_csum,b'\x00'*8,8)
+    struct.pack_into('<II',dx_root,32+507*8,0,dx_csum)
+    test(dx_root,b'.',0,2,flags=0x1000)
+    test(dx_root,b'..',0,2,flags=0x1000)
+    test(dx_root,b'extent-probe',-2,flags=0x1000)
+    # Also verify Linux make_indexed_dir dx_root with non-zero dt_reserved (0xde00000c).
+    dx_root_res=bytearray(dx_root)
+    dx_res_csum=crc(seed,bytes(dx_root_res[:40]),40)
+    dx_res_csum=crc(dx_res_csum,struct.pack('<II',0xde00000c,0),8)
+    struct.pack_into('<II',dx_root_res,32+507*8,0xde00000c,dx_res_csum)
+    test(dx_root_res,b'.',0,2,flags=0x1000)
+    bad_dx=bytearray(dx_root);bad_dx[4095]^=1;test(bad_dx,b'.',-22,flags=0x1000)
+    dx_node=bytearray(4096)
+    struct.pack_into('<IHBB',dx_node,0,0,0xffff,0,0)
+    struct.pack_into('<HH',dx_node,8,510,1)
+    node_csum=crc(seed,bytes(dx_node[:16]),16);node_csum=crc(node_csum,b'\x00'*8,8)
+    struct.pack_into('<II',dx_node,8+510*8,0,node_csum)
+    test(dx_node,b'extent-probe',-2,flags=0x1000)
+    bad_node=bytearray(dx_node);bad_node[4095]^=1;test(bad_node,b'extent-probe',-22,flags=0x1000)
     test(original[:4095])
     def checksum(data):
         struct.pack_into('<I',data,4092,crc(seed,bytes(data[:4084]),4084));return data

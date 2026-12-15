@@ -2450,11 +2450,48 @@ impl PendingNamespace {
         })
     }
 
-    /// Release the `materializing` claim if ext4 creation failed.
+    /// Release the `materializing` claim if ext4 creation failed transiently.
     pub fn abort_materializing(&mut self, mount: u64, vino: u32) {
         if let Some(node) = self.nodes.get_mut(&(mount, vino)) {
             node.materializing = false;
         }
+    }
+
+    /// Permanently discard an unmaterializable virtual inode (e.g., `Unsupported`
+    /// in an ext4 htree directory) and any virtual descendants so the background
+    /// materializer never enters an infinite retry loop.
+    pub fn discard_unmaterializable(
+        &mut self,
+        mount: u64,
+        vino: u32,
+    ) -> Option<MaterializedCommit> {
+        let node = self.nodes.remove(&(mount, vino))?;
+        let parent_ino = self.resolve_live_inode(mount, node.parent_ino);
+        if let Some(map) = self.children.get_mut(&(mount, parent_ino)) {
+            map.remove(&node.name);
+            if map.is_empty() {
+                self.children.remove(&(mount, parent_ino));
+            }
+        }
+        let mut stack = alloc::vec::Vec::new();
+        if let Some(sub) = self.children.remove(&(mount, vino)) {
+            for &child in sub.values() {
+                stack.push(child);
+            }
+        }
+        while let Some(child_vino) = stack.pop() {
+            self.nodes.remove(&(mount, child_vino));
+            if let Some(sub) = self.children.remove(&(mount, child_vino)) {
+                for &grandchild in sub.values() {
+                    stack.push(grandchild);
+                }
+            }
+        }
+        Some(MaterializedCommit {
+            parent_ino,
+            name: node.name,
+            kind: node.kind,
+        })
     }
 
     /// Finalize materialization of `vino` into on-disk `real_ino`:
@@ -3165,5 +3202,33 @@ mod tests {
         assert!(matches!(out2, ResolveOutcome::Hit(h) if h.meta.inode == 30));
         assert_eq!(ic_calls, alloc::vec![20, 30]);
         assert_eq!(seen2, alloc::vec![("work", 20, true)]);
+    }
+
+    #[test]
+    fn discard_unmaterializable_stops_infinite_retry() {
+        let mut ns = PendingNamespace::new();
+        let meta = ns
+            .create_virtual(
+                1,
+                26293,
+                dir_meta(26293, 0o700),
+                b"f_000083",
+                EntryKind::Regular,
+                0o600,
+                1000,
+                1000,
+                10,
+                CachedTimestamp { seconds: 100, nanoseconds: 0 },
+                true,
+            )
+            .expect("create virtual file");
+        let step = ns
+            .begin_next_eligible_step(1, 100, 0, true)
+            .expect("step must be eligible");
+        assert_eq!(step.vino, meta.inode);
+        let discarded = ns.discard_unmaterializable(1, meta.inode);
+        assert!(discarded.is_some());
+        assert_eq!(ns.len(), 0);
+        assert!(ns.begin_next_eligible_step(1, 200, 0, true).is_none());
     }
 }

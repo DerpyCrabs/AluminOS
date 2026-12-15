@@ -288,6 +288,9 @@ def run_system(config, application, timeout, usb_ethernet=None, gpu=None, journa
             host_input = os.environ.get('ALUMINOS_VM_HOST_INPUT', '0')
             if host_input != '0':
                 env_vars.append('ALUMINOS_VM_HOST_INPUT=' + host_input)
+            root_snapshot = os.environ.get('ALUMINOS_VM_ROOT_SNAPSHOT', '')
+            if root_snapshot:
+                env_vars.append('ALUMINOS_VM_ROOT_SNAPSHOT=' + root_snapshot)
             command = ['sudo', '-n', 'env', *env_vars,
                        sys.executable, '-B', __file__, 'run', '--machine', config['name'],
                        '--application', application, '--gpu', gpu, '--timeout', str(timeout),

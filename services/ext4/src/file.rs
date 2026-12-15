@@ -25,7 +25,7 @@ impl<D:BlockDevice> InspectFile<D> {
     pub(crate) fn from_inode(device:D,ranges:ReservedRanges,inode:Inode,superblock:impl Into<ReadBuffer>)->Result<Self,Error>{Self::resolved(device,ranges,inode,superblock,true)}
     pub(crate) fn resolved(device:D,ranges:ReservedRanges,inode:Inode,superblock:impl Into<ReadBuffer>,directory:bool)->Result<Self,Error>{
         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
-        if inode.mode&0xf000!=if directory{0x4000}else{0x8000}||inode.flags&0x80000==0||directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||depth>5{return Err(Error::Unsupported)}
+        if inode.mode&0xf000!=if directory{0x4000}else{0x8000}||inode.flags&0x80000==0||directory&&inode.flags&(0x800|0x40000000|0x10000000)!=0||depth>5{return Err(Error::Unsupported)}
         if directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
         let number=inode.number;let context=Some((inode.seed,inode.flags));
         let reader=Reading{device,inode,ranges,root_depth:depth,depth,parent:0,logical:0,limit:1u64<<32,pending:None,data_pipeline:Vec::new(),last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()};
@@ -120,7 +120,7 @@ impl<D:BlockDevice> InspectFile<D> {
                     let directory=self.directory && !reserving;
                     let mode=if directory {0x4000} else {0x8000};
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
-                    let error=if directory && inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0 {
+                    let error=if directory && inode.flags&(0x800|0x40000000|0x10000000)!=0 {
                         Some(Error::Unsupported)
                     } else if inode.flags&0x80000==0||inode.mode&0xf000!=mode||inode.size.div_ceil(4096)>u64::from(u32::MAX) {
                         Some(Error::Unsupported)
