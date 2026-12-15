@@ -13,25 +13,25 @@ fn crossing_bytes_and_failed_claim_preserve_counts() can(Panic, LockLevel <= 2) 
     assert_eq(ee_alloc_blocks(1, 0, 0), 0u64);
     assert_eq(ee_alloc_blocks(1, 7, u32.MAX), 0u64);
     assert_eq(ee_alloc_inode(1, 32767), 0u64);
-    assert_eq(ee_alloc_inode(2, 0), 0u64);
+    assert_eq(ee_alloc_inode(16, 0), 0u64);
     assert(!ee_free_inode(a) && !ee_free_blocks(i));
     let s = ee_counts(1);
     assert(s.valid && s.free_inodes == 32767u32 && s.free_blocks == 32767u32);
-    assert_eq(s.total_free_blocks, 65524u32);
-    assert_eq(s.total_free_inodes, 65535u32);
-    let c = ee_alloc_blocks(0, 0, 7);
+    assert_eq(s.total_free_blocks, 524276u32);
+    assert_eq(s.total_free_inodes, 524287u32);
+    let c = ee_alloc_blocks(15, 0, 7);
     assert(c != 0u64 && ee_free_blocks(c));
     assert(ee_free_blocks(a) && ee_free_inode(i) && ee_free_blocks(b));
     assert(!ee_free_blocks(b) && !ee_free_inode(i));
-    assert(!ee_counts(2).valid);
+    assert(!ee_counts(16).valid);
 }
 
 @test
 @max_stack(4096)
 fn slot_exhaustion_and_reuse() can(Panic, LockLevel <= 2) {
-    var tickets = [0u64; 32];
-    for k in 0usize..32usize {
-        tickets[k] = ee_alloc_inode(0, k as u32);
+    var tickets = [0u64; 64];
+    for k in 0usize..64usize {
+        tickets[k] = ee_alloc_inode((k % 16usize) as u32, k as u32);
         assert(tickets[k] != 0u64);
     }
     assert_eq(ee_alloc_blocks(0, 0, 3), 0u64);
@@ -39,7 +39,7 @@ fn slot_exhaustion_and_reuse() can(Panic, LockLevel <= 2) {
     let replacement = ee_alloc_inode(0, 0);
     assert(replacement != 0u64 && !ee_free_inode(tickets[0]));
     assert(ee_free_inode(replacement));
-    for k in 1usize..32usize { assert(ee_free_inode(tickets[k])); }
+    for k in 1usize..64usize { assert(ee_free_inode(tickets[k])); }
     let b = ee_alloc_blocks(0, 0, 3);
     assert(b != 0u64 && ee_free_blocks(b));
 }
@@ -158,5 +158,5 @@ fn concurrent_claim_and_retire_once() can(Panic, Block, Alloc, Ffi, LockLevel <=
     assert_eq(WINS.load(Ordering.Relaxed), 2u32);
     assert_eq(ERRORS.load(Ordering.Relaxed), 0u32);
     let s = ee_counts(0);
-    assert(s.valid && s.total_free_blocks == 65536u32 && s.total_free_inodes == 65536u32);
+    assert(s.valid && s.total_free_blocks == 524288u32 && s.total_free_inodes == 524288u32);
 }

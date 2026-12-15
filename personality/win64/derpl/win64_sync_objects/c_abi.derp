@@ -1,6 +1,13 @@
-import std.kernel.sync.{ IrqOrderedMutex, IrqLinearOrderedMutex };
-import model.{ EVENT, MUTEX, SEM, THREAD, SYNC, QUERY, INVALID, DENIED, FULL, ARG, PENDING, LIMIT, HANDLES, OBJECTS,
+import std.kernel.sync.{ IrqOrderedMutex, StaticIrqLinearOrderedMutex };
+import model.{ EVENT, MUTEX, SEM, THREAD, SYNC, QUERY, INVALID, DENIED, FULL, ARG, PENDING, LIMIT, WAITERS, HANDLES, OBJECTS,
     Handles, Wakes, Poll, Create, State, permits, issue, index, valid_count, released, initial, ready, acquire, unlock, complete };
+
+@export("C")
+pub const WS_OBJECTS: usize = OBJECTS;
+@export("C")
+pub const WS_HANDLES: usize = HANDLES;
+@export("C")
+pub const WS_WAITERS: usize = WAITERS;
 
 pub linear struct ObjectLease { name: u64, refs: usize, state: State }
 pub linear struct HandleLease { value: u64, pid: u32, access: u32, id: usize }
@@ -11,36 +18,21 @@ struct Table {
     handles: [Alias; HANDLES],
     generations: [u64; HANDLES],
     cursor: usize,
+    obj_cursor: usize,
 }
 
-impl Table {
-    pub fn dispose(own self) can(Panic) {
-        let Table { objects, handles, generations: _, cursor: _ } = move self;
-        for h in move handles {
-            if let Alias.Live(e) = move h {
-                let HandleLease { value: _, pid: _, access: _, id: _ } = move e;
-            }
-        }
-        for slot in move objects {
-            if let Slot.Live(o) = move slot {
-                let ObjectLease { name: _, refs: _, state: _ } = move o;
-            }
-        }
-    }
-}
-
-static TABLE: IrqLinearOrderedMutex[Table, 1] = IrqLinearOrderedMutex::[Table, 1].new(Table {
+static TABLE: StaticIrqLinearOrderedMutex[Table, 1] = StaticIrqLinearOrderedMutex::[Table, 1].new(Table {
         objects: [Slot.Empty; OBJECTS], handles: [Alias.Empty; HANDLES],
-        generations: [0u64; HANDLES], cursor: 0usize,
+        generations: [0u64; HANDLES], cursor: 0usize, obj_cursor: 0usize,
     });
 
 struct Request {
     pid: u32, tid: u64, handles: Handles, count: usize, all: bool, result: Poll,
 }
-struct Queue { waits: [Request; LIMIT] }
+struct Queue { waits: [Request; WAITERS] }
 static QUEUE: IrqOrderedMutex[Queue, 2] = IrqOrderedMutex::[Queue, 2].new(Queue {
         waits: [Request { pid: 0u32, tid: 0u64, handles: Handles { items: [0u64; 64] }, count: 0usize,
-            all: false, result: Poll { code: 0u32, ..default } }; LIMIT],
+            all: false, result: Poll { code: 0u32, ..default } }; WAITERS],
     });
 
 @max_stack(4096)
@@ -133,20 +125,29 @@ fn open(inout t: Table, c: Create, existing: bool, inout out: u64) -> u32 {
     if c.kind == THREAD && (c.name != 0u64 || c.tid == 0u64) { return ARG; }
     if existing && c.name == 0u64 { return ARG; }
     var free = OBJECTS;
-    for i in 0usize..OBJECTS {
-        if let Slot.Live(o) = t.objects[i] {
-            if c.name != 0u64 && c.name == o.name {
-                if c.kind != o.state.kind { return INVALID; }
-                let status = alias(inout t, c.pid, i, c.access, inout out);
-                if status == 0u32 && !existing { return 183u32; }
-                return status;
+    if c.name == 0u64 && c.kind != THREAD {
+        for k in 0usize..OBJECTS {
+            let i = (t.obj_cursor % OBJECTS + k) % OBJECTS;
+            if let Slot.Empty = t.objects[i] {
+                free = i;
+                break;
             }
-            if c.kind == THREAD && o.state.kind == THREAD && c.tid == o.state.tid && !o.state.exited {
-                return alias(inout t, c.pid, i, c.access, inout out);
+        }
+    } else {
+        for i in 0usize..OBJECTS {
+            if let Slot.Live(o) = t.objects[i] {
+                if c.name != 0u64 && c.name == o.name {
+                    if c.kind != o.state.kind { return INVALID; }
+                    let status = alias(inout t, c.pid, i, c.access, inout out);
+                    if status == 0u32 && !existing { return 183u32; }
+                    return status;
+                }
+                if c.kind == THREAD && o.state.kind == THREAD && c.tid == o.state.tid && !o.state.exited {
+                    return alias(inout t, c.pid, i, c.access, inout out);
+                }
+            } else if free == OBJECTS {
+                free = i;
             }
-        } else if free == OBJECTS {
-            free = i;
-            if c.name == 0u64 && c.kind != THREAD { break; }
         }
     }
     if existing { return 2u32; }
@@ -155,6 +156,7 @@ fn open(inout t: Table, c: Create, existing: bool, inout out: u64) -> u32 {
     if free >= OBJECTS { return FULL; }
     let error = bind(inout t, c.pid, free, c.access, inout out);
     if error != 0u32 { return error; }
+    t.obj_cursor = (free + 1usize) % OBJECTS;
     let slot = inout t.objects[free];
     match move slot {
         Slot.Empty => { slot = Slot.Live(ObjectLease { name: c.name, refs: 1usize, state: initial(c) }); },
@@ -276,7 +278,6 @@ ensures(result.end == 0usize || !all || (result.start == 0usize && result.end ==
 ensures(result.end == 0usize || all || result.end == result.start + 1usize)
 ensures((count > 0usize && count <= LIMIT && pid != 0u32 && tid != 0u64) || result.error == ARG) {
     if pid == 0u32 || tid == 0u64 || count == 0usize || count > LIMIT { return Plan { error: ARG, ..default }; }
-    var seen = [0u64; 8];
     var first = LIMIT;
     var every = true;
     var i = 0usize;
@@ -288,10 +289,13 @@ ensures((count > 0usize && count <= LIMIT && pid != 0u32 && tid != 0u64) || resu
         let e = resolve(t, pid, handles.items[i], SYNC);
         if e.error != 0u32 { return Plan { error: e.error, ..default }; }
         if all {
-            let word = e.id / 64usize;
-            let bit = 1u64 << ((e.id % 64usize) as u64);
-            if (seen[word] & bit) != 0u64 { return Plan { error: ARG, ..default }; }
-            seen[word] |= bit;
+            var prev = 0usize;
+            while prev < i
+            invariant(prev <= i && i < LIMIT)
+            decreases(i - prev) {
+                if ids[prev] == e.id { return Plan { error: ARG, ..default }; }
+                prev += 1usize;
+            }
         }
         ids[i] = e.id;
         let s = read(t, e.id);
@@ -345,14 +349,14 @@ pub fn ws_probe_wait(pid: u32, tid: u64, inout handles: Handles, count: u32, wai
 pub fn ws_arm_wait(pid: u32, tid: u64, inout handles: Handles, count: u32, wait_all: bool) -> Poll can(LockLevel <= 2) {
     if tid == 0u64 { return failed(ARG); }
     return QUEUE.with::[Poll](|inout q| {
-            var free = LIMIT;
-            for i in 0usize..LIMIT {
+            var free = WAITERS;
+            for i in 0usize..WAITERS {
                 if q.waits[i].tid == tid { return failed(170u32); }
-                if q.waits[i].tid == 0u64 && free == LIMIT { free = i; }
+                if q.waits[i].tid == 0u64 && free == WAITERS { free = i; }
             }
             let p = ws_probe_wait(pid, tid, inout handles, count, wait_all);
             if p.code == PENDING {
-                if free >= LIMIT { return failed(FULL); }
+                if free >= WAITERS { return failed(FULL); }
                 q.waits[free] = Request { pid: pid, tid: tid, handles: handles, count: count as usize, all: wait_all, result: p };
             }
             return p;
@@ -364,7 +368,7 @@ pub fn ws_arm_wait(pid: u32, tid: u64, inout handles: Handles, count: u32, wait_
 pub fn ws_finish_wait(pid: u32, tid: u64, cancel: bool) -> Poll can(LockLevel <= 2) {
     if tid == 0u64 { return failed(ARG); }
     return QUEUE.with::[Poll](|inout q| {
-            for i in 0usize..LIMIT {
+            for i in 0usize..WAITERS {
                 let r = inout q.waits[i];
                 if r.pid == pid && r.tid == tid {
                     let p = r.result;
@@ -380,9 +384,9 @@ pub fn ws_finish_wait(pid: u32, tid: u64, cancel: bool) -> Poll can(LockLevel <=
 fn dispatch(inout q: Queue, inout t: Table, inout wakes: Wakes) {
     var n = 0usize;
     var i = 0usize;
-    let limit = LIMIT;
+    let limit = WAITERS;
     while i < limit
-    invariant(n <= i && i <= limit && limit == LIMIT)
+    invariant(n <= i && i <= limit && limit == WAITERS)
     decreases(limit - i) {
         let r = inout q.waits[i];
         if r.tid != 0u64 && r.result.code == PENDING {
@@ -418,7 +422,7 @@ pub fn ws_close_handle(pid: u32, h: u64, inout wakes: Wakes) -> u32 can(LockLeve
 pub fn ws_retire_process(pid: u32) -> u32 can(LockLevel <= 2) {
     if pid == 0u32 { return ARG; }
     return QUEUE.with::[u32](|inout q| {
-            for i in 0usize..LIMIT {
+            for i in 0usize..WAITERS {
                 if q.waits[i].pid == pid { q.waits[i].tid = 0u64; }
             }
             return TABLE.with::[u32](|inout t| {
@@ -526,7 +530,7 @@ pub fn ws_complete_thread(tid: u64, code: u32, inout wakes: Wakes) -> u32 can(Lo
     wakes.count = 0u32;
     if tid == 0u64 { return ARG; }
     return QUEUE.with::[u32](|inout q| {
-            for i in 0usize..LIMIT {
+            for i in 0usize..WAITERS {
                 if q.waits[i].tid == tid { q.waits[i].tid = 0u64; }
             }
             return TABLE.with::[u32](|inout t| {

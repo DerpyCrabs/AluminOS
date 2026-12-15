@@ -160,7 +160,10 @@ pub(crate) use wifi_station_ffi::BaBinding as WstBaBinding;
 #[allow(unused_imports)]
 pub(crate) use win64_sync_objects_ffi::{
     Create as WsCreate, Handles as WsHandles, Poll as WsPoll, Wakes as WsWakes,
+    WS_HANDLES, WS_OBJECTS, WS_WAITERS,
 };
+#[allow(unused_imports)]
+pub(crate) use ext4_extent_ffi::{EE_MAX_GROUPS, EE_MAX_SLOTS};
 #[allow(unused_imports)]
 pub(crate) use win64_jobs_ffi::{
     Info as WjInfo, JobList as WjJobList, Limits as WjLimits, Notice as WjNotice,

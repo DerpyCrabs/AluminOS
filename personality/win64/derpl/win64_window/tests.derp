@@ -243,7 +243,7 @@ fn queue_wrap_paint_and_retirement() can(LockLevel <= 2, Panic) {
     assert_eq(ww_post_thread_message(U, m), 1444u32);
     assert(ww_ensure_queue(P, U));
     assert(ww_set_dirty(h, true));
-    for n in 0u32..16u32 {
+    for n in 0u32..64u32 {
         assert_eq(ww_post_thread_message(T, Message { code: n, ..default }), 0u32);
     }
     assert_eq(ww_post_thread_message(T, m), 1816u32);
@@ -257,7 +257,7 @@ fn queue_wrap_paint_and_retirement() can(LockLevel <= 2, Panic) {
     assert(ww_peek_thread_message(T, true, inout out));
     assert_eq(out.code, 0u32);
     assert_eq(ww_post_thread_message(T, m), 0u32);
-    for n in 1u32..16u32 {
+    for n in 1u32..64u32 {
         assert(ww_peek_thread_message(T, true, inout out));
         assert_eq(out.code, n);
     }

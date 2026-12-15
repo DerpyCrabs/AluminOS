@@ -300,3 +300,22 @@ fn extent_check_decodes_long_and_unwritten_runs_without_submitting_a_prefix() {
     runs.validate(&hooks, None).unwrap();
     TRACE.with_borrow(|t| assert_eq!(t.events, ["bounded"]));
 }
+
+#[test]
+fn deferred_claims_flush_before_exceeding_group_or_slot_budget() {
+    use crate::ledger::{Claim, Claims};
+    let mut claims = Claims::default();
+    assert!(!claims.needs_flush(4, 4));
+    for g in 0..12u32 {
+        claims.reserve(&HOOKS, Claim::Inode(g * 3, 1)).unwrap();
+    }
+    claims.defer();
+    assert_eq!(claims.distinct_groups(), 12);
+    assert!(!claims.needs_flush(4, 4));
+    assert!(claims.needs_flush(4, 5));
+    claims.reserve(&HOOKS, Claim::Inode(99, 2)).unwrap();
+    claims.defer();
+    assert_eq!(claims.distinct_groups(), 13);
+    assert!(claims.needs_flush(4, 4));
+    assert!(!claims.needs_flush(4, 3));
+}

@@ -569,13 +569,15 @@ fn CreateSyntheticPointerDevice(_ty: u32, _max: u32, _mode: u32) -> u64 { 0 }
 fn InjectSyntheticPointerInput(_dev: u64, _info: u64, _cnt: u32) -> u32 { 0 }
 fn EnumChildWindows(parent: u64, cb: u64, lparam: u64) -> u32 {
     if cb == 0 { return fail(87); }
-    kernel(|teb| u32::from(rt::enum_windows(parent, None).into_iter().all(|h|
-        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0)))
+    let teb = rt::callback_teb();
+    u32::from(rt::enum_windows(parent, None).into_iter().all(|h|
+        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0))
 }
 fn EnumThreadWindows(tid: u32, cb: u64, lparam: u64) -> u32 {
     if cb == 0 { return fail(87); }
-    kernel(|teb| u32::from(rt::enum_windows(0, Some(tid)).into_iter().all(|h|
-        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0)))
+    let teb = rt::callback_teb();
+    u32::from(rt::enum_windows(0, Some(tid)).into_iter().all(|h|
+        rt::window_exists(h) == 0 || crate::win64_extended::callback(cb, [h, lparam], teb) != 0))
 }
 fn FindWindowW(class:u64,title:u64)->u64 { FindWindowExW(0,0,class,title) }
 fn FindWindowExW(parent:u64,after:u64,class:u64,title:u64)->u64 { kernel(|_|rt::find_window(parent,after,class,title,true)) }

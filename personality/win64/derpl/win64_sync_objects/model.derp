@@ -10,13 +10,15 @@ pub const FULL: u32 = 8u32;
 pub const ARG: u32 = 87u32;
 pub const PENDING: u32 = 258u32;
 pub const LIMIT: usize = 64usize;
-pub const HANDLES: usize = 1024usize;
-pub const OBJECTS: usize = 512usize;
+pub const WAITERS: usize = 256usize;
+pub const HANDLES: usize = 16384usize;
+pub const OBJECTS: usize = 8192usize;
+pub const GENERATIONS: u64 = 256u64;
 
 @repr(C)
 pub struct Handles { pub items: [u64; 64] }
 @repr(C)
-pub struct Wakes { pub count: u32, pub tids: [u64; 64] }
+pub struct Wakes { pub count: u32, pub tids: [u64; 256] }
 @repr(C)
 pub struct Poll { pub code: u32, pub error: u32 = 0u32 }
 @repr(C)
@@ -54,16 +56,16 @@ ensures(result == ((access & need) == need)) {
 pub fn issue(i: usize, generation: u64) -> u64
 requires(i < HANDLES)
 ensures(result == 0u64 || (result >= 0x54000000u64 && result < 0x55000000u64 && (result & 3u64) == 0u64))
-ensures(result == 0u64 || (result / 4u64) % 1024u64 == i as u64)
-ensures((result == 0u64) == (generation >= 4096u64)) {
-    if generation >= 4096u64 { return 0u64; }
-    return 0x54000000u64 + generation * 4096u64 + (i as u64) * 4u64;
+ensures(result == 0u64 || (result / 4u64) % 16384u64 == i as u64)
+ensures((result == 0u64) == (generation >= GENERATIONS)) {
+    if generation >= GENERATIONS { return 0u64; }
+    return 0x54000000u64 + generation * 65536u64 + (i as u64) * 4u64;
 }
 
 @max_stack(4096)
 pub fn index(h: u64) -> usize
 ensures(result < HANDLES) {
-    return ((h / 4u64) % 1024u64) as usize;
+    return ((h / 4u64) % 16384u64) as usize;
 }
 
 @max_stack(4096)

@@ -43,8 +43,14 @@ impl Claim {
         }
     }
 
+    fn group(self) -> u32 {
+        match self {
+            Self::Blocks(group, _, _) | Self::Inode(group, _) => group,
+        }
+    }
+
     fn reserve(self, hooks: &JournalExtentHooks) -> Result<(), Error> {
-        // The owner binds up to two distinct real groups to slots 0 and 1.
+        // The owner binds up to sixteen distinct real groups to slots 0..16.
         // Never fold disk group numbers modulo the slot count.
         match self {
             Self::Blocks(group, first, len) if len > 0 && first < 32768 && len <= 32768 - first => {
@@ -66,7 +72,7 @@ pub(crate) struct Claims {
 }
 
 impl Claims {
-    fn reserve(&mut self, hooks: &JournalExtentHooks, claim: Claim) -> Result<(), Error> {
+    pub(crate) fn reserve(&mut self, hooks: &JournalExtentHooks, claim: Claim) -> Result<(), Error> {
         self.entries
             .try_reserve(1)
             .map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
@@ -79,8 +85,26 @@ impl Claims {
         self.accepted = self.entries.len();
     }
 
-    pub(crate) fn needs_flush(&self, additional: usize) -> bool {
-        self.accepted != 0 && additional > 32usize.saturating_sub(self.accepted)
+    pub(crate) fn distinct_groups(&self) -> usize {
+        let mut seen = [0u32; 16];
+        let mut count = 0usize;
+        for claim in &self.entries[..self.accepted] {
+            let group = claim.group();
+            if !seen[..count].contains(&group) {
+                if count == seen.len() {
+                    return seen.len();
+                }
+                seen[count] = group;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub(crate) fn needs_flush(&self, additional_claims: usize, additional_groups: usize) -> bool {
+        self.accepted != 0
+            && (additional_claims > 64usize.saturating_sub(self.accepted)
+                || additional_groups > 16usize.saturating_sub(self.distinct_groups()))
     }
 
     pub(crate) fn rollback(

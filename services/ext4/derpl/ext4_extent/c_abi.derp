@@ -1,5 +1,11 @@
 import tree.{ Extent, Shape, lookup, insert_run, split, truncate, merge_adjacent, validate_invariants };
-import allocation.{ Counts, allocate, release, counts };
+import allocation.{ GROUPS, SLOTS, Counts, allocate, release, counts };
+
+@export("C")
+pub const EE_MAX_GROUPS: usize = GROUPS;
+
+@export("C")
+pub const EE_MAX_SLOTS: usize = SLOTS;
 
 @max_stack(4096)
 @export("C")

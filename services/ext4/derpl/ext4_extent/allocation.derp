@@ -1,12 +1,16 @@
 import std.kernel.sync.{ IrqLinearOrderedMutex, IrqOrderedMutex };
 
-// Two groups. Each pool holds a 4 KiB bitmap and a descriptor allocation
+// Sixteen groups. Each pool holds a 4 KiB bitmap and a descriptor allocation
 // count. Store the used complement so the initial image is all zeroes.
+pub const GROUPS: usize = 16usize;
+pub const SLOTS: usize = 64usize;
+const TOTAL_UNITS: u32 = 524288u32;
+
 struct Pool { bits: [u8; 4096], used: u32 }
 const EMPTY: Pool = Pool { bits: [0u8; 4096], used: 0u32 };
-struct Maps { blocks: [Pool; 2], inodes: [Pool; 2] }
+struct Maps { blocks: [Pool; 16], inodes: [Pool; 16] }
 static MAPS: IrqOrderedMutex[Maps, 1] = IrqOrderedMutex::[Maps, 1].new(Maps {
-        blocks: [EMPTY; 2], inodes: [EMPTY; 2]
+        blocks: [EMPTY; 16], inodes: [EMPTY; 16]
     });
 
 @repr(C)
@@ -17,15 +21,13 @@ pub struct Counts {
 }
 
 @max_stack(4096)
-fn summary(b: u32, i: u32, other_b: u32, other_i: u32) -> Counts
-requires(b <= 32768u32 && i <= 32768u32 && other_b <= 32768u32 && other_i <= 32768u32)
+fn summary(b: u32, i: u32, total_b: u32, total_i: u32) -> Counts
+requires(b <= 32768u32 && i <= 32768u32 && total_b >= b && total_i >= i && total_b <= TOTAL_UNITS && total_i <= TOTAL_UNITS)
 ensures(result.valid)
 ensures(result.free_blocks + b == 32768u32 && result.free_inodes + i == 32768u32)
-ensures(result.total_free_blocks == result.free_blocks + (32768u32 - other_b))
-ensures(result.total_free_inodes == result.free_inodes + (32768u32 - other_i))
-ensures(result.total_free_blocks + b + other_b == 65536u32 && result.total_free_inodes + i + other_i == 65536u32) {
+ensures(result.total_free_blocks + total_b == TOTAL_UNITS && result.total_free_inodes + total_i == TOTAL_UNITS) {
     return Counts { free_blocks: 32768u32 - b, free_inodes: 32768u32 - i,
-        total_free_blocks: 65536u32 - b - other_b, total_free_inodes: 65536u32 - i - other_i, valid: true };
+        total_free_blocks: TOTAL_UNITS - total_b, total_free_inodes: TOTAL_UNITS - total_i, valid: true };
 }
 
 @max_stack(4096)
@@ -45,15 +47,30 @@ ensures(result <= 32768u32) {
 pub fn counts(group: u32) -> Counts can(LockLevel <= 1) {
     return MAPS.with::[Counts](|inout m| {
             let bad = Counts { free_blocks: 0, free_inodes: 0, total_free_blocks: 0, total_free_inodes: 0, valid: false };
-            if group >= 2u32 { return bad; }
+            if group >= 16u32 { return bad; }
             let g = group as usize;
-            let h = 1usize - g;
-            let b = recount(m.blocks[g]);
-            let i = recount(m.inodes[g]);
-            let ob = recount(m.blocks[h]);
-            let oi = recount(m.inodes[h]);
-            if b != m.blocks[g].used || i != m.inodes[g].used || ob != m.blocks[h].used || oi != m.inodes[h].used { return bad; }
-            return summary(b, i, ob, oi);
+            var total_b = 0u32;
+            var total_i = 0u32;
+            var target_b = 0u32;
+            var target_i = 0u32;
+            var k = 0usize;
+            while k < GROUPS
+            invariant(k <= GROUPS && total_b <= (k as u32) * 32768u32 && total_i <= (k as u32) * 32768u32)
+            invariant(target_b <= 32768u32 && target_i <= 32768u32)
+            invariant(k <= g || (total_b >= target_b && total_i >= target_i))
+            decreases(GROUPS - k) {
+                let b = recount(m.blocks[k]);
+                let i = recount(m.inodes[k]);
+                if b != m.blocks[k].used || i != m.inodes[k].used { return bad; }
+                total_b += b;
+                total_i += i;
+                if k == g {
+                    target_b = b;
+                    target_i = i;
+                }
+                k += 1usize;
+            }
+            return summary(target_b, target_i, total_b, total_i);
         });
 }
 
@@ -117,7 +134,7 @@ fn change(inout p: Pool, first: u32, len: u32, claim: bool) -> bool {
 pub linear struct BlockRun { ticket: u64, group: u32, first: u32, len: u32 }
 pub linear struct InodeLease { ticket: u64, group: u32, index: u32 }
 enum Slot { Empty, Blocks(BlockRun), Inode(InodeLease) }
-struct Bank { slots: [Slot; 32], used: u32, serial: u64 }
+struct Bank { slots: [Slot; 64], used: u32, serial: u64 }
 
 impl Bank {
     pub fn dispose(own self) requires(self.used == 0u32) {
@@ -133,12 +150,12 @@ impl Bank {
 }
 
 static BANK: IrqLinearOrderedMutex[Bank, 2] = IrqLinearOrderedMutex::[Bank, 2].new(Bank {
-        slots: [Slot.Empty; 32], used: 0u32, serial: 0u64
+        slots: [Slot.Empty; 64], used: 0u32, serial: 0u64
     });
 
 @max_stack(4096)
 fn update(group: u32, first: u32, len: u32, inode: bool, claim: bool) -> bool can(LockLevel <= 1) {
-    if group >= 2u32 { return false; }
+    if group >= 16u32 { return false; }
     return MAPS.with::[bool](|inout m| {
             if inode { return len == 1u32 && change(inout m.inodes[group as usize], first, len, claim); }
             return change(inout m.blocks[group as usize], first, len, claim);
@@ -150,17 +167,16 @@ pub fn allocate(group: u32, first: u32, len: u32, inode: bool) -> u64 can(LockLe
     return BANK.with::[u64](|inout bank| {
             let serial = bank.serial;
             let n = bank.used;
-            if n >= 32u32 || serial >= u64.MAX / 32u64 { return 0u64; }
-            let limit = 32usize;
+            if n >= 64u32 || serial >= u64.MAX / 64u64 { return 0u64; }
             var k = 0usize;
-            while k < limit invariant(k <= limit) decreases(limit - k) {
+            while k < SLOTS invariant(k <= SLOTS) decreases(SLOTS - k) {
                 let slot = inout bank.slots[k];
                 match move slot {
                     Slot.Blocks(r) => { slot = Slot.Blocks(move r); },
                     Slot.Inode(i) => { slot = Slot.Inode(move i); },
                     Slot.Empty => {
                         if !update(group, first, len, inode, true) { slot = Slot.Empty; return 0u64; }
-                        let ticket = (serial + 1u64) * 32u64 + (k as u64);
+                        let ticket = (serial + 1u64) * 64u64 + (k as u64);
                         if inode { slot = Slot.Inode(InodeLease { ticket: ticket, group: group, index: first }); }
                         else { slot = Slot.Blocks(BlockRun { ticket: ticket, group: group, first: first, len: len }); }
                         bank.used = n + 1u32;
@@ -179,7 +195,7 @@ pub fn release(ticket: u64, inode: bool) -> bool can(LockLevel <= 2) {
     return BANK.with::[bool](|inout bank| {
             let n = bank.used;
             if n == 0u32 { return false; }
-            let slot = inout bank.slots[(ticket % 32u64) as usize];
+            let slot = inout bank.slots[(ticket % 64u64) as usize];
             match move slot {
                 Slot.Empty => { slot = Slot.Empty; return false; },
                 Slot.Blocks(r) => {

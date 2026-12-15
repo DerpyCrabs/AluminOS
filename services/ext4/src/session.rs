@@ -282,12 +282,13 @@ impl<D:BlockDevice> WriteSession<D> {
             }
             crate::owner::Request::Close(f) if self.session.is_final_orphan_close(*f) => true,
             crate::owner::Request::WriteBatch { entries, .. } => {
-                // Leave room for the incoming runs and a full extent path split.
+                // Leave room for the incoming runs, split metadata, and distinct block groups.
                 let runs=entries.iter().map(|e|e.runs.len()).sum::<usize>();
-                j.pending_has_freed || j.pending_tx_len() >= 64 || j.claims.needs_flush(runs+6)
+                j.pending_has_freed || j.pending_tx_len() >= 64
+                    || j.claims.needs_flush(runs+6, (runs+2).min(16))
             }
             crate::owner::Request::Write { .. } => {
-                j.pending_has_freed || j.pending_tx_len() >= 64 || j.claims.needs_flush(1+6)
+                j.pending_has_freed || j.pending_tx_len() >= 64 || j.claims.needs_flush(1+6, 4)
             }
             crate::owner::Request::Remove { .. }
             | crate::owner::Request::RemoveChecked { .. }
@@ -303,7 +304,7 @@ impl<D:BlockDevice> WriteSession<D> {
             | crate::owner::Request::Symlink { .. } => {
                 // A delete may have freed an inode still reserved by this
                 // batch. Retire that ticket before reusing the bitmap bit.
-                j.pending_tx_len() >= 200 || j.claims.needs_flush(4)
+                j.pending_tx_len() >= 200 || j.claims.needs_flush(4, 4)
                     || (self.mux.ranges.hooks.is_some() && j.pending_has_freed)
             }
             crate::owner::Request::RenameNoReplace { .. }

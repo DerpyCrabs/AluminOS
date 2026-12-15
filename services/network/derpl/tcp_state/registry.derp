@@ -1,35 +1,20 @@
-import std.kernel.sync.{ IrqLinearOrderedMutex };
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
 import arithmetic.{ LIMIT };
 import machine.{ CLOSED, LISTEN, ESTABLISHED, CLOSE_WAIT, TIME_WAIT, FIN, ACTIVE };
 import control.{ Control, Report, Input, INVALID, OK, RETIRED, create, cleared, report, apply, tick };
 
-const SIZE: usize = 64usize;
+const SIZE: usize = 256usize;
 pub linear struct Lease { tag: u64 }
 enum Slot { Empty, Live(Lease) }
 
-// Split the small linear array from its copyable control blocks. The static
-// disposer only needs to destructure the array of leases.
+// Split the small linear array from its copyable control blocks.
 struct Table {
     serial: u64,
     slots: [Slot; SIZE],
     controls: [Control; SIZE],
 }
 
-impl Table {
-    // Permanent SDK mutex payload. No stack annotation on this dead by-value
-    // disposer because clang 18 spills the full table on aarch64.
-    pub fn dispose(own self) requires(self.serial == 0u64) {
-        let Table { serial: _, slots, controls: _ } = move self;
-        for slot in move slots {
-            match move slot {
-                Slot.Live(live) => { let Lease { tag: _ } = move live; },
-                Slot.Empty => {},
-            }
-        }
-    }
-}
-
-static TCP: IrqLinearOrderedMutex[Table, 1] = IrqLinearOrderedMutex::[Table, 1].new(Table {
+static TCP: StaticIrqLinearOrderedMutex[Table, 1] = StaticIrqLinearOrderedMutex::[Table, 1].new(Table {
         serial: 0u64, slots: [Slot.Empty; SIZE], controls: [Control { ..default }; SIZE],
     });
 

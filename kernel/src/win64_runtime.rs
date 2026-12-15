@@ -981,7 +981,7 @@ fn inherit_sync(parent: u32, child: u32, list: Option<&[u64]>) -> Result<(), u32
 }
 
 fn new_wakes() -> core_api::WsWakes {
-    core_api::WsWakes { count: 0, tids: [0; 64] }
+    core_api::WsWakes { count: 0, tids: [0; core_api::WS_WAITERS] }
 }
 
 fn deliver_wakes(wakes: &core_api::WsWakes) {

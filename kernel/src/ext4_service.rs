@@ -30,14 +30,14 @@ pub(crate) mod transaction {
 
     struct WorkingSet {
         batch: Option<Batch>,
-        groups: [Option<u32>; 2],
-        allocations: [Option<Allocation>; 32],
+        groups: [Option<u32>; core_fs::EE_MAX_GROUPS],
+        allocations: [Option<Allocation>; core_fs::EE_MAX_SLOTS],
     }
 
     static OWNER: spin::Mutex<WorkingSet> = spin::Mutex::new(WorkingSet {
         batch: None,
-        groups: [None; 2],
-        allocations: [const { None }; 32],
+        groups: [None; core_fs::EE_MAX_GROUPS],
+        allocations: [const { None }; core_fs::EE_MAX_SLOTS],
     });
 
     impl WorkingSet {
@@ -85,7 +85,7 @@ pub(crate) mod transaction {
                 *entry = None;
             }
             self.check_maps()?;
-            self.groups = [None; 2];
+            self.groups = [None; core_fs::EE_MAX_GROUPS];
             clear_tree()
         }
 
@@ -1946,7 +1946,10 @@ mod ledger_tests {
         reserve_blocks(7, 17, 4).unwrap();
         assert!(reserve_blocks(7, 20, 2).is_err());
         reserve_inode(32, 17).unwrap();
-        assert!(reserve_inode(8, 1).is_err());
+        for g in 100..114 {
+            reserve_inode(g, 1).unwrap();
+        }
+        assert_eq!(reserve_inode(200, 1), Err(Error::Unsupported));
         rollback_allocations().unwrap();
         assert_eq!(fs::ee_counts(0).total_free_blocks, before.total_free_blocks);
         assert_eq!(fs::ee_counts(1).total_free_inodes, before.total_free_inodes);

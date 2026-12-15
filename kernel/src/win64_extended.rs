@@ -73,6 +73,10 @@ pub(crate) fn kernel<R>(f: impl FnOnce(u64) -> R) -> R {
 #[allow(unused_unsafe)]
 pub(crate) fn callback<const N: usize>(proc: u64, args: [u64; N], teb: u64) -> u64 {
     const { assert!(N <= 8); }
+    let teb = if teb != 0 { teb } else { rt::callback_teb() };
+    if proc == 0 || teb == 0 {
+        return 0;
+    }
     let mut call = [0; 8];
     call[..N].copy_from_slice(&args);
     unsafe { call_win64_entry(proc, call, teb) }

@@ -1,7 +1,7 @@
 import std.kernel.sync.{ IrqOrderedMutex };
 import rules.{ N };
 
-const CAP: usize = 16usize;
+const CAP: usize = 64usize;
 @repr(C)
 pub struct Message {
     pub code: u32 = 0u32,

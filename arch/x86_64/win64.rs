@@ -450,6 +450,9 @@ pub fn processor_feature_present(feature: u32) -> bool {
 /// Enter with kernel GS, a valid Win64 target and an exclusive initialized TEB.
 /// The target must preserve the bridge slot at offset 0x38.
 pub unsafe fn call_win64_entry(entry: u64, args: [u64; 8], teb_va: u64) -> u64 {
+    if entry == 0 || teb_va == 0 {
+        return 0;
+    }
     unsafe { aluminos_win64_invoke(entry, &args, teb_va) }
 }
 
@@ -721,7 +724,7 @@ fn bridge_returns_or_exits_from_nested_callback() {
     let base = teb.as_mut_ptr() as u64;
     let original = current_teb_raw();
     let restore = RestoreGs(original);
-    let (sum, mix) = unsafe {
+    let (sum, mix, null_teb, null_entry) = unsafe {
         (
             call_win64_entry(sum as *const () as u64, [1, 2, 3, 4, 5, 0, 0, 0], base),
             call_win64_entry(
@@ -729,6 +732,8 @@ fn bridge_returns_or_exits_from_nested_callback() {
                 [1, 2, 3.0f32.to_bits() as u64, 4.0f32.to_bits() as u64, 5, 6, 7, 8],
                 base,
             ),
+            call_win64_entry(sum as *const () as u64, [1, 2, 3, 4, 5, 0, 0, 0], 0),
+            call_win64_entry(0, [1, 2, 3, 4, 5, 0, 0, 0], base),
         )
     };
     let code = unsafe { call_win64_with_exit(nested as *const () as u64, base, 0, 0, 0, base) };
@@ -736,6 +741,7 @@ fn bridge_returns_or_exits_from_nested_callback() {
     drop(restore);
     assert_eq!(sum, 54321);
     assert_eq!(mix, 87654321);
+    assert_eq!((null_teb, null_entry), (0, 0));
     assert_eq!(code, 37);
     assert_eq!(teb[7], 0);
     assert_eq!(ALUMINOS_WIN64_GS_ACTIVE.load(Ordering::Acquire), 0);
