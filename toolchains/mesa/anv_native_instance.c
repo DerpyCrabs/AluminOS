@@ -817,7 +817,7 @@ done:
 
 extern VkResult aluminos_anv_application_create(const VkInstanceCreateInfo *,const VkAllocationCallbacks *,VkInstance *);
 extern VkResult aluminos_anv_flip_image(const void *,uint64_t,uint32_t,uint32_t,uint32_t,bool,bool);
-extern VkResult aluminos_anv_scanout_image(const void *,uint64_t,bool);
+extern VkResult aluminos_anv_scanout_image(const void *,uint64_t,uint32_t,uint32_t);
 
 PFN_vkVoidFunction aluminos_anv_application_proc(VkInstance instance,const char *name)
 {
@@ -834,7 +834,7 @@ struct anv_present_job {
    VkFence fence;
    uint64_t address, receipt;
    uint32_t pitch, width, height;
-   bool queued;
+   bool queued, superseded;
 };
 
 struct anv_output {
@@ -842,7 +842,7 @@ struct anv_output {
    mtx_t mutex;
    struct u_cnd_monotonic changed;
    thrd_t worker;
-   struct anv_present_job *pending,*tail;
+   struct anv_present_job *pending,*tail,*active;
    struct anv_presenter *current;
    uint64_t current_receipt;
    bool stopping, lost;
@@ -853,9 +853,48 @@ struct anv_presenter {
    VkQueue queue;
    struct anv_output *output;
    struct anv_present_job *images;
-   bool immediate, rgbx;
-   uint64_t submitted, completed, presented;
+   bool immediate, mailbox, rgbx;
+   uint64_t submitted, retired_count, presented;
 };
+
+/* Retire any superseded Mailbox jobs whose render fence has already signaled.
+ * Caller holds o->mutex. Never touches o->current (still scanning out on OLED). */
+static bool drain_superseded_locked(struct anv_presenter *p)
+{
+   struct anv_output *o = p->output;
+   if (o->lost) return false;
+   struct vk_device_dispatch_table *vk = &vk_device_from_handle(p->device)->dispatch_table;
+   bool retired_any = false;
+   for (struct anv_present_job *j = p->images; j; j = j->image_next) {
+      if (!j->superseded) continue;
+      VkResult fr = vk->GetFenceStatus(p->device, j->fence);
+      if (fr == VK_NOT_READY) continue;
+      if (fr != VK_SUCCESS || aluminos_anv_scanout_image(o->scanout, j->address, 3, 0) != VK_SUCCESS) {
+         o->lost = true;
+         u_cnd_monotonic_broadcast(&o->changed);
+         return false;
+      }
+      j->superseded = false;
+      j->queued = false;
+      p->retired_count++;
+      if (j->receipt > p->presented) p->presented = j->receipt;
+      retired_any = true;
+   }
+   if (retired_any) u_cnd_monotonic_broadcast(&o->changed);
+   return retired_any;
+}
+
+static bool is_receipt_retired_locked(struct anv_presenter *p, uint64_t receipt)
+{
+   struct anv_output *o = p->output;
+   if (receipt > p->submitted) return false;
+   if (o->current == p && o->current_receipt == receipt) return false;
+   if (o->active && o->active->owner == p && o->active->receipt == receipt) return false;
+   for (struct anv_present_job *j = p->images; j; j = j->image_next) {
+      if (j->queued && j->receipt == receipt) return false;
+   }
+   return true;
+}
 
 static int output_worker(void *context)
 {
@@ -867,6 +906,10 @@ static int output_worker(void *context)
          if (u_cnd_monotonic_wait(&o->changed,&o->mutex)!=thrd_success) o->lost=true;
          continue;
       }
+      o->pending=job->next;
+      if (!o->pending) o->tail=NULL;
+      job->next=NULL;
+      o->active=job;
       mtx_unlock(&o->mutex);
       struct anv_presenter *p=job->owner;
       VkDevice device=p->device;
@@ -886,14 +929,14 @@ static int output_worker(void *context)
          r=aluminos_anv_flip_image(o->scanout,job->address,job->pitch,job->width,job->height,p->rgbx,p->immediate);
       }
       mtx_lock(&o->mutex);
+      o->active=NULL;
       if (r==VK_SUCCESS) {
-         if (o->current) o->current->completed=o->current_receipt;
+         if (o->current) o->current->retired_count++;
          o->current=p;
          o->current_receipt=job->receipt;
-         p->presented=job->receipt;
-         o->pending=job->next;
-         if (!o->pending) o->tail=NULL;
+         if (job->receipt > p->presented) p->presented=job->receipt;
          job->queued=false;
+         drain_superseded_locked(p);
       } else {
          fprintf(stderr,"AluminOS: anv-output-lost stage=%s r=%d\n",stage,(int)r);
          o->lost=true;
@@ -937,6 +980,7 @@ void aluminos_anv_output_destroy(void *context)
    }
    o->pending=NULL;
    o->tail=NULL;
+   o->active=NULL;
    u_cnd_monotonic_destroy(&o->changed);
    mtx_destroy(&o->mutex);
    free(o);
@@ -944,7 +988,8 @@ void aluminos_anv_output_destroy(void *context)
 
 static VkResult submit_present(struct anv_presenter *p,struct anv_present_job *job,VkQueue queue,VkImage image,uint64_t *receipt)
 {
-   if(p->output->lost || p->submitted==UINT64_MAX)return VK_ERROR_DEVICE_LOST;
+   struct anv_output *o = p->output;
+   if(o->lost || p->submitted==UINT64_MAX)return VK_ERROR_DEVICE_LOST;
    if(queue!=p->queue)return VK_ERROR_INITIALIZATION_FAILED;
    struct vk_device_dispatch_table *vk=&vk_device_from_handle(p->device)->dispatch_table;
    const struct anv_image *allocation=anv_image_from_handle(image);
@@ -953,14 +998,40 @@ static VkResult submit_present(struct anv_presenter *p,struct anv_present_job *j
    VkResult result=vk->ResetFences(p->device,1,&job->fence);
    VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO};
    if (result==VK_SUCCESS) result=vk->QueueSubmit(queue,1,&submit,job->fence);
-   if (result!=VK_SUCCESS) {p->output->lost=true;return result;}
+   if (result!=VK_SUCCESS) {o->lost=true;return result;}
    job->address=intel_48b_address(anv_address_physical(address));
+   if (aluminos_anv_scanout_image(o->scanout,job->address,2,0)!=VK_SUCCESS) {
+      o->lost=true;
+      return VK_ERROR_DEVICE_LOST;
+   }
    job->receipt=++p->submitted;
    job->queued=true;
+   job->superseded=false;
    job->next=NULL;
-   if (p->output->tail) p->output->tail->next=job;
-   else p->output->pending=job;
-   p->output->tail=job;
+   if (p->mailbox) {
+      /* Replace any older unflipped pending frame from the same presenter so
+       * uncapped rendering runs beyond panel refresh even when eDP Panel Replay
+       * scans out synchronously at 120 Hz. */
+      struct anv_present_job **link = &o->pending;
+      struct anv_present_job *prev = NULL;
+      while (*link) {
+         struct anv_present_job *cur = *link;
+         if (cur->owner == p) {
+            *link = cur->next;
+            if (o->tail == cur) o->tail = prev;
+            cur->next = NULL;
+            cur->superseded = true;
+         } else {
+            prev = cur;
+            link = &cur->next;
+         }
+      }
+      drain_superseded_locked(p);
+      if (o->lost) return VK_ERROR_DEVICE_LOST;
+   }
+   if (o->tail) o->tail->next=job;
+   else o->pending=job;
+   o->tail=job;
    *receipt=job->receipt;
    return VK_SUCCESS;
 }
@@ -970,6 +1041,7 @@ static VkResult present_image(void *ctx,VkQueue queue,VkImage image,uint64_t *re
    struct anv_presenter *p=ctx;
    struct anv_output *o=p->output;
    mtx_lock(&o->mutex);
+   drain_superseded_locked(p);
    struct anv_present_job *job=p->images;
    while (job && job->image!=image) job=job->image_next;
    VkResult r=!job || job->queued ? VK_ERROR_INITIALIZATION_FAILED :
@@ -984,17 +1056,43 @@ static VkResult present_progress(void *ctx,uint64_t receipt,uint64_t timeout,boo
    struct anv_presenter *p=ctx;
    struct anv_output *o=p->output;
    mtx_lock(&o->mutex);
-   const uint64_t *progress=presentation ? &p->presented : &p->completed;
-   if (!o->lost && receipt>*progress && timeout) {
+   drain_superseded_locked(p);
+   bool done = presentation ? (receipt <= p->presented) : is_receipt_retired_locked(p, receipt);
+   if (!o->lost && !done && timeout) {
+      if (!presentation && p->mailbox) {
+         /* If another image was superseded and only waiting on its GPU render fence,
+          * wait briefly for that fence so AcquireNextImageKHR can reclaim it immediately
+          * without blocking on the next display vblank. */
+         VkFence sup_fence = VK_NULL_HANDLE;
+         for (struct anv_present_job *j = p->images; j; j = j->image_next) {
+            if (j->superseded) { sup_fence = j->fence; break; }
+         }
+         if (sup_fence) {
+            uint64_t slice = MIN2(timeout, UINT64_C(2000000));
+            mtx_unlock(&o->mutex);
+            vk_device_from_handle(p->device)->dispatch_table.WaitForFences(
+               p->device, 1, &sup_fence, VK_TRUE, slice);
+            mtx_lock(&o->mutex);
+            bool woke = drain_superseded_locked(p);
+            done = is_receipt_retired_locked(p, receipt);
+            if (o->lost || done || woke) {
+               VkResult r = o->lost ? VK_ERROR_DEVICE_LOST : done ? VK_SUCCESS : VK_NOT_READY;
+               mtx_unlock(&o->mutex);
+               return r;
+            }
+         }
+      }
       struct timespec deadline;
       timespec_from_nsec(&deadline,os_time_get_absolute_timeout(MIN2(timeout,UINT64_C(2000000000))));
-      while (!o->lost && receipt>*progress) {
+      while (!o->lost && !done) {
          int r=u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline);
+         drain_superseded_locked(p);
+         done = presentation ? (receipt <= p->presented) : is_receipt_retired_locked(p, receipt);
          if (r==thrd_timedout) break;
          if (r!=thrd_success) o->lost=true;
       }
    }
-   VkResult r=o->lost ? VK_ERROR_DEVICE_LOST : receipt<=*progress ? VK_SUCCESS : VK_NOT_READY;
+   VkResult r=o->lost ? VK_ERROR_DEVICE_LOST : done ? VK_SUCCESS : VK_NOT_READY;
    mtx_unlock(&o->mutex);
    return r;
 }
@@ -1011,9 +1109,9 @@ static VkResult present_disconnect(void *ctx)
 {
    struct anv_presenter *p=ctx;
    if(present_poll(p,p->submitted)!=VK_SUCCESS)return VK_ERROR_DEVICE_LOST;
-   if (p->images || p->presented != p->submitted) return VK_ERROR_DEVICE_LOST;
+   if (p->images || p->presented != p->submitted || p->retired_count != p->submitted) return VK_ERROR_DEVICE_LOST;
    fprintf(stderr,"AluminOS: WSI direct-scanout submitted=%llu retired=%llu image-copies=0 teardown=verified\n",
-      (unsigned long long)p->submitted,(unsigned long long)p->completed);
+      (unsigned long long)p->submitted,(unsigned long long)p->retired_count);
    free(p);
    return VK_SUCCESS;
 }
@@ -1057,7 +1155,7 @@ static VkResult create_present_image(void *ctx,const VkImageCreateInfo *info,VkI
       VkFenceCreateInfo fence={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
       r=job ? device->vk.dispatch_table.CreateFence(p->device,&fence,NULL,&job->fence) : VK_ERROR_OUT_OF_HOST_MEMORY;
       if (r==VK_SUCCESS)
-         r=aluminos_anv_scanout_image(p->output->scanout,intel_48b_address(anv_address_physical(binding->address)),true);
+         r=aluminos_anv_scanout_image(p->output->scanout,intel_48b_address(anv_address_physical(binding->address)),1,plane->primary_surface.isl.row_pitch_B);
       if (r!=VK_SUCCESS) {
          if (job && job->fence) device->vk.dispatch_table.DestroyFence(p->device,job->fence,NULL);
          free(job);
@@ -1083,7 +1181,7 @@ static void destroy_present_image(void *ctx,VkImage image,VkDeviceMemory memory)
    struct anv_image *allocation=anv_image_from_handle(image);
    const struct anv_surface *surface=&allocation->planes[0].primary_surface;
    const struct anv_address address=allocation->bindings[surface->memory_range.binding].address;
-   if (aluminos_anv_scanout_image(p->output->scanout,intel_48b_address(anv_address_physical(address)),false)!=VK_SUCCESS) {
+   if (aluminos_anv_scanout_image(p->output->scanout,intel_48b_address(anv_address_physical(address)),0,0)!=VK_SUCCESS) {
       vk_device_set_lost(vk_device_from_handle(p->device),"Intel scanout GGTT retirement failed");
       return;
    }
@@ -1104,15 +1202,29 @@ static VkResult retire_present_images(void *ctx)
    struct timespec deadline;
    timespec_from_nsec(&deadline,os_time_get_absolute_timeout(UINT64_C(10000000000)));
    mtx_lock(&o->mutex);
-   while (o->pending && !o->lost) {
-      if (u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline)!=thrd_success && o->pending)
+   while ((o->pending || o->active) && !o->lost) {
+      if (u_cnd_monotonic_timedwait(&o->changed,&o->mutex,&deadline)!=thrd_success && (o->pending || o->active))
          o->lost=true;
+   }
+   while (!o->lost) {
+      drain_superseded_locked(p);
+      VkFence pending_sup = VK_NULL_HANDLE;
+      for (struct anv_present_job *j = p->images; j; j = j->image_next) {
+         if (j->superseded) { pending_sup = j->fence; break; }
+      }
+      if (!pending_sup) break;
+      mtx_unlock(&o->mutex);
+      VkResult fr = vk_device_from_handle(p->device)->dispatch_table.WaitForFences(
+         p->device, 1, &pending_sup, VK_TRUE, UINT64_C(2000000000));
+      mtx_lock(&o->mutex);
+      if (fr != VK_SUCCESS) { o->lost = true; break; }
    }
    if (!o->lost && o->current==p) {
       if (aluminos_anv_flip_image(o->scanout,0,0,0,0,false,false)!=VK_SUCCESS) o->lost=true;
       else {
-         p->completed=o->current_receipt;
+         p->retired_count++;
          o->current=NULL;
+         o->current_receipt=0;
       }
    }
    u_cnd_monotonic_broadcast(&o->changed);
@@ -1141,6 +1253,8 @@ VkResult aluminos_anv_wsi_presenter(const void *scanout,VkDevice device,uint32_t
    if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
    p->output=(struct anv_output *)scanout;
    p->immediate=info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR;
+   p->mailbox=info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR ||
+              info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR;
    p->rgbx=rgbx;
    p->device=device;
    struct vk_device *dev=vk_device_from_handle(device);

@@ -50,6 +50,22 @@ fn publish_power(host: &BootstrapHost, power: aluminos_acpi::pci::PowerReading) 
 
 pub(crate) fn cached_power() -> Option<aluminos_native_services::PowerReading> { POWER.with(|value| *value) }
 
+pub(crate) fn sync_platform_profile() {
+    if crate::arch::runtime::current_cpu_index() != Some(0)
+        || crate::arch::runtime::host_mask_depth() != 0
+        || !crate::arch::interrupt::is_foreground_context()
+    {
+        crate::system_power::mark_platform_profile_dirty();
+        return;
+    }
+    let Some(_sampling) = SAMPLING_POWER.try_lock() else {
+        crate::system_power::mark_platform_profile_dirty();
+        return;
+    };
+    let profile = crate::system_power::power_profile();
+    let _ = aluminos_acpi::pci::set_platform_profile(profile);
+}
+
 pub(crate) fn power_reading(host: &BootstrapHost) -> Option<aluminos_native_services::PowerReading> {
     let cached = POWER.with(|value| *value)?;
     // ThinkPad ACPI EC reads (_BST/_TMP/_PSR) take tens of synchronous I/O port

@@ -489,3 +489,50 @@ pub(crate) fn capture_software(frame: &Frame) {
         publish_screenshot(bytes);
     }
 }
+
+/// Detile an Intel Display 14+ Tile4 32bpp direct-scanout surface and fulfill a pending screenshot.
+pub(crate) fn capture_tile4(width: u32, height: u32, pitch: u32, rgbx: bool, tiled: &[u8]) {
+    let w = width as usize;
+    let h = height as usize;
+    let pitch = pitch as usize;
+    if w == 0 || h == 0 || pitch < w.saturating_mul(4) || pitch % 128 != 0 {
+        return;
+    }
+    let tiles_per_row = pitch / 128;
+    let tiles_y = h.div_ceil(32);
+    let required = tiles_y.saturating_mul(tiles_per_row).saturating_mul(4096);
+    if tiled.len() < required {
+        return;
+    }
+    let row_bytes = w.saturating_mul(4);
+    let total = match row_bytes.checked_mul(h) {
+        Some(n) => n,
+        None => return,
+    };
+    let mut linear = alloc::vec![0u8; total];
+    for y in 0..h {
+        let tile_y = y >> 5;
+        let ly = y & 31;
+        let blk_y = ly >> 3;
+        let sub_y = (ly >> 2) & 1;
+        let row_in_cell = ly & 3;
+        let tile_row_base = tile_y * tiles_per_row * 4096;
+        let dst_row = &mut linear[y * row_bytes..(y + 1) * row_bytes];
+        let mut bx = 0usize;
+        while bx < row_bytes {
+            let tile_x = bx >> 7;
+            let lx = bx & 127;
+            let blk_x = lx >> 6;
+            let cell_x = (lx >> 4) & 3;
+            let cell_idx = (blk_y << 4) | (blk_x << 3) | (sub_y << 2) | cell_x;
+            let src_off = tile_row_base + (tile_x << 12) + (cell_idx << 6) + (row_in_cell << 4);
+            let chunk = (row_bytes - bx).min(16);
+            dst_row[bx..bx + chunk].copy_from_slice(&tiled[src_off..src_off + chunk]);
+            bx += chunk;
+        }
+    }
+    let region = *SCREENSHOT_REGION.lock();
+    if let Some(bytes) = screenshot::encode(width, height, row_bytes, rgbx, &linear, region) {
+        publish_screenshot(bytes);
+    }
+}

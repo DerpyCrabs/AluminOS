@@ -8,6 +8,7 @@ static RESET: spin::Once<Option<crate::arch::FirmwareReset>> = spin::Once::new()
 // 0 = power-saver, 1 = balanced (default), 2 = performance.
 static POWER_PROFILE: AtomicU8 = AtomicU8::new(PROFILE_BALANCED);
 static WIFI_POWER_DIRTY: AtomicBool = AtomicBool::new(true);
+static PLATFORM_PROFILE_DIRTY: AtomicBool = AtomicBool::new(true);
 
 pub(crate) const PROFILE_POWER_SAVER: u8 = 0;
 pub(crate) const PROFILE_BALANCED: u8 = 1;
@@ -31,15 +32,24 @@ pub(crate) fn set_power_profile(profile: u8) -> bool {
     }
     let prev = POWER_PROFILE.swap(profile, Ordering::AcqRel);
     let _ = crate::arch::set_power_profile(profile);
+    PLATFORM_PROFILE_DIRTY.store(true, Ordering::Release);
     if prev != profile {
         WIFI_POWER_DIRTY.store(true, Ordering::Release);
-        crate::browser_guest::wake_foreground();
     }
+    crate::browser_guest::wake_foreground();
     true
 }
 
 pub(crate) fn take_wifi_power_dirty() -> bool {
     WIFI_POWER_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn take_platform_profile_dirty() -> bool {
+    PLATFORM_PROFILE_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn mark_platform_profile_dirty() {
+    PLATFORM_PROFILE_DIRTY.store(true, Ordering::Release);
 }
 
 pub(crate) fn configure(fadt: &[u8]) {

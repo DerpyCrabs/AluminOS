@@ -80,7 +80,7 @@ impl Graphics {
 }
 struct State {gpu:Option<Graphics>,provider:&'static Provider,
  stopping:bool,producer:Option<u64>,leased:bool,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,
- inputs:alloc::vec::Vec<crate::input_device::NativeInput>,usb_services:Vec<crate::usb_service::Running>,position:[f32;2]}
+ inputs:alloc::vec::Vec<crate::input_device::NativeInput>,usb_services:Vec<crate::usb_service::Running>,position:[f32;2],position_seeded:bool}
 // Includes both the temporary C handoff and every retained VkSurface.
 // The last release may arrive after the native window itself was closed.
 static SURFACE_LEASES: AtomicUsize = AtomicUsize::new(0);
@@ -200,7 +200,7 @@ fn install(producer:Option<u64>,gpu:Graphics,provider:&'static Provider,screens:
   }else{proxies.push(device);}}
   (proxies,running)
  });
- let s=Box::new(State{gpu:Some(gpu),provider,producer,stopping:false,leased:false,screens,windows:Vec::new(),inputs,usb_services,position:[0.0;2]});
+ let s=Box::new(State{gpu:Some(gpu),provider,producer,stopping:false,leased:false,screens,windows:Vec::new(),inputs,usb_services,position:[0.0;2],position_seeded:false});
  assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
  assert!(crate::native_window::install(provider));
  if core::ptr::eq(provider,&SOFTWARE_PROVIDER) {
@@ -307,14 +307,27 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
   _=>-3,
  }).unwrap_or(-3)
 }
-#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_scanout_image(context:*const GameScanout,address:u64,install:bool)->i32 {
+static DIRECT_FRAME: AtomicU64 = AtomicU64::new(0);
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_scanout_image(context:*const GameScanout,address:u64,mode:u32,pitch:u32)->i32 {
  let scanout=unsafe{&*context};
  let result=unsafe{scanout.with_provider(|p|{
      let provider=&mut *p.cast::<crate::intel_memory::owner::Provider<'_>>();
-     match provider.scanout_mapping(address,install) {
+     let res = match mode {
+         0 => provider.scanout_mapping_tiled(address, false, 0),
+         1 => provider.scanout_mapping_tiled(address, true, pitch),
+         2 => provider.scanout_queue(address),
+         3 => provider.scanout_unqueue(address),
+         _ => Err(3),
+     };
+     match res {
          Ok(())=>0,Err(e)=>e,
      }
  })};
+ if mode == 3 && result == 0 {
+     let frame = DIRECT_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+     let now = crate::arch::fast_now_ns().unwrap_or(0);
+     crate::ux_trace::record(now, 46, 1, frame, now);
+ }
  match result {0=>0,2=>-2,_=>-4}
 }
 #[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,pitch:u32,width:u32,height:u32,rgbx:bool,immediate:bool)->i32 {
@@ -332,7 +345,7 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
          }
          if start.is_none(){
              let mapping = match scanout.client {
-                 Some(client) => (&*(client as *const crate::intel_memory::owner::ClientContext)).scanout_on_home(address),
+                 Some(client) => (&*(client as *const crate::intel_memory::owner::ClientContext)).scanout_on_home(address).map(|(b, _, _)| b),
                  None => (&*p.cast::<crate::intel_memory::owner::Provider<'_>>()).scanout_address(address),
              };
              let Some(mapped)=mapping else{return 4;};
@@ -340,6 +353,9 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
          }
          {
              let provider=&mut *p.cast::<crate::intel_memory::owner::Provider>();
+             if start.is_none() {
+                 provider.flush_l2_for_display();
+             }
              match provider.flip_event(display.connector().1 as usize) {
                  Ok(event)=>wait=event,
                  Err(error)=>{
@@ -348,8 +364,52 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
                  }
              }
          }
-         match display.tile4_flip_step(base,pitch,width,height,rgbx,immediate,&mut start){
-             Ok(true)=>0,
+         if DIRECT_CURSOR.load(Ordering::Acquire) & (1u64 << 63) == 0 && width != 0 && height != 0 {
+             update_direct_cursor((width / 2) as i32, (height / 2) as i32, true);
+         }
+         let step = match display.tile4_flip_step(base,pitch,width,height,rgbx,immediate,&mut start) {
+             Err(crate::intel_c10_bus::Error::Active) if start.is_none() => {
+                 let provider = &mut *p.cast::<crate::intel_memory::owner::Provider>();
+                 if provider.flush_for_flip().is_ok() {
+                     display.tile4_flip_step(base,pitch,width,height,rgbx,immediate,&mut start)
+                 } else {
+                     Err(crate::intel_c10_bus::Error::Active)
+                 }
+             }
+             other => other,
+         };
+         match step {
+             Ok(true)=>{
+                 if crate::intel_backlight::has_pending() {
+                     let provider = &*p.cast::<crate::intel_memory::owner::Provider>();
+                     provider.service_backlight();
+                 }
+                 if crate::intel_application::crc_requested() {
+                     let now = crate::arch::fast_now_ns().unwrap_or(0);
+                     match display.poll_pipe_crc(now) {
+                         Ok(true) => crate::intel_application::clear_crc_request(),
+                         Ok(false) => {}
+                         Err(e) => {
+                             crate::application_runtime::log_line(format_args!("AluminOS: Intel direct CRC failed {e:?}"));
+                             crate::intel_application::clear_crc_request();
+                         }
+                     }
+                 }
+                 if crate::browser_gpu::screenshot_pending() {
+                     let cpu_range = match scanout.client {
+                         Some(client) => (&*(client as *const crate::intel_memory::owner::ClientContext))
+                             .scanout_on_home(address)
+                             .map(|(_, ptr, len)| (ptr, len)),
+                         None => (&*p.cast::<crate::intel_memory::owner::Provider<'_>>())
+                             .scanout_cpu_range(address),
+                     };
+                     if let Some((ptr, len)) = cpu_range && ptr != 0 && len > 0 {
+                         let tiled = core::slice::from_raw_parts(ptr as *const u8, len);
+                         crate::browser_gpu::capture_tile4(width, height, pitch, rgbx, tiled);
+                     }
+                 }
+                 0
+             }
              Ok(false)=>1,
              Err(error)=>{
                  crate::application_runtime::log_line(format_args!("AluminOS: Intel direct flip failed: {error:?}"));
@@ -358,9 +418,19 @@ unsafe extern "C" fn intel_instance(info:*const c_void,allocator:*const c_void,o
          }
      })};
      if status!=1{
+         if status == 0 && address != 0 {
+             let frame = DIRECT_FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+             let now = crate::arch::fast_now_ns().unwrap_or(0);
+             crate::ux_trace::record(now, 46, 0, frame, now);
+         }
          return if status==0{0}else{-4};
      }
-     if let (Some((event,epoch)),Some(began))=(wait,start){event.wait(epoch,began.saturating_add(75_000_000));}
+     if let (Some((event,epoch)),Some(began))=(wait,start){
+         let now = crate::arch::fast_now_ns().unwrap_or(began);
+         let step_ns = if immediate { 2_000_000 } else { 9_000_000 };
+         let deadline = now.saturating_add(step_ns).min(began.saturating_add(75_000_000));
+         event.wait(epoch, deadline);
+     }
  }
  -4
 }
@@ -569,6 +639,27 @@ unsafe extern "C" fn surface_owner(id:u64,out:*mut c_void)->i32 {
  let mailbox_present=u32::from(!direct_fullscreen && matches!(screen.presenter,Presenter::Desktop{..}));
  unsafe{out.write(SurfaceOwner{owner:Arc::into_raw(w).cast_mut().cast(),retain,release,snapshot,connect,immediate_present,mailbox_present})};0
 }
+static DIRECT_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn update_direct_cursor(x: i32, y: i32, visible: bool) {
+    let packed = (1u64 << 63)
+        | (u64::from(visible) << 62)
+        | ((u64::from((y as i16) as u16)) << 16)
+        | u64::from((x as i16) as u16);
+    DIRECT_CURSOR.store(packed, Ordering::Release);
+}
+
+pub(crate) fn direct_cursor_state() -> (i32, i32, bool) {
+    let v = DIRECT_CURSOR.load(Ordering::Acquire);
+    if v & (1u64 << 63) == 0 {
+        return (0, 0, false);
+    }
+    let visible = (v & (1u64 << 62)) != 0;
+    let x = i32::from((v & 0xffff) as u16 as i16);
+    let y = i32::from(((v >> 16) & 0xffff) as u16 as i16);
+    (x, y, visible)
+}
+
 pub(crate) fn scancode(key:Key)->u32 {match key {
  Key::Us(c)=>match c.to_ascii_lowercase(){'a'..='z'=>4+c.to_ascii_lowercase() as u32-'a' as u32,'1'..='9'=>30+c as u32-'1' as u32,'0'=>39,' '=>44,'-'=>45,'='=>46,'['=>47,']'=>48,'\\'=>49,';'=>51,'\''=>52,'`'=>53,','=>54,'.'=>55,'/'=>56,_=>0},
  Key::Enter=>40,Key::Escape=>41,Key::Backspace=>42,Key::Tab=>43,Key::CapsLock=>57,Key::Function(n) if (1..=12).contains(&n)=>57+n as u32,
@@ -600,17 +691,18 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
  for d in &mut s.inputs{if let Err(error)=d.poll(128,&mut batch){panic!("native input poll: {error:?}");}}
  if batch.0.is_empty() { return 0; }
  let (focus, relative) = desktop::direct_input();
- if let Some(w)=window(s,focus){let g=w.bounds();for event in batch.0 {let mut e=Input{window:w.id,..Default::default()};match event {
+ if let Some(w)=window(s,focus){let g=w.bounds();if !s.position_seeded && g.width != 0 && g.height != 0 {s.position=[(g.width / 2) as f32, (g.height / 2) as f32]; s.position_seeded = true; update_direct_cursor(s.position[0] as i32, s.position[1] as i32, !relative);}let cursor_scale = (crate::desktop_window::desktop_dpi() as f32 / 96.0).max(1.0);for event in batch.0 {let mut e=Input{window:w.id,..Default::default()};match event {
  Event::Key{key,state}=>{if state==KeyState::Repeat{continue;}e.kind=1;e.code=scancode(key);e.flags=u32::from(state==KeyState::Pressed);},
- Event::Button{button,pressed}=>{e.kind=3;e.code=match button{Button::Primary=>1,Button::Middle=>2,Button::Secondary=>3,Button::Back=>4,Button::Forward=>5,Button::Contact=>continue};e.flags=u32::from(pressed);},
+ Event::Button{button,pressed}=>{e.kind=3;e.code=match button{Button::Primary=>1,Button::Middle=>2,Button::Secondary=>3,Button::Back=>4,Button::Forward=>5,Button::Contact=>continue};e.flags=u32::from(pressed);e.x=s.position[0];e.y=s.position[1];},
  Event::Absolute{axis,position}=>{
  if relative{continue;}
- let i=if axis==Axis::X{0}else{1};s.position[i]=f32::from(position)*(if i==0{g.width}else{g.height}).saturating_sub(1) as f32/65535.0;
+ let i=if axis==Axis::X{0}else{1};s.position[i]=f32::from(position)*(if i==0{g.width}else{g.height}).saturating_sub(1) as f32/65535.0;s.position_seeded=true;
+ update_direct_cursor(s.position[0] as i32, s.position[1] as i32, true);
  e.kind=2;e.x=s.position[0];e.y=s.position[1];},
  Event::Relative{axis,delta}=>{
  let i=if axis==Axis::X{0}else{1};e.kind=2;
- if relative{e.flags=1;if i==0{e.x=delta as f32}else{e.y=delta as f32}}
- else{s.position[i]=(s.position[i]+delta as f32).clamp(0.0,(if i==0{g.width}else{g.height}).saturating_sub(1) as f32);e.x=s.position[0];e.y=s.position[1];}},
+ if relative{update_direct_cursor(s.position[0] as i32, s.position[1] as i32, false);e.flags=1;if i==0{e.x=delta as f32}else{e.y=delta as f32}}
+ else{s.position[i]=(s.position[i]+delta as f32 * cursor_scale).clamp(0.0,(if i==0{g.width}else{g.height}).saturating_sub(1) as f32);s.position_seeded=true;update_direct_cursor(s.position[0] as i32, s.position[1] as i32, true);e.x=s.position[0];e.y=s.position[1];}},
  Event::Scroll{axis,steps} | Event::ScrollPrecise{axis,units:steps}=>{
      let ticks=if matches!(event,Event::ScrollPrecise{..}){steps as f32/120.0}else{steps as f32};
      e.kind=4;if axis==Axis::X{e.x=ticks}else{e.y=-ticks}

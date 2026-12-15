@@ -177,7 +177,10 @@ fn autonomous_request_for_profile(
     } else {
         mode
     };
-    let max_perf = if effective_mode == ProfileMode::GpuPriority || user_profile == UserPowerProfile::PowerSaver {
+    let max_perf = if (effective_mode == ProfileMode::GpuPriority
+        && user_profile != UserPowerProfile::Performance)
+        || user_profile == UserPowerProfile::PowerSaver
+    {
         gpu_priority_max(highest, guaranteed, efficient, lowest, tier)
     } else {
         highest
@@ -193,7 +196,9 @@ fn autonomous_request_for_profile(
             1 => 0xe0u64,
             _ => 0xd0u64,
         }
-    } else if user_profile == UserPowerProfile::Performance && effective_mode == ProfileMode::Balanced {
+    } else if user_profile == UserPowerProfile::Performance
+        && matches!(effective_mode, ProfileMode::Balanced | ProfileMode::GpuPriority)
+    {
         match tier {
             3 => 0x20u64,
             1 => 0x80u64,
@@ -1041,10 +1046,14 @@ mod tests {
         assert_eq!((ps_lpe >> 8) & 0xff, 15);
         assert_eq!((ps_lpe >> 24) & 0xff, 0xe0);
 
-        // Performance keeps uncapped turbo (54) and aggressive idle EPP (0x20 on P-core).
+        // Performance keeps uncapped turbo (54) and aggressive idle EPP (0x20 on P-core),
+        // including while GPU priority is active so draw-call-heavy games do not starve the GPU.
         let perf_p = autonomous_request_for_profile(caps, 0, true, 3, ProfileMode::Balanced, UserPowerProfile::Performance).unwrap();
         assert_eq!(perf_p & 0xff, 1);
         assert_eq!((perf_p >> 8) & 0xff, 54);
         assert_eq!((perf_p >> 24) & 0xff, 0x20);
+        let perf_gpu_p = autonomous_request_for_profile(caps, 0, true, 3, ProfileMode::GpuPriority, UserPowerProfile::Performance).unwrap();
+        assert_eq!((perf_gpu_p >> 8) & 0xff, 54);
+        assert_eq!((perf_gpu_p >> 24) & 0xff, 0x20);
     }
 }

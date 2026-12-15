@@ -36,8 +36,9 @@ pub(crate) struct Flip {
 #[derive(Default)]
 struct Planes {
     heads: [Head; 2],
-    // Two permanent boot buffers and at most sixteen 16-MiB GGTT slots.
-    surfaces: [(u32, u64); 18],
+    // Two permanent boot buffers and at most sixteen 16-MiB GGTT slots:
+    // (ggtt_address, bo_tag, queued_for_present).
+    surfaces: [(u32, u64, bool); 18],
 }
 impl Planes {
     fn pinned(&self, tag: u64) -> bool {
@@ -48,21 +49,15 @@ impl Planes {
         self.heads
             .iter()
             .any(|h| h.active == tag || h.pending.is_some_and(|p| p.tag == tag))
+            || self.surfaces.iter().any(|s| s.1 == tag && s.2)
     }
 }
 
 fn register(epoch: u64) -> Option<u64> {
-    // The ABI indexes by the low byte. Visit every slot at most once and
-    // never wrap a generation, even across device epochs.
-    for _ in 0..256 {
-        let tag = NEXT_TAG
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .ok()?;
-        if core_gpu::gf_bo_register(epoch, tag) {
-            return Some(tag);
-        }
-    }
-    None
+    let tag = NEXT_TAG
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .ok()?;
+    core_gpu::gf_bo_register(epoch, tag).then_some(tag)
 }
 
 impl Ledger {
@@ -105,7 +100,7 @@ impl Ledger {
         .into_iter()
         .enumerate()
         {
-            planes.surfaces[i] = (address, register(epoch).ok_or(HostError::NoMemory)?);
+            planes.surfaces[i] = (address, register(epoch).ok_or(HostError::NoMemory)?, false);
         }
         Ok(Self {
             epoch,
@@ -170,7 +165,35 @@ impl Ledger {
         let Some(slot) = planes.surfaces.iter_mut().find(|s| s.0 == 0) else {
             return false;
         };
-        *slot = (address, tag);
+        *slot = (address, tag, false);
+        true
+    }
+    pub fn queue_present(&self, address: u32) -> bool {
+        if address == 0 {
+            return false;
+        }
+        let mut planes = self.planes.lock();
+        let Some(slot) = planes.surfaces.iter_mut().find(|s| s.0 == address) else {
+            return false;
+        };
+        if slot.2 {
+            return false;
+        }
+        slot.2 = true;
+        true
+    }
+    pub fn unqueue_present(&self, address: u32) -> bool {
+        if address == 0 {
+            return false;
+        }
+        let mut planes = self.planes.lock();
+        let Some(slot) = planes.surfaces.iter_mut().find(|s| s.0 == address) else {
+            return false;
+        };
+        if !slot.2 {
+            return false;
+        }
+        slot.2 = false;
         true
     }
     pub fn pinned(&self, tag: u64) -> bool {
@@ -181,10 +204,14 @@ impl Ledger {
         if planes.pinned(tag) {
             return false;
         }
-        let Some(slot) = planes.surfaces.iter_mut().find(|s| **s == (address, tag)) else {
+        let Some(slot) = planes
+            .surfaces
+            .iter_mut()
+            .find(|s| s.0 == address && s.1 == tag)
+        else {
             return false;
         };
-        *slot = (0, 0);
+        *slot = (0, 0, false);
         true
     }
 
@@ -269,6 +296,11 @@ impl Ledger {
         }
         state.pending = None;
         state.active = flip.tag;
+        if flip.tag != 0 {
+            if let Some(slot) = planes.surfaces.iter_mut().find(|s| s.1 == flip.tag) {
+                slot.2 = false;
+            }
+        }
         true
     }
     pub fn pending(&self, head: usize) -> bool {
@@ -325,15 +357,26 @@ fn leases_survive_display_and_cancel_only_after_fenced_reset() {
     assert!(ledger.track(base, tag));
     assert!(ledger.submit(RCS, [tag, 0]).is_none());
     let seq = ledger.submit(RCS, [tag, tag]).unwrap();
+    // Hand off the rendered surface to the presenter before submitting frame N+1.
+    // Frame N+1 must skip `tag`, while frame N still blocks presentation until retired.
+    assert!(ledger.queue_present(base));
+    assert!(!ledger.queue_present(base));
+    assert!(ledger.unqueue_present(base));
+    assert!(!ledger.unqueue_present(base));
+    assert!(ledger.queue_present(base));
+    assert!(!ledger.untrack(base, tag));
+    let next_frame = ledger.submit(RCS, [tag]).unwrap();
     assert!(ledger.present(0, base).is_none());
     assert_eq!(
         core_gpu::gf_fence_fast_poll(ledger.epoch, RCS, seq, seq + 1),
         0
     );
     ledger.advance(RCS, seq).unwrap();
+    // Frame N retired, frame N+1 is STILL in flight, yet `base` flips immediately!
     let flip = ledger.present(0, base).unwrap();
     assert!(!ledger.untrack(base, tag));
     assert!(ledger.ack(flip, base));
+    ledger.advance(RCS, next_frame).unwrap();
     let second = ledger.present(1, base).unwrap();
     assert!(ledger.ack(second, base));
     ledger.stop_head(0);

@@ -88,6 +88,8 @@ pub struct Connection {
     plane_armed: bool,
     scaler_active: bool,
     panel_replay_active: bool,
+    panel_replay_paused: bool,
+    cursor_state: Option<(i32, i32, bool)>,
     surface_format: Option<(super::intel_c10_bus::PlaneLayout,u32,bool,super::intel_c10_bus::PlaneSurface)>,
     transport: Option<super::intel_display_timing::Pipe>,
 }
@@ -180,7 +182,7 @@ impl Port {
 
     pub fn connect<B: Bus>(self, bus: &mut B) -> Result<Option<Connection>, Error<B::Fault>> {
         let mut connection = Connection {
-            port: self, caps: [0;16], edp_link_rates: [0;8], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, vrr_guardband: None, plane_armed: false, scaler_active: false, panel_replay_active: false, surface_format: None, transport: None,
+            port: self, caps: [0;16], edp_link_rates: [0;8], max_lanes: 0, aux_power: false, phy_owned: false, port_power: false, power_requests: 0, clock_owned: false, stream_requested: false, stream_running: false, vrr_guardband: None, plane_armed: false, scaler_active: false, panel_replay_active: false, panel_replay_paused: false, cursor_state: None, surface_format: None, transport: None,
         };
         let aux = self.aux_ctl();
         if self.edp {
@@ -362,8 +364,8 @@ impl Port {
 
     fn clamp_oled_backlight<B: Bus>(self, bus: &mut B, enable_display: bool) {
         use aluminos_display::displayport::{
-            BacklightProtocol, DEFAULT_OLED_NITS, EdpBacklightCaps, read_dpcd, write_dpcd,
-            write_edp_luminance_millinits,
+            BacklightProtocol, DEFAULT_OLED_NITS, EdpBacklightCaps, OLED_MAX_NITS, read_dpcd,
+            read_edp_luminance_millinits, write_dpcd, write_edp_luminance_millinits,
         };
         let mut raw = [0u8; 4];
         if read_dpcd(0x700, &mut raw, |tx, rx| self.exchange(bus, tx, rx)).is_err() {
@@ -373,6 +375,16 @@ impl Port {
         if caps.protocol() != Some(BacklightProtocol::LuminanceMillinits) {
             return;
         }
+        #[cfg(not(test))]
+        let target_millinits = if super::intel_backlight::is_available() {
+            super::intel_backlight::current_nits().saturating_mul(1000)
+        } else {
+            match read_edp_luminance_millinits(|tx, rx| self.exchange(bus, tx, rx)) {
+                Ok(prev) if (5_000..=OLED_MAX_NITS * 1000).contains(&prev) => prev,
+                _ => DEFAULT_OLED_NITS.saturating_mul(1000),
+            }
+        };
+        #[cfg(test)]
         let target_millinits = DEFAULT_OLED_NITS.saturating_mul(1000);
         if let Ok(_applied) = write_edp_luminance_millinits(target_millinits, |tx, rx| self.exchange(bus, tx, rx)) {
             // Host AUX tests exercise the wire transaction without the kernel UI.
@@ -913,6 +925,69 @@ impl Connection {
         Ok(second.wrapping_sub(first))
     }
 
+    /// Program or hide the 64x64 ARGB8888 hardware cursor plane during direct scanout.
+    /// Caller holds the Display 30 DMC wakelock.
+    pub fn sync_cursor<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        ggtt_base: u32,
+        x: i32,
+        y: i32,
+        visible: bool,
+    ) -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
+        use super::intel_c10_bus::Error as E;
+        let Some(pipe) = self.transport.filter(|_| self.stream_running) else {
+            return Ok(());
+        };
+        let next = (x, y, visible);
+        if self.cursor_state == Some(next) {
+            return Ok(());
+        }
+        let offset = pipe.offset();
+        if !visible || ggtt_base == 0 {
+            bus.write(0x70080 + offset, 0).map_err(E::Io)?; // CUR_CTL
+            bus.write(0x70084 + offset, 0).map_err(E::Io)?; // CUR_BASE (arms)
+            self.cursor_state = Some(next);
+            return Ok(());
+        }
+        let was_visible = self.cursor_state.is_some_and(|(_, _, v)| v);
+        if !was_visible {
+            let mbus_joined = (bus.read(0x4438c).map_err(E::Io)? & (1 << 31)) != 0;
+            let allocation = if mbus_joined { 3986 } else { 2003 };
+            let ddb_start = if mbus_joined { 0 } else { pipe.index() * 2048 };
+            let cur_start = ddb_start + allocation;
+            let cur_end = cur_start + 31;
+            let cur_ddb = (cur_end << 16) | cur_start;
+            let cur_wm = (1 << 31) | (2 << 14) | 8;
+            for (reg, val) in [
+                (0x7017c + offset, cur_ddb), // CUR_BUF_CFG (32 blocks above primary DDB)
+                (0x70140 + offset, cur_wm),  // CUR_WM_0
+                (0x70144 + offset, cur_wm),  // CUR_WM_1
+                (0x70148 + offset, cur_wm),  // CUR_WM_2
+                (0x7014c + offset, cur_wm),  // CUR_WM_3
+                (0x70150 + offset, cur_wm),  // CUR_WM_4
+                (0x70154 + offset, cur_wm),  // CUR_WM_5
+                (0x70158 + offset, cur_wm),  // CUR_WM_SAGV
+                (0x70168 + offset, (1 << 31) | 8), // CUR_WM_TRANS
+            ] {
+                bus.write(reg, val).map_err(E::Io)?;
+            }
+            if self.port.display30 {
+                bus.write(0x70174 + offset, (1 << 31) | (8 << 16) | 8).map_err(E::Io)?;
+            }
+            bus.write(0x700a0 + offset, 0).map_err(E::Io)?; // CUR_FBC_CTL
+        }
+        let pos_x = (x.unsigned_abs() & 0x1fff) | if x < 0 { 1 << 15 } else { 0 };
+        let pos_y = (y.unsigned_abs() & 0x1fff) | if y < 0 { 1 << 15 } else { 0 };
+        bus.write(0x70088 + offset, (pos_y << 16) | pos_x).map_err(E::Io)?; // CUR_POS
+        if !was_visible {
+            bus.write(0x70080 + offset, 0x27).map_err(E::Io)?; // CUR_CTL: 64x64 ARGB8888 premul
+        }
+        bus.write(0x70084 + offset, ggtt_base).map_err(E::Io)?; // CUR_BASE (arms)
+        self.cursor_state = Some(next);
+        Ok(())
+    }
+
     pub fn arm_linear<B: Bus>(&mut self, bus: &mut B, mode: &super::intel_display_timing::DpMode,
         address: u32) -> Result<(), super::intel_c10_bus::Error<B::Fault>> {
         self.arm_linear_damage(bus, mode, address, &aluminos_scene::DamageRegion::Full)
@@ -970,10 +1045,29 @@ impl Connection {
             if !self.plane_armed {
                 poll_register(bus, 0x70180 + offset, 1 << 31, 0, 0)?;
             }
+            if self.port.display30
+                && layout == super::intel_c10_bus::PlaneLayout::Tile4
+                && self.panel_replay_active
+            {
+                self.pause_panel_replay(bus, pipe);
+            }
             let same_layout=self.surface_format.is_some_and(|(old,stride,_,old_surface)|old==layout && stride==pitch && old_surface==surface);
-            // Display 14 forbids async page flips while a plane scaler is bound.
-            let asynchronous=immediate && same_layout && scaled.is_none();
-            let (control,stride)=layout.registers_with_order(pitch,asynchronous,surface.rgbx).ok_or(E::Address)?;
+            // Display 14 forbids async page flips while a plane scaler is bound,
+            // and Display 30 eDP Panel Replay Selective Update forbids async
+            // plane updates (matching Linux intel_psr.c psr2_sel_fetch_pipe_state_supported):
+            // arming PLANE_SURF_ASYNC_UPDATE while Panel Replay is active blanks the panel.
+            // Uncapped rendering on Panel Replay panels supersedes queued frames in the
+            // ANV presenter while scanning out synchronously at panel refresh.
+            let asynchronous = immediate && same_layout && scaled.is_none() && !self.panel_replay_active && !self.port.display30;
+            // On Display 30 (Xe3LPD / Panther Lake), the async flip control bit
+            // moved from PLANE_CTL[9] to PLANE_SURF[0] (`PLANE_SURF_ASYNC_UPDATE`).
+            let ctl_async = asynchronous && !self.port.display30;
+            let (control,stride)=layout.registers_with_order(pitch,ctl_async,surface.rgbx).ok_or(E::Address)?;
+            let stride = if self.port.display30 && layout == super::intel_c10_bus::PlaneLayout::Tile4 {
+                stride.max(8).next_power_of_two()
+            } else {
+                stride
+            };
             if !same_layout {
                 let size = ((surface.height - 1) << 16) | (surface.width - 1);
                 let lp0_lp1 = bus.read(0x45780).map_err(E::Io)?;
@@ -1020,6 +1114,13 @@ impl Connection {
                 }
                 if self.port.display30 {
                     bus.write(0x46460, pkg_c_latency(lp0_lp1, lp2_lp3, lp4_lp5)).map_err(E::Io)?;
+                    let wm0_blocks = wm.levels[0] & 0x1fff;
+                    let min_ddb = (wm0_blocks + wm0_blocks.div_ceil(10) + 1).min(allocation);
+                    let interim_base = wm.levels.iter().rev()
+                        .find_map(|&w| (w & (1 << 31) != 0).then_some(w & 0x1fff))
+                        .unwrap_or(wm0_blocks);
+                    let interim_ddb = (interim_base + interim_base.div_ceil(10) + 1).min(allocation).max(min_ddb);
+                    bus.write(0x70274 + offset, (1 << 31) | ((min_ddb & 0xfff) << 16) | (interim_ddb & 0xfff)).map_err(E::Io)?;
                 }
                 if scaled.is_some() || self.scaler_active {
                     write_plane_scaler(
@@ -1048,10 +1149,18 @@ impl Connection {
                 bus.write(0x70074 + offset, ((w - 1) << 16) | (h - 1)).map_err(E::Io)?; // PIPE_SRCSZ_ERLY_TPT
             }
             self.plane_armed=true;
-            bus.write(0x7019c + offset,address).map_err(E::Io)?;
+            let surf = if asynchronous && self.port.display30 { address | 1 } else { address };
+            bus.write(0x7019c + offset,surf).map_err(E::Io)?;
             self.surface_format=Some((layout,pitch,asynchronous,surface));
-            if !self.panel_replay_active {
-                self.try_enable_panel_replay(bus, pipe, mode);
+            if layout == super::intel_c10_bus::PlaneLayout::Linear {
+                let _ = self.sync_cursor(bus, 0, 0, 0, false);
+            }
+            if !self.panel_replay_active && layout == super::intel_c10_bus::PlaneLayout::Linear {
+                if self.panel_replay_paused {
+                    self.resume_panel_replay(bus, pipe, mode);
+                } else {
+                    self.try_enable_panel_replay(bus, pipe, mode);
+                }
             }
             if self.panel_replay_active || self.vrr_guardband.is_some() {
                 // On Display 20/30 (HAS_PSR_TRANS_PUSH_FRAME_CHANGE), TRANS_PUSH_SEND with
@@ -1145,13 +1254,60 @@ impl Connection {
         }
     }
 
+    fn pause_panel_replay<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe) {
+        use super::intel_c10_bus::poll_register;
+        if !self.panel_replay_active {
+            return;
+        }
+        let offset = pipe.offset();
+        let push_en = if self.vrr_guardband.is_some() { 1 << 31 } else { 0 };
+        let _ = super::intel_dmc::suspend_dc6(bus);
+        let _ = bus.write(0x600a0 + offset, 0);
+        let _ = poll_register(bus, 0x60940 + offset, 0xf000_0000, 0, 50_000_000);
+        let _ = bus.write(0x70890 + offset, 0);
+        let _ = bus.write(0x60a70 + offset, push_en);
+        self.panel_replay_active = false;
+        self.panel_replay_paused = true;
+    }
+
+    fn resume_panel_replay<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        pipe: super::intel_display_timing::Pipe,
+        mode: &super::intel_display_timing::DpMode,
+    ) {
+        if !self.panel_replay_paused || self.panel_replay_active {
+            return;
+        }
+        let offset = pipe.offset();
+        let w = mode.mode.width;
+        let h = mode.mode.height;
+        let push_en = if self.vrr_guardband.is_some() { 1 << 31 } else { 0 };
+        let ok = (|| -> Result<(), B::Fault> {
+            bus.write(0x60a70 + offset, push_en | (1 << 16))?;
+            bus.write(0x70890 + offset, 0x8000_0000)?;
+            bus.write(0x70894 + offset, 0)?;
+            bus.write(0x70898 + offset, ((h - 1) << 16) | (w - 1))?;
+            bus.write(0x7089c + offset, 0)?;
+            bus.write(0x70074 + offset, ((w - 1) << 16) | (h - 1))?;
+            bus.write(0x60910 + offset, 0x8000_0000 | ((h - 1) & 0x1fff))?;
+            bus.write(0x600a0 + offset, 0x4000_0000)?;
+            Ok(())
+        })();
+        if ok.is_ok() {
+            self.panel_replay_active = true;
+            self.panel_replay_paused = false;
+            let _ = super::intel_dmc::enable_dc6_held(bus);
+        }
+    }
+
     fn disable_panel_replay<B: Bus>(&mut self, bus: &mut B, pipe: super::intel_display_timing::Pipe) {
         use aluminos_display::displayport::write_dpcd;
         use super::intel_c10_bus::poll_register;
         if self.port.display30 {
             let _ = super::intel_dmc::suspend_dc6(bus);
         }
-        if !self.panel_replay_active {
+        if !self.panel_replay_active && !self.panel_replay_paused {
             return;
         }
         let offset = pipe.offset();
@@ -1173,6 +1329,7 @@ impl Connection {
         let _ = write_dpcd(0x01b0, &[0x00, 0x00], |tx, rx| self.port.exchange(bus, tx, rx));
         let _ = write_dpcd(0x0116, &[0x00], |tx, rx| self.port.exchange(bus, tx, rx));
         self.panel_replay_active = false;
+        self.panel_replay_paused = false;
     }
     #[allow(dead_code, reason = "Non-Display-30 shorthand exercised by host display tests")]
     pub fn poll_linear<B: Bus>(bus: &mut B, pipe:super::intel_display_timing::Pipe, address:u32) -> Result<Option<u64>,super::intel_c10_bus::Error<B::Fault>> {

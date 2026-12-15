@@ -22,21 +22,45 @@ struct native_power {
 _Static_assert(sizeof(struct native_power) == 64, "native power ABI");
 
 /* Bounded polled ACPI 1.0 Embedded Controller (ports 0x62/0x66 or ECDT/_CRS). */
-#define EC_STATUS_OBF 0x01u
-#define EC_STATUS_IBF 0x02u
-#define EC_CMD_READ   0x80u
-#define EC_CMD_WRITE  0x81u
-#define EC_TIMEOUT_NS 20000000ULL
+#define EC_STATUS_OBF     0x01u
+#define EC_STATUS_IBF     0x02u
+#define EC_STATUS_SCI_EVT 0x20u
+#define EC_CMD_READ       0x80u
+#define EC_CMD_WRITE      0x81u
+#define EC_CMD_QUERY      0x84u
+#define EC_TIMEOUT_NS     20000000ULL
+#define EC_QUERY_TIMEOUT_NS 2000000ULL
 
 struct ec_state {
     uacpi_handle data_io;
     uacpi_handle cmd_io;
-    uint32_t attached; /* 0 = none, 1 = ECDT, 2 = PNP0C09 */
+    volatile uint32_t lock;
+    volatile uint32_t attached; /* 0 = none, 1 = ECDT, 2 = PNP0C09 */
     uint32_t reads;
     uint32_t writes;
     uint32_t errors;
 };
 static struct ec_state g_ec;
+
+static int ec_trylock(struct ec_state *ec)
+{
+    return __atomic_exchange_n(&ec->lock, 1u, __ATOMIC_ACQUIRE) == 0u;
+}
+
+static int ec_lock(struct ec_state *ec)
+{
+    uint64_t start = uacpi_kernel_get_nanoseconds_since_boot();
+    while (!ec_trylock(ec)) {
+        if (uacpi_kernel_get_nanoseconds_since_boot() - start >= EC_TIMEOUT_NS) return 0;
+        uacpi_kernel_stall(10);
+    }
+    return 1;
+}
+
+static void ec_unlock(struct ec_state *ec)
+{
+    __atomic_store_n(&ec->lock, 0u, __ATOMIC_RELEASE);
+}
 
 static int ec_wait_ibf_clear(struct ec_state *ec)
 {
@@ -106,26 +130,82 @@ static uacpi_status ec_region_handler(uacpi_region_op op, uacpi_handle op_data)
         return UACPI_STATUS_UNIMPLEMENTED;
     uacpi_region_rw_data *rw = op_data;
     struct ec_state *ec = rw->handler_context;
-    if (!ec || !ec->attached || rw->byte_width == 0 || rw->byte_width > 8 ||
+    if (!ec || !__atomic_load_n(&ec->attached, __ATOMIC_ACQUIRE) || rw->byte_width == 0 || rw->byte_width > 8 ||
         rw->offset > 255 || rw->offset + rw->byte_width > 256)
         return UACPI_STATUS_INVALID_ARGUMENT;
+    if (!ec_lock(ec)) { ec->errors++; return UACPI_STATUS_TIMEOUT; }
     if (op == UACPI_REGION_OP_READ) {
         uint64_t value = 0;
         for (unsigned i = 0; i < rw->byte_width; i++) {
             uint8_t b = 0;
             uacpi_status s = ec_read_byte(ec, (uint8_t)(rw->offset + i), &b);
-            if (s != UACPI_STATUS_OK) { ec->errors++; return s; }
+            if (s != UACPI_STATUS_OK) { ec->errors++; ec_unlock(ec); return s; }
             value |= ((uint64_t)b) << (i * 8);
         }
         rw->value = value;
+        ec_unlock(ec);
         return UACPI_STATUS_OK;
     }
     for (unsigned i = 0; i < rw->byte_width; i++) {
         uint8_t b = (uint8_t)((rw->value >> (i * 8)) & 0xffu);
         uacpi_status s = ec_write_byte(ec, (uint8_t)(rw->offset + i), b);
-        if (s != UACPI_STATUS_OK) { ec->errors++; return s; }
+        if (s != UACPI_STATUS_OK) { ec->errors++; ec_unlock(ec); return s; }
     }
+    ec_unlock(ec);
     return UACPI_STATUS_OK;
+}
+
+uint32_t aluminos_uacpi_ec_status(void)
+{
+    if (!__atomic_load_n(&g_ec.attached, __ATOMIC_ACQUIRE))
+        return 0u;
+    if (!ec_trylock(&g_ec))
+        return 0x100u;
+    uint8_t status = 0xffu;
+    uacpi_status s = uacpi_kernel_io_read8(g_ec.cmd_io, 0, &status);
+    ec_unlock(&g_ec);
+    if (s != UACPI_STATUS_OK)
+        return 0x100u;
+    return 0x100u | (uint32_t)status;
+}
+
+int32_t aluminos_uacpi_poll_ec_query(void)
+{
+    if (!__atomic_load_n(&g_ec.attached, __ATOMIC_ACQUIRE))
+        return -1;
+    if (!ec_trylock(&g_ec))
+        return -1;
+    uint8_t st = 0xffu;
+    if (uacpi_kernel_io_read8(g_ec.cmd_io, 0, &st) != UACPI_STATUS_OK ||
+        st == 0xffu || (st & EC_STATUS_SCI_EVT) == 0u || (st & EC_STATUS_IBF) != 0u) {
+        ec_unlock(&g_ec);
+        return -1;
+    }
+    if ((st & EC_STATUS_OBF) != 0u)
+        ec_drain_obf(&g_ec);
+    if (!ec_wait_ibf_clear(&g_ec) ||
+        uacpi_kernel_io_write8(g_ec.cmd_io, 0, EC_CMD_QUERY) != UACPI_STATUS_OK) {
+        ec_unlock(&g_ec);
+        return -1;
+    }
+    uint64_t start = uacpi_kernel_get_nanoseconds_since_boot();
+    int32_t result = -1;
+    for (;;) {
+        uint8_t cur = 0xffu;
+        if (uacpi_kernel_io_read8(g_ec.cmd_io, 0, &cur) != UACPI_STATUS_OK || cur == 0xffu)
+            break;
+        if ((cur & EC_STATUS_OBF) != 0u) {
+            uint8_t q = 0u;
+            if (uacpi_kernel_io_read8(g_ec.data_io, 0, &q) == UACPI_STATUS_OK && q != 0u)
+                result = (int32_t)q;
+            break;
+        }
+        if (uacpi_kernel_get_nanoseconds_since_boot() - start >= EC_QUERY_TIMEOUT_NS)
+            break;
+        uacpi_kernel_stall(10);
+    }
+    ec_unlock(&g_ec);
+    return result;
 }
 
 static int ec_attach(uacpi_namespace_node *node, uint64_t data_port, uint64_t cmd_port, uint32_t source)
@@ -142,11 +222,11 @@ static int ec_attach(uacpi_namespace_node *node, uint64_t data_port, uint64_t cm
     }
     g_ec.data_io = data_io;
     g_ec.cmd_io = cmd_io;
-    g_ec.attached = source;
+    __atomic_store_n(&g_ec.attached, source, __ATOMIC_RELEASE);
     uacpi_namespace_node *target = node ? node : uacpi_namespace_root();
     if (uacpi_install_address_space_handler(
             target, UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER, ec_region_handler, &g_ec) != UACPI_STATUS_OK) {
-        g_ec.attached = 0;
+        __atomic_store_n(&g_ec.attached, 0u, __ATOMIC_RELEASE);
         g_ec.data_io = UACPI_NULL;
         g_ec.cmd_io = UACPI_NULL;
         uacpi_kernel_io_unmap(cmd_io);
@@ -325,6 +405,194 @@ void aluminos_uacpi_sample_power(struct native_power *out)
     out->ec_errors = g_ec.errors;
 }
 
+/* ThinkPad ACPI DYTC (Dynamic Thermal Control) platform profile interface. */
+#define DYTC_CMD_QUERY           0u
+#define DYTC_CMD_SET             1u
+#define DYTC_CMD_GET             2u
+#define DYTC_CMD_FUNC_CAP        3u
+#define DYTC_CMD_RESET           0x1ffu
+
+#define DYTC_QUERY_ENABLE_BIT    8u
+#define DYTC_QUERY_REV_BIT       28u
+#define DYTC_FC_MMC              27u
+#define DYTC_FC_PSC              29u
+#define DYTC_FC_AMT              31u
+
+#define DYTC_GET_FUNCTION_BIT    8u
+#define DYTC_SET_FUNCTION_BIT    12u
+#define DYTC_SET_MODE_BIT        16u
+#define DYTC_SET_VALID_BIT       20u
+
+#define DYTC_FUNCTION_CQL        1u
+#define DYTC_FUNCTION_MMC        11u
+#define DYTC_FUNCTION_PSC        13u
+#define DYTC_FUNCTION_AMT        15u
+
+#define DYTC_MODE_AMT_ENABLE     0x1u
+#define DYTC_MODE_AMT_DISABLE    0xFu
+
+#define DYTC_MODE_MMC_PERFORM    2u
+#define DYTC_MODE_MMC_LOWPOWER   3u
+#define DYTC_MODE_MMC_BALANCE    0xFu
+
+#define DYTC_MODE_PSC_LOWPOWER   3u
+#define DYTC_MODE_PSC_BALANCE    5u
+#define DYTC_MODE_PSC_PERFORM    7u
+
+#define DYTC_MODE_PSCV9_LOWPOWER 1u
+#define DYTC_MODE_PSCV9_BALANCE  3u
+#define DYTC_MODE_PSCV9_PERFORM  4u
+
+#define DYTC_SET_COMMAND(func, mode, on) \
+    (DYTC_CMD_SET | ((uint32_t)(func) << DYTC_SET_FUNCTION_BIT) | \
+     ((uint32_t)(mode) << DYTC_SET_MODE_BIT) | \
+     ((uint32_t)(on) << DYTC_SET_VALID_BIT))
+
+struct dytc_state {
+    uacpi_namespace_node *hkey;
+    uint32_t version;
+    uint32_t caps;
+    uint32_t mode_kind; /* 0 = none, 1 = MMC, 2 = PSC */
+    uint32_t last_profile;
+    uint32_t last_output;
+    uint32_t diag_stage;
+    volatile uint32_t ready;
+};
+static struct dytc_state g_dytc;
+
+static uacpi_status dytc_eval(uacpi_namespace_node *node, uint32_t cmd, uint32_t *out)
+{
+    uacpi_object *arg = uacpi_object_create_integer((uacpi_u64)cmd);
+    if (!arg) return UACPI_STATUS_OUT_OF_MEMORY;
+    uacpi_object_array args = { .objects = &arg, .count = 1 };
+    uacpi_u64 val = 0;
+    uacpi_status s = uacpi_eval_integer(node, "DYTC", &args, &val);
+    uacpi_object_unref(arg);
+    if (s == UACPI_STATUS_OK && out) *out = (uint32_t)val;
+    return s;
+}
+
+static uacpi_iteration_decision discover_dytc_device(void *user, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+    (void)user; (void)depth;
+    if (g_dytc.hkey) return UACPI_ITERATION_DECISION_BREAK;
+    uacpi_namespace_node *dytc_node = UACPI_NULL;
+    if (uacpi_namespace_node_find(node, "DYTC", &dytc_node) == UACPI_STATUS_OK) {
+        g_dytc.hkey = node;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static void init_dytc_platform_profile(void)
+{
+    static const char *const hids[] = { "LEN0268", "LEN0068", "IBM0068" };
+    for (unsigned i = 0; i < 3 && !g_dytc.hkey; i++) {
+        uacpi_find_devices(hids[i], discover_dytc_device, UACPI_NULL);
+    }
+    if (!g_dytc.hkey) {
+        uacpi_namespace_node *fallback = UACPI_NULL;
+        uacpi_namespace_node *dytc_node = UACPI_NULL;
+        if (uacpi_namespace_node_find(UACPI_NULL, "\\_SB.PC00.LPCB.EC__.HKEY", &fallback) == UACPI_STATUS_OK &&
+            uacpi_namespace_node_find(fallback, "DYTC", &dytc_node) == UACPI_STATUS_OK) {
+            g_dytc.hkey = fallback;
+        }
+    }
+    if (!g_dytc.hkey) { g_dytc.diag_stage = 1u; return; }
+    uint32_t query = 0;
+    uacpi_status qs = dytc_eval(g_dytc.hkey, DYTC_CMD_QUERY, &query);
+    if (qs != UACPI_STATUS_OK) { g_dytc.diag_stage = 2u; g_dytc.last_output = (uint32_t)qs; return; }
+    if ((query & (1u << DYTC_QUERY_ENABLE_BIT)) == 0u) { g_dytc.diag_stage = 3u; g_dytc.last_output = query; return; }
+    uint32_t version = (query >> DYTC_QUERY_REV_BIT) & 0xFu;
+    if (version < 5u) { g_dytc.diag_stage = 4u; g_dytc.last_output = query; return; }
+    uint32_t caps = 0;
+    uacpi_status cs = dytc_eval(g_dytc.hkey, DYTC_CMD_FUNC_CAP, &caps);
+    if (cs != UACPI_STATUS_OK) { g_dytc.diag_stage = 5u; g_dytc.last_output = (uint32_t)cs; return; }
+    uint32_t mode_kind = 0;
+    if (caps & (1u << DYTC_FC_MMC)) mode_kind = 1u;
+    else if (caps & (1u << DYTC_FC_PSC)) mode_kind = 2u;
+    else { g_dytc.diag_stage = 6u; g_dytc.last_output = caps; return; }
+    g_dytc.version = version;
+    g_dytc.caps = caps;
+    g_dytc.mode_kind = mode_kind;
+    g_dytc.last_profile = 1u;
+    g_dytc.last_output = caps;
+    g_dytc.diag_stage = 0u;
+    __atomic_store_n(&g_dytc.ready, 1u, __ATOMIC_RELEASE);
+}
+
+static uacpi_status dytc_cql_command(uint32_t cmd, uint32_t *out)
+{
+    uint32_t cur = 0, dummy = 0;
+    uacpi_status s = dytc_eval(g_dytc.hkey, DYTC_CMD_GET, &cur);
+    if (s != UACPI_STATUS_OK) return s;
+    uint32_t cur_func = (cur >> DYTC_GET_FUNCTION_BIT) & 0xFu;
+    if (cur_func == DYTC_FUNCTION_CQL) {
+        s = dytc_eval(g_dytc.hkey, DYTC_SET_COMMAND(DYTC_FUNCTION_CQL, DYTC_MODE_MMC_BALANCE, 0u), &dummy);
+        if (s != UACPI_STATUS_OK) return s;
+    }
+    uacpi_status cmd_s = dytc_eval(g_dytc.hkey, cmd, out);
+    if (cur_func == DYTC_FUNCTION_CQL) {
+        (void)dytc_eval(g_dytc.hkey, DYTC_SET_COMMAND(DYTC_FUNCTION_CQL, DYTC_MODE_MMC_BALANCE, 1u), &dummy);
+    }
+    return cmd_s;
+}
+
+uint64_t aluminos_uacpi_dytc_info(void)
+{
+    if (!__atomic_load_n(&g_dytc.ready, __ATOMIC_ACQUIRE)) {
+        return ((uint64_t)(g_dytc.diag_stage & 0xFu) << 12)
+            | ((uint64_t)g_dytc.last_output << 32);
+    }
+    return 1ULL
+        | ((uint64_t)(g_dytc.version & 0xFu) << 4)
+        | ((uint64_t)(g_dytc.mode_kind & 0xFu) << 8)
+        | ((uint64_t)(g_dytc.last_profile & 0xFu) << 12)
+        | ((uint64_t)g_dytc.last_output << 32);
+}
+
+uint64_t aluminos_uacpi_set_platform_profile(uint8_t profile)
+{
+    if (!__atomic_load_n(&g_dytc.ready, __ATOMIC_ACQUIRE) || profile > 2u)
+        return 0u;
+    uint32_t out = 0, dummy = 0;
+    uacpi_status s = UACPI_STATUS_UNIMPLEMENTED;
+    if (g_dytc.mode_kind == 1u) {
+        if (profile == 1u) {
+            s = dytc_cql_command(DYTC_CMD_RESET, &out);
+        } else {
+            uint32_t mode = profile == 2u ? DYTC_MODE_MMC_PERFORM : DYTC_MODE_MMC_LOWPOWER;
+            s = dytc_cql_command(DYTC_SET_COMMAND(DYTC_FUNCTION_MMC, mode, 1u), &out);
+        }
+    } else if (g_dytc.mode_kind == 2u) {
+        uint32_t mode = 0;
+        if (g_dytc.version >= 9u) {
+            mode = profile == 0u ? DYTC_MODE_PSCV9_LOWPOWER
+                 : (profile == 2u ? DYTC_MODE_PSCV9_PERFORM : DYTC_MODE_PSCV9_BALANCE);
+        } else {
+            mode = profile == 0u ? DYTC_MODE_PSC_LOWPOWER
+                 : (profile == 2u ? DYTC_MODE_PSC_PERFORM : DYTC_MODE_PSC_BALANCE);
+        }
+        s = dytc_eval(g_dytc.hkey, DYTC_SET_COMMAND(DYTC_FUNCTION_PSC, mode, 1u), &out);
+        if (s == UACPI_STATUS_OK && (g_dytc.caps & (1u << DYTC_FC_AMT))) {
+            uint32_t amt_cmd = profile == 1u
+                ? DYTC_SET_COMMAND(DYTC_FUNCTION_AMT, DYTC_MODE_AMT_ENABLE, 1u)
+                : DYTC_SET_COMMAND(DYTC_FUNCTION_AMT, DYTC_MODE_AMT_DISABLE, 0u);
+            (void)dytc_eval(g_dytc.hkey, amt_cmd, &dummy);
+        }
+    }
+    if (s == UACPI_STATUS_OK) {
+        g_dytc.last_profile = profile;
+        g_dytc.last_output = out;
+    }
+    uint64_t code = s == UACPI_STATUS_OK ? 1ULL : 2ULL;
+    return code
+        | ((uint64_t)(g_dytc.version & 0xFu) << 4)
+        | ((uint64_t)(g_dytc.mode_kind & 0xFu) << 8)
+        | ((uint64_t)(profile & 0xFu) << 12)
+        | ((uint64_t)out << 32);
+}
+
 int aluminos_uacpi_start(void)
 {
     uacpi_status s = uacpi_initialize(UACPI_FLAG_BAD_CSUM_FATAL |
@@ -333,7 +601,11 @@ int aluminos_uacpi_start(void)
     s = uacpi_namespace_load();
     if (s != UACPI_STATUS_OK) return s;
     init_embedded_controller();
-    return uacpi_namespace_initialize();
+    s = uacpi_namespace_initialize();
+    if (s == UACPI_STATUS_OK) {
+        init_dytc_platform_profile();
+    }
+    return s;
 }
 
 #define CRS_WINDOW_LIMIT 32

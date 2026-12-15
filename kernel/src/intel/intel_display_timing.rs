@@ -268,6 +268,8 @@ pub fn dp_modes(modes: impl IntoIterator<Item=Timing>, preferred: Option<Timing>
 
 // First linear XRGB8888 surface for the qualified HDMI panel. The boot GGTT
 // installer validates its full interval against every retained GuC allocation.
+pub const CURSOR_GGTT: u32 = 0x0750_0000;
+pub const CURSOR_BYTES: usize = 64 * 64 * 4;
 pub const SCANOUT_GGTT: u32 = 0x0800_0000;
 pub const SECOND_SCANOUT_GGTT: u32 = 0x0900_0000;
 pub const SCANOUT_WIDTH: usize = 1920;
@@ -289,6 +291,45 @@ impl Timings {
 
     pub fn fits_scanout(self) -> bool {
         self.source == pair(SCANOUT_HEIGHT as u32, SCANOUT_WIDTH as u32)
+    }
+}
+
+/// Populate a 64x64 premultiplied ARGB8888 hardware cursor bitmap (crisp arrow
+/// with black outline, tip at (0,0), sized for HiDPI displays).
+pub fn initialize_cursor(bytes: &mut [u8]) {
+    assert_eq!(bytes.len(), CURSOR_BYTES);
+    bytes.fill(0);
+    // Arrow polygon: tip at (0, 0), left edge x=0 for y in 0..32,
+    // hypotenuse x <= y * 22 / 32, notch cut out below y=22 for x > (y-18)*2.
+    let inside = |x: i32, y: i32| -> bool {
+        if x < 0 || y < 0 || y >= 32 || x >= 24 {
+            return false;
+        }
+        if x * 32 > y * 22 {
+            return false;
+        }
+        if y < 22 {
+            return true;
+        }
+        // Bottom-left ear and diagonal tail.
+        let left_ear = x <= (31 - y) && y <= 30;
+        let tail = x >= 6 + (y - 22) / 2 && x <= 12 + (y - 22) / 2 && y <= 31;
+        left_ear || tail
+    };
+    for y in 0..64i32 {
+        for x in 0..64i32 {
+            let color: u32 = if inside(x, y) {
+                let border = !inside(x - 1, y)
+                    || !inside(x + 1, y)
+                    || !inside(x, y - 1)
+                    || !inside(x, y + 1);
+                if border { 0xff10_1010 } else { 0xffff_ffff }
+            } else {
+                0
+            };
+            let off = ((y as usize) * 64 + (x as usize)) * 4;
+            bytes[off..off + 4].copy_from_slice(&color.to_le_bytes());
+        }
     }
 }
 

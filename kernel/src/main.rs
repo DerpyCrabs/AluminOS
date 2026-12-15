@@ -1120,7 +1120,7 @@ fn initial_heap_growth(free_pages: u64, largest_pages: u64) -> usize {
     // while keeping each BootstrapHeap region <= 512 MiB so its bitmap/index
     // metadata stays within L3.
     if free_pages >= 16 * 1024 * PAGES_PER_MIB && largest_pages >= 768 * PAGES_PER_MIB {
-        1024 * MIB
+        2048 * MIB
     } else if free_pages >= 6 * 1024 * PAGES_PER_MIB && largest_pages >= 512 * PAGES_PER_MIB {
         256 * MIB
     } else {

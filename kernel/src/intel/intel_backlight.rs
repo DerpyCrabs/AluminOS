@@ -42,6 +42,21 @@ static BACKLIGHT_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static CURRENT_NITS: AtomicU32 = AtomicU32::new(DEFAULT_OLED_NITS);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
 static BACKLIGHT_GENERATION: AtomicU32 = AtomicU32::new(0);
+static STEP_UP_COUNT: AtomicU32 = AtomicU32::new(0);
+static STEP_DOWN_COUNT: AtomicU32 = AtomicU32::new(0);
+static APPLY_OK_COUNT: AtomicU32 = AtomicU32::new(0);
+static APPLY_ERR_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_ERR_CODE: AtomicU32 = AtomicU32::new(0);
+
+pub fn diagnostics() -> (u32, u32, u32, u32, u32) {
+    (
+        STEP_UP_COUNT.load(Ordering::Acquire),
+        STEP_DOWN_COUNT.load(Ordering::Acquire),
+        APPLY_OK_COUNT.load(Ordering::Acquire),
+        APPLY_ERR_COUNT.load(Ordering::Acquire),
+        LAST_ERR_CODE.load(Ordering::Acquire),
+    )
+}
 
 pub fn mark_available(nits: u32) {
     CURRENT_NITS.store(
@@ -52,6 +67,11 @@ pub fn mark_available(nits: u32) {
 }
 
 pub fn request_step(up: bool) {
+    if up {
+        STEP_UP_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        STEP_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     let _ = CURRENT_NITS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         Some(displayport::step_oled_nits(cur, up))
     });
@@ -67,6 +87,9 @@ pub fn percent() -> u8 {
     let nits = current_nits();
     let steps = displayport::OLED_STEPS_NITS;
     let idx = steps.iter().position(|&s| s >= nits).unwrap_or(steps.len() - 1);
+    if idx == 0 {
+        return 5;
+    }
     let max_idx = steps.len().saturating_sub(1).max(1);
     ((idx * 100 + max_idx / 2) / max_idx).min(100) as u8
 }
@@ -278,12 +301,28 @@ pub fn aux_a_exchange_at<B: Bus>(
     if !(1..=20).contains(&send.len()) || !(1..=20).contains(&recv.len()) {
         return Err(Error::Size);
     }
-    let before = bus.read(aux_ctl).map_err(Error::Io)?;
+    let mut before = bus.read(aux_ctl).map_err(Error::Io)?;
     if before == u32::MAX || before & POWER_REQUEST == 0 {
         return Err(Error::Unavailable(before));
     }
     if before & BUSY != 0 {
-        return Err(Error::Busy);
+        let wait_start = bus.now_ns();
+        for _ in 0..100_000 {
+            before = bus.read(aux_ctl).map_err(Error::Io)?;
+            if before == u32::MAX {
+                return Err(Error::Unavailable(aux_ctl));
+            }
+            if before & BUSY == 0 {
+                break;
+            }
+            if bus.now_ns().wrapping_sub(wait_start) >= 10_000_000 {
+                return Err(Error::Busy);
+            }
+            bus.relax();
+        }
+        if before & BUSY != 0 {
+            return Err(Error::Busy);
+        }
     }
     for (i, chunk) in send.chunks(4).enumerate() {
         let mut word = [0u8; 4];
@@ -371,7 +410,15 @@ pub fn enforce_default_edp_backlight_at<B: Bus>(
                     })
                 })
                 .ok();
-                let target_millinits = DEFAULT_OLED_NITS * 1000;
+                let target_millinits = match previous {
+                    Some(prev)
+                        if prev >= 5_000
+                            && prev <= displayport::OLED_MAX_NITS * 1000 =>
+                    {
+                        prev
+                    }
+                    _ => DEFAULT_OLED_NITS * 1000,
+                };
                 let applied = with_defer_retry(bus, |b| {
                     displayport::write_edp_luminance_millinits(target_millinits, |tx, rx| {
                         aux_a_exchange_at(b, aux_ctl, tx, rx)
@@ -541,18 +588,35 @@ pub fn service_pending(
     };
     let pci_id = (id_word >> 16) as u16;
     let aux_ctl = aux_ctl_for(pci_id);
-    if let Ok(applied) = device
-        .enable_memory()
-        .map_err(Error::Io)
-        .and_then(|()| {
-            let mut bus = BacklightBus::new(device, host);
-            super::intel_dmc::with_wakelock(&mut bus, pci_id == 0xb080, |bus| {
-                set_edp_backlight_nits_at(bus, aux_ctl, target)
-            })
-        })
-    {
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: Intel eDP backlight updated nits={applied}"
-        ));
+    // Memory decode is already enabled on the owned GPU; calling enable_memory()
+    // here would reject live bus-mastered DMA via dma_off().
+    let mut bus = BacklightBus::new(device, host);
+    match super::intel_dmc::with_wakelock(&mut bus, pci_id == 0xb080, |bus| {
+        set_edp_backlight_nits_at(bus, aux_ctl, target)
+    }) {
+        Ok(applied) => {
+            APPLY_OK_COUNT.fetch_add(1, Ordering::Relaxed);
+            LAST_ERR_CODE.store(0, Ordering::Release);
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: Intel eDP backlight updated nits={applied}"
+            ));
+        }
+        Err(error) => {
+            APPLY_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+            let code = match &error {
+                Error::Io(_) => 1,
+                Error::Unavailable(_) => 2,
+                Error::Busy => 3,
+                Error::Size => 4,
+                Error::Status(s) => 0x1000_0000 | (*s & 0x0fff_ffff),
+                Error::Timeout => 5,
+                Error::UnsupportedPanel => 6,
+                Error::Reply(_) => 7,
+            };
+            LAST_ERR_CODE.store(code, Ordering::Release);
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: Intel eDP backlight failed target={target} err={error:?}"
+            ));
+        }
     }
 }

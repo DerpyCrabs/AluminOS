@@ -1190,10 +1190,20 @@ pub(crate) mod native {
         /// Native whole-allocation virtual view; all POSIX policy stays outside Host.
         pub fn reserve_owned(&self, bytes: u64, alignment: u64) -> Result<crate::arch::memory::owned::OwnedReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
-            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            if !self.admission.shared_mapping_allowed(cpu) {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: reserve-owned-denied cpu={cpu} bytes={bytes} align={alignment}"
+                ));
+                return Err(HostError::Denied);
+            }
             // Finite VA admission failure is recoverable. Unexpected native
             // table failures already poison the independently owned service.
-            self.active.reserve(bytes, alignment).map_err(|_| HostError::Denied)
+            self.active.reserve(bytes, alignment).map_err(|error| {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: reserve-owned-err bytes={bytes} align={alignment} err={error:?}"
+                ));
+                HostError::Denied
+            })
         }
         pub fn reserve_owned_at(&self, address: u64, bytes: u64) -> Result<crate::arch::memory::owned::OwnedReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
@@ -1879,6 +1889,43 @@ pub(crate) mod native {
                     .copied().chain(window),
                 self.exclusions(),
             )?;
+            self.map_authorized_pages(active, physical, requested, pages, kind)
+        }
+        fn map_acpi_nvs(&mut self, active: &crate::arch::memory::host::HostMappings, physical: u64, bytes: usize) -> Result<NonZeroUsize> {
+            self.leases.available()?;
+            let requested = Span::new(physical, bytes as u64)?;
+            let pages = requested.pages()?;
+            let in_nvs = self.config.entries.iter().any(|e| {
+                e.type_ == limine::memmap::MEMMAP_ACPI_NVS
+                    && Span::new(e.base, e.length).is_ok_and(|r| r.contains(pages))
+            });
+            if !in_nvs {
+                return Err(HostError::Denied);
+            }
+            let image = Span::new(
+                self.config.image.physical,
+                self.config.image.virtual_end - self.config.image.virtual_start,
+            )?;
+            let excluded = image.overlaps(pages)
+                || self.config.excluded_devices.iter().any(|e| e.overlaps(pages))
+                || self.config.boot_framebuffer.is_some_and(|e| e.overlaps(pages))
+                || self.ecam.iter().flatten().any(|e| e.overlaps(pages))
+                || self.config.shared_firmware.as_ref().is_some_and(|owner| {
+                    let p = owner.pages();
+                    Span::new(p.facs_physical(), p.facs_byte_length() as u64)
+                        .and_then(|s| s.pages())
+                        .is_ok_and(|s| s.overlaps(pages))
+                })
+                || self.config.entries.iter().any(|e| {
+                    e.type_ != limine::memmap::MEMMAP_ACPI_NVS
+                        && Span::new(e.base, e.length).is_ok_and(|r| r.overlaps(pages))
+                });
+            if excluded {
+                return Err(HostError::Denied);
+            }
+            self.map_authorized_pages(active, physical, requested, pages, MemoryKind::Normal)
+        }
+        fn map_authorized_pages(&mut self, active: &crate::arch::memory::host::HostMappings, physical: u64, requested: Span, pages: Span, kind: MemoryKind) -> Result<NonZeroUsize> {
             let existing = self
                 .maps
                 .iter()
@@ -3022,7 +3069,11 @@ pub(crate) mod native {
                     return Err(HostError::Denied);
                 }
                 if s.claimed(Span::new(physical, bytes as u64)?) { return Err(HostError::Denied); }
-                let id = s.map(&self.active, physical, bytes)?;
+                let id = match s.map(&self.active, physical, bytes) {
+                    Ok(id) => id,
+                    Err(HostError::Denied) => s.map_acpi_nvs(&self.active, physical, bytes)?,
+                    Err(err) => return Err(err),
+                };
                 NonNull::new(s.leases.get(id)?.pointer as *mut u8).ok_or(HostError::Mapping)
             })
         }

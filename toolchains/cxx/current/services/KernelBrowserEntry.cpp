@@ -1636,7 +1636,7 @@ extern "C" void aluminos_shell_v1_notify(u64 id)
 
 static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 height,
     URL::URL url, Optional<String> html, AluminOSShell::InstallBindings installer,
-    AluminOSShell::ViewProfile const* profile,bool displayed, Optional<String> first_tab = {}, bool content_tab = false, u64 duplicate_source = 0, u64 parent = 0, u64 tab = 0, u64 navigation = 0, u64 inspected_tab = 0, bool private_window = false)
+    AluminOSShell::ViewProfile const* profile,bool displayed, Optional<String> first_tab = {}, bool content_tab = false, u64 duplicate_source = 0, u64 parent = 0, u64 tab = 0, u64 navigation = 0, u64 inspected_tab = 0, bool private_window = false, bool transparent = false)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || root->shared->stopping.load()) return {ALUMINOS_BROWSER_ENTRY_STATE,0};
@@ -1657,7 +1657,7 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     }
     RefPtr<NativeFrameCapture> capture;
     if (displayed) capture = capture_frame(id,width,height);
-    auto status = post_views([shared = root->shared,id,width,height,displayed,trusted_chrome,content_tab,duplicate_source,parent,tab,navigation,inspected_tab,private_window,first_tab = move(first_tab),url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
+    auto status = post_views([shared = root->shared,id,width,height,displayed,trusted_chrome,content_tab,duplicate_source,parent,tab,navigation,inspected_tab,private_window,transparent,first_tab = move(first_tab),url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
         RefPtr<NativeStorageProfile> storage;
         if (descriptor.has_value()) {
             auto selected = views.storage_profile(descriptor->identity);
@@ -1709,6 +1709,8 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
         if (trusted_chrome) {
             view->browser_window_profile = storage ? storage : views.browser_profile();
             DerpBirdController::attach(views,*view,id,view->browser_window_profile,first_tab.has_value() ? first_tab->bytes_as_string_view() : "about:newtab"sv);
+        } else if (transparent) {
+            view->set_transparent_background(true);
         }
         if (capture && view->configure_frame(capture.release_nonnull()).is_error()) { shared->stopping.store(true); return; }
         if (descriptor.has_value()) {
@@ -1845,7 +1847,8 @@ u32 AluminOSShell::open_applet_surface(u64 view, u32 width, u32 height, u32 max_
     }
     auto url = URL::Parser::basic_parse(address);
     if (!url.has_value()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    return open_application_document(view, width, height, url.release_value(), {}, installer, nullptr, true).status;
+    bool transparent = menu.is_one_of("audio-osd"sv, "toast"sv);
+    return open_application_document(view, width, height, url.release_value(), {}, installer, nullptr, true, {}, false, 0, 0, 0, 0, 0, false, transparent).status;
 }
 u32 AluminOSShell::open_desktop_surface(u64 view, u32 width, u32 height,
     u64 output, Optional<u64> group, InstallBindings installer)

@@ -47,7 +47,7 @@ const _:()={
 };
 struct Seat{keys:crate::shutdown_chord::Keys,shutdown:bool,desktop:Option<aluminos_desktop::Desktop>}
 impl InputSink for Seat{
-    fn batch(&mut self,events:&[Event]){if let Some(desktop)=&mut self.desktop {desktop.batch(events);}for event in events{crate::intel_backlight::observe_event(*event);self.shutdown|=self.keys.observe(*event);}}
+    fn batch(&mut self,events:&[Event]){if let Some(desktop)=&mut self.desktop {desktop.batch(events);}for event in events{self.shutdown|=self.keys.observe(*event);}}
 }
 fn check(status:i32,stage:&str){if status!=0{
     crate::application_runtime::output(alloc::format!("AluminOS: Intel C owner stage={stage} status={status}\n").as_bytes());
@@ -423,6 +423,8 @@ pub(crate) struct BrowserRenderer {
 
 static CRC_REQUEST:core::sync::atomic::AtomicBool=core::sync::atomic::AtomicBool::new(false);
 pub(crate) fn sample_display() {CRC_REQUEST.store(true,core::sync::atomic::Ordering::Release);}
+pub(crate) fn crc_requested() -> bool {CRC_REQUEST.load(core::sync::atomic::Ordering::Acquire)}
+pub(crate) fn clear_crc_request() {CRC_REQUEST.store(false,core::sync::atomic::Ordering::Release);}
 
 impl BrowserRenderer {
     pub(crate) fn service_power_sample(&mut self) {
@@ -472,7 +474,7 @@ impl BrowserRenderer {
             unsafe {check(aluminos_anv_session_add_output(session,mode.mode.width,mode.mode.height),"Intel compositor output");}
             slot_count+=2;
         }
-        let outputs=(0..slot_count).map(|slot|{
+        let outputs: Vec<(u64, u32)> = (0..slot_count).map(|slot|{
             let address=unsafe{aluminos_anv_session_output_address(session,slot)};
             graphics.scene_provider(|p| {
                 p.scanout_mapping(address,true).expect("Intel compositor GGTT mapping");
@@ -587,7 +589,9 @@ impl BrowserRenderer {
             }
         }
         if stamp.is_some() {
-            if index==0 { self.scanout.display.lock().desktop_presented(address,self.output_pitch); }
+            if index==0 {
+                self.scanout.display.lock().desktop_presented(address,self.output_pitch);
+            }
             *pending=None;
         }
         Ok(stamp)

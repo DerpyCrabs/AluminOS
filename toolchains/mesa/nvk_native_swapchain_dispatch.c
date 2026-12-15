@@ -105,7 +105,8 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_CreateSwapchainKHR(VkDevice device,const VkSw
    /* One scanned image plus two producer slots preserves CPU/GPU overlap.
     * minImageCount is a lower bound; enumeration reports the actual backing. */
    uint32_t preferred=s->consumer.create_image ? 3 : 0;
-   if (preferred && s->consumer.submit_region && info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR) preferred=4;
+   if (preferred && (info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR ||
+                     info->presentMode==VK_PRESENT_MODE_MAILBOX_KHR)) preferred=4;
    struct aluminos_wsi_chain_ops ops={s,preferred,create_image,destroy_image,submit_image,poll_image,signal_acquire};
    result=aluminos_wsi_chain_create(instance,info,&ops,alloc,&s->chain);
    if (result!=VK_SUCCESS) goto disconnect;

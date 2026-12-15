@@ -36,7 +36,7 @@ static uint32_t create(struct anv_device *device,
    const uint32_t supported = ANV_BO_ALLOC_32BIT_ADDRESS | ANV_BO_ALLOC_MAPPED |
       ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_CAPTURE | ANV_BO_ALLOC_FIXED_ADDRESS |
       ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS | ANV_BO_ALLOC_AUX_TT_ALIGNED |
-      ANV_BO_ALLOC_AUX_CCS |
+      ANV_BO_ALLOC_AUX_CCS | ANV_BO_ALLOC_SCANOUT |
       ANV_BO_ALLOC_NO_LOCAL_MEM | ANV_BO_ALLOC_DESCRIPTOR_POOL | ANV_BO_ALLOC_HOST_CACHED |
       ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL | ANV_BO_ALLOC_INTERNAL | ANV_BO_ALLOC_SLAB_PARENT |
       ANV_BO_ALLOC_NULL_INITIALIZED_HEAP;
@@ -45,9 +45,12 @@ static uint32_t create(struct anv_device *device,
       return 0;
    uint32_t handle = 0;
    /* Pure DEVICE_LOCAL allocations (including dynamic_visible type 3) are never
-    * CPU-mapped and stay on PAT[0] instead of consuming the finite WC pool. */
+    * CPU-mapped and stay on PAT[0] instead of consuming the finite WC pool.
+    * Direct display scanout surfaces use PAT[2] (L3/L4 UC) so Xe2/Xe3 display
+    * engines observe GPU writes directly from DRAM without stale L4 cache. */
    const uint32_t host_wc = ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_MAPPED;
-   uint8_t pat = (flags & ANV_BO_ALLOC_HOST_CACHED) ? 3 : ((flags & host_wc) ? 1 : 0);
+   uint8_t pat = (flags & ANV_BO_ALLOC_SCANOUT) ? 2 :
+                 (flags & ANV_BO_ALLOC_HOST_CACHED) ? 3 : ((flags & host_wc) ? 1 : 0);
    enum anv_native_status status = aluminos_anv_memory_allocate(owner(device), bytes, pat, &handle, actual);
    if (pat == 1 && status == ANV_NATIVE_NOMEM) {
       status = aluminos_anv_memory_allocate(owner(device), bytes, 3, &handle, actual);

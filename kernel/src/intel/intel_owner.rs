@@ -89,6 +89,7 @@ pub(super) struct Record {
     tag:u64,
     va:[Option<ImVa>;2],
     scanout:Option<ImVa>,
+    scanout_dpt:Option<Buffer>,
 }
 impl Record {
     fn unbound(&mut self)->bool {
@@ -509,32 +510,130 @@ impl<'a> Provider<'a>{
         if token == 0 {return Err(NOMEM);}
         self.records.try_reserve(1).map_err(|_| NOMEM)?;
         self.records.push(Record {token, pat:source.pat, buffer:source.buffer.clone(),
-            writable:false, address:None, tag:source.tag,va:[None;2],scanout:None});
+            writable:false, address:None, tag:source.tag,va:[None;2],scanout:None,scanout_dpt:None});
         self.next_token=token.checked_add(1).unwrap_or(0);
         Ok(token)
     }
     pub fn scanout_address(&self,address:u64)->Option<u32> {
         self.records.iter().find(|r|r.address==Some(address))?.scanout.map(|v|v.base as u32)
     }
-    /// Stable GGTT address for a dedicated ANV scanout allocation. Slots above
+    pub fn scanout_cpu_range(&self,address:u64)->Option<(usize,usize)> {
+        let record=self.records.iter().find(|r|r.address==Some(address))?;
+        Some((record.buffer.virtual_base(), record.buffer.len()))
+    }
+    pub fn service_backlight(&self) {
+        crate::intel_backlight::service_pending(self.device, self.host);
+    }
+    /// Flush Xe2/Xe3 L2/fabric cache to DRAM (`XE2_GLOBAL_INVAL = 0xb404`,
+    /// matching Linux `xe_device_l2_flush`) before Display 30 scans out a
+    /// newly rendered Tile4 swapchain image. Reuses the retained render wake
+    /// when held so active 120 Hz flips add no forcewake handshake overhead.
+    pub fn flush_l2_for_display(&mut self) {
+        if !crate::intel_gpu::is_panther_lake(self.memory.pci_id) {
+            return;
+        }
+        let mut bus = Registers {
+            device: self.device,
+            window: None,
+            base: 0,
+            pending_reads: 0,
+            host: self.host,
+        };
+        let _ = gt::RenderWake::with(self.wake.as_ref(), &mut bus, |regs| {
+            let _ = regs.write(0xb404, 1);
+            let start = regs.now_ns();
+            while regs.read(0xb404).unwrap_or(0) & 1 != 0
+                && regs.now_ns().wrapping_sub(start) < 2_000_000
+            {
+                regs.relax();
+            }
+            Ok(())
+        });
+    }
+    /// Stable GGTT address for a dedicated ANV linear scanout allocation. Slots above
     /// the boot mappings permit old and replacement swapchains to coexist.
     pub fn scanout_mapping(&mut self,address:u64,install:bool)->Result<(),i32> {
+        self.scanout_mapping_mode(address, install, false, 0)
+    }
+    /// Stable GGTT address for a dedicated ANV Tile4 scanout allocation.
+    /// On Display 30 (Xe3LPD / Panther Lake), tiled planes always translate
+    /// `PLANE_SURF` through a 1-level Display Page Table (DPT) in GGTT with
+    /// power-of-two (POT) tile-row stride padding (`dst_tiles = max(src_tiles, 8).next_power_of_two()`),
+    /// matching Linux `intel_fb_needs_pot_stride_remap`. Linear planes and
+    /// Display 14 (with `PLANE_CHICKEN_DISABLE_DPT`) scan GGTT directly.
+    pub fn scanout_mapping_tiled(&mut self,address:u64,install:bool,pitch:u32)->Result<(),i32> {
+        let use_dpt = crate::intel_gpu::is_panther_lake(self.memory.pci_id);
+        self.scanout_mapping_mode(address, install, use_dpt, pitch)
+    }
+    fn scanout_mapping_mode(&mut self,address:u64,install:bool,use_dpt:bool,pitch:u32)->Result<(),i32> {
         if self.lost || !self.memory.ledger.running() {return Err(LOST);}
         let index=self.records.iter().position(|r|r.address==Some(address)).ok_or(INVALID)?;
         let record=&self.records[index];
         let bytes=record.buffer.len() as u64;
         if bytes==0 || bytes%ggtt::PAGE!=0 {return Err(INVALID);}
+        let fb_dma=record.buffer.address().get();
         let tag=record.tag;
-        let lease=if install {
+        let memory=&mut self.memory;
+        let mut new_dpt: Option<Buffer> = None;
+        let (lease, map_dma, map_bytes) = if install {
             if record.scanout.is_some(){return Err(BUSY);}
-            self.memory.ledger.scanout(record.token,bytes).ok_or(NOMEM)?
+            if use_dpt {
+                let fb_pages = bytes / ggtt::PAGE;
+                let (src_tiles, dst_tiles, tiles_y) = if pitch != 0 && pitch % 128 == 0 {
+                    let s = u64::from(pitch / 128);
+                    let d = s.max(8).next_power_of_two();
+                    (s, d, fb_pages.div_ceil(s))
+                } else {
+                    (fb_pages, fb_pages, 1)
+                };
+                let dpt_entries = tiles_y.checked_mul(dst_tiles).ok_or(INVALID)?;
+                let dpt_bytes = (dpt_entries.checked_mul(8).ok_or(INVALID)?).next_multiple_of(ggtt::PAGE);
+                let dpt_pages = dpt_bytes / ggtt::PAGE;
+                let dpt_alloc = memory.frames.allocate_wc(dpt_pages).map_err(|_| NOMEM)?;
+                let mut dpt_cpu = memory.domain.map_owned(dpt_alloc, dma::Direction::Bidirectional, (1 << 40) - 1)
+                    .map_err(|_| INVALID)?;
+                let scratch_pte = ggtt::system_pte(memory.scratch.address().get(), 2).map_err(|_| INVALID)?;
+                let table = dpt_cpu.as_bytes_mut();
+                for (i, slot) in table.chunks_exact_mut(8).enumerate() {
+                    let idx = i as u64;
+                    let pte = if idx < dpt_entries {
+                        let row = idx / dst_tiles;
+                        let col = idx % dst_tiles;
+                        if col < src_tiles {
+                            let src_page = row * src_tiles + col;
+                            if src_page < fb_pages {
+                                ggtt::system_pte(fb_dma + src_page * ggtt::PAGE, 2).map_err(|_| INVALID)?
+                            } else {
+                                scratch_pte
+                            }
+                        } else {
+                            scratch_pte
+                        }
+                    } else {
+                        scratch_pte
+                    };
+                    slot.copy_from_slice(&pte.to_le_bytes());
+                }
+                let dpt_dev = dpt_cpu.publish();
+                let dpt_dma = dpt_dev.address().get();
+                let lease = memory.ledger.scanout(record.token, dpt_bytes).ok_or(NOMEM)?;
+                new_dpt = Some(dpt_dev);
+                (lease, dpt_dma, dpt_bytes)
+            } else {
+                let lease = memory.ledger.scanout(record.token, bytes).ok_or(NOMEM)?;
+                (lease, fb_dma, bytes)
+            }
         } else {
-            if self.memory.ledger.pinned(tag){return Err(BUSY);}
-            record.scanout.ok_or(INVALID)?
+            if memory.ledger.pinned(tag){return Err(BUSY);}
+            let lease = record.scanout.ok_or(INVALID)?;
+            let (dma, len) = match &record.scanout_dpt {
+                Some(dpt) => (dpt.address().get(), dpt.len() as u64),
+                None => (fb_dma, bytes),
+            };
+            (lease, dma, len)
         };
         let base=lease.base as u32;
-        let mapping=ggtt::Mapping{gpu:u64::from(base),dma:record.buffer.address().get(),bytes,pat:2};
-        let memory=&mut self.memory;
+        let mapping=ggtt::Mapping{gpu:u64::from(base),dma:map_dma,bytes:map_bytes,pat:2};
         let scratch=(!install).then(||memory.scratch.address().get());
         let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
         // GGTT programming needs the GT awake. Reuse the retained wake lease
@@ -548,6 +647,9 @@ impl<'a> Provider<'a>{
                 ggtt::InstallError::Layout(_)=>Error::Io(HostError::Denied),
                 ggtt::InstallError::Io(f)=>Error::Wake(gt::Error::Io(f)),
             })?;
+            // Match Linux xe_ggtt_invalidate() on Xe2/Xe3: blind MMIO read of
+            // VF_CAP_REG (0x1901f8) acts as a posted-write barrier before TLB invalidation.
+            let _ = bus.read(0x1901f8);
             let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
             let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
             gt::RenderWake::with(active_wake,&mut bus,|regs|{
@@ -570,6 +672,7 @@ impl<'a> Provider<'a>{
             else {memory.ledger.untrack(base,tag) && bridge::im_va_release(lease,true)};
         if !ok{return Err(self.fail(HostError::Denied.into()));}
         self.records[index].scanout=install.then_some(lease);
+        self.records[index].scanout_dpt=if install { new_dpt } else { None };
         Ok(())
     }
     fn rebuild_tree(&mut self, mappings: &[crate::intel_ppgtt::Mapping], zero: Option<crate::intel_ppgtt::ZeroRange>) -> i32 {
@@ -657,19 +760,60 @@ impl<'a> Provider<'a>{
             Err(e) => self.fail(e),
         }
     }
+    /// Mark a tracked scanout surface as handed off to the presenter after its
+    /// render fence has been queued, so subsequent frames' conservative backing
+    /// pins do not block its flip in `gpu_fence`.
+    pub fn scanout_queue(&mut self, address: u64) -> Result<(), i32> {
+        if self.lost || !self.memory.ledger.running() {
+            return Err(LOST);
+        }
+        let base = self.scanout_address(address).ok_or(INVALID)?;
+        if !self.memory.ledger.queue_present(base) {
+            return Err(BUSY);
+        }
+        Ok(())
+    }
+    /// Clear the presenter handoff pin on a superseded Mailbox frame after its
+    /// render fence has retired without ever flipping to hardware.
+    pub fn scanout_unqueue(&mut self, address: u64) -> Result<(), i32> {
+        if self.lost || !self.memory.ledger.running() {
+            return Err(LOST);
+        }
+        let base = self.scanout_address(address).ok_or(INVALID)?;
+        if !self.memory.ledger.unqueue_present(base) {
+            return Err(BUSY);
+        }
+        Ok(())
+    }
+    /// Fallback full RCS drain if a direct-scanout surface was presented without
+    /// a prior presenter handoff or before its own fence retired in `gpu_fence`.
+    pub fn flush_for_flip(&mut self) -> Result<(), Error> {
+        if self.memory.rcs_queue.needs_flush() && stream_flush_and_drain(self) != OK {
+            return Err(HostError::Denied.into());
+        }
+        Ok(())
+    }
     pub fn flip_event(&mut self,pipe:usize)->Result<Option<(alloc::sync::Arc<crate::completion_event::Event>,u64)>,Error>{
-        // ANV may already have queued another frame. The conservative
-        // backing set includes every idle swapchain image, so retire it
-        // before arming this flip. Later poll steps do not drain again.
-        if !self.memory.ledger.pending(pipe) && self.memory.rcs_queue.needs_flush()
-            && stream_flush_and_drain(self)!=OK {return Err(HostError::Denied.into());}
+        // Advance `gpu_fence` for all already-completed RCS batches without
+        // blocking on newer in-flight frames (which skip queued scanout images).
+        if !self.memory.ledger.pending(pipe) && self.memory.rcs_queue.stream_depth() > 0 {
+            let _ = stream_poll_step(self, self.render_sequence, false)?;
+        }
         let Some(registration)=self.interrupts.as_ref() else{return Ok(None)};
         let event=registration.interrupt_event();
         let epoch=event.snapshot();
-        let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
-        self.irq_sources.enable_plane(&mut bus,pipe).map_err(Error::Irq)?;
+        let display30 = crate::intel_gpu::is_panther_lake(self.memory.pci_id);
         let msi=self.route.as_ref().ok_or(Error::Io(HostError::Denied))?.binding.count();
-        self.irq_sources.service(&mut bus,msi,self.irq_sources.owned_pipes()).map_err(Error::Irq)?;
+        let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
+        crate::intel_dmc::with_wakelock(&mut bus, display30, |bus| -> Result<(), Error> {
+            if display30 {
+                self.irq_sources.ensure_plane_enabled(bus, pipe).map_err(Error::Irq)?;
+            } else {
+                self.irq_sources.enable_plane(bus, pipe).map_err(Error::Irq)?;
+            }
+            self.irq_sources.service(bus, msi, self.irq_sources.owned_pipes()).map_err(Error::Irq)?;
+            Ok(())
+        })?;
         self.irq_sources.take_flips(1<<pipe);
         Ok(Some((event,epoch)))
     }
@@ -786,7 +930,7 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
     if records.try_reserve(1).is_err(){return NOMEM;}
     let pages_count = bytes / 4096;
     let align_pages = if pages_count >= 512 { 512 } else { 1 };
-    let backing = match pat {
+        let backing = match pat {
         0 | 3 => {
             if align_pages > 1 {
                 memory.frames.allocate(pages_count, align_pages)
@@ -798,7 +942,7 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
                 memory.frames.allocate(pages_count, 1)
             }
         }
-        1 => {
+        1 | 2 => {
             if align_pages > 1 {
                 memory.frames.allocate_wc_aligned(pages_count, align_pages)
                     .or_else(|_| {
@@ -826,7 +970,7 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
         cpu.publish()
     };
     let token=*next_token;*next_token=token.checked_add(1).unwrap_or(0);
-    records.push(Record{token,pat,buffer:Rc::new(published),writable:true,address:None,tag,va:[None;2],scanout:None});
+    records.push(Record{token,pat,buffer:Rc::new(published),writable:true,address:None,tag,va:[None;2],scanout:None,scanout_dpt:None});
     out.write(Allocation{token,size:bytes,cpu:pointer});
     OK
 }
@@ -1455,14 +1599,16 @@ impl ClientContext {
 
     /// Called on the device home. Display fetch uses GGTT and is independent
     /// of which client's per-process translations are installed on RCS.
-    pub unsafe fn scanout_on_home(&self, address: u64) -> Option<u32> {
+    pub unsafe fn scanout_on_home(&self, address: u64) -> Option<(u32, usize, usize)> {
         let switch = unsafe { &*self.switch };
-        if switch.active == self.id {
+        let record = if switch.active == self.id {
             let provider = unsafe { &*switch.provider.cast::<Provider<'_>>() };
-            provider.scanout_address(address)
+            provider.records.iter().find(|r| r.address == Some(address))?
         } else {
-            switch.inactive.records.iter().find(|r| r.address == Some(address))?.scanout.map(|v|v.base as u32)
-        }
+            switch.inactive.records.iter().find(|r| r.address == Some(address))?
+        };
+        let base = record.scanout.map(|v| v.base as u32)?;
+        Some((base, record.buffer.virtual_base(), record.buffer.len()))
     }
 
     pub unsafe fn with_provider(&self, name: &'static core::ffi::CStr, call: impl FnOnce(*mut c_void) -> i32) -> i32 {

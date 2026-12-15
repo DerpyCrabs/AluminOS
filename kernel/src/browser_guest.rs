@@ -1272,6 +1272,9 @@ pub unsafe fn run(
         }
         home_services.after_run();
         require(host.dispatch());
+        if crate::system_power::take_platform_profile_dirty() {
+            crate::acpi_guest::sync_platform_profile();
+        }
         if !crate::desktop_window::scanout_exclusive()
             && !crate::win64_runtime::is_running()
             && !crate::linux_runtime::is_running()

@@ -394,7 +394,7 @@ fn project_windows(desktop: &aluminos_desktop::Desktop, windows: &Windows) {
                     // it above its parent within this one seat transaction.
                     bs::bs_capture(id, top.moving);
                 }
-            } else {
+            } else if SCANOUT.load(Ordering::Acquire) != EXCLUSIVE {
                 session.shell_focus = true;
             }
             if old.moving && desktop.pointer_capture().and_then(|w| windows.native_id(w)) != Some(old.capture) {
@@ -1698,6 +1698,13 @@ mod session_tests {
         assert_eq!(direct_input(), (b, false));
         configure_direct(b, g, false, Some(false));
         assert_eq!(direct_input(), (a, false));
+        // Exclusive direct-scanout windows live outside desktop's windowed list:
+        // compositor sync must not steal focus back to the shell while exclusive.
+        SCANOUT.store(EXCLUSIVE, Ordering::Release);
+        let empty_desktop = aluminos_desktop::Desktop::new(1024, 768).unwrap();
+        project_windows(&empty_desktop, &Windows::default());
+        assert_eq!(direct_input(), (a, false));
+        SCANOUT.store(DESKTOP, Ordering::Release);
         unregister(b);
         while let Some(e) = next_window_input() { assert_eq!(e.window, a); }
 

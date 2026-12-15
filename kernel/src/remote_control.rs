@@ -401,12 +401,26 @@ impl Session {
                         gt.pmdemand_rsp, gt.pmdemand_ctl, gt.wm0, gt.wm5, gt.wm_sagv, gt.sagv_lat,
                         gt.dp2_ctl, gt.psr2_status, gt.alpm_ctl, gt.pkg_c_lat);
                 }
+                let (bl_up, bl_down, bl_ok, bl_err, bl_last_err) =
+                    crate::intel::intel_backlight::diagnostics();
+                let dytc = aluminos_acpi::pci::platform_profile_info();
                 let _ = writeln!(
                     output,
-                    "power_profile={} display_backlight available={} nits={}",
+                    "power_profile={} dytc_supported={} dytc_ver={} dytc_mode={} dytc_profile={} dytc_out={:#x} display_backlight available={} nits={} pct={} up={} down={} ok={} err={} last_err={:#x}",
                     crate::system_power::power_profile_name(crate::system_power::power_profile()),
+                    u8::from(dytc.supported),
+                    dytc.version,
+                    dytc.mode_kind,
+                    dytc.profile,
+                    dytc.output,
                     u8::from(crate::intel::intel_backlight::is_available()),
-                    crate::intel::intel_backlight::current_nits()
+                    crate::intel::intel_backlight::current_nits(),
+                    crate::intel::intel_backlight::percent(),
+                    bl_up,
+                    bl_down,
+                    bl_ok,
+                    bl_err,
+                    bl_last_err,
                 );
                 crate::acpi_guest::request_power_refresh();
                 crate::browser_guest::wake_foreground();

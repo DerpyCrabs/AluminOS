@@ -178,21 +178,21 @@ pub const DPCD_EDP_BACKLIGHT_MODE_SET: u32 = 0x721;
 pub const DPCD_EDP_BACKLIGHT_BRIGHTNESS_MSB: u32 = 0x722;
 pub const DPCD_EDP_PANEL_TARGET_LUMINANCE: u32 = 0x734;
 
-/// Bit 2 of DPCD 0x703 (`EDP_GENERAL_CAP_2`): VESA panel luminance control in millinits.
-pub const DP_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE: u8 = 1 << 2;
+/// Bit 4 of DPCD 0x703 (`EDP_GENERAL_CAP_2`): VESA panel luminance control in millinits.
+pub const DP_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE: u8 = 1 << 4;
 /// DPCD 0x721 bits `[1:0] = 0b10` (`DPCD` brightness control mode).
 pub const DP_EDP_BACKLIGHT_CONTROL_MODE_DPCD: u8 = 0x02;
 /// DPCD 0x721 bit 7: enable VESA panel target luminance control (millinits at 0x734..0x736).
 pub const DP_EDP_PANEL_LUMINANCE_CONTROL_ENABLE: u8 = 1 << 7;
 
-/// Minimum safe anti-burn-in OLED luminance (5 nits = 5000 millinits).
+/// Minimum safe OLED luminance (5 nits = 5000 millinits).
 pub const OLED_MIN_NITS: u32 = 5;
 /// Maximum OLED luminance (matches ThinkPad X1 Carbon Gen 14 panel max 496 nits).
 pub const OLED_MAX_NITS: u32 = 496;
-/// Default boot OLED luminance: minimum 5 nits to prevent static-image burn-in.
-pub const DEFAULT_OLED_NITS: u32 = OLED_MIN_NITS;
+/// Default boot OLED luminance when the panel reports 0/uninitialized brightness (~60% OSD).
+pub const DEFAULT_OLED_NITS: u32 = 5;
 /// Perceptually spaced brightness steps in nits for interactive +/- adjustment.
-pub const OLED_STEPS_NITS: &[u32] = &[5, 15, 30, 60, 100, 160, 240, 350, 496];
+pub const OLED_STEPS_NITS: &[u32] = &[5, 15, 30, 50, 80, 120, 160, 220, 300, 400, 496];
 
 /// Parsed eDP DPCD 0x700..0x703 backlight capability block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,6 +429,9 @@ mod tests {
         assert!(caps.supports_aux_brightness());
         assert!(caps.is_16bit());
         assert_eq!(caps.protocol(), Some(BacklightProtocol::LuminanceMillinits));
+        // Bit 4 (0x10) is DP_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE per VESA eDP 1.4b+/1.5.
+        assert!(EdpBacklightCaps::parse([0x06, 0x9b, 0x86, 0x10]).unwrap().supports_luminance_control());
+        assert!(!EdpBacklightCaps::parse([0x06, 0x9b, 0x86, 0x04]).unwrap().supports_luminance_control());
 
         // Simulate DPCD register file 0x700..0x740 with panel starting at 250 nits
         // and luminance control initially disabled.

@@ -620,7 +620,7 @@ pub(crate) mod ledger {
     use crate::local_lock::LocalLock;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-    const SLOTS: usize = 128;
+    const SLOTS: usize = 1024;
     // The permanent custodian is independent of the creator's process.
     // Win64 handles can outlive that process via inheritance or duplication.
     const CUSTODIAN: u32 = u32::MAX;
@@ -729,7 +729,7 @@ pub(crate) mod ledger {
             configure().ok_or(Error::Capacity)?;
             if DMA_RUNS
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < SLOTS / 2).then_some(n + 1)
+                    (n < SLOTS / 4).then_some(n + 1)
                 })
                 .is_err()
             {

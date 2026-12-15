@@ -331,6 +331,10 @@ unsafe extern "C" {
     fn aluminos_uacpi_sample_power(power: *mut RawPower);
     fn aluminos_uacpi_start() -> i32;
     fn aluminos_uacpi_roots(out: *mut RawRoot, capacity: usize, count: *mut usize, diagnostic: *mut RootDiagnostic) -> i32;
+    safe fn aluminos_uacpi_ec_status() -> u32;
+    safe fn aluminos_uacpi_poll_ec_query() -> i32;
+    safe fn aluminos_uacpi_dytc_info() -> u64;
+    safe fn aluminos_uacpi_set_platform_profile(profile: u8) -> u64;
 }
 impl Acpi {
     /// # Safety
@@ -368,6 +372,49 @@ pub unsafe fn sample_power() -> PowerReading {
     // implementation writes all fields before returning and retains no pointer.
     unsafe { aluminos_uacpi_sample_power(&mut reading) };
     reading.into()
+}
+/// Non-blocking Embedded Controller status read through the ACPI-owned EC ports.
+/// Returns `Some(status_byte)` when an EC is attached, or `None` otherwise.
+pub fn ec_status() -> Option<u8> {
+    let raw = aluminos_uacpi_ec_status();
+    (raw & 0x100 != 0).then_some(raw as u8)
+}
+/// Non-blocking ACPI EC `QR_EC` (0x84) hotkey query when `SCI_EVT` is asserted.
+pub fn poll_ec_query() -> Option<u8> {
+    let raw = aluminos_uacpi_poll_ec_query();
+    u8::try_from(raw).ok().filter(|&q| q != 0)
+}
+/// Decoded ThinkPad ACPI DYTC platform-profile status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformProfileStatus {
+    pub supported: bool,
+    pub ok: bool,
+    pub version: u8,
+    pub mode_kind: u8,
+    pub profile: u8,
+    pub output: u32,
+}
+impl PlatformProfileStatus {
+    pub fn from_raw(raw: u64) -> Self {
+        let code = (raw & 0xf) as u8;
+        Self {
+            supported: code != 0,
+            ok: code == 1,
+            version: ((raw >> 4) & 0xf) as u8,
+            mode_kind: ((raw >> 8) & 0xf) as u8,
+            profile: ((raw >> 12) & 0xf) as u8,
+            output: (raw >> 32) as u32,
+        }
+    }
+}
+/// Query cached ThinkPad ACPI DYTC platform-profile capability/state.
+pub fn platform_profile_info() -> PlatformProfileStatus {
+    PlatformProfileStatus::from_raw(aluminos_uacpi_dytc_info())
+}
+/// Apply ThinkPad ACPI DYTC platform profile (`0=power-saver`, `1=balanced`, `2=performance`).
+/// Call only on the sleepable foreground CPU after interpreter startup.
+pub fn set_platform_profile(profile: u8) -> PlatformProfileStatus {
+    PlatformProfileStatus::from_raw(aluminos_uacpi_set_platform_profile(profile))
 }
 impl Interpreter<'_> {
     /// Query the retained, initialized firmware table inventory. Absence is

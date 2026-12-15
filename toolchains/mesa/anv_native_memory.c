@@ -335,7 +335,7 @@ enum anv_native_status
 aluminos_anv_memory_allocate(struct aluminos_anv_owner *owner, uint64_t size, uint8_t pat,
                              uint32_t *handle, uint64_t *actual_size)
 {
-   if ((pat != 0 && pat != 1 && pat != 3) || !handle || !actual_size || !size || size > SIZE_MAX - 4095)
+   if (pat > 3 || !handle || !actual_size || !size || size > SIZE_MAX - 4095)
       return ANV_NATIVE_INVALID;
    size = (size + 4095) & ~UINT64_C(4095);
    /* Fresh backing has no GPU virtual address until bind publishes it. */

@@ -72,11 +72,18 @@ def adapt_device(text):
                 'const struct intel_device_info_pat_entry *\nanv_device_get_pat_entry(',
                 '   return VK_ERROR_FEATURE_NOT_PRESENT;')
     text = replace_once(text,
+                        '   mem->dedicated_image = image;',
+                        '   mem->dedicated_image = image;\n'
+                        '   if (image && (image->planes[0].primary_surface.isl.usage & ISL_SURF_USAGE_DISPLAY_BIT))\n'
+                        '      alloc_flags |= ANV_BO_ALLOC_SCANOUT;')
+    text = replace_once(text,
                         '   } else {\n      /* Required to set some host mode to have a valid pat index set */\n      alloc_flags |= ANV_BO_ALLOC_HOST_COHERENT;\n   }',
                         '   } else {\n      /* Pure DEVICE_LOCAL uses non-coherent PAT[0] WB on AluminOS. */\n   }')
     text = body(text, 'const struct intel_device_info_pat_entry *\nanv_device_get_pat_entry(',
                 'struct intel_pagefault_buffer *\nanv_device_alloc_get_vm_faults(',
-                '   return (alloc_flags & ANV_BO_ALLOC_HOST_CACHED) ?\n'
+                '   return (alloc_flags & ANV_BO_ALLOC_SCANOUT) ?\n'
+                '      &device->info->pat.scanout :\n'
+                '      (alloc_flags & ANV_BO_ALLOC_HOST_CACHED) ?\n'
                 '      &device->info->pat.cached_coherent :\n'
                 '      (alloc_flags & (ANV_BO_ALLOC_HOST_COHERENT | ANV_BO_ALLOC_MAPPED |\n'
                 '                      ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL)) ?\n'

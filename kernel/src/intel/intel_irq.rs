@@ -93,6 +93,28 @@ impl Interrupts {
         bus.write(DISPLAY_CTL, DISPLAY_ENABLE).map_err(Error::Io)
     }
 
+    /// Re-verify plane flip-done routing after Display 30 DMC DC5/DC6 transitions,
+    /// preserving the original saved mask/enable bits for teardown restore.
+    pub fn ensure_plane_enabled<B:Bus>(&mut self, bus:&mut B, pipe:usize) -> Result<(),Error<B::Fault>> {
+        if self.plane_routes.get(pipe).ok_or(Error::Count)?.is_none() {
+            return self.enable_plane(bus, pipe);
+        }
+        let offset = 16 * pipe as u32;
+        let enable = bus.read(0x4440c + offset).map_err(Error::Io)?;
+        let mask = bus.read(0x44404 + offset).map_err(Error::Io)?;
+        let ctl = bus.read(DISPLAY_CTL).map_err(Error::Io)?;
+        if enable & PLANE1_DONE == 0 {
+            bus.write(0x4440c + offset, enable | PLANE1_DONE).map_err(Error::Io)?;
+        }
+        if mask & PLANE1_DONE != 0 {
+            bus.write(0x44404 + offset, mask & !PLANE1_DONE).map_err(Error::Io)?;
+        }
+        if ctl & DISPLAY_ENABLE == 0 {
+            bus.write(DISPLAY_CTL, DISPLAY_ENABLE).map_err(Error::Io)?;
+        }
+        Ok(())
+    }
+
     pub fn restore_planes<B:Bus>(&mut self, bus:&mut B) -> Result<(),Error<B::Fault>> {
         for (pipe,route) in self.plane_routes.iter_mut().enumerate() {
             let Some((mask,enable)) = *route else {continue};

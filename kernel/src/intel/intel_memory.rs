@@ -34,6 +34,7 @@ pub struct Memory {
     pub pci_id: u16,
     pub domain: &'static dma::Domain<'static,'static>,
     scanout: Option<Scanout>,
+    cursor: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub scratch: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub firmware: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub signature: dma::DeviceBuffer<'static,'static,'static,'static>,
@@ -325,6 +326,11 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             surface.publish_nonsnooping().map_err(Error::Mapping)
         };
         let scanout = [allocate_surface(false)?, allocate_surface(true)?];
+        let cursor = {
+            let mut cur = allocate_cpu(display_timing::CURSOR_BYTES.div_ceil(4096) as u64)?;
+            display_timing::initialize_cursor(cur.as_bytes_mut());
+            cur.publish_nonsnooping().map_err(Error::Mapping)?
+        };
         let firmware=allocate(&bytes[image.upload])?;
         let signature=allocate(&bytes[image.signature])?;
         let (doorbells,gmd)={
@@ -459,7 +465,7 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         let mut parameters=boot::parameters(boot::ADS_BASE,size,boot::LOG_BASE,
             pci_id, pci_revision).map_err(Error::Boot)?;
         parameters[2] |= 1 << 2; // Graphics GuC owns GT frequency selection.
-        Ok(Memory{ledger,boot_va,pci_id,slpc_range_mhz:(0,0),slpc,domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
+        Ok(Memory{ledger,boot_va,pci_id,slpc_range_mhz:(0,0),slpc,domain,scanout:Some(scanout),cursor,scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
             frames,ppgtt_staging,ppgtt,pml5,completion,alternate,fence,context,ring,batch,lrca,golden,hwsp,ppgtt_updates:crate::intel_ppgtt::Updates::default(),rcs_queue:crate::intel_rcs::Queue::default(),rcs_attempted:false,rcs_registered:false,scheduled:false,render_lost:false,retirement_attempted:false,owner_disabled:None,ct,ct_started:false,ct_queue:None,ggtt_pending_reads:0,geometry})
     };
     let mut memory=run()?;
@@ -476,6 +482,7 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         gt::setup_pat_for(bus, memory.pci_id)?;
         gt::setup_mocs_for(bus, memory.pci_id)?;
         memory.scratch.before_doorbell();
+        memory.cursor.before_doorbell();
         // GGTT aperture accesses reach stolen system memory through the GPU.
         // Match i915's pci_set_master-before-GGTT-population ordering, through
         // our authenticated domain rather than raw PCI configuration writes.
@@ -484,6 +491,7 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         let mappings=[
             ggtt::Mapping{gpu:u64::from(display_timing::SCANOUT_GGTT),dma:scanout[0].address().get(),bytes:scanout[0].len() as u64,pat:2},
             ggtt::Mapping{gpu:u64::from(display_timing::SECOND_SCANOUT_GGTT),dma:scanout[1].address().get(),bytes:scanout[1].len() as u64,pat:2},
+            ggtt::Mapping{gpu:u64::from(display_timing::CURSOR_GGTT),dma:memory.cursor.address().get(),bytes:memory.cursor.len() as u64,pat:2},
             ggtt::Mapping{gpu:u64::from(FENCE_GGTT),dma:memory.fence.address().get(),bytes:4096,pat:3},
             ggtt::Mapping{gpu:0x07300000,dma:memory.hwsp.address().get(),bytes:4096,pat:3},
             ggtt::Mapping{gpu:0x0200_0000,dma:memory.firmware.address().get(),bytes:memory.firmware.len() as u64,pat:2},
@@ -1934,9 +1942,12 @@ impl BrowserScanout {
                     height:if height!=0 {height} else {mode.mode.height},
                     rgbx,
                 };
-                sink.connection.as_mut().ok_or(Error::Active)?.arm_surface_scaled(
+                let conn = sink.connection.as_mut().ok_or(Error::Active)?;
+                conn.arm_surface_scaled(
                     &mut bus,mode,base,PlaneLayout::Tile4,pitch,surface,immediate,&aluminos_scene::DamageRegion::Full,
                 )?;
+                let (cx, cy, cvis) = crate::native_application::direct_cursor_state();
+                let _ = conn.sync_cursor(&mut bus, display_timing::CURSOR_GGTT, cx, cy, cvis);
                 crate::browser_idle::page_flip();
                 *start=Some(now);
             }

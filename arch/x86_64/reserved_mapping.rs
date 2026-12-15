@@ -303,7 +303,10 @@ impl Active {
             return Ok(Err("reservation geometry"));
         }
         if self._tables.is_none() { return Err("reservation mapping owner poisoned"); }
-        let (span, from_tainted) = if alignment >= HUGEPAGE_BYTES && bytes >= HUGEPAGE_BYTES {
+        let (span, from_tainted) = if alignment >= HUGEPAGE_BYTES
+            && bytes >= HUGEPAGE_BYTES
+            && bytes % HUGEPAGE_BYTES == 0
+        {
             match self
                 .huge_owned_ranges
                 .reserve_aligned(bytes, alignment)

@@ -16,12 +16,15 @@ static PS2_AUX_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static PS2_EVENTS: AtomicU64 = AtomicU64::new(0);
 static PS2_LAST_STATUS: AtomicU8 = AtomicU8::new(0);
 static PS2_LAST_BYTE: AtomicU8 = AtomicU8::new(0);
+static EC_PROBED: AtomicBool = AtomicBool::new(false);
+static EC_LAST_STATUS: AtomicU8 = AtomicU8::new(0);
+static EC_QUERIES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn describe(out: &mut alloc::string::String) {
     use core::fmt::Write;
     let _ = writeln!(
         out,
-        "ps2 probed={} polls={} st={:#04x} bytes={} aux={} events={} last={:#04x}",
+        "ps2 probed={} polls={} st={:#04x} bytes={} aux={} events={} last={:#04x} ec=(probed={} st={:#04x} q={})",
         PS2_PROBED.load(Ordering::Relaxed),
         PS2_POLLS.load(Ordering::Relaxed),
         PS2_LAST_STATUS.load(Ordering::Relaxed),
@@ -29,11 +32,15 @@ pub(crate) fn describe(out: &mut alloc::string::String) {
         PS2_AUX_SKIPPED.load(Ordering::Relaxed),
         PS2_EVENTS.load(Ordering::Relaxed),
         PS2_LAST_BYTE.load(Ordering::Relaxed),
+        EC_PROBED.load(Ordering::Relaxed),
+        EC_LAST_STATUS.load(Ordering::Relaxed),
+        EC_QUERIES.load(Ordering::Relaxed),
     );
 }
 
 const PS2_DATA_PORT: u64 = 0x60;
 const PS2_STATUS_PORT: u64 = 0x64;
+const EC_STATUS_SCI_EVT: u8 = 1 << 5;
 const STATUS_OBF: u8 = 1 << 0;
 const STATUS_IBF: u8 = 1 << 1;
 const STATUS_AUXB: u8 = 1 << 5;
@@ -171,6 +178,10 @@ impl NativePs2 {
         drain_output(host, &status, &data);
         PS2_PROBED.store(true, Ordering::Release);
         PS2_LAST_STATUS.store(initial, Ordering::Relaxed);
+        if let Some(st) = aluminos_acpi::pci::ec_status() {
+            EC_PROBED.store(true, Ordering::Release);
+            EC_LAST_STATUS.store(st, Ordering::Relaxed);
+        }
 
         Some(Self {
             host,
@@ -189,13 +200,36 @@ impl NativePs2 {
     }
 
     pub(crate) fn prepare_wait(&mut self) -> bool {
-        self.host
+        let kbd_ready = self.host
             .io_read(&self.status, 0, Width::U8)
             .ok()
             .is_some_and(|st| {
                 let b = st as u8;
                 b != 0xff && (b & (STATUS_OBF | STATUS_AUXB)) == STATUS_OBF
-            })
+            });
+        if kbd_ready {
+            return true;
+        }
+        aluminos_acpi::pci::ec_status().is_some_and(|st| {
+            EC_PROBED.store(true, Ordering::Release);
+            EC_LAST_STATUS.store(st, Ordering::Relaxed);
+            st != 0xff && (st & EC_STATUS_SCI_EVT) != 0
+        })
+    }
+
+    fn poll_ec_query(&self) -> Option<u8> {
+        if let Some(st) = aluminos_acpi::pci::ec_status() {
+            EC_PROBED.store(true, Ordering::Release);
+            EC_LAST_STATUS.store(st, Ordering::Relaxed);
+            if st == 0xff || (st & EC_STATUS_SCI_EVT) == 0 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        let q = aluminos_acpi::pci::poll_ec_query()?;
+        EC_QUERIES.fetch_add(1, Ordering::Relaxed);
+        Some(q)
     }
 }
 
@@ -241,6 +275,39 @@ impl InputSource for NativePs2 {
                 observe_media_key(event);
                 events[emitted] = event;
                 emitted += 1;
+            }
+        }
+        // Poll ACPI Embedded Controller SCI_EVT hotkeys (ThinkPad `_Q14`/`_Q15`
+        // brightness keys, etc.) bounded to 4 queries per poll call.
+        for _ in 0..4 {
+            if emitted + 2 > events.len() {
+                break;
+            }
+            let Some(query) = self.poll_ec_query() else {
+                break;
+            };
+            processed += 1;
+            use aluminos_input::{Key, KeyState, MediaKey};
+            let key = match query {
+                0x14 => Some(Key::Media(MediaKey::BrightnessUp)),
+                0x15 => Some(Key::Media(MediaKey::BrightnessDown)),
+                _ => {
+                    static EC_LOG: AtomicU64 = AtomicU64::new(0);
+                    if EC_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: EC hotkey query={query:#04x}"
+                        ));
+                    }
+                    None
+                }
+            };
+            if let Some(key) = key {
+                for state in [KeyState::Pressed, KeyState::Released] {
+                    let event = Event::Key { key, state };
+                    observe_media_key(event);
+                    events[emitted] = event;
+                    emitted += 1;
+                }
             }
         }
         if emitted > 0 {
