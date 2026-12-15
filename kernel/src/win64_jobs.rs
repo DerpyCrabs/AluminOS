@@ -77,10 +77,10 @@ fn drain_effects() {
         if ev.code == 0 {
             break;
         }
-        if let Some(wake) =
+        if let Some((owner, wake)) =
             ports::enqueue(ev.port, ev.code, ev.key, u64::from(ev.pid), 0)
         {
-            rt::set_event(wake);
+            rt::set_event_for_pid(owner, wake);
         }
     }
     loop {

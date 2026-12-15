@@ -21,12 +21,12 @@ pub(crate) fn describe(out: &mut impl core::fmt::Write) {
 }
 
 #[derive(Default)]
-pub struct WakeList(Vec<u64>);
+pub struct WakeList(Vec<(u32, u64)>);
 
 impl Drop for WakeList {
     fn drop(&mut self) {
-        for event in self.0.drain(..) {
-            rt::set_event(event);
+        for (pid, event) in self.0.drain(..) {
+            rt::set_event_for_pid(pid, event);
         }
     }
 }
@@ -95,14 +95,14 @@ impl Completion {
             return;
         }
         if self.event & !1 != 0 {
-            wake.0.push(self.event & !1);
+            wake.0.push((self.pid, self.event & !1));
         }
         if self.event & 1 == 0
             && !(immediate && self.skip_success)
             && let Some((id, key)) = self.port
-            && let Some(signal) = ports::enqueue(id, n as u32, key, self.over, error)
+            && let Some((owner, signal)) = ports::enqueue(id, n as u32, key, self.over, error)
         {
-            wake.0.push(signal);
+            wake.0.push((owner, signal));
         }
     }
 }

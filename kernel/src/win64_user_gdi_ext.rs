@@ -599,9 +599,10 @@ fn GetWindowPlacement(_hwnd: u64, wp: u64) -> u32 {
 fn SetWindowPlacement(_hwnd: u64, _wp: u64) -> u32 { 1 }
 fn GetCursorInfo(ci: u64) -> u32 {
     if ci == 0 { return 0; }
+    let pos = rt::cursor();
     put(ci + 4, 1u32); // CURSOR_SHOWING
-    put(ci + 8, 0u64);
-    put(ci + 16, [0i32, 0]);
+    put(ci + 8, 1u64); // non-null HCURSOR
+    put(ci + 16, [pos.x, pos.y]);
     1
 }
 fn GetAutoRotationState(state: u64) -> u32 {
@@ -728,18 +729,175 @@ fn GetPointerDevices(count: u64, _devices: u64) -> u32 {
 fn GetPointerDevice(_device: u64, _info: u64) -> u32 { fail(6) }
 fn GetPointerDeviceRects(_device: u64, _pointer: u64, _display: u64) -> u32 { fail(6) }
 fn GetPointerPenInfo(_id: u32, _info: u64) -> u32 { fail(232) }
-fn GetPointerType(_id: u32, _ty: u64) -> u32 { fail(232) }
-fn GetRawInputDeviceInfoA(_dev: u64, _cmd: u32, _data: u64, size: u64) -> u32 {
-    if size != 0 { put(size, 0u32); }
-    u32::MAX
+fn GetPointerPenInfoHistory(_id: u32, _count: u64, _info: u64) -> u32 { fail(232) }
+fn GetPointerTouchInfo(_id: u32, _info: u64) -> u32 { fail(232) }
+fn GetPointerTouchInfoHistory(_id: u32, _count: u64, _info: u64) -> u32 { fail(232) }
+fn GetPointerType(id: u32, ty: u64) -> u32 {
+    if id == aluminos_win64::window::POINTER_ID_MOUSE && ty != 0 {
+        put(ty, aluminos_win64::window::PT_MOUSE);
+        1
+    } else {
+        fail(87)
+    }
 }
-fn GetRawInputDeviceInfoW(_dev: u64, _cmd: u32, _data: u64, size: u64) -> u32 {
-    if size != 0 { put(size, 0u32); }
-    u32::MAX
+fn EnableMouseInPointer(enable: i32) -> u32 {
+    rt::enable_mouse_in_pointer(enable != 0)
 }
-fn GetRawInputDeviceList(_list: u64, num: u64, _cb: u32) -> u32 {
-    if num != 0 { put(num, 0u32); }
-    0
+fn IsMouseInPointerEnabled() -> u32 {
+    rt::mouse_in_pointer_enabled()
+}
+fn GetKeyNameTextW(lparam: i32, buf: u64, size: i32) -> i32 {
+    if buf == 0 || size <= 0 {
+        return 0;
+    }
+    let scan = ((lparam as u32) >> 16) & 0xff;
+    let label = match scan {
+        0x01 => "Esc",
+        0x0e => "Backspace",
+        0x0f => "Tab",
+        0x1c => "Enter",
+        0x1d => "Ctrl",
+        0x2a => "Shift",
+        0x36 => "Right Shift",
+        0x38 => "Alt",
+        0x39 => "Space",
+        0x3a => "Caps Lock",
+        0x3b => "F1",
+        0x3c => "F2",
+        0x3d => "F3",
+        0x3e => "F4",
+        0x3f => "F5",
+        0x40 => "F6",
+        0x41 => "F7",
+        0x42 => "F8",
+        0x43 => "F9",
+        0x44 => "F10",
+        0x57 => "F11",
+        0x58 => "F12",
+        _ => "",
+    };
+    let text = if !label.is_empty() {
+        String::from(label)
+    } else {
+        format!("Key{scan:02X}")
+    };
+    let written = write_text(&text, buf, size as u32);
+    if written > 0 { (written - 1) as i32 } else { 0 }
+}
+fn raw_input_device_info(dev: u64, cmd: u32, data: u64, size: u64, wide: bool) -> u32 {
+    const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+    const RIDI_DEVICENAME: u32 = 0x2000_0007;
+    const RIDI_DEVICEINFO: u32 = 0x2000_000b;
+    const RAW_MOUSE_HANDLE: u64 = 0x1001;
+    const RAW_KBD_HANDLE: u64 = 0x1002;
+    if size == 0 {
+        return fail(87).wrapping_sub(1);
+    }
+    let Some(cap) = get::<u32>(size) else {
+        return u32::MAX;
+    };
+    let is_mouse = dev == RAW_MOUSE_HANDLE;
+    let is_kbd = dev == RAW_KBD_HANDLE;
+    if !is_mouse && !is_kbd {
+        return u32::MAX;
+    }
+    match cmd {
+        RIDI_PREPARSEDDATA => {
+            put(size, 0u32);
+            0
+        }
+        RIDI_DEVICENAME => {
+            let name = if is_mouse {
+                r"\\?\HID#VID_0000&PID_0001#AluminOSMouse"
+            } else {
+                r"\\?\HID#VID_0000&PID_0002#AluminOSKeyboard"
+            };
+            let needed = (name.len() + 1) as u32;
+            if data == 0 {
+                put(size, needed);
+                return 0;
+            }
+            if cap < needed {
+                put(size, needed);
+                return u32::MAX;
+            }
+            if wide {
+                write_text(name, data, cap);
+            } else {
+                crate::win64_extended::write_ansi(name, data, cap);
+            }
+            put(size, needed);
+            needed
+        }
+        RIDI_DEVICEINFO => {
+            // sizeof(RID_DEVICE_INFO) == 32 bytes on Win64.
+            const INFO_BYTES: u32 = 32;
+            if data == 0 {
+                put(size, INFO_BYTES);
+                return 0;
+            }
+            if cap < INFO_BYTES {
+                put(size, INFO_BYTES);
+                return u32::MAX;
+            }
+            let mut buf = [0u8; 32];
+            buf[0..4].copy_from_slice(&INFO_BYTES.to_le_bytes());
+            if is_mouse {
+                // dwType = RIM_TYPEMOUSE (0), dwId=1, dwNumberOfButtons=5, dwSampleRate=1000, fHasHorizontalWheel=1
+                buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+                buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+                buf[12..16].copy_from_slice(&5u32.to_le_bytes());
+                buf[16..20].copy_from_slice(&1000u32.to_le_bytes());
+                buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            } else {
+                // dwType = RIM_TYPEKEYBOARD (1), dwType=4, dwSubType=0, dwKeyboardMode=1, dwNumberOfFunctionKeys=12, dwNumberOfIndicators=3, dwNumberOfKeysTotal=104
+                buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+                buf[8..12].copy_from_slice(&4u32.to_le_bytes());
+                buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+                buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+                buf[20..24].copy_from_slice(&12u32.to_le_bytes());
+                buf[24..28].copy_from_slice(&3u32.to_le_bytes());
+                buf[28..32].copy_from_slice(&104u32.to_le_bytes());
+            }
+            crate::win64_extended::copy(data, &buf);
+            put(size, INFO_BYTES);
+            INFO_BYTES
+        }
+        _ => u32::MAX,
+    }
+}
+fn GetRawInputDeviceInfoA(dev: u64, cmd: u32, data: u64, size: u64) -> u32 {
+    raw_input_device_info(dev, cmd, data, size, false)
+}
+fn GetRawInputDeviceInfoW(dev: u64, cmd: u32, data: u64, size: u64) -> u32 {
+    raw_input_device_info(dev, cmd, data, size, true)
+}
+fn GetRawInputDeviceList(list: u64, num: u64, cb: u32) -> u32 {
+    // sizeof(RAWINPUTDEVICELIST) == 16 on Win64: { HANDLE hDevice (8B); DWORD dwType (4B); pad (4B) }
+    if num == 0 || cb != 16 {
+        return fail(87).wrapping_sub(1);
+    }
+    const COUNT: u32 = 2;
+    if list == 0 {
+        put(num, COUNT);
+        return 0;
+    }
+    let cap = get::<u32>(num).unwrap_or(0);
+    if cap < COUNT {
+        put(num, COUNT);
+        let _ = fail(122); // ERROR_INSUFFICIENT_BUFFER
+        return u32::MAX;
+    }
+    // Entry 0: RIM_TYPEMOUSE (0) — matches RawInputPacket::encode hDevice
+    put(list, 0x1001u64);
+    put(list + 8, 0u32);
+    put(list + 12, 0u32);
+    // Entry 1: RIM_TYPEKEYBOARD (1) — matches RawInputPacket::encode hDevice
+    put(list + 16, 0x1002u64);
+    put(list + 24, 1u32);
+    put(list + 28, 0u32);
+    put(num, COUNT);
+    COUNT
 }
 fn GetSystemMenu(_hwnd: u64, _revert: u32) -> u64 { 0 }
 fn SetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: u32, _info: u64) -> u32 { 0 }
@@ -990,7 +1148,13 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetPointerDeviceRects => GetPointerDeviceRects as *const (),
         ExtendedWin32Api::GetPointerDevices => GetPointerDevices as *const (),
         ExtendedWin32Api::GetPointerPenInfo => GetPointerPenInfo as *const (),
+        ExtendedWin32Api::GetPointerPenInfoHistory => GetPointerPenInfoHistory as *const (),
+        ExtendedWin32Api::GetPointerTouchInfo => GetPointerTouchInfo as *const (),
+        ExtendedWin32Api::GetPointerTouchInfoHistory => GetPointerTouchInfoHistory as *const (),
         ExtendedWin32Api::GetPointerType => GetPointerType as *const (),
+        ExtendedWin32Api::EnableMouseInPointer => EnableMouseInPointer as *const (),
+        ExtendedWin32Api::IsMouseInPointerEnabled => IsMouseInPointerEnabled as *const (),
+        ExtendedWin32Api::GetKeyNameTextW => GetKeyNameTextW as *const (),
         ExtendedWin32Api::GetPropW => GetPropW as *const (),
         ExtendedWin32Api::GetQueueStatus => GetQueueStatus as *const (),
         ExtendedWin32Api::GetRawInputDeviceInfoA => GetRawInputDeviceInfoA as *const (),

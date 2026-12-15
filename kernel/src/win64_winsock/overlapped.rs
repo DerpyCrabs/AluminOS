@@ -345,19 +345,21 @@ fn receive(
 
 #[derive(Default)]
 pub(super) struct Wakes {
-    signals: Vec<(wnio::WakeList, Option<events::EventRef>)>,
+    signals: Vec<(u32, wnio::WakeList, Option<events::EventRef>)>,
     network: bool,
     peer: bool,
 }
 
 impl Wakes {
     pub fn deliver(self) {
-        for (wake, _held) in self.signals {
+        for (owner, wake, held) in self.signals {
             if wake.event != 0 {
-                rt::set_event(wake.event);
+                let ev_owner = held.as_ref().map_or(owner, |h| h.owner);
+                rt::set_event_for_pid(ev_owner, wake.event);
             }
             if wake.signal != 0 {
-                rt::set_event(wake.signal);
+                let port_owner = crate::win64_sync_once::wake_owner(wake.signal).unwrap_or(owner);
+                rt::set_event_for_pid(port_owner, wake.signal);
             }
         }
         if self.network {
@@ -571,8 +573,10 @@ fn flush(table: &mut SocketTable, ticket: u64, wake: &mut Wakes) -> bool {
         NET_NOTIFY_PENDING.store(true, Ordering::Release);
         return false;
     }
-    let held = table.requests.remove(&ticket).and_then(|r| r.event);
-    wake.signals.push((signals, held));
+    let removed = table.requests.remove(&ticket);
+    let owner = removed.as_ref().map_or_else(rt::pid, |r| r.owner);
+    let held = removed.and_then(|r| r.event);
+    wake.signals.push((owner, signals, held));
     true
 }
 
@@ -631,7 +635,7 @@ fn submit(
     }
     let raw = get::<u64>(over + 24).ok_or(87)?;
     let held = events::EventRef::retain(raw & !1)?;
-    let event = held.as_ref().map_or(0, |h| h.0) | (raw & 1);
+    let event = held.as_ref().map_or(0, |h| h.handle) | (raw & 1);
     let (kind, length, target, generation) = op.descriptor();
     let mut wake = Wakes::default();
     let guard = INITIALIZING.lock();

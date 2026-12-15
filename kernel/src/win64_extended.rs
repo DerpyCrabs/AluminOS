@@ -356,6 +356,128 @@ win64_fn! {
 fn LocalAlloc(flags: u32, size: usize) -> u64 {
     rt::alloc(size, flags & 0x40 != 0)
 }
+fn LocalReAlloc(mem: u64, size: usize, flags: u32) -> u64 {
+    if mem == 0 {
+        return 0;
+    }
+    let heap_flags = if (flags & 0x40) != 0 { 0x8 } else { 0 };
+    rt::realloc(mem, size, heap_flags)
+}
+fn CreateThreadpool(_reserved: u64) -> u64 {
+    0x4200_FFFF
+}
+fn CreateMutexExW(_sec: u64, _name: u64, _flags: u32, _access: u32) -> u64 {
+    // Direct runtime adapter in win64_runtime::resolve_native_symbol handles production calls.
+    0
+}
+fn EventActivityIdControl(code: u32, activity_id: u64) -> u32 {
+    if activity_id == 0 {
+        return 87;
+    }
+    match code {
+        1 | 3 | 4 | 5 => {
+            // GET_ID / CREATE_ID / GET_SET_ID / CREATE_SET_ID
+            let t = rt::now_ns();
+            let mut guid = [0u8; 16];
+            guid[..8].copy_from_slice(&t.to_le_bytes());
+            guid[8..16].copy_from_slice(&rt::full_tid().to_le_bytes());
+            put(activity_id, guid);
+            0
+        }
+        2 => 0, // SET_ID
+        _ => 87,
+    }
+}
+fn GetErrorInfo(_reserved: u32, out_info: u64) -> i32 {
+    if out_info != 0 {
+        put(out_info, 0u64);
+    }
+    1 // S_FALSE
+}
+fn GetRestrictedErrorInfo(out_info: u64) -> i32 {
+    if out_info != 0 {
+        put(out_info, 0u64);
+    }
+    1 // S_FALSE
+}
+fn RoGetBufferMarshaler(out_marshaler: u64) -> i32 {
+    if out_marshaler != 0 {
+        put(out_marshaler, 0u64);
+    }
+    0x8000_4001u32 as i32 // E_NOTIMPL
+}
+fn PropVariantCopy(dst: u64, src: u64) -> i32 {
+    if dst == 0 || src == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let Some(bytes) = get::<[u8; 24]>(src) else {
+        return 0x8007_0057u32 as i32;
+    };
+    put(dst, bytes);
+    0
+}
+fn PathCanonicalizeW(dst: u64, src: u64) -> u32 {
+    if dst == 0 || src == 0 {
+        return fail(87);
+    }
+    let Some(input) = wide(src) else {
+        return fail(87);
+    };
+    let mut prefix = String::new();
+    let rest = if input.len() >= 2 && input.as_bytes()[1] == b':' {
+        prefix.push_str(&input[..2]);
+        &input[2..]
+    } else {
+        input.as_str()
+    };
+    let rooted = rest.starts_with('\\') || rest.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = prefix;
+    if rooted {
+        out.push('\\');
+    }
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('\\');
+    }
+    u32::from(write_text(&out, dst, 260) != 0)
+}
+fn GetAddrInfoExW(
+    _name: u64, _service: u64, _ns: u32, _nsp: u64, _hints: u64,
+    result: u64, _timeout: u64, _ov: u64, _cb: u64, _cancel: u64,
+) -> i32 {
+    if result != 0 {
+        put(result, 0u64);
+    }
+    WSASetLastError(11001);
+    11001 // WSAHOST_NOT_FOUND
+}
+fn FreeAddrInfoExW(ai: u64) {
+    if ai != 0 {
+        rt::free(ai);
+    }
+}
+fn GetAddrInfoExCancel(_handle: u64) -> i32 {
+    0
+}
 pub(crate) fn GlobalFree(p: u64) -> u64 {
     if rt::free(p) { 0 } else { p }
 }
@@ -1930,6 +2052,24 @@ fn NtQuerySystemInformation(class: u32, buf: u64, len: u32, ret_len: u64) -> u32
 fn CryptMsgClose(_msg: u64) -> u32 {
     1
 }
+fn CryptMsgGetParam(_msg: u64, _param_type: u32, _index: u32, _data: u64, len_ptr: u64) -> u32 {
+    if len_ptr != 0 {
+        put(len_ptr, 0u32);
+    }
+    fail(0x8009_1004) // CRYPT_E_INVALID_MSG_TYPE
+}
+fn CertGetEnhancedKeyUsage(_cert: u64, _flags: u32, _usage: u64, size_ptr: u64) -> u32 {
+    if size_ptr != 0 {
+        put(size_ptr, 0u32);
+    }
+    fail(0x8009_2004) // CRYPT_E_NOT_FOUND
+}
+fn CertGetIntendedKeyUsage(_enc: u32, _info: u64, bytes_out: u64, size: u32) -> u32 {
+    if bytes_out != 0 && size > 0 {
+        put(bytes_out, 0u8);
+    }
+    0
+}
 fn DwmExtendFrameIntoClientArea(hwnd: u64, margins: u64) -> u32 {
     if margins == 0 {
         return 0x8007_0057;
@@ -2028,18 +2168,312 @@ fn SystemParametersInfoW(action: u32, _param: u32, out: u64, _flags: u32) -> u32
 pub(crate) fn extra_symbol(dll: &str, name: &str) -> Option<u64> {
     aluminos_win64::win64_extended_exports!(native_address, aluminos_win64::extended_abi::canonical_system_dll(dll), name)
 }
+fn resolve_resource_base(hmod: u64) -> Option<u64> {
+    let base = if hmod == 0 {
+        rt::image_base()
+    } else {
+        hmod & !3
+    };
+    if base < 0x10000 {
+        return None;
+    }
+    if get::<u16>(base)? != 0x5A4D {
+        return None;
+    }
+    Some(base)
+}
+
+enum ResKey {
+    Id(u16),
+    Name(String),
+}
+
+fn parse_res_key(raw: u64, unicode: bool) -> Option<ResKey> {
+    if raw == 0 {
+        return None;
+    }
+    if (raw >> 16) == 0 {
+        return Some(ResKey::Id(raw as u16));
+    }
+    let s = if unicode { wide(raw)? } else { ansi(raw)? };
+    if let Some(rest) = s.strip_prefix('#') {
+        if let Ok(id) = rest.parse::<u16>() {
+            return Some(ResKey::Id(id));
+        }
+    }
+    Some(ResKey::Name(s))
+}
+
+fn pe_rsrc_root(base: u64) -> Option<(u64, u64)> {
+    let lfanew = u64::from(get::<u32>(base.checked_add(0x3C)?)?);
+    if lfanew == 0 || lfanew > 0x10_0000 {
+        return None;
+    }
+    let pe = base.checked_add(lfanew)?;
+    if get::<u32>(pe)? != 0x0000_4550 {
+        return None;
+    }
+    let opt = pe.checked_add(24)?;
+    let magic = get::<u16>(opt)?;
+    let dd_off = match magic {
+        0x020B => 112u64, // PE32+
+        0x010B => 96u64,  // PE32
+        _ => return None,
+    };
+    let num_rvas = get::<u32>(opt.checked_add(dd_off - 4)?)?;
+    if num_rvas <= 2 {
+        return None;
+    }
+    let rsrc_entry = opt.checked_add(dd_off + 2 * 8)?;
+    let rsrc_rva = u64::from(get::<u32>(rsrc_entry)?);
+    let rsrc_size = u64::from(get::<u32>(rsrc_entry.checked_add(4)?)?);
+    if rsrc_rva == 0 || rsrc_size < 16 {
+        return None;
+    }
+    Some((base.checked_add(rsrc_rva)?, rsrc_size))
+}
+
+fn rsrc_lookup_dir(rsrc_base: u64, rsrc_size: u64, dir_off: u64, key: &ResKey) -> Option<(bool, u64)> {
+    if dir_off.checked_add(16)? > rsrc_size {
+        return None;
+    }
+    let dir = rsrc_base.checked_add(dir_off)?;
+    let named_count = usize::from(get::<u16>(dir.checked_add(12)?)?);
+    let id_count = usize::from(get::<u16>(dir.checked_add(14)?)?);
+    let total = named_count.checked_add(id_count)?;
+    if dir_off.checked_add(16 + (total as u64) * 8)? > rsrc_size {
+        return None;
+    }
+    match key {
+        ResKey::Id(target) => {
+            for i in named_count..total {
+                let ent = dir.checked_add(16 + (i as u64) * 8)?;
+                let name_or_id = get::<u32>(ent)?;
+                if (name_or_id & 0x8000_0000) == 0 && (name_or_id as u16) == *target {
+                    let data = get::<u32>(ent.checked_add(4)?)?;
+                    return Some(((data & 0x8000_0000) != 0, u64::from(data & 0x7FFF_FFFF)));
+                }
+            }
+        }
+        ResKey::Name(target) => {
+            for i in 0..named_count {
+                let ent = dir.checked_add(16 + (i as u64) * 8)?;
+                let name_or_id = get::<u32>(ent)?;
+                if (name_or_id & 0x8000_0000) != 0 {
+                    let str_off = u64::from(name_or_id & 0x7FFF_FFFF);
+                    if str_off.checked_add(2)? > rsrc_size {
+                        continue;
+                    }
+                    let str_ptr = rsrc_base.checked_add(str_off)?;
+                    let len = usize::from(get::<u16>(str_ptr)?);
+                    if str_off.checked_add(2 + (len as u64) * 2)? > rsrc_size {
+                        continue;
+                    }
+                    let mut units = Vec::with_capacity(len);
+                    for j in 0..len {
+                        units.push(get::<u16>(str_ptr.checked_add(2 + (j as u64) * 2)?)?);
+                    }
+                    let name = String::from_utf16_lossy(&units);
+                    if name.eq_ignore_ascii_case(target) {
+                        let data = get::<u32>(ent.checked_add(4)?)?;
+                        return Some(((data & 0x8000_0000) != 0, u64::from(data & 0x7FFF_FFFF)));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_resource_entry(base: u64, ty: &ResKey, name: &ResKey) -> Option<u64> {
+    let (rsrc_base, rsrc_size) = pe_rsrc_root(base)?;
+    let (is_dir, type_off) = rsrc_lookup_dir(rsrc_base, rsrc_size, 0, ty)?;
+    if !is_dir {
+        return None;
+    }
+    let (is_dir2, name_off) = rsrc_lookup_dir(rsrc_base, rsrc_size, type_off, name)?;
+    if !is_dir2 {
+        return None;
+    }
+    // Level 3: pick first available language leaf entry.
+    if name_off.checked_add(16)? > rsrc_size {
+        return None;
+    }
+    let lang_dir = rsrc_base.checked_add(name_off)?;
+    let count = usize::from(get::<u16>(lang_dir.checked_add(12)?)?)
+        + usize::from(get::<u16>(lang_dir.checked_add(14)?)?);
+    if count == 0 || name_off.checked_add(16 + (count as u64) * 8)? > rsrc_size {
+        return None;
+    }
+    for i in 0..count {
+        let ent = lang_dir.checked_add(16 + (i as u64) * 8)?;
+        let data = get::<u32>(ent.checked_add(4)?)?;
+        if (data & 0x8000_0000) == 0 {
+            let entry_off = u64::from(data);
+            if entry_off.checked_add(16)? <= rsrc_size {
+                return rsrc_base.checked_add(entry_off);
+            }
+        }
+    }
+    None
+}
+
+fn lookup_string_resource(base: u64, id: u32) -> Option<(u64, usize)> {
+    let block_id = ((id >> 4) + 1) as u16;
+    let index = (id & 0xF) as usize;
+    let entry = find_resource_entry(base, &ResKey::Id(6), &ResKey::Id(block_id))?;
+    let rva = u64::from(get::<u32>(entry)?);
+    let size = usize::from(u16::try_from(get::<u32>(entry.checked_add(4)?)?.min(65535)).ok()?);
+    let mut cur = base.checked_add(rva)?;
+    let end = cur.checked_add(size as u64)?;
+    for i in 0..=index {
+        if cur.checked_add(2)? > end {
+            return None;
+        }
+        let len = usize::from(get::<u16>(cur)?);
+        cur = cur.checked_add(2)?;
+        let bytes = (len as u64) * 2;
+        if cur.checked_add(bytes)? > end {
+            return None;
+        }
+        if i == index {
+            return Some((cur, len));
+        }
+        cur = cur.checked_add(bytes)?;
+    }
+    None
+}
+
 win64_fn! {
+pub(crate) fn FindResourceW(hmod: u64, name: u64, ty: u64) -> u64 {
+    kernel(|_| {
+        let Some(base) = resolve_resource_base(hmod) else {
+            fail(1812);
+            return 0;
+        };
+        let (Some(ty_key), Some(name_key)) = (parse_res_key(ty, true), parse_res_key(name, true)) else {
+            fail(1813);
+            return 0;
+        };
+        match find_resource_entry(base, &ty_key, &name_key) {
+            Some(entry) => entry,
+            None => {
+                fail(1814); // ERROR_RESOURCE_NAME_NOT_FOUND
+                0
+            }
+        }
+    })
+}
+pub(crate) fn FindResourceA(hmod: u64, name: u64, ty: u64) -> u64 {
+    kernel(|_| {
+        let Some(base) = resolve_resource_base(hmod) else {
+            fail(1812);
+            return 0;
+        };
+        let (Some(ty_key), Some(name_key)) = (parse_res_key(ty, false), parse_res_key(name, false)) else {
+            fail(1813);
+            return 0;
+        };
+        match find_resource_entry(base, &ty_key, &name_key) {
+            Some(entry) => entry,
+            None => {
+                fail(1814);
+                0
+            }
+        }
+    })
+}
+pub(crate) fn SizeofResource(_hmod: u64, hres: u64) -> u32 {
+    if hres < 0x10000 {
+        return 0;
+    }
+    get::<u32>(hres.wrapping_add(4)).unwrap_or(0)
+}
+pub(crate) fn LoadResource(hmod: u64, hres: u64) -> u64 {
+    if hres < 0x10000 {
+        return 0;
+    }
+    kernel(|_| {
+        let Some(base) = resolve_resource_base(hmod) else {
+            return 0;
+        };
+        let Some(rva) = get::<u32>(hres) else {
+            return 0;
+        };
+        base.wrapping_add(u64::from(rva))
+    })
+}
+pub(crate) fn LockResource(hglobal: u64) -> u64 {
+    hglobal
+}
 fn GetDesktopWindow() -> u64 {
     aluminos_win64::window::DESKTOP_WINDOW
 }
 fn GetParent(hwnd: u64) -> u64 {
     kernel(|_| rt::window_owner(hwnd).map_or(0, |(_, parent)| parent))
 }
-fn LoadStringW(_module: u64, _id: u32, out: u64, size: i32) -> i32 {
-    if size > 0 {
-        put(out, 0u16);
-    }
-    0
+fn LoadStringW(module: u64, id: u32, out: u64, size: i32) -> i32 {
+    kernel(|_| {
+        if out == 0 {
+            fail(87);
+            return 0;
+        }
+        let Some(base) = resolve_resource_base(module) else {
+            if size > 0 { put(out, 0u16); }
+            fail(1814);
+            return 0;
+        };
+        let Some((ptr, len)) = lookup_string_resource(base, id) else {
+            if size > 0 { put(out, 0u16); }
+            fail(1814);
+            return 0;
+        };
+        if size == 0 {
+            put(out, ptr);
+            return len as i32;
+        }
+        if size < 0 {
+            fail(87);
+            return 0;
+        }
+        let copy_len = len.min((size as usize).saturating_sub(1));
+        for i in 0..copy_len {
+            let u = get::<u16>(ptr + (i as u64) * 2).unwrap_or(0);
+            put(out + (i as u64) * 2, u);
+        }
+        put(out + (copy_len as u64) * 2, 0u16);
+        copy_len as i32
+    })
+}
+fn LoadStringA(module: u64, id: u32, out: u64, size: i32) -> i32 {
+    kernel(|_| {
+        if out == 0 || size <= 0 {
+            fail(87);
+            return 0;
+        }
+        let Some(base) = resolve_resource_base(module) else {
+            put(out, 0u8);
+            fail(1814);
+            return 0;
+        };
+        let Some((ptr, len)) = lookup_string_resource(base, id) else {
+            put(out, 0u8);
+            fail(1814);
+            return 0;
+        };
+        let mut units = Vec::with_capacity(len);
+        for i in 0..len {
+            units.push(get::<u16>(ptr + (i as u64) * 2).unwrap_or(0));
+        }
+        let text = String::from_utf16_lossy(&units);
+        let bytes = text.as_bytes();
+        let copy_len = bytes.len().min((size as usize).saturating_sub(1));
+        for (i, &b) in bytes[..copy_len].iter().enumerate() {
+            put(out + i as u64, b);
+        }
+        put(out + copy_len as u64, 0u8);
+        copy_len as i32
+    })
 }
 fn GetConsoleWindow() -> u64 {
     0
@@ -2693,17 +3127,26 @@ fn SetDefaultDllDirectories(_flags: u32) -> i32 {
     1
 }
 fn AddDllDirectory(dir: u64) -> u64 {
-    if dir == 0 {
+    let Some(path) = wide(dir) else {
+        return fail(87) as u64;
+    };
+    let pid = rt::pid();
+    let cookie = kernel(|_| crate::win64_runtime::add_dll_directory(pid, &path));
+    if cookie == 0 {
         fail(87) as u64
     } else {
-        1
+        cookie
     }
 }
 fn RemoveDllDirectory(cookie: u64) -> i32 {
     if cookie == 0 {
-        fail(87) as i32
-    } else {
+        return fail(87) as i32;
+    }
+    let pid = rt::pid();
+    if kernel(|_| crate::win64_runtime::remove_dll_directory(pid, cookie)) {
         1
+    } else {
+        fail(87) as i32
     }
 }
 fn if_nametoindex(name: u64) -> u32 {
@@ -2916,8 +3359,62 @@ pub(crate) fn case_string(buf:u64,upper:bool)->u64 {
     buf
 }
 
+fn read_env_block(ptr: u64, unicode: bool) -> Option<BTreeMap<String, String>> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur = ptr;
+    const MAX_ENTRIES: usize = 2048;
+    const MAX_CHARS: usize = 32768;
+    for _ in 0..MAX_ENTRIES {
+        let entry = if unicode {
+            let mut units = Vec::new();
+            for _ in 0..MAX_CHARS {
+                let u = get::<u16>(cur)?;
+                cur = cur.wrapping_add(2);
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            if units.is_empty() {
+                break;
+            }
+            String::from_utf16_lossy(&units)
+        } else {
+            let mut bytes = Vec::new();
+            for _ in 0..MAX_CHARS {
+                let b = get::<u8>(cur)?;
+                cur = cur.wrapping_add(1);
+                if b == 0 {
+                    break;
+                }
+                bytes.push(b);
+            }
+            if bytes.is_empty() {
+                break;
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        if let Some(eq) = entry.find('=').filter(|&i| i > 0) {
+            let key = String::from(&entry[..eq]);
+            let val = String::from(&entry[eq + 1..]);
+            if let Some(existing) = map
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&key))
+                .cloned()
+            {
+                map.remove(&existing);
+            }
+            map.insert(key, val);
+        }
+    }
+    Some(map)
+}
+
 pub(crate) fn create_as_user(
-    token: u64, app: u64, cmd: u64, inherit: bool, flags: u32,
+    token: u64, app: u64, cmd: u64, inherit: bool, flags: u32, env: u64,
     cwd: u64, startup: u64, info: u64, unicode: bool,
 ) -> u32 {
     kernel(|_| {
@@ -2927,7 +3424,8 @@ pub(crate) fn create_as_user(
             Err(error) => return fail(error),
         };
         let text = if unicode {wide} else {ansi};
-        create_process_common(Some(api), identity, inherit, text(app), text(cmd), flags, text(cwd), startup, info)
+        let env_block = read_env_block(env, (flags & 0x0000_0400) != 0);
+        create_process_common(Some(api), identity, inherit, text(app), text(cmd), flags, env_block, text(cwd), startup, info)
     })
 }
 
@@ -2938,6 +3436,7 @@ fn create_process_common(
     app: Option<String>,
     cmd: Option<String>,
     flags: u32,
+    env_block: Option<BTreeMap<String, String>>,
     cwd: Option<String>,
     si: u64,
     pi: u64,
@@ -2997,6 +3496,7 @@ fn create_process_common(
         app.as_deref(),
         cmd.as_deref(),
         cwd.as_deref(),
+        env_block,
         std_handles,
         flags,
         inherit,
@@ -3026,24 +3526,26 @@ fn DisconnectNamedPipe(pipe: u64) -> u64 {
         }
     })
 }
-pub(crate) fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+pub(crate) fn CreateProcessW(app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
     kernel(|_| {
         let a = wide(app);
         let c = wide(cmd);
         let d = wide(cwd);
-        create_process_common(None, None, inh != 0, a, c, flags, d, si, pi)
+        let e = read_env_block(env, (flags & 0x0000_0400) != 0);
+        create_process_common(None, None, inh != 0, a, c, flags, e, d, si, pi)
     })
 }
-fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+fn CreateProcessA(app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
     kernel(|_| {
         let a = ansi(app);
         let c = ansi(cmd);
         let d = ansi(cwd);
-        create_process_common(None, None, inh != 0, a, c, flags, d, si, pi)
+        let e = read_env_block(env, (flags & 0x0000_0400) != 0);
+        create_process_common(None, None, inh != 0, a, c, flags, e, d, si, pi)
     })
 }
-fn CreateProcessAsUserA(token: u64, app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, _env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
-    create_as_user(token, app, cmd, inh != 0, flags, cwd, si, pi, false)
+fn CreateProcessAsUserA(token: u64, app: u64, cmd: u64, _pa: u64, _ta: u64, inh: u32, flags: u32, env: u64, cwd: u64, si: u64, pi: u64) -> u32 {
+    create_as_user(token, app, cmd, inh != 0, flags, env, cwd, si, pi, false)
 }
 }
 
@@ -3329,6 +3831,8 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::CertGetCertificateContextProperty => {
             CertGetCertificateContextProperty as *const ()
         }
+        ExtendedWin32Api::CertGetEnhancedKeyUsage => CertGetEnhancedKeyUsage as *const (),
+        ExtendedWin32Api::CertGetIntendedKeyUsage => CertGetIntendedKeyUsage as *const (),
         ExtendedWin32Api::CertGetNameStringA => CertGetNameStringA as *const (),
         ExtendedWin32Api::CertGetNameStringW => CertGetNameStringW as *const (),
         ExtendedWin32Api::CertCreateSelfSignCertificate => {
@@ -3368,6 +3872,50 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::CopyFileExW => CopyFileExW as *const (),
         ExtendedWin32Api::CreateDirectoryExW => create_directory_ex_w as *const (),
         ExtendedWin32Api::CreateEventExW => CreateEventExW as *const (),
+        ExtendedWin32Api::CreateMutexExW => CreateMutexExW as *const (),
+        ExtendedWin32Api::CreateThreadpool => CreateThreadpool as *const (),
+        ExtendedWin32Api::CloseThreadpool => CloseThreadpool as *const (),
+        ExtendedWin32Api::SetThreadpoolThreadMaximum => SetThreadpoolThreadMaximum as *const (),
+        ExtendedWin32Api::SetThreadpoolThreadMinimum => SetThreadpoolThreadMinimum as *const (),
+        ExtendedWin32Api::WaitForThreadpoolWorkCallbacks => {
+            crate::win64_sync_once::WaitForThreadpoolWorkCallbacks as *const ()
+        }
+        ExtendedWin32Api::LocalReAlloc => LocalReAlloc as *const (),
+        ExtendedWin32Api::DeleteVolumeMountPointW => DeleteVolumeMountPointW as *const (),
+        ExtendedWin32Api::EnumDynamicTimeZoneInformation => {
+            EnumDynamicTimeZoneInformation as *const ()
+        }
+        ExtendedWin32Api::GetDynamicTimeZoneInformationEffectiveYears => {
+            GetDynamicTimeZoneInformationEffectiveYears as *const ()
+        }
+        ExtendedWin32Api::EnumerateTraceGuidsEx => EnumerateTraceGuidsEx as *const (),
+        ExtendedWin32Api::EventActivityIdControl => EventActivityIdControl as *const (),
+        ExtendedWin32Api::EventEnabled => EventEnabled as *const (),
+        ExtendedWin32Api::EventWriteEx => EventWriteEx as *const (),
+        ExtendedWin32Api::EventWriteString => EventWriteString as *const (),
+        ExtendedWin32Api::GetRestrictedErrorInfo => GetRestrictedErrorInfo as *const (),
+        ExtendedWin32Api::RoSetErrorReportingFlags => RoSetErrorReportingFlags as *const (),
+        ExtendedWin32Api::RoGetBufferMarshaler => RoGetBufferMarshaler as *const (),
+        ExtendedWin32Api::PropVariantCopy => PropVariantCopy as *const (),
+        ExtendedWin32Api::PathCanonicalizeW => PathCanonicalizeW as *const (),
+        ExtendedWin32Api::IcmpCloseHandle => IcmpCloseHandle as *const (),
+        ExtendedWin32Api::GetUserObjectInformationA => GetUserObjectInformationA as *const (),
+        ExtendedWin32Api::DialogBoxParamW => DialogBoxParamW as *const (),
+        ExtendedWin32Api::SendDlgItemMessageW => SendDlgItemMessageW as *const (),
+        ExtendedWin32Api::SetDlgItemTextW => SetDlgItemTextW as *const (),
+        ExtendedWin32Api::FreeAddrInfoExW => FreeAddrInfoExW as *const (),
+        ExtendedWin32Api::GetAddrInfoExCancel => GetAddrInfoExCancel as *const (),
+        ExtendedWin32Api::GetAddrInfoExW => GetAddrInfoExW as *const (),
+        ExtendedWin32Api::WSAAsyncGetHostByName => WSAAsyncGetHostByName as *const (),
+        ExtendedWin32Api::WSACancelAsyncRequest => WSACancelAsyncRequest as *const (),
+        ExtendedWin32Api::HidP_GetButtonCaps => HidP_GetButtonCaps as *const (),
+        ExtendedWin32Api::HidP_GetData => HidP_GetData as *const (),
+        ExtendedWin32Api::HidP_MaxDataListLength => HidP_MaxDataListLength as *const (),
+        ExtendedWin32Api::HidP_SetUsageValue => HidP_SetUsageValue as *const (),
+        ExtendedWin32Api::HidP_SetUsages => HidP_SetUsages as *const (),
+        ExtendedWin32Api::SafeArrayCreate => SafeArrayCreate as *const (),
+        ExtendedWin32Api::GetErrorInfo => GetErrorInfo as *const (),
+        ExtendedWin32Api::SetErrorInfo => SetErrorInfo as *const (),
         ExtendedWin32Api::CreateFiber => CreateFiber as *const (),
         ExtendedWin32Api::CreateHardLinkW => CreateHardLinkW as *const (),
         ExtendedWin32Api::CreateIoCompletionPort => CreateIoCompletionPort as *const (),
@@ -3843,6 +4391,7 @@ pub(crate) fn resolve_cp2077_symbol(api: ExtendedWin32Api) -> u64 {
         ExtendedWin32Api::VariantInit => VariantInit as *const (),
         ExtendedWin32Api::VariantClear => VariantClear as *const (),
         ExtendedWin32Api::CryptMsgClose => CryptMsgClose as *const (),
+        ExtendedWin32Api::CryptMsgGetParam => CryptMsgGetParam as *const (),
         ExtendedWin32Api::DwmExtendFrameIntoClientArea => DwmExtendFrameIntoClientArea as *const (),
         ExtendedWin32Api::DwmFlush => DwmFlush as *const (),
         ExtendedWin32Api::DwmGetWindowAttribute => DwmGetWindowAttribute as *const (),

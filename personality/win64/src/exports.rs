@@ -233,12 +233,7 @@ macro_rules! win64_fixed_exports {
             (0;
                 RtlDllShutdownInProgress(),
                 SetThreadDescription(_a, _b),
-                SuspendThread(_a),
                 DeviceIoControl(_a, _b, _c, _d, _e, _f, _g, _h),
-                FindResourceW(_a, _b, _c),
-                LoadResource(_a, _b),
-                LockResource(_a, _b),
-                GetThreadContext(_a, _b),
                 SetThreadContext(_a, _b),
                 SetupDiEnumDeviceInterfaces(_a, _b, _c, _d, _e),
                 SetupDiGetDeviceInterfaceDetailW(_a, _b, _c, _d, _e, _f),
@@ -275,8 +270,19 @@ macro_rules! win64_fixed_exports {
                 SafeArrayDestroy(_array),
             )
             (0;
+                SafeArrayCreate(_vt, _dims, _bounds),
                 SafeArrayCreateVector(_vt, _lower, _count),
                 SafeArrayGetDim(_array),
+                SetErrorInfo(_res, _info),
+                RoSetErrorReportingFlags(_flags),
+                EventEnabled(_reg, _desc),
+                EventWriteEx(_reg, _desc, _filter, _flags, _act, _rel, _cnt, _data),
+                EventWriteString(_reg, _level, _kw, _str),
+                CloseThreadpool(_pool),
+                SetThreadpoolThreadMaximum(_pool, _max),
+                HidP_MaxDataListLength(_ty, _ppd),
+                SendDlgItemMessageW(_dlg, _id, _msg, _w, _l),
+                SetDlgItemTextW(_dlg, _id, _text),
                 RtlDeleteFunctionTable(_table), // No dynamically registered unwind tables yet.
                 GlobalUnlock(_a),
                 CoInitializeSecurity(_a, _b, _c, _d, _e, _f, _g, _h, _i),
@@ -307,6 +313,8 @@ macro_rules! win64_fixed_exports {
                 WinVerifyTrust(_a, _b, _c),
             )
             (1;
+                IcmpCloseHandle(_handle),
+                SetThreadpoolThreadMinimum(_pool, _min),
                 ImmAssociateContextEx(_a, _b, _c),
                 ImmReleaseContext(_a, _b),
                 ImmSetCompositionWindow(_a, _b),
@@ -352,8 +360,24 @@ macro_rules! win64_fixed_exports {
                 XInputEnable(_a),
             )
             (0xc0110001;
+                HidP_GetButtonCaps(_a, _b, _c, _d),
                 HidP_GetCaps(_a, _b),
+                HidP_GetData(_a, _b, _c, _d, _e, _f),
                 HidP_GetValueCaps(_a, _b, _c, _d),
+                HidP_SetUsageValue(_a, _b, _c, _d, _e, _f, _g, _h),
+                HidP_SetUsages(_a, _b, _c, _d, _e, _f, _g, _h),
+            )
+            (259; // ERROR_NO_MORE_ITEMS
+                EnumDynamicTimeZoneInformation(_index, _info),
+            )
+            (2; // ERROR_FILE_NOT_FOUND
+                GetDynamicTimeZoneInformationEffectiveYears(_info, _first, _last),
+            )
+            (50; // ERROR_NOT_SUPPORTED
+                EnumerateTraceGuidsEx(_class, _in_buf, _in_len, _out_buf, _out_len, _ret_len),
+            )
+            (u64::MAX;
+                DialogBoxParamW(_inst, _tmpl, _parent, _proc, _init),
             )
             (0xc0000002;
                 CallNtPowerInformation(_a, _b, _c, _d, _e),
@@ -363,10 +387,14 @@ macro_rules! win64_fixed_exports {
                 listen(_a, _b),
             )
             ({WSASetLastError(10050);0};
+                WSAAsyncGetHostByName(_hwnd, _msg, _name, _buf, _buflen),
                 gethostbyaddr(_a, _b, _c),
                 gethostbyname(_a),
                 getprotobyname(_a),
                 getprotobynumber(_a),
+            )
+            ({WSASetLastError(10022); u64::MAX};
+                WSACancelAsyncRequest(_task),
             )
             (fail(50) as u64;
                 CryptDecrypt(_a, _b, _c, _d, _e, _f),
@@ -414,6 +442,7 @@ macro_rules! win64_fixed_exports {
                 ConvertThreadToFiber(_a),
                 CreateFiber(_a, _b, _c),
                 CreateSymbolicLinkW(_a, _b, _c),
+                DeleteVolumeMountPointW(_a),
                 HeapWalk(_a, _b),
                 PeekConsoleInputA(_a, _b, _c, _d),
                 ReadConsoleA(_a, _b, _c, _d, _e),
@@ -425,7 +454,6 @@ macro_rules! win64_fixed_exports {
                 SetLocalTime(_a),
                 IdnToAscii(_a, _b, _c, _d, _e),
                 SetupGetInfDriverStoreLocationW(_a, _b, _c, _d, _e, _f),
-                LoadStringA(_a, _b, _c, _d),
                 MessageBoxIndirectA(_a),
             )
             (0xc0000002;
@@ -543,6 +571,8 @@ macro_rules! win64_crt_exports {
                 "_stricmp" => msvcrt_stricmp,
                 "_ultoa" => msvcrt_ultoa,
                 "_unlock" | "_lock" => crt_noop_1,
+                "_vsnprintf" | "vsnprintf" => msvcrt_vsnprintf,
+                "_vsnprintf_s" | "vsnprintf_s" => msvcrt_vsnprintf_s,
                 "_vsnwprintf" => msvcrt_vsnwprintf,
                 "bsearch" => msvcrt_bsearch,
                 "exit" => crt_exit,
@@ -551,8 +581,11 @@ macro_rules! win64_crt_exports {
                 "fwprintf" => msvcrt_fwprintf,
                 "printf" => msvcrt_printf,
                 "signal" => msvcrt_signal,
+                "sprintf" => msvcrt_sprintf,
                 "strcspn" => msvcrt_strcspn,
                 "vfprintf" => msvcrt_vfprintf,
+                "vsprintf" => msvcrt_vsprintf,
+                "vsprintf_s" => msvcrt_vsprintf_s,
                 "wcschr" => msvcrt_wcschr,
             },
         )

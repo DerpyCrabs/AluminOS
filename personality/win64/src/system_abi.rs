@@ -280,6 +280,7 @@ geekbench_exports! {
         WinHttpConnect,
         WinHttpCrackUrl,
         WinHttpDetectAutoProxyConfigUrl,
+        WinHttpGetDefaultProxyConfiguration,
         WinHttpGetIEProxyConfigForCurrentUser,
         WinHttpGetProxyForUrl,
         WinHttpOpen,

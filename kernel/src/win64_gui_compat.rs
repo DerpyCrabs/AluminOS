@@ -8,7 +8,58 @@
 use crate::arch::win64::win64_fn;
 use crate::win64_extended::{get, kernel, put};
 use crate::win64_runtime::cp2077 as rt;
+use alloc::collections::BTreeMap;
 use aluminos_win64::extended_abi::ExtendedWin32Api;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use spin::Mutex;
+
+const TIME_PERIODIC: u32 = 0x0001;
+const TIME_CALLBACK_EVENT_SET: u32 = 0x0010;
+const TIME_CALLBACK_EVENT_PULSE: u32 = 0x0020;
+const TIME_CALLBACK_TYPEMASK: u32 = 0x0030;
+
+static MM_TIMER_OWNERS: Mutex<BTreeMap<u32, (u32, u32)>> = Mutex::new(BTreeMap::new());
+static MM_TIMER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn reset_mm_timers() {
+    MM_TIMER_OWNERS.lock().clear();
+    MM_TIMER_COUNT.store(0, Ordering::Release);
+    crate::derpl_bridge::wmm_reset();
+}
+
+pub(crate) fn poll_due_mm_timers(now_ns: u64) -> Option<u64> {
+    if MM_TIMER_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    for _ in 0..32 {
+        let ev = crate::derpl_bridge::wmm_poll_due(now_ns);
+        if !ev.fired {
+            break;
+        }
+        let owner_pid = {
+            let mut owners = MM_TIMER_OWNERS.lock();
+            let entry = if (ev.flags & TIME_PERIODIC) == 0 {
+                let removed = owners.remove(&ev.id);
+                MM_TIMER_COUNT.store(owners.len(), Ordering::Release);
+                removed
+            } else {
+                owners.get(&ev.id).copied()
+            };
+            entry.map_or_else(rt::pid, |(pid, _)| pid)
+        };
+        let cb_kind = ev.flags & TIME_CALLBACK_TYPEMASK;
+        if (cb_kind == TIME_CALLBACK_EVENT_SET || cb_kind == TIME_CALLBACK_EVENT_PULSE)
+            && ev.cb != 0
+        {
+            let _ = rt::set_event_for_pid(owner_pid, ev.cb);
+        }
+    }
+    let min_delay_ms = {
+        let owners = MM_TIMER_OWNERS.lock();
+        owners.values().map(|&(_, delay)| delay).min()
+    };
+    min_delay_ms.map(|ms| now_ns.saturating_add(u64::from(ms.max(1)) * 1_000_000))
+}
 
 fn guest_array<T: Copy>(ptr: u64, count: u32) -> Option<alloc::vec::Vec<T>> {
     if ptr == 0 || count == 0 || count > 65536 { return None; }
@@ -50,7 +101,9 @@ fn DrawIconEx(
 fn FindWindowA(class:u64,name:u64)->u64 { kernel(|_|rt::find_window(0,0,class,name,false)) }
 fn FlashWindow(_hwnd: u64, _invert: i32) -> i32 { 0 }
 fn GetCursor() -> u64 { 0x1001 }
-fn GetPointerInfo(_id: u32, _info: u64) -> i32 { 0 }
+fn GetPointerInfo(id: u32, info: u64) -> i32 {
+    crate::win64_runtime::cp2077::pointer_info(id, info)
+}
 fn LoadImageA(_inst: u64, _name: u64, _ty: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0 }
 fn RegisterDeviceNotificationA(_recipient: u64, _filter: u64, _flags: u32) -> u64 { 0x4600_0001 }
 fn SetCoalescableTimer(hwnd: u64, id: u64, elapse: u32, proc: u64, tol: u32) -> u64 {
@@ -95,6 +148,33 @@ fn Polyline(hdc: u64, pts: u64, count: i32) -> i32 {
         let Some(points) = guest_array(pts, count as u32) else { return 0 };
         crate::win64_gdi::draw_dc(hdc, |gdi| gdi.polyline(hdc, &points))
     })
+}
+fn Polygon(hdc: u64, pts: u64, count: i32) -> i32 {
+    if count < 2 { return 0; }
+    kernel(|_| {
+        let Some(mut points) = guest_array::<aluminos_win64::gdi::POINT>(pts, count as u32) else { return 0 };
+        if let Some(&first) = points.first() {
+            points.push(first);
+        }
+        crate::win64_gdi::draw_dc(hdc, |gdi| gdi.polyline(hdc, &points))
+    })
+}
+fn Rectangle(hdc: u64, left: i32, top: i32, right: i32, bottom: i32) -> i32 {
+    RoundRect(hdc, left, top, right, bottom, 0, 0)
+}
+fn RoundRect(hdc: u64, left: i32, top: i32, right: i32, bottom: i32, _w: i32, _h: i32) -> i32 {
+    use aluminos_win64::gdi::POINT;
+    let pts = [
+        POINT { x: left, y: top },
+        POINT { x: right, y: top },
+        POINT { x: right, y: bottom },
+        POINT { x: left, y: bottom },
+        POINT { x: left, y: top },
+    ];
+    kernel(|_| crate::win64_gdi::draw_dc(hdc, |gdi| gdi.polyline(hdc, &pts)))
+}
+fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32, _w: i32, _h: i32) -> u64 {
+    crate::win64_gdi::region::CreateRectRgn(left, top, right, bottom)
 }
 
 // --- msimg32 ---
@@ -146,8 +226,31 @@ fn CommDlgExtendedError() -> u32 { 0 }
 fn GetOpenFileNameW(_ofn: u64) -> i32 { 0 }
 fn GetSaveFileNameW(_ofn: u64) -> i32 { 0 }
 fn PlaySoundW(_sound: u64, _hmod: u64, _flags: u32) -> i32 { 1 }
-fn timeSetEvent(_delay: u32, _res: u32, _cb: u64, _user: u64, _ev: u32) -> u32 { 1 }
-fn timeKillEvent(_id: u32) -> u32 { 0 }
+pub(crate) fn TimeBeginPeriod(period: u32) -> u32 {
+    crate::derpl_bridge::wmm_begin_period(period)
+}
+pub(crate) fn TimeEndPeriod(period: u32) -> u32 {
+    crate::derpl_bridge::wmm_end_period(period)
+}
+fn timeSetEvent(delay: u32, res: u32, cb: u64, user: u64, ev: u32) -> u32 {
+    let now_ns = crate::arch::fast_now_ns().unwrap_or(0);
+    let id = crate::derpl_bridge::wmm_set_event(delay, res, cb, user, ev, now_ns);
+    if id != 0 {
+        let mut owners = MM_TIMER_OWNERS.lock();
+        owners.insert(id, (rt::pid(), delay));
+        MM_TIMER_COUNT.store(owners.len(), Ordering::Release);
+    }
+    id
+}
+fn timeKillEvent(id: u32) -> u32 {
+    let rc = crate::derpl_bridge::wmm_kill_event(id);
+    if rc == 0 {
+        let mut owners = MM_TIMER_OWNERS.lock();
+        owners.remove(&id);
+        MM_TIMER_COUNT.store(owners.len(), Ordering::Release);
+    }
+    rc
+}
 fn CM_Get_Device_IDA(_dn: u32, buf: u64, len: u32, _flags: u32) -> u32 {
     if buf != 0 && len > 0 { put(buf, 0u8); }
     0
@@ -270,6 +373,10 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetViewportOrgEx => crate::win64_gdi::region::GetViewportOrgEx as *const (),
         ExtendedWin32Api::SetViewportOrgEx => crate::win64_gdi::region::SetViewportOrgEx as *const (),
         ExtendedWin32Api::Polyline => Polyline as *const (),
+        ExtendedWin32Api::Polygon => Polygon as *const (),
+        ExtendedWin32Api::Rectangle => Rectangle as *const (),
+        ExtendedWin32Api::RoundRect => RoundRect as *const (),
+        ExtendedWin32Api::CreateRoundRectRgn => CreateRoundRectRgn as *const (),
         ExtendedWin32Api::SetDCBrushColor => crate::win64_gdi::region::SetDCBrushColor as *const (),
         ExtendedWin32Api::SetRectRgn => crate::win64_gdi::region::SetRectRgn as *const (),
         ExtendedWin32Api::GdiAlphaBlend | ExtendedWin32Api::AlphaBlend => AlphaBlend as *const (),

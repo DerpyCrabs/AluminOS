@@ -4,26 +4,30 @@ use super::*;
 
 static DELIVERY: Mutex<()> = Mutex::new(());
 
-pub(super) struct EventRef(pub u64);
+pub(super) struct EventRef {
+    pub owner: u32,
+    pub handle: u64,
+}
 
 impl EventRef {
     pub fn retain(handle: u64) -> Result<Option<Self>, i32> {
         if handle == 0 {
             return Ok(None);
         }
+        let owner = rt::pid();
         let mut duplicate = 0;
         if rt::security_sync_id(handle).is_none()
             || !rt::duplicate_handle(u64::MAX, handle, u64::MAX, &mut duplicate, 0, 0, 2)
         {
             return Err(6);
         }
-        Ok(Some(Self(duplicate)))
+        Ok(Some(Self { owner, handle: duplicate }))
     }
 }
 
 impl Drop for EventRef {
     fn drop(&mut self) {
-        rt::close_sync_handle(self.0);
+        rt::close_sync_handle_for_pid(self.owner, self.handle);
     }
 }
 
@@ -120,7 +124,7 @@ pub(super) fn signal(events: Vec<(u64, Arc<EventRef>)>) {
             .and_then(|s| s.event_select.as_ref())
             .is_some_and(|s| Arc::ptr_eq(&s.event, &event) && s.record[0] != 0);
         if active {
-            rt::set_event(event.0);
+            rt::set_event_for_pid(event.owner, event.handle);
         }
     }
 }
@@ -159,7 +163,7 @@ pub(super) fn select(socket: u64, event: u64, mask: i32) -> Result<(), i32> {
         return Ok(());
     }
     let event = Arc::new(EventRef::retain(event)?.ok_or(WSAEINVAL)?);
-    if !rt::reset_event(event.0) {
+    if !rt::reset_event(event.handle) {
         return Err(WSAEINVAL);
     }
     let mut table = SOCKETS.lock();
@@ -177,7 +181,7 @@ pub(super) fn select(socket: u64, event: u64, mask: i32) -> Result<(), i32> {
     drop(table);
     drop(previous);
     if let Some(event) = wake {
-        rt::set_event(event.0);
+        rt::set_event_for_pid(event.owner, event.handle);
     }
     Ok(())
 }

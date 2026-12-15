@@ -36,6 +36,7 @@ fn child(pid: u32) -> u64 {
         peb_va: 0,
         exe_path: String::new(),
         exe_dir: String::new(),
+        current_dir: Arc::new(String::from(r"C:\")),
         cmd_line_a: Vec::new(),
         cmd_line_w: Vec::new(),
         env_vars: BTreeMap::new(),
@@ -244,5 +245,24 @@ fn partial_inheritance_rolls_back_before_exposing_child() {
     assert!(close_process_handle(process));
     assert!(!is_child_pid(pid));
     assert!(is_named_pipe_handle(client()));
+    reset_all();
+}
+
+#[test]
+fn child_current_dir_is_isolated_per_process() {
+    let _session = session();
+    let pid_a = 0xfd000021;
+    let pid_b = 0xfd000022;
+    let ha = child(pid_a);
+    let hb = child(pid_b);
+    assert_eq!(child_current_dir(pid_a).as_deref().map(String::as_str), Some(r"C:\"));
+    assert!(set_child_current_dir(pid_a, String::from(r"C:\games\drg")));
+    assert!(set_child_current_dir(pid_b, String::from(r"C:\games\talos")));
+    assert_eq!(child_current_dir(pid_a).as_deref().map(String::as_str), Some(r"C:\games\drg"));
+    assert_eq!(child_current_dir(pid_b).as_deref().map(String::as_str), Some(r"C:\games\talos"));
+    assert_eq!(child_current_dir(rt::pid()), None);
+    assert!(!set_child_current_dir(rt::pid(), String::from(r"C:\other")));
+    assert!(close_process_handle(ha));
+    assert!(close_process_handle(hb));
     reset_all();
 }

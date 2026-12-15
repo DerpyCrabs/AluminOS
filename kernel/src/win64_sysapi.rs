@@ -1167,7 +1167,7 @@ fn CreateNamedPipeA(
         };
         let pid = rt::pid();
         match crate::win64_multiprocess::create_named_pipe(
-            &pipe_name, pid, _open_mode, _sec!=0 && get::<u32>(_sec+16)==Some(1), pipe_mode, max_inst, out_buf, in_buf,
+            &pipe_name, pid, _open_mode, _sec!=0 && get::<u32>(_sec+16).is_some_and(|v| v != 0), pipe_mode, max_inst, out_buf, in_buf,
         ) {
             Ok(h) => h,
             Err(code) => {
@@ -1195,7 +1195,7 @@ fn CreateNamedPipeW(
         };
         let pid = rt::pid();
         match crate::win64_multiprocess::create_named_pipe(
-            &pipe_name, pid, _open_mode, _sec!=0 && get::<u32>(_sec+16)==Some(1), pipe_mode, max_inst, out_buf, in_buf,
+            &pipe_name, pid, _open_mode, _sec!=0 && get::<u32>(_sec+16).is_some_and(|v| v != 0), pipe_mode, max_inst, out_buf, in_buf,
         ) {
             Ok(h) => h,
             Err(code) => {
@@ -1791,8 +1791,17 @@ fn OpenMutexA(_access: u32, _inherit: u32, name: u64) -> u64 {
     rt::open_sync(name, false, aluminos_win64::sync::SyncKind::Mutex)
 }
 
-fn SetDllDirectoryA(_path: u64) -> u32 {
-    1
+fn SetDllDirectoryA(path: u64) -> u32 {
+    let dir = if path == 0 {
+        None
+    } else {
+        match ansi(path) {
+            Some(s) => Some(s),
+            None => return fail(87),
+        }
+    };
+    let pid = rt::pid();
+    u32::from(kernel(|_| crate::win64_runtime::set_dll_directory(pid, dir.as_deref())))
 }
 
 fn GetCommState(_h: u64, _dcb: u64) -> u32 {
@@ -1807,13 +1816,12 @@ fn PurgeComm(_h: u64, _flags: u32) -> u32 {
     fail(1)
 }
 
-fn FindResourceA(_hmod: u64, _name: u64, _ty: u64) -> u64 {
-    fail(1813); // ERROR_RESOURCE_TYPE_NOT_FOUND
-    0
+fn FindResourceA(hmod: u64, name: u64, ty: u64) -> u64 {
+    crate::win64_extended::FindResourceA(hmod, name, ty)
 }
 
-fn SizeofResource(_hmod: u64, _hres: u64) -> u32 {
-    0
+fn SizeofResource(hmod: u64, hres: u64) -> u32 {
+    crate::win64_extended::SizeofResource(hmod, hres)
 }
 
 fn CreateServiceW(
@@ -2414,6 +2422,9 @@ pub(crate) fn resolve_geekbench_symbol(api: SystemWin32Api) -> u64 {
         SystemWin32Api::WinHttpCrackUrl => win64_winhttp::WinHttpCrackUrl as *const (),
         SystemWin32Api::WinHttpDetectAutoProxyConfigUrl => {
             win64_winhttp::WinHttpDetectAutoProxyConfigUrl as *const ()
+        }
+        SystemWin32Api::WinHttpGetDefaultProxyConfiguration => {
+            win64_winhttp::WinHttpGetDefaultProxyConfiguration as *const ()
         }
         SystemWin32Api::WinHttpGetIEProxyConfigForCurrentUser => {
             win64_winhttp::WinHttpGetIEProxyConfigForCurrentUser as *const ()

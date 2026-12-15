@@ -37,6 +37,7 @@ pub const DESKTOP_WINDOW: u64 = 0x7fff_0000_0001;
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
+pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_KILLFOCUS: u32 = 0x0008;
 pub use crate::gdi::WM_PAINT;
@@ -66,6 +67,20 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
+pub const WM_POINTERUPDATE: u32 = 0x0245;
+pub const WM_POINTERDOWN: u32 = 0x0246;
+pub const WM_POINTERUP: u32 = 0x0247;
+pub const PT_MOUSE: u32 = 4;
+pub const POINTER_ID_MOUSE: u32 = 1;
+pub const POINTER_MESSAGE_FLAG_INRANGE: u64 = 0x0002;
+pub const POINTER_MESSAGE_FLAG_INCONTACT: u64 = 0x0004;
+pub const POINTER_MESSAGE_FLAG_FIRSTBUTTON: u64 = 0x0010;
+pub const POINTER_MESSAGE_FLAG_SECONDBUTTON: u64 = 0x0020;
+pub const POINTER_MESSAGE_FLAG_THIRDBUTTON: u64 = 0x0040;
+pub const POINTER_MESSAGE_FLAG_FOURTHBUTTON: u64 = 0x0080;
+pub const POINTER_MESSAGE_FLAG_FIFTHBUTTON: u64 = 0x0100;
+pub const POINTER_MESSAGE_FLAG_PRIMARY: u64 = 0x2000;
+pub const WM_INPUT_DEVICE_CHANGE: u32 = 0x00fe;
 pub const WM_INPUT: u32 = 0x00ff;
 pub const PM_NOREMOVE: u32 = 0;
 pub const PM_REMOVE: u32 = 1;
@@ -75,6 +90,8 @@ pub const RID_HEADER: u32 = 0x1000_0005;
 pub const RIM_TYPEMOUSE: u32 = 0;
 pub const RIM_TYPEKEYBOARD: u32 = 1;
 pub const RIDEV_REMOVE: u32 = 0x0000_0001;
+pub const RIDEV_DEVNOTIFY: u32 = 0x0000_2000;
+pub const GIDC_ARRIVAL: u64 = 1;
 pub const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
 pub const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
 pub const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
@@ -382,6 +399,8 @@ pub struct WindowManager {
     next_raw_handle: u64,
     pub raw_mouse_enabled: bool,
     pub raw_keyboard_enabled: bool,
+    pub raw_mouse_target: u64,
+    pub raw_keyboard_target: u64,
     pub foreground_hwnd: u64,
     pub focus_hwnd: u64,
     pub capture_hwnd: u64,
@@ -411,6 +430,8 @@ impl WindowManager {
             next_raw_handle: 0x0002_0000,
             raw_mouse_enabled: false,
             raw_keyboard_enabled: false,
+            raw_mouse_target: 0,
+            raw_keyboard_target: 0,
             foreground_hwnd: 0,
             focus_hwnd: 0,
             capture_hwnd: 0,

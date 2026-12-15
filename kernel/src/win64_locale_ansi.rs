@@ -199,6 +199,26 @@ win64_fn! {
         }
         1
     }
+    pub(crate) fn GetUserObjectInformationA(obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
+        let (desktop, object_name) = match kernel(|_| user_object_info(rt::pid(), obj)) {
+            Ok(info) => info, Err(code) => return fail(code),
+        };
+        let visible = u32::from(obj == aluminos_win64::window::WINDOW_STATION);
+        if index == 1 {
+            put(needed, 12u32);
+            if len < 12 || !copy(info, &[0u32, 0, visible]) { return fail(122); }
+        } else {
+            let name = match (index, desktop) {
+                (2, _) => object_name.as_str(),
+                (3, false) => "WindowStation", (3, true) => "Desktop",
+                _ => return fail(87),
+            };
+            let bytes = write_ansi(name, 0, 0);
+            put(needed, bytes);
+            if len < bytes || write_ansi(name, info, len) == 0 { return fail(122); }
+        }
+        1
+    }
     pub(crate) fn InternetGetConnectedState(flags_out: u64, _reserved: u32) -> u32 {
         put(flags_out, 2u32);
         1

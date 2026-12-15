@@ -1804,6 +1804,22 @@ fn msvcrt_printf(fmt: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
     let args = [a1, a2, a3, a4];
     crt_stdio_vfprintf(0, 1, fmt as *const u8, 0, args.as_ptr())
 }
+fn msvcrt_sprintf(buf: *mut u8, fmt: *const u8, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 {
+    let args = [a1, a2, a3, a4];
+    crt_stdio_vsprintf(0, buf, 65536, fmt, 0, args.as_ptr())
+}
+fn msvcrt_vsprintf(buf: *mut u8, fmt: *const u8, va_list: *const u64) -> i32 {
+    crt_stdio_vsprintf(0, buf, 65536, fmt, 0, va_list)
+}
+fn msvcrt_vsprintf_s(buf: *mut u8, count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
+    crt_stdio_vsprintf(0, buf, count, fmt, 0, va_list)
+}
+fn msvcrt_vsnprintf(buf: *mut u8, count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
+    crt_stdio_vsprintf(0, buf, count, fmt, 0, va_list)
+}
+fn msvcrt_vsnprintf_s(buf: *mut u8, size_of_buf: usize, _max_count: usize, fmt: *const u8, va_list: *const u64) -> i32 {
+    crt_stdio_vsprintf(0, buf, size_of_buf, fmt, 0, va_list)
+}
 fn msvcrt_signal(_sig: i32, _handler: u64) -> u64 {
     0
 }

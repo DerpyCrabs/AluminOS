@@ -4,7 +4,7 @@
 
 use crate::derpl_bridge;
 use crate::win64_runtime::cp2077 as rt;
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use aluminos_win64::process::STILL_ACTIVE;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
@@ -28,6 +28,7 @@ pub(crate) struct ChildProcessRecord {
     pub(crate) peb_va: u64,
     pub(crate) exe_path: String,
     pub(crate) exe_dir: String,
+    pub(crate) current_dir: Arc<String>,
     pub(crate) cmd_line_a: Vec<u8>,
     pub(crate) cmd_line_w: Vec<u16>,
     pub(crate) env_vars: BTreeMap<String, String>,
@@ -447,6 +448,40 @@ pub(crate) fn with_child<R>(pid: u32, f: impl FnOnce(&ChildProcessRecord) -> R) 
         .iter()
         .find(|c| c.record.pid == pid)
         .map(|c| f(&c.record))
+}
+
+pub(crate) fn with_child_mut<R>(pid: u32, f: impl FnOnce(&mut ChildProcessRecord) -> R) -> Option<R> {
+    if CHILD_COUNT.load(Ordering::Acquire) == 0
+        || pid == 0
+        || pid == PRIMARY_PID.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let mut state = PROCESSES.lock();
+    state
+        .children
+        .iter_mut()
+        .find(|c| c.record.pid == pid)
+        .map(|c| f(&mut c.record))
+}
+
+pub(crate) fn child_current_dir(pid: u32) -> Option<Arc<String>> {
+    with_child(pid, |c| Arc::clone(&c.current_dir))
+}
+
+pub(crate) fn set_child_current_dir(pid: u32, dir: String) -> bool {
+    if CHILD_COUNT.load(Ordering::Acquire) == 0
+        || pid == 0
+        || pid == PRIMARY_PID.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let mut state = PROCESSES.lock();
+    let Some(child) = state.children.iter_mut().find(|c| c.record.pid == pid) else {
+        return false;
+    };
+    child.record.current_dir = Arc::new(dir);
+    true
 }
 
 pub(crate) fn is_process_alive(pid: u32) -> bool {

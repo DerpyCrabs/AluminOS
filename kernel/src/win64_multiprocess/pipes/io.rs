@@ -69,7 +69,7 @@ impl Pin {
             address,
             slot: Some(slot),
         };
-        if !crate::win64_heap::contains_range(address, len) {
+        if !rt::is_overlapped_writable(rt::pid(), address, len) {
             return Err(ARG);
         }
         Ok(pin)
@@ -86,9 +86,13 @@ impl Drop for Pin {
     }
 }
 
-struct Event(u64);
+struct Event {
+    owner: u32,
+    handle: u64,
+}
 impl Event {
     fn pin(handle: u64) -> Result<Self, u32> {
+        let owner = rt::pid();
         let mut pin = 0;
         if handle != 0
             && (rt::security_sync_id(handle).is_none()
@@ -96,13 +100,20 @@ impl Event {
         {
             return Err(INVALID);
         }
-        Ok(Self(pin))
+        Ok(Self { owner, handle: pin })
+    }
+    fn pin_for(owner: u32, handle: u64) -> Option<Self> {
+        if handle == 0 {
+            return None;
+        }
+        let pin = rt::duplicate_sync_for_pid(owner, handle)?;
+        Some(Self { owner, handle: pin })
     }
 }
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.0 != 0 {
-            rt::close_sync_handle(self.0);
+        if self.handle != 0 {
+            rt::close_sync_handle_for_pid(self.owner, self.handle);
         }
     }
 }
@@ -114,11 +125,11 @@ pub(super) struct Wake {
 }
 impl Wake {
     pub(super) fn deliver(self) {
-        if self.signal {
-            rt::set_event(self.event.0);
+        if self.signal && self.event.handle != 0 {
+            rt::set_event_for_pid(self.event.owner, self.event.handle);
         }
         if let Some(port) = self.port {
-            rt::set_event(port.0);
+            rt::set_event_for_pid(port.owner, port.handle);
         }
     }
 }
@@ -214,7 +225,10 @@ impl Adapter {
     fn post(&mut self, id: u64, packet: derpl_bridge::IocpPacket) -> Option<Event> {
         if !self.packets.iter().any(|&(port, _)| port == id) {
             match derpl_bridge::iocp_post(id, packet) {
-                Ok(wake) => return Event::pin(wake).ok(),
+                Ok(wake) => {
+                    let owner = crate::win64_sync_once::port_owner(id).unwrap_or_else(rt::pid);
+                    return Event::pin_for(owner, wake);
+                }
                 Err(10055) => {}
                 Err(_) => return None, // closed port
             }
@@ -229,7 +243,8 @@ impl Adapter {
             match derpl_bridge::iocp_post(id, self.packets[i].1) {
                 Ok(event) => {
                     if wake.is_none() {
-                        wake = Event::pin(event).ok();
+                        let owner = crate::win64_sync_once::port_owner(id).unwrap_or_else(rt::pid);
+                        wake = Event::pin_for(owner, event);
                     }
                 }
                 Err(10055) => break,
@@ -244,7 +259,7 @@ impl Adapter {
     }
 
     fn defer(&mut self, s: Submission, signal: bool, port: Option<Event>) {
-        if s.event.0 != 0 || port.is_some() {
+        if s.event.handle != 0 || port.is_some() {
             self.wakes.push_back(Wake {
                 event: s.event,
                 signal,
@@ -365,7 +380,7 @@ impl Adapter {
 pub(crate) fn flush_pipe_completions(port: u64) {
     let wake = GATE.lock().flush(port);
     if let Some(event) = wake {
-        rt::set_event(event.0);
+        rt::set_event_for_pid(event.owner, event.handle);
     }
 }
 
@@ -454,7 +469,7 @@ fn submit(
         if op == CONNECT && matches!(i.state, BROKEN | DETACHED) {
             mgr.clear(i.instance);
         }
-        if s.event.0 != 0 && !rt::reset_event(s.event.0) {
+        if s.event.handle != 0 && !rt::reset_event(s.event.handle) {
             let _ = derpl_bridge::wpipe_cancel_io(pid, handle, over, tid);
             let result = derpl_bridge::wpipe_claim(ticket);
             if result.ticket != 0 {

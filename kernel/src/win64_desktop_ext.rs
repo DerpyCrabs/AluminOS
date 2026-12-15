@@ -476,6 +476,172 @@ fn GetPrivateProfileStringW(
     })
 }
 
+fn GetPrivateProfileIntW(app_ptr: u64, key_ptr: u64, default: i32, file_ptr: u64) -> u32 {
+    kernel(|teb| {
+        let Some(sec) = (app_ptr != 0).then(|| wide(app_ptr)).flatten() else {
+            return default as u32;
+        };
+        let Some(key) = (key_ptr != 0).then(|| wide(key_ptr)).flatten() else {
+            return default as u32;
+        };
+        let Some(path) = (file_ptr != 0).then(|| wide(file_ptr)).flatten() else {
+            return default as u32;
+        };
+        let Some(raw) = read_ini_value(teb, &path, &sec, &key) else {
+            return default as u32;
+        };
+        let trimmed = raw.trim();
+        let parsed = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            i32::from_str_radix(hex, 16).ok()
+        } else {
+            trimmed.parse::<i32>().ok()
+        };
+        parsed.unwrap_or(default) as u32
+    })
+}
+
+fn WritePrivateProfileStringW(app_ptr: u64, key_ptr: u64, val_ptr: u64, file_ptr: u64) -> i32 {
+    if file_ptr == 0 {
+        return 1;
+    }
+    kernel(|teb| {
+        let Some(path) = wide(file_ptr) else { return 0; };
+        let Some(sec) = (app_ptr != 0).then(|| wide(app_ptr)).flatten() else { return 1; };
+        let key = (key_ptr != 0).then(|| wide(key_ptr)).flatten();
+        let val = (val_ptr != 0).then(|| wide(val_ptr)).flatten();
+        let existing = read_file_head(teb, &path, 1024 * 1024)
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+        let mut out = String::new();
+        let mut in_sec = false;
+        let mut sec_found = false;
+        let mut key_written = false;
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                if in_sec && !key_written {
+                    if let (Some(k), Some(v)) = (key.as_deref(), val.as_deref()) {
+                        out.push_str(k);
+                        out.push('=');
+                        out.push_str(v);
+                        out.push_str("\r\n");
+                        key_written = true;
+                    }
+                }
+                let name = &trimmed[1..trimmed.len() - 1];
+                in_sec = name.eq_ignore_ascii_case(&sec);
+                if in_sec { sec_found = true; }
+                if in_sec && key.is_none() {
+                    continue;
+                }
+            } else if in_sec {
+                if key.is_none() { continue; }
+                if let Some((k, _)) = trimmed.split_once('=')
+                    && let Some(target_k) = key.as_deref()
+                    && k.trim().eq_ignore_ascii_case(target_k)
+                {
+                    if let Some(v) = val.as_deref() {
+                        out.push_str(target_k);
+                        out.push('=');
+                        out.push_str(v);
+                        out.push_str("\r\n");
+                    }
+                    key_written = true;
+                    continue;
+                }
+            }
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        if !key_written && let (Some(k), Some(v)) = (key.as_deref(), val.as_deref()) {
+            if !sec_found {
+                out.push('[');
+                out.push_str(&sec);
+                out.push_str("]\r\n");
+            }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push_str("\r\n");
+        }
+        let h = rt::open_file_win(teb, &path, 0x4000_0000, 2); // CREATE_ALWAYS
+        if h == u64::MAX {
+            return 0;
+        }
+        let bytes = out.as_bytes();
+        let _ = rt::write_file_raw(h, bytes.as_ptr() as u64, bytes.len() as u32, None);
+        let _ = rt::close_handle(h);
+        1
+    })
+}
+
+fn GetNumaNodeProcessorMaskEx(node: u16, mask_out: u64) -> i32 {
+    if mask_out == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if node != 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let cpus = crate::arch::smp::cpu_count().clamp(1, 64);
+    let mask = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+    // GROUP_AFFINITY: u64 Mask, u16 Group, [u16; 3] Reserved (16 bytes)
+    put(mask_out, mask);
+    put(mask_out + 8, 0u16);
+    put(mask_out + 10, [0u16; 3]);
+    1
+}
+
+fn GetNumaProcessorNode(_processor: u8, node_out: u64) -> i32 {
+    if node_out == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    put(node_out, 0u8);
+    1
+}
+
+fn GetNumaProcessorNodeEx(_proc_num: u64, node_out: u64) -> i32 {
+    if node_out == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    put(node_out, 0u16);
+    1
+}
+
+fn GetThreadIdealProcessorEx(_thread: u64, ideal_out: u64) -> i32 {
+    if ideal_out == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // PROCESSOR_NUMBER: u16 Group, u8 Number, u8 Reserved (4 bytes)
+    put(ideal_out, 0u32);
+    1
+}
+
+fn QueryMemoryResourceNotification(_handle: u64, state_out: u64) -> i32 {
+    if state_out == 0 {
+        fail(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    put(state_out, 0i32); // Not low-memory
+    1
+}
+
+fn SetConsoleScreenBufferSize(_console: u64, _size: u32) -> i32 { 1 }
+fn SetConsoleWindowInfo(_console: u64, _absolute: i32, _rect: u64) -> i32 { 1 }
+
+fn SetCriticalSectionSpinCount(cs: u64, spin_count: u32) -> u32 {
+    if cs == 0 {
+        return 0;
+    }
+    let prev = get::<u64>(cs + 32).unwrap_or(0) as u32;
+    put(cs + 32, u64::from(spin_count));
+    prev
+}
+
 fn ReplaceFileW(
     replaced_ptr: u64,
     replacement_ptr: u64,
@@ -648,10 +814,10 @@ fn ReadEventLogW(
 
 fn CreateProcessAsUserW(
     token: u64, app: u64, cmd: u64, _proc_attr: u64, _thread_attr: u64,
-    inherit: i32, flags: u32, _env: u64, cwd: u64, startup: u64, proc_info: u64,
+    inherit: i32, flags: u32, env: u64, cwd: u64, startup: u64, proc_info: u64,
 ) -> i32 {
     crate::win64_extended::create_as_user(
-        token, app, cmd, inherit != 0, flags, cwd, startup, proc_info, true,
+        token, app, cmd, inherit != 0, flags, env, cwd, startup, proc_info, true,
     ) as i32
 }
 
@@ -1307,10 +1473,63 @@ fn SetupDiGetDeviceRegistryPropertyA(
 fn AllowSetForegroundWindow(_pid: u32) -> i32 { 1 }
 fn AttachThreadInput(_attach: u32, _attach_to: u32, _flag: i32) -> i32 { 1 }
 fn ChangeDisplaySettingsExA(_dev: u64, _mode: u64, _hwnd: u64, _flags: u32, _param: u64) -> i32 { 0 }
+fn ChangeDisplaySettingsW(_mode: u64, _flags: u32) -> i32 { 0 }
+fn CreateDialogParamW(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { 0 }
+fn IsDialogMessageW(_dlg: u64, _msg: u64) -> i32 { 0 }
+fn GetDlgItemTextW(_dlg: u64, _id: i32, out: u64, max: i32) -> u32 {
+    if out != 0 && max > 0 { put(out, 0u16); }
+    0
+}
+fn InsertMenuItemW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { 1 }
+fn DrawStateW(
+    _hdc: u64, _hbr: u64, _cb: u64, _ldata: i64, _wdata: u64,
+    _x: i32, _y: i32, _cx: i32, _cy: i32, _flags: u32,
+) -> i32 { 1 }
+fn GetSysColorBrush(index: i32) -> u64 {
+    0x4B00_0000u64 | (u64::from((index as u32) & 0xFF) << 4)
+}
+fn LoadCursorFromFileW(_path: u64) -> u64 { 0x5500_7F00 }
+fn LoadAcceleratorsW(_inst: u64, _name: u64) -> u64 {
+    crate::derpl_bridge::wue_accel_create(1)
+}
+fn DestroyAcceleratorTable(haccel: u64) -> i32 {
+    i32::from(crate::derpl_bridge::wue_accel_destroy(haccel))
+}
+fn TranslateAcceleratorW(_hwnd: u64, haccel: u64, _msg: u64) -> i32 {
+    let _ = crate::derpl_bridge::wue_accel_valid(haccel);
+    0
+}
+fn RegisterHotKey(hwnd: u64, id: i32, mods: u32, vk: u32) -> i32 {
+    let pid = rt::pid();
+    let err = crate::derpl_bridge::wue_hotkey_register(pid, hwnd, id, mods, vk);
+    if err == 0 { 1 } else { fail(err); 0 }
+}
+fn UnregisterHotKey(hwnd: u64, id: i32) -> i32 {
+    let pid = rt::pid();
+    if crate::derpl_bridge::wue_hotkey_unregister(pid, hwnd, id) { 1 } else { fail(1419); 0 }
+}
+fn AddClipboardFormatListener(hwnd: u64) -> i32 {
+    if crate::derpl_bridge::wue_clip_add(hwnd) { 1 } else { fail(87); 0 }
+}
+fn RemoveClipboardFormatListener(hwnd: u64) -> i32 {
+    if crate::derpl_bridge::wue_clip_remove(hwnd) { 1 } else { fail(87); 0 }
+}
+fn SetWindowDisplayAffinity(hwnd: u64, affinity: u32) -> i32 {
+    if crate::derpl_bridge::wue_affinity_set(hwnd, affinity) { 1 } else { fail(87); 0 }
+}
+fn GetWindowDisplayAffinity(hwnd: u64, out_affinity: u64) -> i32 {
+    if hwnd == 0 || out_affinity == 0 {
+        fail(87);
+        return 0;
+    }
+    put(out_affinity, crate::derpl_bridge::wue_affinity_get(hwnd));
+    1
+}
 fn CheckMenuItem(_menu: u64, _id: u32, _check: u32) -> u32 { 0 }
 fn CreateDialogIndirectParamA(_inst: u64, _tmpl: u64, _parent: u64, _proc: u64, _param: u64) -> u64 { 0 }
 fn CreateIconFromResource(_bits: u64, _size: u32, _icon: i32, _ver: u32) -> u64 { 0x5500_00F0 }
 fn CreateIconFromResourceEx(_bits: u64, _size: u32, _icon: i32, _ver: u32, _cx: i32, _cy: i32, _flags: u32) -> u64 { 0x5500_00F1 }
+fn LookupIconIdFromDirectoryEx(_bits: u64, _icon: i32, _cx: i32, _cy: i32, _flags: u32) -> i32 { 0 }
 fn CreatePopupMenu() -> u64 { NEXT_MENU_HANDLE.fetch_add(1, Ordering::Relaxed) }
 fn DeleteMenu(_menu: u64, _pos: u32, _flags: u32) -> i32 { 1 }
 fn DestroyCursor(_cur: u64) -> i32 { 1 }
@@ -1377,23 +1596,13 @@ fn GetDlgItemInt(_dlg: u64, _id: i32, translated: u64, _signed: i32) -> u32 {
 }
 
 fn GetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: i32, _info: u64) -> i32 { 0 }
-fn GetRawInputBuffer(_data: u64, size_ptr: u64, _hdr_size: u32) -> u32 {
-    if size_ptr != 0 { put(size_ptr, 0u32); }
-    0
+fn GetRawInputBuffer(data: u64, size_ptr: u64, hdr_size: u32) -> u32 {
+    rt::raw_input_buffer(data, size_ptr, hdr_size)
 }
 fn GetShellWindow() -> u64 { 0 }
 
-fn GetWindowInfo(_hwnd: u64, info_ptr: u64) -> i32 {
-    if info_ptr == 0 {
-        return 0;
-    }
-    // WINDOWINFO is 60 bytes: cbSize=60, rcWindow, rcClient, dwStyle, dwExStyle, ...
-    put(info_ptr, [0u8; 60]);
-    put(info_ptr, 60u32);
-    put(info_ptr + 4, [0i32, 0, 1280, 720]);
-    put(info_ptr + 20, [0i32, 0, 1280, 720]);
-    put(info_ptr + 36, 0x10CF_0000u32); // WS_VISIBLE | WS_OVERLAPPEDWINDOW
-    1
+fn GetWindowInfo(hwnd: u64, info_ptr: u64) -> i32 {
+    rt::window_info(hwnd, info_ptr)
 }
 
 fn GetWindowTextLengthA(hwnd:u64)->i32 { kernel(|_|rt::window_title(hwnd).map_or(0,|t|t.len() as i32)) }
@@ -1616,9 +1825,16 @@ fn mixerGetLineControlsA(_hmx: u64, _ctrls: u64, _flags: u32) -> u32 { MMSYSERR_
 fn mixerGetLineInfoA(_hmx: u64, _info: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
 fn mixerOpen(_out: u64, _id: u32, _cb: u64, _inst: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
 fn mixerSetControlDetails(_hmx: u64, _details: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn waveInAddBuffer(_hwi: u64, _hdr: u64, _size: u32) -> u32 { MMSYSERR_INVALHANDLE }
 fn waveInClose(_hwi: u64) -> u32 { MMSYSERR_INVALHANDLE }
+fn waveInGetDevCapsA(_id: u64, _caps: u64, _size: u32) -> u32 { MMSYSERR_NODRIVER }
+fn waveInGetDevCapsW(_id: u64, _caps: u64, _size: u32) -> u32 { MMSYSERR_NODRIVER }
 fn waveInMessage(_hwi: u64, _msg: u32, _dw1: u64, _dw2: u64) -> u32 { MMSYSERR_NOTSUPPORTED }
 fn waveInOpen(_out: u64, _id: u32, _fmt: u64, _cb: u64, _inst: u64, _flags: u32) -> u32 { MMSYSERR_NODRIVER }
+fn waveInPrepareHeader(_hwi: u64, _hdr: u64, _size: u32) -> u32 { MMSYSERR_INVALHANDLE }
+fn waveInReset(_hwi: u64) -> u32 { MMSYSERR_INVALHANDLE }
+fn waveInStart(_hwi: u64) -> u32 { MMSYSERR_INVALHANDLE }
+fn waveInUnprepareHeader(_hwi: u64, _hdr: u64, _size: u32) -> u32 { MMSYSERR_INVALHANDLE }
 fn waveOutMessage(_hwo: u64, _msg: u32, _dw1: u64, _dw2: u64) -> u32 { MMSYSERR_NOTSUPPORTED }
 }
 
@@ -1636,6 +1852,16 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::GetLogicalDriveStringsA => GetLogicalDriveStringsA as *const (),
         ExtendedWin32Api::GetPrivateProfileStringA => GetPrivateProfileStringA as *const (),
         ExtendedWin32Api::GetPrivateProfileStringW => GetPrivateProfileStringW as *const (),
+        ExtendedWin32Api::GetPrivateProfileIntW => GetPrivateProfileIntW as *const (),
+        ExtendedWin32Api::WritePrivateProfileStringW => WritePrivateProfileStringW as *const (),
+        ExtendedWin32Api::GetNumaNodeProcessorMaskEx => GetNumaNodeProcessorMaskEx as *const (),
+        ExtendedWin32Api::GetNumaProcessorNode => GetNumaProcessorNode as *const (),
+        ExtendedWin32Api::GetNumaProcessorNodeEx => GetNumaProcessorNodeEx as *const (),
+        ExtendedWin32Api::GetThreadIdealProcessorEx => GetThreadIdealProcessorEx as *const (),
+        ExtendedWin32Api::QueryMemoryResourceNotification => QueryMemoryResourceNotification as *const (),
+        ExtendedWin32Api::SetConsoleScreenBufferSize => SetConsoleScreenBufferSize as *const (),
+        ExtendedWin32Api::SetConsoleWindowInfo => SetConsoleWindowInfo as *const (),
+        ExtendedWin32Api::SetCriticalSectionSpinCount => SetCriticalSectionSpinCount as *const (),
         ExtendedWin32Api::GetTempFileNameA => GetTempFileNameA as *const (),
         ExtendedWin32Api::GetVolumeNameForVolumeMountPointW => GetVolumeNameForVolumeMountPointW as *const (),
         ExtendedWin32Api::IsBadWritePtr => IsBadWritePtr as *const (),
@@ -1651,6 +1877,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::RegDeleteValueA => crate::win64_registry::RegDeleteValueA as *const (),
         ExtendedWin32Api::RegDeleteTreeA => crate::win64_registry::RegDeleteTreeA as *const (),
         ExtendedWin32Api::SHDeleteKeyA => crate::win64_registry::SHDeleteKeyA as *const (),
+        ExtendedWin32Api::SHDeleteKeyW => crate::win64_registry::RegDeleteTreeW as *const (),
         ExtendedWin32Api::CloseEventLog => CloseEventLog as *const (),
         ExtendedWin32Api::CreateProcessAsUserW => CreateProcessAsUserW as *const (),
         ExtendedWin32Api::DuplicateTokenEx => crate::win64_security::DuplicateTokenEx as *const (),
@@ -1701,10 +1928,28 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::AllowSetForegroundWindow => AllowSetForegroundWindow as *const (),
         ExtendedWin32Api::AttachThreadInput => AttachThreadInput as *const (),
         ExtendedWin32Api::ChangeDisplaySettingsExA => ChangeDisplaySettingsExA as *const (),
+        ExtendedWin32Api::ChangeDisplaySettingsW => ChangeDisplaySettingsW as *const (),
+        ExtendedWin32Api::CreateDialogParamW => CreateDialogParamW as *const (),
+        ExtendedWin32Api::IsDialogMessageW => IsDialogMessageW as *const (),
+        ExtendedWin32Api::GetDlgItemTextW => GetDlgItemTextW as *const (),
+        ExtendedWin32Api::InsertMenuItemW => InsertMenuItemW as *const (),
+        ExtendedWin32Api::DrawStateW => DrawStateW as *const (),
+        ExtendedWin32Api::GetSysColorBrush => GetSysColorBrush as *const (),
+        ExtendedWin32Api::LoadCursorFromFileW => LoadCursorFromFileW as *const (),
+        ExtendedWin32Api::LoadAcceleratorsW => LoadAcceleratorsW as *const (),
+        ExtendedWin32Api::DestroyAcceleratorTable => DestroyAcceleratorTable as *const (),
+        ExtendedWin32Api::TranslateAcceleratorW => TranslateAcceleratorW as *const (),
+        ExtendedWin32Api::RegisterHotKey => RegisterHotKey as *const (),
+        ExtendedWin32Api::UnregisterHotKey => UnregisterHotKey as *const (),
+        ExtendedWin32Api::AddClipboardFormatListener => AddClipboardFormatListener as *const (),
+        ExtendedWin32Api::RemoveClipboardFormatListener => RemoveClipboardFormatListener as *const (),
+        ExtendedWin32Api::SetWindowDisplayAffinity => SetWindowDisplayAffinity as *const (),
+        ExtendedWin32Api::GetWindowDisplayAffinity => GetWindowDisplayAffinity as *const (),
         ExtendedWin32Api::CheckMenuItem => CheckMenuItem as *const (),
         ExtendedWin32Api::CreateDialogIndirectParamA => CreateDialogIndirectParamA as *const (),
         ExtendedWin32Api::CreateIconFromResource => CreateIconFromResource as *const (),
         ExtendedWin32Api::CreateIconFromResourceEx => CreateIconFromResourceEx as *const (),
+        ExtendedWin32Api::LookupIconIdFromDirectoryEx => LookupIconIdFromDirectoryEx as *const (),
         ExtendedWin32Api::CreatePopupMenu => CreatePopupMenu as *const (),
         ExtendedWin32Api::DeleteMenu => DeleteMenu as *const (),
         ExtendedWin32Api::DestroyCursor => DestroyCursor as *const (),
@@ -1780,9 +2025,16 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::mixerGetLineInfoA => mixerGetLineInfoA as *const (),
         ExtendedWin32Api::mixerOpen => mixerOpen as *const (),
         ExtendedWin32Api::mixerSetControlDetails => mixerSetControlDetails as *const (),
+        ExtendedWin32Api::waveInAddBuffer => waveInAddBuffer as *const (),
         ExtendedWin32Api::waveInClose => waveInClose as *const (),
+        ExtendedWin32Api::waveInGetDevCapsA => waveInGetDevCapsA as *const (),
+        ExtendedWin32Api::waveInGetDevCapsW => waveInGetDevCapsW as *const (),
         ExtendedWin32Api::waveInMessage => waveInMessage as *const (),
         ExtendedWin32Api::waveInOpen => waveInOpen as *const (),
+        ExtendedWin32Api::waveInPrepareHeader => waveInPrepareHeader as *const (),
+        ExtendedWin32Api::waveInReset => waveInReset as *const (),
+        ExtendedWin32Api::waveInStart => waveInStart as *const (),
+        ExtendedWin32Api::waveInUnprepareHeader => waveInUnprepareHeader as *const (),
         ExtendedWin32Api::waveOutMessage => waveOutMessage as *const (),
         _ => return crate::win64_gui_compat::resolve(api),
     })

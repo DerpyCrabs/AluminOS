@@ -16,7 +16,8 @@ use aluminos_win64::audio::{
     CLSID_MMDeviceEnumerator, DEFAULT_DEVICE_ID, DEFAULT_DEVICE_NAME, DEFAULT_DEVICE_PERIOD_HNS,
     DEVICE_STATE_ACTIVE, E_ACCESSDENIED, E_ALL, E_CAPTURE, E_INVALIDARG, E_NOINTERFACE, E_NOTFOUND,
     E_OUTOFMEMORY, E_POINTER, E_RENDER, IID_IAudioClient, IID_IAudioClient2, IID_IAudioClient3,
-    IID_IAudioClock, IID_IAudioRenderClient, IID_IAudioStreamVolume, IID_IMMDevice,
+    IID_IAudioClock, IID_IAudioRenderClient, IID_IAudioSessionControl, IID_IAudioSessionControl2,
+    IID_IAudioStreamVolume, IID_IMMDevice,
     IID_IMMDeviceCollection, IID_IMMDeviceEnumerator, IID_IMMEndpoint, IID_IPropertyStore,
     IID_ISimpleAudioVolume, IID_IUnknown, MAX_BUFFER_FRAMES, MIN_DEVICE_PERIOD_HNS,
     MMSYSERR_BADDEVICEID, MMSYSERR_INVALHANDLE, MMSYSERR_INVALPARAM, MMSYSERR_NOERROR,
@@ -70,6 +71,7 @@ enum ComKind {
     AudioClock { stream_id: u64 },
     SimpleAudioVolume { stream_id: u64 },
     AudioStreamVolume { stream_id: u64 },
+    AudioSessionControl { stream_id: u64 },
 }
 
 struct ComEntry {
@@ -212,6 +214,7 @@ struct WasapiStreamEntry {
     ref_count: u32,
     slot: usize,
     epoch: u64,
+    owner_pid: u32,
     format: PcmFormat,
     stream_flags: u32,
     period: u32,
@@ -235,6 +238,7 @@ impl WasapiStreamEntry {
             ref_count: 0,
             slot,
             epoch,
+            owner_pid: rt::pid(),
             format: PcmFormat::native_stereo_i16(),
             stream_flags: 0,
             period: 0,
@@ -825,7 +829,7 @@ impl AudioHub {
         }
     }
 
-    fn update_events(&mut self, now: u64, events: &mut Vec<(u64, u64)>) {
+    fn update_events(&mut self, now: u64, events: &mut Vec<(u64, u32, u64)>) {
         for (&id, s) in &mut self.wasapi_streams {
             if s.playback.fences != 0 || s.event_handle == 0 || now < s.next_event_ns {
                 continue;
@@ -835,7 +839,7 @@ impl AudioHub {
                 && snapshot.padding < snapshot.capacity.saturating_sub(s.period / 2)
             {
                 s.playback.signaling += 1;
-                events.push((id, s.event_handle));
+                events.push((id, s.owner_pid, s.event_handle));
                 let period_ns =
                     u64::from(s.period) * 1_000_000_000 / u64::from(s.format.sample_rate);
                 let lag = now.saturating_sub(s.next_event_ns);
@@ -1013,8 +1017,8 @@ unsafe extern "C" fn audio_pump_worker(_arg: *mut c_void) -> *mut c_void {
         }
         hub.update_events(rt::now_ns(), &mut events);
         drop(hub);
-        for (id, event) in events.drain(..) {
-            let _ = rt::set_event(event);
+        for (id, owner_pid, event) in events.drain(..) {
+            let _ = rt::set_event_for_pid(owner_pid, event);
             if let Some(s) = HUB.lock().wasapi_streams.get_mut(&id) {
                 s.playback.signaling -= 1;
             }
@@ -1093,10 +1097,11 @@ fn flush_pending_wave_callbacks(teb: u64) {
             return;
         };
         stream.delivery = Some((key, teb));
-        let (flags, cb, instance) = (stream.callback_flags, stream.callback, stream.instance);
+        let (owner_pid, flags, cb, instance) =
+            (stream.pid, stream.callback_flags, stream.callback, stream.instance);
         hub.deliveries += 1;
         drop(hub);
-        deliver_wave_callback(teb, flags, cb, hwo, WOM_DONE, instance, key);
+        deliver_wave_callback(owner_pid, teb, flags, cb, hwo, WOM_DONE, instance, key);
         let mut hub = HUB.lock();
         hub.deliveries -= 1;
         if let Some(stream) = hub.waveout_streams.get_mut(&hwo) {
@@ -1183,7 +1188,8 @@ fn create_com_object(vtable_addr: u64, kind: ComKind) -> Option<u64> {
         | ComKind::AudioRenderClient { stream_id }
         | ComKind::AudioClock { stream_id }
         | ComKind::SimpleAudioVolume { stream_id }
-        | ComKind::AudioStreamVolume { stream_id } = kind
+        | ComKind::AudioStreamVolume { stream_id }
+        | ComKind::AudioSessionControl { stream_id } = kind
         {
             let Some(stream) = hub.wasapi_streams.get_mut(&stream_id) else {
                 drop(hub);
@@ -1222,7 +1228,8 @@ fn com_stream_id(this: u64) -> Option<u64> {
         | ComKind::AudioRenderClient { stream_id }
         | ComKind::AudioClock { stream_id }
         | ComKind::SimpleAudioVolume { stream_id }
-        | ComKind::AudioStreamVolume { stream_id } => Some(stream_id),
+        | ComKind::AudioStreamVolume { stream_id }
+        | ComKind::AudioSessionControl { stream_id } => Some(stream_id),
         _ => None,
     }
 }
@@ -1274,6 +1281,9 @@ fn com_query_interface(this: u64, riid: u64, ppv: u64) -> u32 {
                     ComKind::AudioClock { .. } => iid == IID_IAudioClock,
                     ComKind::SimpleAudioVolume { .. } => iid == IID_ISimpleAudioVolume,
                     ComKind::AudioStreamVolume { .. } => iid == IID_IAudioStreamVolume,
+                    ComKind::AudioSessionControl { .. } => {
+                        iid == IID_IAudioSessionControl || iid == IID_IAudioSessionControl2
+                    }
                 };
             if ok {
                 entry.ref_count = entry.ref_count.saturating_add(1);
@@ -1333,7 +1343,8 @@ fn com_release(this: u64) -> u32 {
             | ComKind::AudioRenderClient { stream_id }
             | ComKind::AudioClock { stream_id }
             | ComKind::SimpleAudioVolume { stream_id }
-            | ComKind::AudioStreamVolume { stream_id } = removed.kind
+            | ComKind::AudioStreamVolume { stream_id }
+            | ComKind::AudioSessionControl { stream_id } = removed.kind
             {
                 let remove_stream = if let Some(stream) = hub.wasapi_streams.get_mut(&stream_id) {
                     stream.ref_count = stream.ref_count.saturating_sub(1);
@@ -1738,6 +1749,7 @@ fn audio_client_initialize(
             rt::free(guest_buf);
             return rc;
         }
+        entry.owner_pid = rt::pid();
         entry.guest_buf_ptr = guest_buf;
         entry.pcm = pcm;
         entry.format = format;
@@ -1924,12 +1936,13 @@ fn audio_client_start(this: u64) -> u32 {
                 u64::from(entry.period) * 1_000_000_000 / u64::from(entry.format.sample_rate),
             );
         }
+        let owner_pid = entry.owner_pid;
         let event = entry.event_handle;
         if event != 0 {
             entry.playback.signaling += 1;
             hub.deliveries += 1;
             drop(hub);
-            let _ = rt::set_event(event);
+            let _ = rt::set_event_for_pid(owner_pid, event);
             let mut hub = HUB.lock();
             hub.deliveries -= 1;
             if let Some(s) = hub.wasapi_streams.get_mut(&stream_id) {
@@ -1991,6 +2004,7 @@ fn audio_client_set_event_handle(this: u64, event_handle: u64) -> u32 {
         if event_handle == 0 {
             return E_INVALIDARG;
         }
+        entry.owner_pid = rt::pid();
         entry.event_handle = event_handle;
         S_OK
     })
@@ -2036,7 +2050,15 @@ fn audio_client_get_service(this: u64, riid: u64, ppv: u64) -> u32 {
                 core::ptr::addr_of!(AUDIO_STREAM_VOLUME_VTABLE) as u64,
                 ComKind::AudioStreamVolume { stream_id },
             )
+        } else if iid == IID_IAudioSessionControl || iid == IID_IAudioSessionControl2 {
+            (
+                core::ptr::addr_of!(AUDIO_SESSION_CONTROL_VTABLE) as u64,
+                ComKind::AudioSessionControl { stream_id },
+            )
         } else {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-wasapi-getservice-miss iid={iid:02x?}"
+            ));
             return E_NOINTERFACE;
         };
 
@@ -2432,6 +2454,60 @@ fn stream_volume_get_all_volumes(this: u64, dw_count: u32, pf_volumes: u64) -> u
         S_OK
     })
 }
+
+// --- IAudioSessionControl / IAudioSessionControl2 ---
+
+fn session_ctrl_get_state(_this: u64, p_ret_val: u64) -> u32 {
+    if p_ret_val == 0 {
+        return E_POINTER;
+    }
+    put(p_ret_val, 1u32); // AudioSessionStateActive
+    S_OK
+}
+
+fn session_ctrl_get_empty_wstr(_this: u64, p_ret_val: u64) -> u32 {
+    if p_ret_val == 0 {
+        return E_POINTER;
+    }
+    let ptr = kernel(|_| rt::alloc(2, true));
+    if ptr == 0 {
+        return E_OUTOFMEMORY;
+    }
+    put(p_ret_val, ptr);
+    S_OK
+}
+
+fn session_ctrl_set_noop2(_this: u64, _a: u64, _b: u64) -> u32 {
+    S_OK
+}
+
+fn session_ctrl_get_grouping_param(_this: u64, p_ret_val: u64) -> u32 {
+    if p_ret_val == 0 {
+        return E_POINTER;
+    }
+    put(p_ret_val, [0u8; 16]);
+    S_OK
+}
+
+fn session_ctrl_reg_unreg(_this: u64, _notifications: u64) -> u32 {
+    S_OK
+}
+
+fn session_ctrl_get_process_id(_this: u64, p_ret_val: u64) -> u32 {
+    if p_ret_val == 0 {
+        return E_POINTER;
+    }
+    put(p_ret_val, rt::pid());
+    S_OK
+}
+
+fn session_ctrl_is_system_sounds(_this: u64) -> u32 {
+    S_FALSE
+}
+
+fn session_ctrl_set_ducking(_this: u64, _opt_out: i32) -> u32 {
+    S_OK
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -2670,6 +2746,47 @@ static AUDIO_STREAM_VOLUME_VTABLE: AudioStreamVolumeVtable = AudioStreamVolumeVt
     get_all_volumes: stream_volume_get_all_volumes,
 };
 
+#[repr(C)]
+struct AudioSessionControlVtable {
+    qi: win64_fn_ty!((u64, u64, u64) -> u32),
+    add_ref: win64_fn_ty!((u64) -> u32),
+    release: win64_fn_ty!((u64) -> u32),
+    get_state: win64_fn_ty!((u64, u64) -> u32),
+    get_display_name: win64_fn_ty!((u64, u64) -> u32),
+    set_display_name: win64_fn_ty!((u64, u64, u64) -> u32),
+    get_icon_path: win64_fn_ty!((u64, u64) -> u32),
+    set_icon_path: win64_fn_ty!((u64, u64, u64) -> u32),
+    get_grouping_param: win64_fn_ty!((u64, u64) -> u32),
+    set_grouping_param: win64_fn_ty!((u64, u64, u64) -> u32),
+    register_notification: win64_fn_ty!((u64, u64) -> u32),
+    unregister_notification: win64_fn_ty!((u64, u64) -> u32),
+    get_session_id: win64_fn_ty!((u64, u64) -> u32),
+    get_session_instance_id: win64_fn_ty!((u64, u64) -> u32),
+    get_process_id: win64_fn_ty!((u64, u64) -> u32),
+    is_system_sounds: win64_fn_ty!((u64) -> u32),
+    set_ducking: win64_fn_ty!((u64, i32) -> u32),
+}
+
+static AUDIO_SESSION_CONTROL_VTABLE: AudioSessionControlVtable = AudioSessionControlVtable {
+    qi: com_query_interface,
+    add_ref: com_add_ref,
+    release: com_release,
+    get_state: session_ctrl_get_state,
+    get_display_name: session_ctrl_get_empty_wstr,
+    set_display_name: session_ctrl_set_noop2,
+    get_icon_path: session_ctrl_get_empty_wstr,
+    set_icon_path: session_ctrl_set_noop2,
+    get_grouping_param: session_ctrl_get_grouping_param,
+    set_grouping_param: session_ctrl_set_noop2,
+    register_notification: session_ctrl_reg_unreg,
+    unregister_notification: session_ctrl_reg_unreg,
+    get_session_id: session_ctrl_get_empty_wstr,
+    get_session_instance_id: session_ctrl_get_empty_wstr,
+    get_process_id: session_ctrl_get_process_id,
+    is_system_sounds: session_ctrl_is_system_sounds,
+    set_ducking: session_ctrl_set_ducking,
+};
+
 // ---------------------------------------------------------------------------
 // Public COM entrypoints for CoCreateInstance
 // ---------------------------------------------------------------------------
@@ -2708,6 +2825,7 @@ fn is_valid_wave_device_id(device_id: u64) -> bool {
 }
 
 fn deliver_wave_callback(
+    owner_pid: u32,
     teb: u64,
     callback_flags: u32,
     cb: u64,
@@ -2721,7 +2839,7 @@ fn deliver_wave_callback(
     }
     match callback_flags & CALLBACK_TYPEMASK {
         CALLBACK_EVENT => {
-            let _ = rt::set_event(cb);
+            let _ = rt::set_event_for_pid(owner_pid, cb);
         }
         CALLBACK_FUNCTION => {
             if teb != 0 {
@@ -2868,7 +2986,7 @@ pub(crate) fn waveOutOpen(
             "AluminOS: win64-waveout-open hwo={hwo:#x} rate={} ch={} align={}",
             format.sample_rate, format.channels, format.block_align
         ));
-        deliver_wave_callback(teb, fdw_open, dw_callback, hwo, WOM_OPEN, dw_instance, 0);
+        deliver_wave_callback(pid, teb, fdw_open, dw_callback, hwo, WOM_OPEN, dw_instance, 0);
         let mut hub = HUB.lock();
         hub.deliveries -= 1;
         if let Some(s) = hub.waveout_streams.get_mut(&hwo) {
@@ -2993,6 +3111,7 @@ pub(crate) fn waveOutClose(hwo: u64) -> u32 {
         hub.deliveries += 1;
         drop(hub);
         deliver_wave_callback(
+            removed.pid,
             teb,
             removed.callback_flags,
             removed.callback,

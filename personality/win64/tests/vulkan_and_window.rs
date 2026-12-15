@@ -155,7 +155,12 @@ fn procedures_and_dll_names() {
     );
     assert_eq!(classify_vulkan_proc("vkCreateDevice"), Some(VulkanSpecial::CreateDevice));
     assert_eq!(classify_vulkan_proc("vkDestroyDevice"), Some(VulkanSpecial::DestroyDevice));
-    assert_eq!(classify_vulkan_proc("vkQueueSubmit"), None);
+    assert_eq!(classify_vulkan_proc("vkQueueSubmit"), Some(VulkanSpecial::QueueSubmit));
+    assert_eq!(classify_vulkan_proc("vkQueueSubmit2"), Some(VulkanSpecial::QueueSubmit2));
+    assert_eq!(classify_vulkan_proc("vkQueuePresentKHR"), Some(VulkanSpecial::QueuePresentKhr));
+    assert_eq!(classify_vulkan_proc("vkQueueWaitIdle"), Some(VulkanSpecial::QueueWaitIdle));
+    assert_eq!(classify_vulkan_proc("vkDeviceWaitIdle"), Some(VulkanSpecial::DeviceWaitIdle));
+    assert_eq!(classify_vulkan_proc("vkCmdDraw"), None);
 
     // Regression: commands with >5 integer/pointer arguments must never be
     // truncated (vkCmdBindVertexBuffers2EXT takes 7 args including stack pStrides).

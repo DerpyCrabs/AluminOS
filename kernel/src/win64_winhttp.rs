@@ -582,6 +582,15 @@ pub(crate) fn WinHttpDetectAutoProxyConfigUrl(_flags: u32, out_url: u64) -> u32 
     fail(ERROR_WINHTTP_AUTODETECTION_FAILED)
 }
 
+pub(crate) fn WinHttpGetDefaultProxyConfiguration(proxy_info: u64) -> u32 {
+    if proxy_info == 0 {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    put(proxy_info, [0u8; 24]);
+    put(proxy_info, WINHTTP_ACCESS_TYPE_NO_PROXY);
+    1
+}
+
 pub(crate) fn WinHttpGetIEProxyConfigForCurrentUser(proxy_config: u64) -> u32 {
     if proxy_config == 0 {
         return fail(ERROR_INVALID_PARAMETER);

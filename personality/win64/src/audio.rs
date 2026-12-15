@@ -140,6 +140,20 @@ pub const IID_IAudioStreamVolume: [u8; 16] = guid(
     0x4068,
     [0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3],
 );
+/// `{F4B1A599-7266-4319-A8CA-E70ACB11E8CD}`
+pub const IID_IAudioSessionControl: [u8; 16] = guid(
+    0xF4B1_A599,
+    0x7266,
+    0x4319,
+    [0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD],
+);
+/// `{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}`
+pub const IID_IAudioSessionControl2: [u8; 16] = guid(
+    0xBFB7_FF88,
+    0x7239,
+    0x4FC9,
+    [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D],
+);
 
 /// `{00000001-0000-0010-8000-00AA00389B71}`
 pub const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = guid(

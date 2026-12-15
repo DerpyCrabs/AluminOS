@@ -282,6 +282,164 @@ pub(crate) fn RtlFormatCurrentUserKeyPath(out: u64) -> i32 {
 }
 }
 
+fn query_directory_entry_header_size(info_class: u32) -> Option<usize> {
+    match info_class {
+        1 => Some(64),  // FileDirectoryInformation
+        2 => Some(68),  // FileFullDirectoryInformation
+        3 => Some(94),  // FileBothDirectoryInformation
+        12 => Some(12), // FileNamesInformation
+        37 => Some(104), // FileIdBothDirectoryInformation
+        38 => Some(80), // FileIdFullDirectoryInformation
+        _ => None,
+    }
+}
+
+fn format_directory_entry(
+    info_class: u32,
+    name: &str,
+    attr: u32,
+    size: u64,
+    times: [u64; 3],
+    inode: u32,
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    let hdr = query_directory_entry_header_size(info_class)?;
+    let utf16: Vec<u16> = name.encode_utf16().collect();
+    let name_bytes = utf16.len() * 2;
+    let total = hdr + name_bytes;
+    out.clear();
+    out.resize(total, 0);
+    let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    if info_class == 12 {
+        write_u32(out, 8, name_bytes as u32);
+    } else {
+        let alloc_size = size.div_ceil(4096).saturating_mul(4096);
+        write_u64(out, 8, times[0]);  // CreationTime
+        write_u64(out, 16, times[1]); // LastAccessTime
+        write_u64(out, 24, times[2]); // LastWriteTime
+        write_u64(out, 32, times[2]); // ChangeTime
+        write_u64(out, 40, size);     // EndOfFile
+        write_u64(out, 48, alloc_size); // AllocationSize
+        write_u32(out, 56, attr);     // FileAttributes
+        write_u32(out, 60, name_bytes as u32); // FileNameLength
+        if info_class == 37 {
+            write_u64(out, 96, u64::from(inode));
+        } else if info_class == 38 {
+            write_u64(out, 72, u64::from(inode));
+        }
+    }
+    for (i, unit) in utf16.iter().enumerate() {
+        let off = hdr + i * 2;
+        out[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    Some(total)
+}
+
+fn query_directory_file_impl(
+    file: u64,
+    event: u64,
+    iosb: u64,
+    buf: u64,
+    len: u32,
+    info_class: u32,
+    single: bool,
+    file_name: u64,
+    restart: bool,
+) -> i32 {
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
+    let Some(min_hdr) = query_directory_entry_header_size(info_class) else {
+        return STATUS_INVALID_INFO_CLASS;
+    };
+    if buf == 0 || (len as usize) < min_hdr {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    let pattern = if file_name != 0 { read_unicode_string(file_name) } else { None };
+    let cap = len as usize;
+    let mut written = 0usize;
+    let mut prev_offset: Option<usize> = None;
+    let mut scratch = Vec::new();
+    let res = kernel(|_| {
+        rt::query_directory_file(
+            file,
+            pattern.as_deref(),
+            restart,
+            single,
+            |name, attr, size, times, inode| {
+                let Some(entry_len) = format_directory_entry(
+                    info_class, name, attr, size, times, inode, &mut scratch,
+                ) else {
+                    return false;
+                };
+                let aligned_pos = if written == 0 { 0 } else { (written + 7) & !7 };
+                if aligned_pos + entry_len > cap {
+                    return false;
+                }
+                if let Some(prev) = prev_offset {
+                    let delta = (aligned_pos - prev) as u32;
+                    put(buf + prev as u64, delta);
+                }
+                if aligned_pos > written {
+                    let pad = aligned_pos - written;
+                    copy(buf + written as u64, &[0u8; 8][..pad]);
+                }
+                if !copy(buf + aligned_pos as u64, &scratch[..entry_len]) {
+                    return false;
+                }
+                prev_offset = Some(aligned_pos);
+                written = aligned_pos + entry_len;
+                true
+            },
+        )
+    });
+    let status = match res {
+        Ok(_) => STATUS_SUCCESS,
+        Err(st) => st,
+    };
+    if iosb != 0 {
+        put(iosb, status as u32 as u64);
+        put(iosb + 8, written as u64);
+    }
+    if event != 0 {
+        kernel(|_| {
+            let _ = rt::set_event(event);
+        });
+    }
+    status
+}
+
+struct CredPayload {
+    target_w: Vec<u16>,
+    user_w: Vec<u16>,
+    blob: Vec<u8>,
+    flags: u32,
+    kind: u32,
+    persist: u32,
+}
+
+static CRED_STORE: [spin::Mutex<Option<CredPayload>>; crate::derpl_bridge::WUE_MAX_CREDS] =
+    [const { spin::Mutex::new(None) }; crate::derpl_bridge::WUE_MAX_CREDS];
+
+pub(crate) fn reset_cred_store() {
+    for slot in &CRED_STORE {
+        *slot.lock() = None;
+    }
+}
+
+fn cred_target_hash(target: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in target.bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 win64_fn! {
 // --- ntdll.dll ---
 fn NtClose(handle: u64) -> i32 {
@@ -348,6 +506,30 @@ fn NtQueryDirectoryObject(
 ) -> i32 {
     STATUS_NOT_IMPLEMENTED
 }
+fn NtQueryDirectoryFile(
+    file: u64, event: u64, _apc: u64, _apc_ctx: u64, iosb: u64,
+    buf: u64, len: u32, info_class: u32, single: u8, file_name: u64, restart: u8,
+) -> i32 {
+    query_directory_file_impl(
+        file, event, iosb, buf, len, info_class, single != 0, file_name, restart != 0,
+    )
+}
+fn NtQueryDirectoryFileEx(
+    file: u64, event: u64, _apc: u64, _apc_ctx: u64, iosb: u64,
+    buf: u64, len: u32, info_class: u32, query_flags: u32, file_name: u64,
+) -> i32 {
+    query_directory_file_impl(
+        file,
+        event,
+        iosb,
+        buf,
+        len,
+        info_class,
+        (query_flags & 0x02) != 0,
+        file_name,
+        (query_flags & 0x01) != 0,
+    )
+}
 fn NtOpenFile(
     out_handle: u64, access: u32, obj_attrs: u64, iosb: u64, _share: u32, _options: u32,
 ) -> i32 {
@@ -412,6 +594,73 @@ fn NtQueryInformationThread(_handle: u64, info_class: u32, buf: u64, len: u32, r
             if ret_len != 0 { put(ret_len, 0u32); }
             STATUS_NOT_IMPLEMENTED
         }
+    }
+}
+fn NtSetInformationThread(_handle: u64, _info_class: u32, _buf: u64, _len: u32) -> i32 {
+    STATUS_SUCCESS
+}
+fn NtSetInformationProcess(_handle: u64, _info_class: u32, _buf: u64, _len: u32) -> i32 {
+    STATUS_SUCCESS
+}
+fn NtYieldExecution() -> i32 {
+    let _ = rt::yield_thread();
+    STATUS_SUCCESS
+}
+fn NtFlushInstructionCache(_proc: u64, _base: u64, _size: usize) -> i32 {
+    STATUS_SUCCESS
+}
+fn NtQueryPerformanceCounter(counter_ptr: u64, freq_ptr: u64) -> i32 {
+    if counter_ptr == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let ticks = (rt::now_ns() / 100) as i64;
+    if !put(counter_ptr, ticks) {
+        return 0xC000_0005u32 as i32;
+    }
+    if freq_ptr != 0 {
+        let _ = put(freq_ptr, 10_000_000i64);
+    }
+    STATUS_SUCCESS
+}
+fn NtAllocateVirtualMemory(
+    _proc: u64, base_ptr: u64, _zero_bits: usize, size_ptr: u64, alloc_type: u32, protect: u32,
+) -> i32 {
+    let (Some(base), Some(size)) = (get::<u64>(base_ptr), get::<usize>(size_ptr)) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let allocated = rt::virtual_alloc(base, size, alloc_type, protect);
+    if allocated == 0 {
+        return 0xC000_0017u32 as i32; // STATUS_NO_MEMORY
+    }
+    let aligned_size = (size.max(1) + 4095) & !4095;
+    let _ = put(base_ptr, allocated);
+    let _ = put(size_ptr, aligned_size);
+    STATUS_SUCCESS
+}
+fn NtFreeVirtualMemory(_proc: u64, base_ptr: u64, size_ptr: u64, free_type: u32) -> i32 {
+    let (Some(base), Some(size)) = (get::<u64>(base_ptr), get::<usize>(size_ptr)) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if rt::virtual_free(base, size, free_type) != 0 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
+    }
+}
+fn NtProtectVirtualMemory(
+    _proc: u64, base_ptr: u64, size_ptr: u64, new_protect: u32, old_protect_ptr: u64,
+) -> i32 {
+    let (Some(base), Some(size)) = (get::<u64>(base_ptr), get::<usize>(size_ptr)) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mut old = 0u32;
+    if rt::virtual_protect(base, size, new_protect, &mut old) != 0 {
+        if old_protect_ptr != 0 {
+            let _ = put(old_protect_ptr, old);
+        }
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_PARAMETER
     }
 }
 fn NtQueryVirtualMemory(
@@ -885,11 +1134,20 @@ fn K32GetProcessImageFileNameW(process: u64, out: u64, cap: u32) -> u32 {
 fn K32QueryWorkingSet(_proc: u64, _buf: u64, _size: u32) -> u32 { fail(50) }
 fn WriteProcessMemory(_proc: u64, base: u64, src: u64, size: usize, written: u64) -> u32 {
     if base == 0 || src == 0 { return fail(87); }
-    let mut tmp = alloc::vec![0u8; size];
-    if !read_bytes(src, &mut tmp) { return fail(998); }
-    copy(base, &tmp);
-    if written != 0 { put(written, size); }
-    1
+    if size == 0 {
+        if written != 0 { put(written, 0usize); }
+        return 1;
+    }
+    kernel(|_| {
+        if !rt::is_overlapped_writable(rt::pid(), base, size) {
+            return fail(998); // ERROR_NOACCESS
+        }
+        let mut tmp = alloc::vec![0u8; size];
+        if !read_bytes(src, &mut tmp) { return fail(998); }
+        copy(base, &tmp);
+        if written != 0 { put(written, size); }
+        1
+    })
 }
 fn QueryDosDeviceW(dev_name: u64, target: u64, cap: u32) -> u32 {
     let _ = dev_name;
@@ -939,7 +1197,39 @@ fn GetProcessMitigationPolicy(process:u64,policy:u32,buf:u64,len:usize)->u32 {
 fn SetProcessDEPPolicy(_flags:u32)->u32 {fail(50)}
 fn SetProcessMitigationPolicy(_policy:u32,_buf:u64,_len:usize)->u32 {fail(50)}
 fn SetDefaultDllDirectories(_flags: u32) -> u32 { 1 }
-fn SetDllDirectoryW(_path: u64) -> u32 { 1 }
+fn GetDllDirectoryW(cap: u32, out: u64) -> u32 {
+    let pid = rt::pid();
+    let Some(dir) = kernel(|_| crate::win64_runtime::get_dll_directory(pid)) else {
+        if out != 0 && cap > 0 {
+            put(out, 0u16);
+        }
+        return 0;
+    };
+    let win_dir = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("C:{}", dir.replace('/', "\\"))
+    };
+    let units: Vec<u16> = win_dir.encode_utf16().collect();
+    if out == 0 || cap == 0 || (cap as usize) <= units.len() {
+        return (units.len() + 1) as u32;
+    }
+    copy(out, &units);
+    put(out + (units.len() * 2) as u64, 0u16);
+    units.len() as u32
+}
+fn SetDllDirectoryW(path: u64) -> u32 {
+    let dir = if path == 0 {
+        None
+    } else {
+        match wide(path) {
+            Some(s) => Some(s),
+            None => return fail(87),
+        }
+    };
+    let pid = rt::pid();
+    u32::from(kernel(|_| crate::win64_runtime::set_dll_directory(pid, dir.as_deref())))
+}
 fn SetProcessShutdownParameters(_level: u32, _flags: u32) -> u32 { 1 }
 fn SetThreadErrorMode(new_mode: u32, old_mode: u64) -> u32 {
     let _ = new_mode;
@@ -1036,6 +1326,111 @@ fn CredReadA(_target: u64, _ty: u32, _flags: u32, _out: u64) -> u32 { fail(1168)
 fn CredWriteA(_cred: u64, _flags: u32) -> u32 { 1 }
 fn CredDeleteA(_target: u64, _ty: u32, _flags: u32) -> u32 { 1 }
 fn CredFree(buf: u64) { let _ = rt::free(buf); }
+fn CredWriteW(cred_ptr: u64, _flags: u32) -> u32 {
+    if cred_ptr == 0 {
+        return fail(87);
+    }
+    // CREDENTIALW (80 bytes on x64):
+    // 0: Flags(u32), 4: Type(u32), 8: TargetName(u64), 16: Comment(u64),
+    // 24: LastWritten(u64), 32: CredentialBlobSize(u32), 40: CredentialBlob(u64),
+    // 48: Persist(u32), 52: AttributeCount(u32), 56: Attributes(u64),
+    // 64: TargetAlias(u64), 72: UserName(u64)
+    let flags = get::<u32>(cred_ptr).unwrap_or(0);
+    let kind = get::<u32>(cred_ptr + 4).unwrap_or(0);
+    let target_ptr = get::<u64>(cred_ptr + 8).unwrap_or(0);
+    let blob_len = get::<u32>(cred_ptr + 32).unwrap_or(0);
+    let blob_ptr = get::<u64>(cred_ptr + 40).unwrap_or(0);
+    let persist = get::<u32>(cred_ptr + 48).unwrap_or(0);
+    let user_ptr = get::<u64>(cred_ptr + 72).unwrap_or(0);
+    if target_ptr == 0 || blob_len > 65536 {
+        return fail(87);
+    }
+    kernel(|_| {
+        let Some(target) = wide(target_ptr) else { return fail(87); };
+        if target.is_empty() {
+            return fail(87);
+        }
+        let user = if user_ptr != 0 { wide(user_ptr).unwrap_or_default() } else { String::new() };
+        let mut blob = alloc::vec![0u8; blob_len as usize];
+        if blob_len > 0 && (blob_ptr == 0 || !read_bytes(blob_ptr, &mut blob)) {
+            return fail(87);
+        }
+        let hash = cred_target_hash(&target);
+        let res = crate::derpl_bridge::wue_cred_write(hash, kind, persist, blob_len);
+        if !res.ok {
+            return fail(8);
+        }
+        let target_w: Vec<u16> = target.encode_utf16().chain(core::iter::once(0)).collect();
+        let user_w: Vec<u16> = user.encode_utf16().chain(core::iter::once(0)).collect();
+        *CRED_STORE[res.slot as usize].lock() = Some(CredPayload {
+            target_w,
+            user_w,
+            blob,
+            flags,
+            kind,
+            persist,
+        });
+        1
+    })
+}
+fn CredReadW(target_ptr: u64, kind: u32, _flags: u32, out_cred: u64) -> u32 {
+    if target_ptr == 0 || out_cred == 0 {
+        return fail(87);
+    }
+    kernel(|_| {
+        let Some(target) = wide(target_ptr) else { return fail(87); };
+        let hash = cred_target_hash(&target);
+        let found = crate::derpl_bridge::wue_cred_find(hash, kind);
+        if !found.ok {
+            return fail(1168); // ERROR_NOT_FOUND
+        }
+        let guard = CRED_STORE[found.slot as usize].lock();
+        let Some(entry) = guard.as_ref() else {
+            return fail(1168);
+        };
+        let target_bytes = entry.target_w.len() * 2;
+        let user_bytes = entry.user_w.len() * 2;
+        let total = 80 + target_bytes + user_bytes + entry.blob.len();
+        let buf = rt::alloc(total, true);
+        if buf == 0 {
+            return fail(8);
+        }
+        let t_off = buf + 80;
+        let u_off = t_off + target_bytes as u64;
+        let b_off = u_off + user_bytes as u64;
+        copy(t_off, &entry.target_w);
+        if entry.user_w.len() > 1 {
+            copy(u_off, &entry.user_w);
+        }
+        if !entry.blob.is_empty() {
+            copy(b_off, &entry.blob);
+        }
+        put(buf, entry.flags);
+        put(buf + 4, entry.kind);
+        put(buf + 8, t_off);
+        put(buf + 32, entry.blob.len() as u32);
+        put(buf + 40, if entry.blob.is_empty() { 0u64 } else { b_off });
+        put(buf + 48, entry.persist);
+        put(buf + 72, if entry.user_w.len() > 1 { u_off } else { 0u64 });
+        put(out_cred, buf);
+        1
+    })
+}
+fn CredDeleteW(target_ptr: u64, kind: u32, _flags: u32) -> u32 {
+    if target_ptr == 0 {
+        return fail(87);
+    }
+    kernel(|_| {
+        let Some(target) = wide(target_ptr) else { return fail(87); };
+        let hash = cred_target_hash(&target);
+        let res = crate::derpl_bridge::wue_cred_delete(hash, kind);
+        if !res.ok {
+            return fail(1168);
+        }
+        *CRED_STORE[res.slot as usize].lock() = None;
+        1
+    })
+}
 fn EventWrite(_reg: u64, _desc: u64, _count: u32, _data: u64) -> u32 { 0 }
 fn RegisterTraceGuidsW(_req: u64, _ctx: u64, _ctrl: u64, _count: u32, _guids: u64, _img: u64, _res: u64, out_h: u64) -> u32 {
     if out_h != 0 { put(out_h, 0x4800_0001u64); }
@@ -1340,6 +1735,18 @@ fn WindowsDeleteString(hstr: u64) -> i32 {
         rt::free(hstr);
     }
     0
+}
+fn WindowsDuplicateString(hstr: u64, out_hstr: u64) -> i32 {
+    if out_hstr == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    if hstr == 0 {
+        put(out_hstr, 0u64);
+        return 0;
+    }
+    let len = get::<u32>(hstr + 4).unwrap_or(0);
+    let ptr = get::<u64>(hstr + 16).unwrap_or(0);
+    WindowsCreateString(ptr, len, out_hstr)
 }
 fn WindowsGetStringRawBuffer(hstr: u64, out_len: u64) -> u64 {
     if hstr == 0 {
@@ -1675,6 +2082,35 @@ fn PSCreateMemoryPropertyStore(_iid: u64, out: u64) -> i32 {
     if out != 0 { put(out, 0u64); }
     E_NOTIMPL
 }
+fn PSStringFromPropertyKey(pkey: u64, out: u64, cap: u32) -> i32 {
+    if pkey == 0 || out == 0 || cap == 0 {
+        return 0x8007_0057u32 as i32;
+    }
+    let mut raw = [0u8; 20];
+    if !read_bytes(pkey, &mut raw) {
+        return 0x8007_0057u32 as i32;
+    }
+    let d1 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let d2 = u16::from_le_bytes([raw[4], raw[5]]);
+    let d3 = u16::from_le_bytes([raw[6], raw[7]]);
+    let pid = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+    let formatted = format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}} {}",
+        d1, d2, d3, raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15], pid
+    );
+    if write_text(&formatted, out, cap) != 0 {
+        STATUS_SUCCESS
+    } else {
+        0x8007_007Au32 as i32
+    }
+}
+fn SetupDiGetClassDevsExW(
+    _guid: u64, _enumerator: u64, _hwnd: u64, _flags: u32,
+    _dev_info: u64, _machine: u64, _reserved: u64,
+) -> u64 {
+    fail(259);
+    u64::MAX
+}
 fn PropVariantToString(_pv: u64, out: u64, cap: u32) -> i32 {
     if out != 0 && cap > 0 { put(out, 0u16); }
     E_NOTIMPL
@@ -1809,6 +2245,17 @@ fn UiaRaiseAutomationEvent(_prov: u64, _id: i32) -> i32 {
 fn UiaRaiseAutomationPropertyChangedEvent(_prov: u64, _id: i32, _old: u64, _new: u64) -> i32 {
     E_NOTIMPL
 }
+fn UiaDisconnectAllProviders() -> i32 {
+    0
+}
+fn UiaRaiseNotificationEvent(
+    _prov: u64, _kind: i32, _proc: i32, _display: u64, _activity: u64,
+) -> i32 {
+    0
+}
+fn UiaRaiseStructureChangedEvent(_prov: u64, _ty: i32, _id: u64, _len: i32) -> i32 {
+    0
+}
 fn UiaReturnRawElementProvider(_hwnd: u64, _wparam: u64, _lparam: u64, _el: u64) -> isize {
     0
 }
@@ -1911,25 +2358,69 @@ fn ChooseColorW(_cc: u64) -> i32 {
 fn PrintDlgExW(_pd: u64) -> i32 {
     E_FAIL
 }
+// --- dsound.dll ---
+fn DirectSoundCreate(_guid: u64, out: u64, _unk: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    0x8878_0078u32 as i32 // DSERR_NODRIVER
+}
+fn DirectSoundEnumerateA(_cb: u64, _ctx: u64) -> i32 { 0 }
+fn DirectSoundEnumerateW(_cb: u64, _ctx: u64) -> i32 { 0 }
+fn DirectSoundCaptureCreate(_guid: u64, out: u64, _unk: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    0x8878_0078u32 as i32
+}
+fn DirectSoundCaptureEnumerateA(_cb: u64, _ctx: u64) -> i32 { 0 }
+fn DirectSoundCaptureEnumerateW(_cb: u64, _ctx: u64) -> i32 { 0 }
+fn GetDeviceID(_src: u64, dst: u64) -> i32 {
+    if dst != 0 { copy(dst, &[0u8; 16]); }
+    0x8878_0078u32 as i32
+}
+fn DirectSoundFullDuplexCreate(
+    _cap_guid: u64, _ren_guid: u64, _cap_desc: u64, _buf_desc: u64, _hwnd: u64,
+    _level: u32, out_fd: u64, out_cap: u64, out_buf: u64, _unk: u64,
+) -> i32 {
+    if out_fd != 0 { put(out_fd, 0u64); }
+    if out_cap != 0 { put(out_cap, 0u64); }
+    if out_buf != 0 { put(out_buf, 0u64); }
+    0x8878_0078u32 as i32
+}
+fn DirectSoundCreate8(_guid: u64, out: u64, _unk: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    0x8878_0078u32 as i32
+}
+fn DirectSoundCaptureCreate8(_guid: u64, out: u64, _unk: u64) -> i32 {
+    if out != 0 { put(out, 0u64); }
+    0x8878_0078u32 as i32
+}
 }
 
 pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
     Some(match api {
         // ntdll
+        ExtendedWin32Api::NtAllocateVirtualMemory => NtAllocateVirtualMemory as *const (),
         ExtendedWin32Api::NtCancelIoFileEx => NtCancelIoFileEx as *const (),
         ExtendedWin32Api::NtClose => NtClose as *const (),
         ExtendedWin32Api::NtDeviceIoControlFile => NtDeviceIoControlFile as *const (),
         ExtendedWin32Api::NtDuplicateObject => NtDuplicateObject as *const (),
+        ExtendedWin32Api::NtFlushInstructionCache => NtFlushInstructionCache as *const (),
+        ExtendedWin32Api::NtFreeVirtualMemory => NtFreeVirtualMemory as *const (),
         ExtendedWin32Api::NtMapViewOfSection => NtMapViewOfSection as *const (),
         ExtendedWin32Api::NtOpenDirectoryObject => NtOpenDirectoryObject as *const (),
         ExtendedWin32Api::NtOpenFile => NtOpenFile as *const (),
+        ExtendedWin32Api::NtProtectVirtualMemory => NtProtectVirtualMemory as *const (),
+        ExtendedWin32Api::NtQueryDirectoryFile => NtQueryDirectoryFile as *const (),
+        ExtendedWin32Api::NtQueryDirectoryFileEx => NtQueryDirectoryFileEx as *const (),
         ExtendedWin32Api::NtQueryDirectoryObject => NtQueryDirectoryObject as *const (),
         ExtendedWin32Api::NtQueryInformationThread => NtQueryInformationThread as *const (),
         ExtendedWin32Api::NtQueryObject => NtQueryObject as *const (),
+        ExtendedWin32Api::NtQueryPerformanceCounter => NtQueryPerformanceCounter as *const (),
         ExtendedWin32Api::NtQuerySection => NtQuerySection as *const (),
         ExtendedWin32Api::NtQueryVirtualMemory => NtQueryVirtualMemory as *const (),
         ExtendedWin32Api::NtReadVirtualMemory => NtReadVirtualMemory as *const (),
+        ExtendedWin32Api::NtSetInformationProcess => NtSetInformationProcess as *const (),
+        ExtendedWin32Api::NtSetInformationThread => NtSetInformationThread as *const (),
         ExtendedWin32Api::NtUnmapViewOfSection => NtUnmapViewOfSection as *const (),
+        ExtendedWin32Api::NtYieldExecution => NtYieldExecution as *const (),
         ExtendedWin32Api::RtlAcquireSRWLockExclusive => RtlAcquireSRWLockExclusive as *const (),
         ExtendedWin32Api::RtlAcquireSRWLockShared => RtlAcquireSRWLockShared as *const (),
         ExtendedWin32Api::RtlAddGrowableFunctionTable => RtlAddGrowableFunctionTable as *const (),
@@ -2015,6 +2506,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::SetCommState => SetCommState as *const (),
         ExtendedWin32Api::SetCommTimeouts => SetCommTimeouts as *const (),
         ExtendedWin32Api::SetDefaultDllDirectories => SetDefaultDllDirectories as *const (),
+        ExtendedWin32Api::GetDllDirectoryW => GetDllDirectoryW as *const (),
         ExtendedWin32Api::SetDllDirectoryW => SetDllDirectoryW as *const (),
         ExtendedWin32Api::SetProcessDEPPolicy => SetProcessDEPPolicy as *const (),
         ExtendedWin32Api::SetProcessMitigationPolicy => SetProcessMitigationPolicy as *const (),
@@ -2048,6 +2540,9 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CreateWellKnownSid => CreateWellKnownSid as *const (),
         ExtendedWin32Api::CredDeleteA => CredDeleteA as *const (),
         ExtendedWin32Api::CredFree => CredFree as *const (),
+        ExtendedWin32Api::CredReadW => CredReadW as *const (),
+        ExtendedWin32Api::CredWriteW => CredWriteW as *const (),
+        ExtendedWin32Api::CredDeleteW => CredDeleteW as *const (),
         ExtendedWin32Api::CredReadA => CredReadA as *const (),
         ExtendedWin32Api::CredWriteA => CredWriteA as *const (),
         ExtendedWin32Api::DestroyPrivateObjectSecurity => DestroyPrivateObjectSecurity as *const (),
@@ -2095,6 +2590,19 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CommitTransaction => CommitTransaction as *const (),
         ExtendedWin32Api::PSCreateMemoryPropertyStore => PSCreateMemoryPropertyStore as *const (),
         ExtendedWin32Api::PropVariantToString => PropVariantToString as *const (),
+        ExtendedWin32Api::PSStringFromPropertyKey => PSStringFromPropertyKey as *const (),
+        ExtendedWin32Api::SetupDiGetClassDevsExW => SetupDiGetClassDevsExW as *const (),
+        // dsound
+        ExtendedWin32Api::DirectSoundCreate => DirectSoundCreate as *const (),
+        ExtendedWin32Api::DirectSoundEnumerateA => DirectSoundEnumerateA as *const (),
+        ExtendedWin32Api::DirectSoundEnumerateW => DirectSoundEnumerateW as *const (),
+        ExtendedWin32Api::DirectSoundCaptureCreate => DirectSoundCaptureCreate as *const (),
+        ExtendedWin32Api::DirectSoundCaptureEnumerateA => DirectSoundCaptureEnumerateA as *const (),
+        ExtendedWin32Api::DirectSoundCaptureEnumerateW => DirectSoundCaptureEnumerateW as *const (),
+        ExtendedWin32Api::GetDeviceID => GetDeviceID as *const (),
+        ExtendedWin32Api::DirectSoundFullDuplexCreate => DirectSoundFullDuplexCreate as *const (),
+        ExtendedWin32Api::DirectSoundCreate8 => DirectSoundCreate8 as *const (),
+        ExtendedWin32Api::DirectSoundCaptureCreate8 => DirectSoundCaptureCreate8 as *const (),
         ExtendedWin32Api::VariantCompare => VariantCompare as *const (),
         ExtendedWin32Api::WICConvertBitmapSource => WICConvertBitmapSource as *const (),
         ExtendedWin32Api::WSASendMsg => WSASendMsg as *const (),
@@ -2131,6 +2639,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::WindowsCompareStringOrdinal => WindowsCompareStringOrdinal as *const (),
         ExtendedWin32Api::WindowsCreateString => WindowsCreateString as *const (),
         ExtendedWin32Api::WindowsDeleteString => WindowsDeleteString as *const (),
+        ExtendedWin32Api::WindowsDuplicateString => WindowsDuplicateString as *const (),
         ExtendedWin32Api::WindowsGetStringRawBuffer => WindowsGetStringRawBuffer as *const (),
         // shell32 extended
         ExtendedWin32Api::CommandLineToArgvW => CommandLineToArgvW as *const (),
@@ -2221,6 +2730,7 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::CreateStdAccessibleObject => CreateStdAccessibleObject as *const (),
         ExtendedWin32Api::LresultFromObject => LresultFromObject as *const (),
         ExtendedWin32Api::UiaClientsAreListening => UiaClientsAreListening as *const (),
+        ExtendedWin32Api::UiaDisconnectAllProviders => UiaDisconnectAllProviders as *const (),
         ExtendedWin32Api::UiaGetReservedMixedAttributeValue => UiaGetReservedMixedAttributeValue as *const (),
         ExtendedWin32Api::UiaGetReservedNotSupportedValue => UiaGetReservedNotSupportedValue as *const (),
         ExtendedWin32Api::UiaHostProviderFromHwnd => UiaHostProviderFromHwnd as *const (),
@@ -2228,6 +2738,8 @@ pub(crate) fn resolve(api: ExtendedWin32Api) -> Option<*const ()> {
         ExtendedWin32Api::UiaRaiseAutomationPropertyChangedEvent => {
             UiaRaiseAutomationPropertyChangedEvent as *const ()
         }
+        ExtendedWin32Api::UiaRaiseNotificationEvent => UiaRaiseNotificationEvent as *const (),
+        ExtendedWin32Api::UiaRaiseStructureChangedEvent => UiaRaiseStructureChangedEvent as *const (),
         ExtendedWin32Api::UiaReturnRawElementProvider => UiaReturnRawElementProvider as *const (),
         ExtendedWin32Api::NCryptCreatePersistedKey => NCryptCreatePersistedKey as *const (),
         ExtendedWin32Api::NCryptDeleteKey => NCryptDeleteKey as *const (),

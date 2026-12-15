@@ -27,20 +27,27 @@ use aluminos_win64::{
     sync::{FileGrant, INFINITE, SyncInitial, SyncKind, WAIT_FAILED, WAIT_TIMEOUT},
     teb::{Peb, TEB_TLS_EXPANSION_OFFSET, Teb},
     vulkan::{
-        VK_KHR_WIN32_SURFACE_NAME, VkExtensionProperties, VkWin32SurfaceCreateInfoKHR,
-        VulkanSpecial, classify_vulkan_proc, make_extension_properties, rewrite_instance_extensions,
-        vulkan_int_arity,
+        SHARED_DEVICE_FEATURE_EXTS, VK_KHR_WIN32_SURFACE_NAME, VkExtensionProperties,
+        VkWin32SurfaceCreateInfoKHR, VulkanSpecial, classify_vulkan_proc,
+        make_extension_properties, merge_shared_device_extensions,
+        merge_shared_instance_extensions, vulkan_int_arity,
     },
     window::{
-        ClassId, RID_HEADER, RID_INPUT, RIDEV_REMOVE, RI_MOUSE_BUTTON_4_DOWN,
-        RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
-        RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
-        RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
-        RI_MOUSE_WHEEL, RawInputPacket, WM_ACTIVATEAPP, WM_CHAR, WM_CLOSE, WM_CREATE,
-        WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WinMsg, WinPoint,
-        DESKTOP_WINDOW, WinRect, WindowManager, WindowState, hid_scancode_to_win32, key_lparam, vk_to_unicode_char,
+        ClassId, GIDC_ARRIVAL, POINTER_ID_MOUSE, POINTER_MESSAGE_FLAG_FIFTHBUTTON,
+        POINTER_MESSAGE_FLAG_FIRSTBUTTON, POINTER_MESSAGE_FLAG_FOURTHBUTTON,
+        POINTER_MESSAGE_FLAG_INCONTACT, POINTER_MESSAGE_FLAG_INRANGE,
+        POINTER_MESSAGE_FLAG_PRIMARY, POINTER_MESSAGE_FLAG_SECONDBUTTON,
+        POINTER_MESSAGE_FLAG_THIRDBUTTON, PT_MOUSE, RID_HEADER, RID_INPUT, RIDEV_DEVNOTIFY,
+        RIDEV_REMOVE, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
+        RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
+        RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+        RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RawInputPacket,
+        WM_ACTIVATE, WM_ACTIVATEAPP, WM_CHAR, WM_CLOSE, WM_CREATE, WM_INPUT,
+        WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+        WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
+        WM_SIZE, WM_XBUTTONDOWN, WM_XBUTTONUP, WinMsg, WinPoint, DESKTOP_WINDOW, WinRect,
+        WindowManager, WindowState, hid_scancode_to_win32, key_lparam, vk_to_unicode_char,
     },
 };
 use core::{
@@ -229,6 +236,29 @@ pub(crate) fn describe_fault(out: &mut impl core::fmt::Write) {
     }
 }
 
+static WIN64_INPUT_REG_CALLS: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_REG_FLAGS: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_RAW_DATA_CALLS: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_RAW_BUF_CALLS: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_RAW_BUF_ITEMS: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_LBTN_DISP: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_LBTN_HTCAP: AtomicU32 = AtomicU32::new(0);
+static WIN64_INPUT_CURSOR_CALLS: AtomicU32 = AtomicU32::new(0);
+static WIN64_MOUSE_IN_POINTER: AtomicBool = AtomicBool::new(false);
+static WIN64_POINTER_FRAME: AtomicU32 = AtomicU32::new(1);
+
+fn pointer_message_wparam(input: &aluminos_win64::window::WindowManager) -> u64 {
+    let mut flags = POINTER_MESSAGE_FLAG_INRANGE | POINTER_MESSAGE_FLAG_PRIMARY;
+    let mut any_button = false;
+    if input.is_key_down(0x01) { flags |= POINTER_MESSAGE_FLAG_FIRSTBUTTON; any_button = true; }
+    if input.is_key_down(0x02) { flags |= POINTER_MESSAGE_FLAG_SECONDBUTTON; any_button = true; }
+    if input.is_key_down(0x04) { flags |= POINTER_MESSAGE_FLAG_THIRDBUTTON; any_button = true; }
+    if input.is_key_down(0x05) { flags |= POINTER_MESSAGE_FLAG_FOURTHBUTTON; any_button = true; }
+    if input.is_key_down(0x06) { flags |= POINTER_MESSAGE_FLAG_FIFTHBUTTON; any_button = true; }
+    if any_button { flags |= POINTER_MESSAGE_FLAG_INCONTACT; }
+    (flags << 16) | u64::from(POINTER_ID_MOUSE)
+}
+
 pub(crate) fn describe_pumps(out: &mut impl core::fmt::Write) {
     crate::win64_multiprocess::describe_children(out);
     crate::win64_multiprocess::describe_pipes(out);
@@ -287,6 +317,25 @@ pub(crate) fn describe_pumps(out: &mut impl core::fmt::Write) {
                 w.owner_pid, w.owner_tid, w.hwnd, core_api::ww_info(w.hwnd).native, w.class_atom, w.style, p.windows.is_visible(w.hwnd),
                 w.x, w.y, w.width, w.height, w.wnd_proc, p.windows.parent_or_owner(w.hwnd).unwrap_or(0), w.ex_style, core_api::ww_input().focus == w.hwnd);
         }
+        let _ = writeln!(
+            out,
+            "win64-input raw_mouse={} raw_kbd={} target=({:#x},{:#x}) reg={} reg_flags={:#x} raw_data={} raw_buf={} raw_buf_items={} lbtn={} htcap={} cursor_pos={} cursor=({},{}) dpi={}",
+            p.windows.input.raw_mouse_enabled,
+            p.windows.input.raw_keyboard_enabled,
+            p.windows.input.raw_mouse_target,
+            p.windows.input.raw_keyboard_target,
+            WIN64_INPUT_REG_CALLS.load(Ordering::Relaxed),
+            WIN64_INPUT_REG_FLAGS.load(Ordering::Relaxed),
+            WIN64_INPUT_RAW_DATA_CALLS.load(Ordering::Relaxed),
+            WIN64_INPUT_RAW_BUF_CALLS.load(Ordering::Relaxed),
+            WIN64_INPUT_RAW_BUF_ITEMS.load(Ordering::Relaxed),
+            WIN64_INPUT_LBTN_DISP.load(Ordering::Relaxed),
+            WIN64_INPUT_LBTN_HTCAP.load(Ordering::Relaxed),
+            WIN64_INPUT_CURSOR_CALLS.load(Ordering::Relaxed),
+            p.windows.input.cursor_pos.x,
+            p.windows.input.cursor_pos.y,
+            crate::desktop_window::desktop_dpi(),
+        );
     }
     let Some(trace) = PUMPS.try_lock() else { return };
     if trace.0 != crate::browser_guest::wait_tracing::generation() { return; }
@@ -803,7 +852,10 @@ pub(crate) fn win64_cpu_count() -> usize {
 fn win64_allowed_mask() -> u64 {
     let cpus = crate::browser_smp::homes().cpu_count().clamp(1, 64);
     let all = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
-    if cpus > 1 && crate::desktop_window::scanout_exclusive() {
+    // Always keep CPU 0 free for the desktop compositor, input-poll, and
+    // remote control so heavy multi-process Win64 workloads (Steam/Chromium/UE5)
+    // can never starve window presentation or input handling.
+    if cpus > 1 {
         all & !1u64
     } else {
         all
@@ -1063,6 +1115,25 @@ fn query_thread(h: u64) -> Result<(u64, u32), u32> {
     if status == 0 { Ok((tid, code)) } else { Err(status) }
 }
 
+fn resolve_thread_tid_with_access(handle: u64, required_access: u32) -> Result<u64, u32> {
+    if handle == u64::MAX - 1 {
+        let tid = current_win64_tid(current_teb_any());
+        return if tid != 0 { Ok(tid) } else { Err(6) };
+    }
+    let pid = win32_get_current_process_id();
+    let alias = SYNC_HANDLES.lock().alias(pid, handle)?;
+    if alias.access & required_access == 0 {
+        return Err(5);
+    }
+    let (mut tid, mut code) = (0u64, 0u32);
+    let status = core_api::ws_query_thread(pid, alias.raw, &mut tid, &mut code);
+    if status == 0 && tid != 0 {
+        Ok(tid)
+    } else {
+        Err(if status != 0 { status } else { 6 })
+    }
+}
+
 static VK_CMD_LINE_WIDTH: AtomicUsize = AtomicUsize::new(0);
 static VK_CMD_DEPTH_BIAS: AtomicUsize = AtomicUsize::new(0);
 static VK_CMD_BLEND_CONSTANTS: AtomicUsize = AtomicUsize::new(0);
@@ -1070,6 +1141,70 @@ static VK_CMD_DEPTH_BOUNDS: AtomicUsize = AtomicUsize::new(0);
 static VK_CMD_MIN_SAMPLE_SHADING: AtomicUsize = AtomicUsize::new(0);
 static VK_CMD_EXTRA_PRIM_OVEREST: AtomicUsize = AtomicUsize::new(0);
 static VK_SET_MEM_PRIORITY: AtomicUsize = AtomicUsize::new(0);
+static VK_QUEUE_SUBMIT: AtomicUsize = AtomicUsize::new(0);
+static VK_QUEUE_SUBMIT2: AtomicUsize = AtomicUsize::new(0);
+static VK_QUEUE_PRESENT_KHR: AtomicUsize = AtomicUsize::new(0);
+static VK_QUEUE_WAIT_IDLE: AtomicUsize = AtomicUsize::new(0);
+static VK_QUEUE_BIND_SPARSE: AtomicUsize = AtomicUsize::new(0);
+static VK_DEVICE_WAIT_IDLE: AtomicUsize = AtomicUsize::new(0);
+static VK_QUEUE_LOCKED: AtomicBool = AtomicBool::new(false);
+static VK_QUEUE_WAIT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static VK_QUEUE_WAIT: spin::Once<aluminos_scheduler::WaitToken> = spin::Once::new();
+
+struct VkQueueGuard;
+
+impl VkQueueGuard {
+    fn lock() -> Self {
+        if VK_QUEUE_LOCKED
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Self;
+        }
+        for _ in 0..32 {
+            core::hint::spin_loop();
+            if VK_QUEUE_LOCKED
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self;
+            }
+        }
+        let tok = VK_QUEUE_WAIT.try_call_once(aluminos_scheduler::WaitToken::new).ok();
+        loop {
+            let observed = VK_QUEUE_WAIT_EPOCH.load(Ordering::Acquire);
+            if VK_QUEUE_LOCKED
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self;
+            }
+            if let (Some(tok), Ok(home)) = (tok, crate::browser_smp::homes().current()) {
+                let deadline = HOST_ENV
+                    .get()
+                    .map(|e| Host::now_ns(e.host).saturating_add(1_000_000));
+                let _ = home.wait(tok, deadline, &mut || {
+                    VK_QUEUE_LOCKED.load(Ordering::Acquire)
+                        && VK_QUEUE_WAIT_EPOCH.load(Ordering::Acquire) == observed
+                });
+            } else if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+impl Drop for VkQueueGuard {
+    fn drop(&mut self) {
+        VK_QUEUE_LOCKED.store(false, Ordering::Release);
+        VK_QUEUE_WAIT_EPOCH.fetch_add(1, Ordering::Release);
+        if let (Some(tok), Ok(home)) = (VK_QUEUE_WAIT.get(), crate::browser_smp::homes().current()) {
+            let _ = home.wake(tok, true);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PageSpan {
@@ -2231,9 +2366,13 @@ fn fast_file_remove(handle: u64) -> Option<WinFileHandle> {
     if !is_fast_file_handle(handle) {
         return None;
     }
-    FAST_FILE_SHARDS[fast_file_shard(handle)]
+    let removed = FAST_FILE_SHARDS[fast_file_shard(handle)]
         .lock()
-        .remove(&handle)
+        .remove(&handle);
+    if removed.is_some() {
+        search_close_owner(handle);
+    }
+    removed
 }
 
 fn fast_file_reset_all() {
@@ -2493,36 +2632,45 @@ fn mapped_view_query(addr: u64) -> Option<(u64, u64, u32)> {
     None
 }
 
-const SEARCH_HANDLE_BASE: u64 = 0x7ffe_0000_0000;
-const SEARCH_SHARDS_LEN: usize = 32;
-
-struct SearchState {
+struct DirScanPayload {
     dir: Arc<str>,
     entries: Arc<Vec<crate::win64_page_cache::CachedDirEntry>>,
-    index: usize,
     pattern: Option<String>,
 }
 
-static NEXT_SEARCH_HANDLE: AtomicU64 = AtomicU64::new(SEARCH_HANDLE_BASE);
-static SEARCH_SHARDS: [AlignedSpinMutex<BTreeMap<u64, SearchState>>; SEARCH_SHARDS_LEN] =
-    [const { AlignedSpinMutex::new(BTreeMap::new()) }; SEARCH_SHARDS_LEN];
+static DIR_SCAN_PAYLOADS: [AlignedSpinMutex<Option<DirScanPayload>>; crate::derpl_bridge::WDS_MAX_SCANS] =
+    [const { AlignedSpinMutex::new(None) }; crate::derpl_bridge::WDS_MAX_SCANS];
 
-fn search_insert(state: SearchState) -> Option<u64> {
-    let handle = NEXT_SEARCH_HANDLE.fetch_add(1, Ordering::Relaxed);
-    SEARCH_SHARDS[(handle as usize) & (SEARCH_SHARDS_LEN - 1)]
-        .lock()
-        .insert(handle, state);
-    Some(handle)
+fn search_insert(
+    dir: Arc<str>,
+    entries: Arc<Vec<crate::win64_page_cache::CachedDirEntry>>,
+    start_index: usize,
+    pattern: Option<String>,
+) -> Option<u64> {
+    let total = u32::try_from(entries.len()).ok()?;
+    let start = u32::try_from(start_index).ok()?;
+    let opened = crate::derpl_bridge::wds_open_find(total, start, pattern.is_some());
+    if !opened.ok {
+        return None;
+    }
+    let slot = opened.slot as usize;
+    *DIR_SCAN_PAYLOADS[slot].lock() = Some(DirScanPayload { dir, entries, pattern });
+    Some(opened.handle)
 }
 
 fn search_next(handle: u64) -> Option<(String, u32, u64, [u64; 3])> {
-    let mut shard = SEARCH_SHARDS[(handle as usize) & (SEARCH_SHARDS_LEN - 1)].lock();
-    let state = shard.get_mut(&handle)?;
-    while state.index < state.entries.len() {
-        let idx = state.index;
-        state.index += 1;
-        let item = &state.entries[idx];
-        if let Some(ref pat) = state.pattern {
+    let cursor = crate::derpl_bridge::wds_peek(handle);
+    if !cursor.valid || cursor.kind != crate::derpl_bridge::WDS_KIND_FIND {
+        return None;
+    }
+    let slot = cursor.slot as usize;
+    let payload_guard = DIR_SCAN_PAYLOADS[slot].lock();
+    let payload = payload_guard.as_ref()?;
+    let mut idx = cursor.index as usize;
+    while idx < payload.entries.len() {
+        let item = &payload.entries[idx];
+        idx += 1;
+        if let Some(ref pat) = payload.pattern {
             if !crate::win64_extended::matches_filename(pat, &item.name) {
                 continue;
             }
@@ -2531,31 +2679,136 @@ fn search_next(handle: u64) -> Option<(String, u32, u64, [u64; 3])> {
         let len = if item.is_dir {
             item.size
         } else {
-            crate::win64_page_cache::effective_size_child(&state.dir, &item.name, item.size)
+            crate::win64_page_cache::effective_size_child(&payload.dir, &item.name, item.size)
         };
-        return Some((item.name.clone(), attr, len, item.times));
+        let out = (item.name.clone(), attr, len, item.times);
+        drop(payload_guard);
+        let _ = crate::derpl_bridge::wds_advance(handle, idx as u32);
+        return Some(out);
     }
+    let end = payload.entries.len() as u32;
+    drop(payload_guard);
+    let _ = crate::derpl_bridge::wds_advance(handle, end);
     None
 }
 
 fn search_close(handle: u64) -> bool {
-    SEARCH_SHARDS[(handle as usize) & (SEARCH_SHARDS_LEN - 1)]
-        .lock()
-        .remove(&handle)
-        .is_some()
+    let res = crate::derpl_bridge::wds_close(handle);
+    if res.closed {
+        *DIR_SCAN_PAYLOADS[res.slot as usize].lock() = None;
+    }
+    res.closed
+}
+
+fn search_close_owner(owner_handle: u64) {
+    let res = crate::derpl_bridge::wds_close_owner(owner_handle);
+    if res.closed {
+        *DIR_SCAN_PAYLOADS[res.slot as usize].lock() = None;
+    }
 }
 
 fn search_reset_all() {
-    for shard in &SEARCH_SHARDS {
-        shard.lock().clear();
+    crate::derpl_bridge::wds_reset();
+    for slot in &DIR_SCAN_PAYLOADS {
+        *slot.lock() = None;
     }
-    NEXT_SEARCH_HANDLE.store(SEARCH_HANDLE_BASE, Ordering::Release);
+    crate::win64_gui_compat::reset_mm_timers();
+    crate::derpl_bridge::wue_reset();
+    crate::win64_shell_net::reset_cred_store();
 }
 
 static CURRENT_DIR: spin::Mutex<Option<Arc<String>>> = spin::Mutex::new(None);
 static CURRENT_DIR_SET: AtomicBool = AtomicBool::new(false);
 
+fn lookup_process_env(key: &str) -> Option<String> {
+    let pid = win32_get_current_process_id();
+    if let Some(found) = crate::win64_multiprocess::with_child(pid, |c| {
+        c.env_vars
+            .get(key)
+            .or_else(|| {
+                c.env_vars
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+    }) {
+        return found;
+    }
+    ACTIVE.lock().as_ref().and_then(|p| {
+        p.env_vars
+            .get(key)
+            .or_else(|| {
+                p.env_vars
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
+    })
+}
+
+fn update_process_env(key: String, value: Option<String>) -> bool {
+    let apply = |map: &mut BTreeMap<String, String>, key: String, value: Option<String>| {
+        if let Some(existing) = map
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&key))
+            .cloned()
+        {
+            map.remove(&existing);
+        }
+        if let Some(v) = value {
+            map.insert(key, v);
+        }
+    };
+    let pid = win32_get_current_process_id();
+    if crate::win64_multiprocess::with_child_mut(pid, |c| {
+        apply(&mut c.env_vars, key.clone(), value.clone());
+    })
+    .is_some()
+    {
+        return true;
+    }
+    let mut guard = ACTIVE.lock();
+    let Some(p) = guard.as_mut() else {
+        return false;
+    };
+    apply(&mut p.env_vars, key, value);
+    true
+}
+
+fn pe_range_writable(base: u64, addr: u64, end: u64) -> bool {
+    let Some(lfanew) = crate::win64_extended::get::<u32>(base.wrapping_add(0x3C)) else {
+        return false;
+    };
+    let pe = base.wrapping_add(u64::from(lfanew));
+    if crate::win64_extended::get::<u32>(pe) != Some(0x0000_4550) {
+        return false;
+    }
+    let num_secs = crate::win64_extended::get::<u16>(pe.wrapping_add(6)).unwrap_or(0) as usize;
+    let opt_size = crate::win64_extended::get::<u16>(pe.wrapping_add(20)).unwrap_or(0) as u64;
+    let sec_base = pe.wrapping_add(24).wrapping_add(opt_size);
+    let rva_start = addr.saturating_sub(base);
+    let rva_end = end.saturating_sub(base);
+    for i in 0..num_secs.min(96) {
+        let s = sec_base.wrapping_add((i as u64) * 40);
+        let vsize = u64::from(crate::win64_extended::get::<u32>(s.wrapping_add(8)).unwrap_or(0));
+        let va = u64::from(crate::win64_extended::get::<u32>(s.wrapping_add(12)).unwrap_or(0));
+        let rsize = u64::from(crate::win64_extended::get::<u32>(s.wrapping_add(16)).unwrap_or(0));
+        let span = vsize.max(rsize);
+        let chars = crate::win64_extended::get::<u32>(s.wrapping_add(36)).unwrap_or(0);
+        if rva_start >= va && rva_end <= va.saturating_add(span) {
+            return (chars & 0x8000_0000) != 0;
+        }
+    }
+    false
+}
+
 fn with_current_dir<R>(f: impl FnOnce(&str) -> R) -> R {
+    let pid = win32_get_current_process_id();
+    if let Some(child_dir) = crate::win64_multiprocess::child_current_dir(pid) {
+        return f(child_dir.as_str());
+    }
     if !CURRENT_DIR_SET.load(Ordering::Acquire) {
         return f(r"C:\");
     }
@@ -2564,6 +2817,10 @@ fn with_current_dir<R>(f: impl FnOnce(&str) -> R) -> R {
 }
 
 fn get_current_dir() -> Arc<String> {
+    let pid = win32_get_current_process_id();
+    if let Some(child_dir) = crate::win64_multiprocess::child_current_dir(pid) {
+        return child_dir;
+    }
     if !CURRENT_DIR_SET.load(Ordering::Acquire) {
         return Arc::new(String::from(r"C:\"));
     }
@@ -2575,6 +2832,10 @@ fn get_current_dir() -> Arc<String> {
 }
 
 fn set_current_dir_shared(dir: String) {
+    let pid = win32_get_current_process_id();
+    if crate::win64_multiprocess::set_child_current_dir(pid, dir.clone()) {
+        return;
+    }
     *CURRENT_DIR.lock() = Some(Arc::new(dir));
     CURRENT_DIR_SET.store(true, Ordering::Release);
 }
@@ -3035,7 +3296,6 @@ struct Win64Process {
     modules: Vec<LoadedModule>,
     module_index: ModuleIndex,
     stacks: BTreeMap<u64, core::ops::Range<u64>>,
-    suspended_starts: SuspendedStarts,
     module_tls: Vec<ModuleTlsTemplate>,
     exe_path: String,
     exe_dir: String,
@@ -3389,6 +3649,27 @@ pub(crate) fn status_summary() -> (bool, usize) {
     )
 }
 
+fn park_while_suspended(tid: u64, rsp: u64) {
+    if !crate::derpl_bridge::wth_is_suspended(tid) {
+        return;
+    }
+    crate::derpl_bridge::wth_enter_park(tid, rsp);
+    let entry = tid_wait_entry(tid);
+    while crate::derpl_bridge::wth_is_suspended(tid) && !worker_exiting(tid) {
+        if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
+            let observed = entry.epoch().load(Ordering::Acquire);
+            if crate::derpl_bridge::wth_is_suspended(tid) {
+                let _ = win64_home_wait_adaptive(home, tid, entry, observed, None, 0);
+            }
+        } else if let Ok(home) = crate::browser_smp::homes().current() {
+            home.yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    crate::derpl_bridge::wth_leave_park(tid);
+}
+
 #[track_caller]
 fn worker_wait<R>(wait: impl FnOnce(u64) -> R) -> R {
     let caller = core::panic::Location::caller();
@@ -3403,8 +3684,16 @@ fn worker_wait<R>(wait: impl FnOnce(u64) -> R) -> R {
             if entry_teb != 0 && worker_exiting(tid) {
                 return None;
             }
+            let stack_anchor: u64 = 0;
+            let rsp = (&raw const stack_anchor) as u64;
+            crate::derpl_bridge::wth_enter_park(tid, rsp);
             let _trace = crate::browser_guest::wait_tracing::enter_wait("win64", tid, caller);
             let value = wait(tid);
+            if entry_teb != 0 && !worker_exiting(tid) && crate::derpl_bridge::wth_is_suspended(tid) {
+                park_while_suspended(tid, rsp);
+            } else {
+                crate::derpl_bridge::wth_leave_park(tid);
+            }
             if entry_teb != 0 && worker_exiting(tid) {
                 None
             } else {
@@ -3554,6 +3843,7 @@ fn retire_child_images(pid: u32) {
 }
 
 fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
+    let _ = crate::derpl_bridge::wth_unregister(tid);
     WAIT_SAMPLE.lock().remove(&tid);
     crate::win64_jobs::release_thread(pid, tid);
     crate::win64_user_gdi_ext::retire_timers(None, tid);
@@ -3577,6 +3867,8 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
         crate::win64_dwrite::retire(pid);
         crate::win64_extended::retire_fls(pid);
         crate::derpl_bridge::wtls_retire_process(pid);
+        crate::derpl_bridge::wth_retire_process(pid);
+        retire_dll_dirs(pid);
         crate::win64_extended::retire_allocator(pid);
         crate::win64_security::retire(pid);
         crate::win64_multiprocess::info::retire(pid);
@@ -3597,51 +3889,6 @@ fn native_stack_bounds() -> Option<core::ops::Range<u64>> {
     }
     let bottom = base as u64;
     Some(bottom..bottom.checked_add(bytes as u64)?)
-}
-
-#[derive(Default)]
-struct SuspendedStarts(BTreeMap<u64, (u64, Arc<AtomicBool>)>);
-
-impl SuspendedStarts {
-    fn insert(&mut self, handle: u64, tid: u64) -> Arc<AtomicBool> {
-        let gate = Arc::new(AtomicBool::new(true));
-        self.0.insert(handle, (tid, gate.clone()));
-        gate
-    }
-
-    fn duplicate(&mut self, source: u64, alias: u64) {
-        if let Some(start) = self.0.get(&source).cloned() {
-            self.0.insert(alias, start);
-        }
-    }
-
-    fn close(&mut self, handle: u64) {
-        self.0.remove(&handle);
-    }
-
-    fn resume(&mut self, handle: u64) -> Option<u64> {
-        let (tid, gate) = self.0.remove(&handle)?;
-        gate.store(false, Ordering::Release);
-        self.0.retain(|_, (id, _)| *id != tid);
-        Some(tid)
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn suspended_thread_resumes_once_through_a_duplicate() {
-    let mut starts = SuspendedStarts::default();
-    let first = starts.insert(10, 100);
-    let second = starts.insert(11, 101);
-    starts.duplicate(10, 12);
-    starts.duplicate(10, 13);
-    starts.close(10);
-    assert!(first.load(Ordering::Acquire));
-    assert_eq!(starts.resume(10), None);
-    assert_eq!(starts.resume(12), Some(100));
-    assert!(!first.load(Ordering::Acquire));
-    assert_eq!(starts.resume(13), None);
-    assert!(second.load(Ordering::Acquire));
 }
 
 pub(crate) mod registered_wait {
@@ -3819,7 +4066,6 @@ struct PthreadWorkerJob {
     kind: WorkerKind,
     isolated: Option<Box<crate::win64_isolated::Child>>,
     handle: u64,
-    suspended: Option<Arc<AtomicBool>>,
     pid: u64,
     tid: u64,
     entry: u64,
@@ -3886,24 +4132,20 @@ fn execute_win64_pthread_job(
     stack_registered: &mut bool,
 ) {
     let _ = record_win64_cpu();
-    if let Some(gate) = &job.suspended {
-        let entry = tid_wait_entry(job.tid);
-        while gate.load(Ordering::Acquire) && !worker_exiting(job.tid) {
-            if let (Some(entry), Ok(home)) = (&entry, crate::browser_smp::homes().current()) {
-                let observed = entry.epoch().load(Ordering::Acquire);
-                if gate.load(Ordering::Acquire) {
-                    let _ = win64_home_wait_adaptive(home, job.tid, entry, observed, None, 0);
-                }
-            } else if let Ok(home) = crate::browser_smp::homes().current() {
-                home.yield_now();
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-        if worker_exiting(job.tid) {
-            finish_worker_tid(job.pid as u32, job.tid, 0);
-            return;
-        }
+    let (pre_limit, pre_base) = stack.as_ref().map_or((0, 0), |r| (r.start, r.end));
+    let pre_rsp_anchor: u64 = 0;
+    let pre_rsp = (&raw const pre_rsp_anchor) as u64;
+    let _ = crate::derpl_bridge::wth_bind_stack(
+        job.tid,
+        (teb as *const Teb) as u64,
+        pre_limit,
+        pre_base,
+        pre_rsp,
+    );
+    park_while_suspended(job.tid, pre_rsp);
+    if worker_exiting(job.tid) {
+        finish_worker_tid(job.pid as u32, job.tid, 0);
+        return;
     }
     if let Some(child) = job.isolated {
         let code = child.run(job.pid, job.tid, || worker_exiting(job.tid));
@@ -4080,6 +4322,12 @@ fn execute_win64_pthread_job(
     }
     drop(tls_pointers);
     if job.is_child_main {
+        if exit_code != 0 {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-child-exit pid={} tid={} code={exit_code:#x}",
+                job.pid, job.tid
+            ));
+        }
         if let Some(ev) = crate::win64_multiprocess::mark_child_exited(job.pid as u32, exit_code) {
             let _ = signal_exit(ev);
             crate::win64_multiprocess::finish_child_cleanup(job.pid as u32);
@@ -4263,18 +4511,25 @@ fn spawn_win64_thread_for_process(
         }
     }
     const CREATE_SUSPENDED: u32 = 0x4;
-    let suspended = if flags & CREATE_SUSPENDED != 0 {
-        ACTIVE.lock().as_mut().map(|p| p.suspended_starts.insert(handle, tid))
-    } else {
-        None
-    };
+    if !crate::derpl_bridge::wth_register(
+        tid,
+        pid as u32,
+        0,
+        0,
+        0,
+        start_routine,
+        flags & CREATE_SUSPENDED != 0,
+    ) {
+        let _ = close_sync(owner, handle);
+        finish_worker_tid(pid as u32, tid, 8);
+        return fail("wth-register", format_args!("pid={pid} tid={tid}"));
+    }
     let poolable = !is_child_main && reserve == WIN64_WORKER_STACK_BYTES;
     win64_event(format_args!("spawn pid={pid} tid={tid} handle={handle:#x} flags={flags:#x}"));
     let job = PthreadWorkerJob {
         kind,
         isolated,
         handle,
-        suspended,
         pid,
         tid,
         entry: start_routine,
@@ -4314,9 +4569,7 @@ fn spawn_win64_thread_for_process(
         );
         if status != 0 {
             unsafe { drop(Box::from_raw(raw_job)) };
-            if let Some(p) = ACTIVE.lock().as_mut() {
-                p.suspended_starts.close(handle);
-            }
+            let _ = crate::derpl_bridge::wth_unregister(tid);
             let _ = close_sync(owner, handle);
             finish_worker_tid(pid as u32, tid, 1);
             return fail(
@@ -4741,6 +4994,22 @@ fn run_win64_worker(job: PendingWorker) {
     let teb_va = (&*teb as *const Teb) as u64;
     teb.self_ptr = teb_va;
     let _sched_teb = SchedTebGuard::register(teb_va);
+    let _ = crate::derpl_bridge::wth_register(
+        job.tid,
+        job.pid as u32,
+        teb_va,
+        stack_limit,
+        stack_base,
+        job.entry,
+        false,
+    );
+    let _ = crate::derpl_bridge::wth_bind_stack(
+        job.tid,
+        teb_va,
+        stack_limit,
+        stack_base,
+        sp,
+    );
     teb.home_cpu = crate::arch::runtime::current_cpu_index().map_or(u32::MAX, |c| c as u32);
 
     let mut tls_data = Vec::new();
@@ -5103,6 +5372,11 @@ fn read_ext4_file_mapped(path: &str) -> Result<ReadFileBytes, &'static str> {
     let fc_gen = crate::file_cache::inode_generation(fc_key);
     if len <= crate::win64_page_cache::CLEAN_FILE_MAX_BYTES {
         let mut heap_bytes = Vec::new();
+        if heap_bytes.try_reserve_exact(len).is_err() {
+            if let Some(svc) = crate::application_runtime::services() {
+                let _ = crate::heap_growth::ensure_bytes(svc.frames, len.max(16 * 1024 * 1024));
+            }
+        }
         if heap_bytes.try_reserve_exact(len).is_ok() {
             heap_bytes.resize(len, 0);
             read_ext4_exact(&mut heap_bytes, |offset, dst| {
@@ -5311,7 +5585,7 @@ pub(crate) fn isolated_library(dll: &str, dir: &str) -> Option<impl core::ops::D
     if dll.contains(['/', '\\', ':']) || dll == "." || dll == ".." {
         return None;
     }
-    read_pe_dll_bytes(dll, dir).map(|(_, file)| file)
+    read_pe_dll_bytes(dll, dir, 0).map(|(_, file)| file)
 }
 
 pub(crate) fn file_version_resource(path: &str) -> Result<Vec<u8>, u32> {
@@ -5333,14 +5607,160 @@ pub(crate) fn file_version_resource(path: &str) -> Result<Vec<u8>, u32> {
         let resolved = resolve_ext4_path(backend, &normalize_win_path(path)).ok_or(2u32)?;
         read_ext4_file_mapped(&resolved).map_err(|_| 2u32)?
     } else {
-        read_pe_dll_bytes(path, &dir).ok_or(2u32)?.1
+        read_pe_dll_bytes(path, &dir, pid).ok_or(2u32)?.1
     };
     let pe = PeImage::parse(&file).map_err(|_| 1812u32)?;
     let resource = pe.resource(16, 1).and_then(version::resource).ok_or(1812u32)?;
     Ok(resource.to_vec())
 }
 
-fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileBytes)> {
+struct DllSearchState {
+    set_dir: BTreeMap<u32, String>,
+    added_dirs: Vec<(u64, u32, String)>,
+    next_cookie: u64,
+}
+
+impl DllSearchState {
+    const fn new() -> Self {
+        Self {
+            set_dir: BTreeMap::new(),
+            added_dirs: Vec::new(),
+            next_cookie: 0x100,
+        }
+    }
+}
+
+static DLL_SEARCH_DIRS: spin::Mutex<DllSearchState> = spin::Mutex::new(DllSearchState::new());
+
+fn normalize_dll_dir(raw: &str) -> String {
+    let norm = normalize_win_path(raw.trim());
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::from("/")
+    } else {
+        String::from(trimmed)
+    }
+}
+
+pub(crate) fn get_dll_directory(pid: u32) -> Option<String> {
+    DLL_SEARCH_DIRS.lock().set_dir.get(&pid).cloned()
+}
+
+pub(crate) fn set_dll_directory(pid: u32, dir: Option<&str>) -> bool {
+    let mut state = DLL_SEARCH_DIRS.lock();
+    match dir {
+        None => {
+            state.set_dir.remove(&pid);
+            true
+        }
+        Some(raw) if raw.trim().is_empty() => {
+            state.set_dir.insert(pid, String::new());
+            true
+        }
+        Some(raw) => {
+            let norm = normalize_dll_dir(raw);
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-dll-dir op=set pid={pid} dir={norm}"
+            ));
+            state.set_dir.insert(pid, norm);
+            true
+        }
+    }
+}
+
+pub(crate) fn add_dll_directory(pid: u32, dir: &str) -> u64 {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let norm = normalize_dll_dir(trimmed);
+    let mut state = DLL_SEARCH_DIRS.lock();
+    let cookie = state.next_cookie;
+    state.next_cookie = state.next_cookie.wrapping_add(1).max(0x100);
+    if state.added_dirs.len() >= 128 {
+        state.added_dirs.remove(0);
+    }
+    state.added_dirs.push((cookie, pid, norm.clone()));
+    drop(state);
+    crate::application_runtime::log_line(format_args!(
+        "AluminOS: win64-dll-dir op=add pid={pid} cookie={cookie:#x} dir={norm}"
+    ));
+    cookie
+}
+
+pub(crate) fn remove_dll_directory(pid: u32, cookie: u64) -> bool {
+    let mut state = DLL_SEARCH_DIRS.lock();
+    if let Some(pos) = state
+        .added_dirs
+        .iter()
+        .position(|&(c, owner, _)| c == cookie && (owner == pid || pid == 0))
+    {
+        state.added_dirs.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn retire_dll_dirs(pid: u32) {
+    let mut state = DLL_SEARCH_DIRS.lock();
+    state.set_dir.remove(&pid);
+    state.added_dirs.retain(|&(_, owner, _)| owner != pid);
+}
+
+fn reset_dll_dirs() {
+    let mut state = DLL_SEARCH_DIRS.lock();
+    state.set_dir.clear();
+    state.added_dirs.clear();
+    state.next_cookie = 0x100;
+}
+
+fn collect_dll_search_dirs(pid: u32) -> Vec<String> {
+    let mut dirs = Vec::new();
+    {
+        let state = DLL_SEARCH_DIRS.lock();
+        if let Some(d) = state.set_dir.get(&pid)
+            && !d.is_empty()
+        {
+            dirs.push(d.clone());
+        }
+        for (_, owner, d) in state.added_dirs.iter().rev() {
+            if *owner == pid && !d.is_empty() && !dirs.iter().any(|x| x == d) {
+                dirs.push(d.clone());
+            }
+        }
+    }
+    let path_val = crate::win64_multiprocess::with_child(pid, |c| {
+        c.env_vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+    })
+    .flatten()
+    .or_else(|| {
+        ACTIVE.lock().as_ref().and_then(|p| {
+            p.env_vars
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| v.clone())
+        })
+    });
+    if let Some(path_str) = path_val {
+        for entry in path_str.split(';') {
+            let trimmed = entry.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_dll_dir(trimmed);
+            if !norm.is_empty() && norm != "/" && !dirs.iter().any(|x| x == &norm) {
+                dirs.push(norm);
+            }
+        }
+    }
+    dirs
+}
+
+fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str, pid: u32) -> Option<(String, ReadFileBytes)> {
     let base = dll_name
         .rsplit(|c| c == '\\' || c == '/')
         .next()
@@ -5357,11 +5777,33 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileB
         None
     };
     let mut candidates: Vec<String> = Vec::new();
+    // Always prefer AluminOS's native DXVK / VKD3D-Proton translators over game-shipped
+    // Microsoft Agility SDK copies (e.g. UE5 `D3D12\D3D12Core.dll`).
+    if matches!(
+        lower.as_str(),
+        "d3d12.dll" | "d3d12core.dll" | "d3d11.dll" | "d3d10core.dll" | "d3d9.dll" | "dxgi.dll"
+    ) {
+        candidates.push(alloc::format!("/native/win64/dlls/{lower}"));
+    }
     if dll_name.contains('\\') || dll_name.contains('/') {
         let full = normalize_win_path(dll_name);
         candidates.push(full.clone());
         if !base.is_empty() && !base.contains('.') {
             candidates.push(alloc::format!("{full}.dll"));
+        }
+        let is_abs = dll_name.starts_with('\\')
+            || dll_name.starts_with('/')
+            || dll_name.as_bytes().get(1) == Some(&b':');
+        if !is_abs && !exe_dir.is_empty() {
+            let rel = dll_name.replace('\\', "/");
+            let rel_clean = rel.trim_start_matches("./");
+            let joined = alloc::format!("{exe_dir}/{rel_clean}");
+            if joined != full {
+                candidates.push(joined.clone());
+                if !base.is_empty() && !base.contains('.') {
+                    candidates.push(alloc::format!("{joined}.dll"));
+                }
+            }
         }
     }
     let mut names: Vec<&str> = Vec::new();
@@ -5377,10 +5819,23 @@ fn read_pe_dll_bytes(dll_name: &str, exe_dir: &str) -> Option<(String, ReadFileB
             names.push(s.as_str());
         }
     }
-    let cwd = normalize_win_path(get_current_dir().as_str());
+    let cwd_raw = if pid != 0 {
+        crate::win64_multiprocess::child_current_dir(pid).unwrap_or_else(get_current_dir)
+    } else {
+        get_current_dir()
+    };
+    let cwd = normalize_win_path(cwd_raw.as_str());
+    let extra_dirs = if pid != 0 {
+        collect_dll_search_dirs(pid)
+    } else {
+        Vec::new()
+    };
     for name in names {
         if !exe_dir.is_empty() {
             candidates.push(alloc::format!("{exe_dir}/{name}"));
+        }
+        for dir in &extra_dirs {
+            candidates.push(alloc::format!("{dir}/{name}"));
         }
         candidates.push(alloc::format!("/native/win64/dlls/{name}"));
         candidates.push(alloc::format!("/native/win64/{name}"));
@@ -5495,38 +5950,67 @@ fn resolve_import_symbol(
     resolve_loaded_module_export(base, sym, context, depth + 1)
 }
 
+const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
+const LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE: u32 = 0x0000_0040;
+const NO_EXEC_LOAD_FLAGS: u32 = DONT_RESOLVE_DLL_REFERENCES
+    | LOAD_LIBRARY_AS_DATAFILE
+    | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+    | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE;
+
 fn load_pe_dll_into_active(dll_name: &str, context: LoaderContext) -> Option<u64> {
+    load_pe_dll_into_active_ex(dll_name, context, 0)
+}
+
+fn load_pe_dll_into_active_ex(dll_name: &str, context: LoaderContext, flags: u32) -> Option<u64> {
     let env = HOST_ENV.get()?;
     let lower = canonical_dll_basename(dll_name);
+    let no_exec = (flags & NO_EXEC_LOAD_FLAGS) != 0;
     let primary_dir = {
         let mut guard = ACTIVE.lock();
         let p = guard.as_mut()?;
-        match p.module_index.begin(context.pid, &lower) {
-            Some(ModuleState::Loaded(address)) => return Some(address),
-            Some(ModuleState::Attaching { base, teb }) if context.teb == Some(teb) => return Some(base),
-            Some(_) => {
-                if let Some(teb) = context.teb { win32_set_last_error_teb(teb, 126); }
-                return None;
+        if no_exec {
+            if let Some(addr) = p.module_index.address(context.pid, &lower, context.teb.unwrap_or(0)) {
+                return Some(addr);
             }
-            None => (p.pid == context.pid).then(|| p.exe_dir.clone()),
+            (p.pid == context.pid).then(|| p.exe_dir.clone())
+        } else {
+            match p.module_index.begin(context.pid, &lower) {
+                Some(ModuleState::Loaded(address)) => return Some(address),
+                Some(ModuleState::Attaching { base, teb }) if context.teb == Some(teb) => return Some(base),
+                Some(_) => {
+                    if let Some(teb) = context.teb { win32_set_last_error_teb(teb, 126); }
+                    return None;
+                }
+                None => (p.pid == context.pid).then(|| p.exe_dir.clone()),
+            }
         }
     };
     let exe_dir = primary_dir.or_else(|| {
         crate::win64_multiprocess::with_child(context.pid as u32, |c| c.exe_dir.clone())
     })?;
-    let result = load_uncached_pe_dll(env, dll_name, &lower, &exe_dir, context);
-    if result.is_none() && let Some(p) = ACTIVE.lock().as_mut() {
+    let result = load_uncached_pe_dll(env, dll_name, &lower, &exe_dir, context, flags);
+    if !no_exec && result.is_none() && let Some(p) = ACTIVE.lock().as_mut() {
         let error = p.module_index.fail(context.pid, &lower);
         if let Some(teb) = context.teb { win32_set_last_error_teb(teb, error); }
     }
     result
 }
 
-fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &str, context: LoaderContext) -> Option<u64> {
+fn load_uncached_pe_dll(
+    env: &HostEnv,
+    dll_name: &str,
+    lower: &str,
+    exe_dir: &str,
+    context: LoaderContext,
+    flags: u32,
+) -> Option<u64> {
+    let no_exec = (flags & NO_EXEC_LOAD_FLAGS) != 0;
     crate::application_runtime::log_line(format_args!("AluminOS: win64-dll-load name={lower}"));
-    let Some((full_path, raw)) = read_pe_dll_bytes(dll_name, exe_dir) else {
+    let Some((full_path, raw)) = read_pe_dll_bytes(dll_name, exe_dir, context.pid as u32) else {
         crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-dll-error name={lower} stage=read"
+            "AluminOS: win64-dll-error name={lower} stage=read raw={dll_name}"
         ));
         return None;
     };
@@ -5561,14 +6045,40 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
     let charge=crate::win64_jobs::ImageCharge::reserve(context.pid as u32,image_bytes)?;
     let image_pages = (image_bytes / PAGE_BYTES) as usize;
 
-    // Pre-load non-builtin DLL dependencies in topological order before resolving IAT.
-    for dep in &pe.imports_dlls {
-        if is_ucrt_pe_contract(dep) {
-            let _ = load_pe_dll_into_active("ucrtbase.dll", context);
-            continue;
+    // Temporarily add the loaded DLL's own directory to the process search order
+    // while pre-loading its transitive dependencies (matches Windows
+    // LOAD_WITH_ALTERED_SEARCH_PATH / LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR).
+    struct ScopedLoaderDir {
+        pid: u32,
+        cookie: u64,
+    }
+    impl Drop for ScopedLoaderDir {
+        fn drop(&mut self) {
+            if self.cookie != 0 {
+                let _ = remove_dll_directory(self.pid, self.cookie);
+            }
         }
-        if !is_vulkan_dll(dep) && !is_crt_dll(dep) && lookup_builtin_module(dep).is_none() {
-            let _ = load_pe_dll_into_active(dep, context);
+    }
+    let _loader_dir_guard = full_path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .filter(|d| !d.is_empty() && *d != exe_dir)
+        .map(|d| ScopedLoaderDir {
+            pid: context.pid as u32,
+            cookie: add_dll_directory(context.pid as u32, d),
+        });
+
+    // Pre-load non-builtin DLL dependencies in topological order before resolving IAT.
+    // Skip for datafile/resource/no-resolve loads (LoadLibraryEx flags).
+    if !no_exec {
+        for dep in &pe.imports_dlls {
+            if is_ucrt_pe_contract(dep) {
+                let _ = load_pe_dll_into_active("ucrtbase.dll", context);
+                continue;
+            }
+            if !is_vulkan_dll(dep) && !is_crt_dll(dep) && lookup_builtin_module(dep).is_none() {
+                let _ = load_pe_dll_into_active(dep, context);
+            }
         }
     }
 
@@ -5605,6 +6115,9 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
             core::slice::from_raw_parts_mut(load_base as *mut u8, pe.size_of_image as usize)
         };
         match LoadedImagePlan::prepare_into(&pe, load_base, image_dest, &mut |imp_dll, sym| {
+            if no_exec {
+                return Some(0);
+            }
             match resolve_import_symbol(imp_dll, sym, context, 0) {
                 Some(addr) => Some(addr),
                 None => {
@@ -5678,10 +6191,12 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
             rw_only: false,
             lazy_chunks: None,
         });
-        if let Some(teb) = context.teb {
-            p.module_index.attaching(context.pid, lower, load_base, teb);
-        } else {
-            p.module_index.publish(context.pid, lower, Some(load_base));
+        if !no_exec {
+            if let Some(teb) = context.teb {
+                p.module_index.attaching(context.pid, lower, load_base, teb);
+            } else {
+                p.module_index.publish(context.pid, lower, Some(load_base));
+            }
         }
         p.modules.push(LoadedModule {
             pid: context.pid,
@@ -5698,26 +6213,36 @@ fn load_uncached_pe_dll(env: &HostEnv, dll_name: &str, lower: &str, exe_dir: &st
     }
 
     charge.publish();
+    let should_attach = plan.is_dll && !no_exec;
     if let Some(eff_teb) = context.teb {
-        attach_tls_callbacks(lower, &tls_callbacks, load_base, eff_teb);
-        if plan.entry_va != 0 {
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-dll-attach name={lower} base={load_base:#x} entry={:#x}",
-                plan.entry_va
-            ));
-            let ok = attach_dll(plan.entry_va, load_base, eff_teb);
-            crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-dll-attached name={lower} ok={ok}"
-            ));
-            if ok == 0 {
-                reject_dll(plan.entry_va, load_base, eff_teb, &tls_callbacks);
-                return None;
+        if should_attach {
+            attach_tls_callbacks(lower, &tls_callbacks, load_base, eff_teb);
+            if plan.entry_va != 0 {
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dll-attach name={lower} base={load_base:#x} entry={:#x}",
+                    plan.entry_va
+                ));
+                let ok = attach_dll(plan.entry_va, load_base, eff_teb);
+                crate::application_runtime::log_line(format_args!(
+                    "AluminOS: win64-dll-attached name={lower} ok={ok}"
+                ));
+                if ok == 0 {
+                    reject_dll(plan.entry_va, load_base, eff_teb, &tls_callbacks);
+                    return None;
+                }
             }
+        } else {
+            crate::application_runtime::log_line(format_args!(
+                "AluminOS: win64-dll-no-attach name={lower} is_dll={} flags={flags:#x}",
+                plan.is_dll
+            ));
         }
-        if let Some(p) = ACTIVE.lock().as_mut() {
-            p.module_index.publish(context.pid, lower, Some(load_base));
-            if let Some(m) = p.modules.iter_mut().find(|m| m.base == load_base) {
-                m.attached = true;
+        if !no_exec {
+            if let Some(p) = ACTIVE.lock().as_mut() {
+                p.module_index.publish(context.pid, lower, Some(load_base));
+                if let Some(m) = p.modules.iter_mut().find(|m| m.base == load_base) {
+                    m.attached = true;
+                }
             }
         }
     }
@@ -5957,6 +6482,7 @@ fn spawn_child_process_impl(
     app: Option<&str>,
     cmd: Option<&str>,
     cwd: Option<&str>,
+    env_override: Option<BTreeMap<String, String>>,
     std_handles_opt: Option<[u64; 3]>,
     inherit: bool,
     handles: Option<&[u64]>,
@@ -5988,7 +6514,12 @@ fn spawn_child_process_impl(
         ));
         return Err(2); // ERROR_FILE_NOT_FOUND
     };
-    let mut raw = read_ext4_file_mapped(&launch_path).map_err(|_| 2u32)?;
+    let mut raw = read_ext4_file_mapped(&launch_path).map_err(|reason| {
+        crate::application_runtime::log_line(format_args!(
+            "AluminOS: win64-create-process-read-fail path={launch_path} reason={reason}"
+        ));
+        2u32
+    })?;
     if matches!(
         aluminos_win64::nsis::classify_executable(&raw),
         aluminos_win64::nsis::ExecutableKind::Pe32Nsis { .. }
@@ -6036,6 +6567,10 @@ fn spawn_child_process_impl(
     cmd_line_w.push(0);
     let exit_event = process_exit_event()?;
     let std_handles = std_handles_opt.unwrap_or(parent_std);
+    let child_current_dir = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => Arc::new(to_win_path(&normalize_win_path(dir))),
+        None => get_current_dir(),
+    };
 
     // Pre-register child record so DLL lookup sees `child_exe_dir` during import resolution.
     let proc_handle = crate::win64_multiprocess::register_child(
@@ -6048,9 +6583,10 @@ fn spawn_child_process_impl(
             peb_va: child_peb_va,
             exe_path: launch_path.clone(),
             exe_dir: child_exe_dir.clone(),
+            current_dir: child_current_dir,
             cmd_line_a,
             cmd_line_w,
-            env_vars: parent_env,
+            env_vars: env_override.unwrap_or(parent_env),
             std_handles,
             exit_event,
             exit_code: aluminos_win64::process::STILL_ACTIVE,
@@ -6073,6 +6609,8 @@ fn spawn_child_process_impl(
             crate::win64_user_gdi_ext::retire_user_objects(self.0);
             crate::win64_extended::retire_fls(self.0);
             crate::derpl_bridge::wtls_retire_process(self.0);
+            crate::derpl_bridge::wth_retire_process(self.0);
+            retire_dll_dirs(self.0);
             crate::win64_jobs::retire(self.0);
             let _=crate::win64_multiprocess::mark_child_exited(self.0,1);
             let _=crate::win64_multiprocess::close_process_handle(self.1);
@@ -6202,6 +6740,8 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     crate::win64_crt::reset_crt_state();
     crate::win64_extended::reset_fls();
     crate::derpl_bridge::wtls_reset();
+    crate::derpl_bridge::wth_reset();
+    reset_dll_dirs();
     ensure_builtin_images(env)?;
     let mut launch_path = String::from(path);
     let mut raw = read_ext4_file_mapped(&launch_path)?;
@@ -6263,6 +6803,23 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     let teb_va = (&*teb as *const Teb) as u64;
     teb.self_ptr = teb_va;
     let _sched_teb = SchedTebGuard::register(teb_va);
+    let main_rsp_anchor: u64 = 0;
+    let _ = crate::derpl_bridge::wth_register(
+        tid,
+        pid as u32,
+        teb_va,
+        stack_limit,
+        stack_base,
+        0,
+        false,
+    );
+    let _ = crate::derpl_bridge::wth_bind_stack(
+        tid,
+        teb_va,
+        stack_limit,
+        stack_base,
+        (&raw const main_rsp_anchor) as u64,
+    );
     teb.home_cpu = crate::arch::runtime::current_cpu_index().map_or(u32::MAX, |c| c as u32);
     let tls_pointers = Box::new([0u64; MAX_TLS_MODULES]);
     teb.tls_pointer = tls_pointers.as_ptr() as u64;
@@ -6307,6 +6864,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     env_vars.insert(String::from("DXVK_LOG_PATH"), String::from("none"));
     env_vars.insert(String::from("DXVK_STATE_CACHE"), String::from("0"));
     env_vars.insert(String::from("VKD3D_DEBUG"), String::from("err"));
+    env_vars.insert(String::from("VKD3D_FEATURE_LEVEL"), String::from("12_1"));
     for (k, v) in extra_env {
         env_vars.insert(k, v);
     }
@@ -6337,7 +6895,6 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         windows: UserWindows::default(),
         modules: Vec::new(),
         module_index: ModuleIndex::default(),
-        suspended_starts: SuspendedStarts::default(),
         stacks: stack.into_iter().map(|r| (teb_va, r)).collect(),
         module_tls: Vec::new(),
         // Reserve TLS slot 0 for the main executable (MSVC EXE code hardcodes [gs:0x58][0]).
@@ -6700,6 +7257,8 @@ fn retire_process(env: &HostEnv) {
     crate::win64_crt::reset_crt_state();
     crate::win64_extended::reset_fls();
     crate::derpl_bridge::wtls_reset();
+    crate::derpl_bridge::wth_reset();
+    reset_dll_dirs();
     crate::win64_sync_once::reset_process_state();
     crate::win64_sysinfo_fs::reset_process_state();
     crate::win64_crypto::reset_process_state();
@@ -6740,6 +7299,7 @@ fn retire_process(env: &HostEnv) {
     INIT_ONCE_WAITERS.store(0, Ordering::Release);
     clear_open_read_files();
     WIN32_HAS_MESSAGES.store(false, Ordering::Release);
+    WIN64_MOUSE_IN_POINTER.store(false, Ordering::Release);
     SEH_RAISE_LOGGED.store(0, Ordering::Release);
     SEH_RESUME_LOGGED.store(0, Ordering::Release);
     if LIVE_WORKERS.load(Ordering::Acquire) == 0 {
@@ -6753,9 +7313,16 @@ fn retire_process(env: &HostEnv) {
         &VK_CMD_MIN_SAMPLE_SHADING,
         &VK_CMD_EXTRA_PRIM_OVEREST,
         &VK_SET_MEM_PRIORITY,
+        &VK_QUEUE_SUBMIT,
+        &VK_QUEUE_SUBMIT2,
+        &VK_QUEUE_PRESENT_KHR,
+        &VK_QUEUE_WAIT_IDLE,
+        &VK_QUEUE_BIND_SPARSE,
+        &VK_DEVICE_WAIT_IDLE,
     ] {
         slot.store(0, Ordering::Release);
     }
+    VK_QUEUE_LOCKED.store(false, Ordering::Release);
     while VA_CACHE_SCRUB_IN_FLIGHT.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
@@ -8079,7 +8646,7 @@ fn open_win32_file_with_flags_inner(
                     open_handles: AtomicU32::new(1),
                     ram_data: None,
                     cached_clean: None,
-            cached_folio: None,
+                    cached_folio: None,
                 })
                 .unwrap_or(INVALID_HANDLE_VALUE);
                 win32_set_last_error_teb(teb, if handle == INVALID_HANDLE_VALUE { 8 } else { 0 });
@@ -8130,7 +8697,7 @@ fn open_win32_file_with_flags_inner(
                 open_handles: AtomicU32::new(1),
                 ram_data: None,
                 cached_clean: None,
-            cached_folio: None,
+                cached_folio: None,
             })
             .unwrap_or(INVALID_HANDLE_VALUE);
             if handle != INVALID_HANDLE_VALUE && !is_dir {
@@ -8387,6 +8954,12 @@ fn special_vulkan_addr(special: VulkanSpecial) -> u64 {
         VulkanSpecial::SetDeviceMemoryPriorityExt => {
             win32_vk_set_device_memory_priority_ext as *const () as u64
         }
+        VulkanSpecial::QueueSubmit => win32_vk_queue_submit as *const () as u64,
+        VulkanSpecial::QueueSubmit2 => win32_vk_queue_submit2 as *const () as u64,
+        VulkanSpecial::QueuePresentKhr => win32_vk_queue_present_khr as *const () as u64,
+        VulkanSpecial::QueueWaitIdle => win32_vk_queue_wait_idle as *const () as u64,
+        VulkanSpecial::QueueBindSparse => win32_vk_queue_bind_sparse as *const () as u64,
+        VulkanSpecial::DeviceWaitIdle => win32_vk_device_wait_idle as *const () as u64,
     }
 }
 
@@ -8409,6 +8982,59 @@ fn call_vk_cmd_f32_1(slot: &AtomicUsize, name: &core::ffi::CStr, cmd: *mut c_voi
                 f(cmd, value);
             }
         });
+    }
+}
+
+fn resolve_cached_vk_queue_proc(
+    slot: &AtomicUsize,
+    name: &core::ffi::CStr,
+    fallback: Option<&core::ffi::CStr>,
+) -> usize {
+    let raw = slot.load(Ordering::Acquire);
+    if raw != 0 {
+        return raw;
+    }
+    let (inst, dev) = ACTIVE.lock().as_ref().map_or((0, 0), |p| {
+        let dev = p.vk_devices.last().map_or(0, |&(_, d, _)| d);
+        let inst = p
+            .vk_devices
+            .last()
+            .map(|&(i, _, _)| i)
+            .filter(|&i| i != 0)
+            .unwrap_or(p.last_vk_instance);
+        (inst, dev)
+    });
+    let found = unsafe {
+        lookup_vk_device_proc(inst as *mut c_void, dev as *mut c_void, name).or_else(|| {
+            fallback.and_then(|fb| {
+                lookup_vk_device_proc(inst as *mut c_void, dev as *mut c_void, fb)
+            })
+        })
+    };
+    if let Some(ptr) = found {
+        let addr = ptr as usize;
+        slot.store(addr, Ordering::Release);
+        addr
+    } else {
+        0
+    }
+}
+
+fn call_vk_queue_serialized<F: FnOnce(usize) -> i32>(
+    slot: &AtomicUsize,
+    name: &core::ffi::CStr,
+    fallback: Option<&core::ffi::CStr>,
+    call: F,
+) -> i32 {
+    unsafe {
+        with_kernel_gs(|_| {
+            let raw = resolve_cached_vk_queue_proc(slot, name, fallback);
+            if raw == 0 {
+                return -3;
+            }
+            let _guard = VkQueueGuard::lock();
+            call(raw)
+        })
     }
 }
 
@@ -8484,6 +9110,7 @@ fn resolve_native_symbol(dll: &str, name: &str) -> Option<u64> {
             "CreateSemaphoreExA" => Some(win32_create_semaphore_ex_a as *const () as u64),
             "OpenEventW" => Some(win32_open_event_w as *const () as u64),
             "CreateEventExW" => Some(win32_create_event_ex_w as *const () as u64),
+            "CreateMutexExW" => Some(win32_create_mutex_ex_w as *const () as u64),
             "OpenMutexW" => Some(win32_open_mutex_w as *const () as u64),
             "OpenSemaphoreW" => Some(win32_open_semaphore_w as *const () as u64),
             "CreateSemaphoreExW" => Some(win32_create_semaphore_ex_w as *const () as u64),
@@ -8562,7 +9189,7 @@ fn resolve_native_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::ExitThread => win32_exit_thread as *const () as u64,
         Win32Api::GetExitCodeThread => win32_get_exit_code_thread as *const () as u64,
         Win32Api::ResumeThread => win32_resume_thread as *const () as u64,
-        Win32Api::SuspendThread => crate::win64_extended::SuspendThread as *const () as u64,
+        Win32Api::SuspendThread => win32_suspend_thread as *const () as u64,
         Win32Api::CreateEventA => win32_create_event_a as *const () as u64,
         Win32Api::CreateEventW => win32_create_event_w as *const () as u64,
         Win32Api::SetEvent => win32_set_event as *const () as u64,
@@ -8643,7 +9270,7 @@ fn resolve_native_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::SetProcessAffinityMask => crate::win64_extended::SetProcessAffinityMask as *const () as u64,
         Win32Api::GetTempFileNameW => crate::win64_sysinfo_fs::GetTempFileNameW as *const () as u64,
         Win32Api::GetTempPathW => win32_get_temp_path_w as *const () as u64,
-        Win32Api::GetThreadContext => crate::win64_extended::GetThreadContext as *const () as u64,
+        Win32Api::GetThreadContext => win32_get_thread_context as *const () as u64,
         Win32Api::SetThreadContext => crate::win64_extended::SetThreadContext as *const () as u64,
         Win32Api::GetThreadPriority => win32_get_thread_priority as *const () as u64,
         Win32Api::SetThreadPriority => win32_set_thread_priority as *const () as u64,
@@ -8823,8 +9450,8 @@ fn resolve_native_symbol(dll: &str, name: &str) -> Option<u64> {
         Win32Api::GetStockObject => crate::win64_extended::GetStockObject as *const () as u64,
         // M2 winmm.dll
         Win32Api::TimeGetTime => win32_get_tick_count as *const () as u64,
-        Win32Api::TimeBeginPeriod => crate::win64_extended::TimeBeginPeriod as *const () as u64,
-        Win32Api::TimeEndPeriod => crate::win64_extended::TimeEndPeriod as *const () as u64,
+        Win32Api::TimeBeginPeriod => crate::win64_gui_compat::TimeBeginPeriod as *const () as u64,
+        Win32Api::TimeEndPeriod => crate::win64_gui_compat::TimeEndPeriod as *const () as u64,
         // M2+M3 advapi32.dll
         Win32Api::AllocateLocallyUniqueId => win32_allocate_luid as *const () as u64,
         Win32Api::RegNotifyChangeKeyValue => crate::win64_extended::RegNotifyChangeKeyValue as *const () as u64,
@@ -9750,7 +10377,9 @@ fn win32_virtual_alloc(address:u64,size:usize,flags:u32,protect:u32)->u64 {
         let reserve=flags&MEM_RESERVE!=0 || address==0;
         let Some((base,len))=aluminos_win64::abi::allocation_range(address,size as u64,reserve) else {return 0;};
         let result=account.lock().virtual_alloc(base,len,reserve,flags&MEM_COMMIT!=0,make);
-        if result==0 {win32_set_last_error(8);}
+        if result==0 {
+            win32_set_last_error(8);
+        }
         result
     })
 }
@@ -10276,10 +10905,16 @@ fn win32_virtual_free(address:u64,size:usize,flags:u32)->i32 {
 }
 fn virtual_free_inner(address: u64, size: usize, free_type: u32) -> i32 {
     if (free_type & MEM_RELEASE) != 0 {
+        if crate::win64_multiprocess::pipe_range_pinned(address, size.max(PAGE_BYTES as usize)) {
+            return 0;
+        }
         if let Some(ok) = crate::win64_va_slab::try_free_release(address, size as u64) {
             return i32::from(ok);
         }
     } else if (free_type & MEM_DECOMMIT) != 0 && size > 0 {
+        if crate::win64_multiprocess::pipe_range_pinned(address, size) {
+            return 0;
+        }
         if let Some(ok) = crate::win64_va_slab::try_decommit(address, size as u64) {
             return i32::from(ok);
         }
@@ -10567,22 +11202,110 @@ fn win32_open_thread(access: u32, inherit: i32, tid: u32) -> u64 {
     })
 }
 
+fn win32_suspend_thread(handle: u64) -> u32 {
+    worker_wait(|self_tid| {
+        let tid = match resolve_thread_tid_with_access(handle, 2) {
+            Ok(tid) => tid,
+            Err(err) => {
+                win32_set_last_error(err);
+                return u32::MAX;
+            }
+        };
+        let mut prev = 0u32;
+        let err = crate::derpl_bridge::wth_suspend(tid, &mut prev);
+        if err != 0 {
+            win32_set_last_error(err);
+            return u32::MAX;
+        }
+        if tid == self_tid {
+            let stack_anchor: u64 = 0;
+            park_while_suspended(self_tid, (&raw const stack_anchor) as u64);
+        } else if !crate::derpl_bridge::wth_snapshot(tid).parked {
+            if let Ok(home) = crate::browser_smp::homes().current() {
+                home.yield_now();
+            }
+        }
+        prev
+    })
+}
+
 fn win32_resume_thread(handle: u64) -> u32 {
     worker_wait(|_| {
-        let pid = win32_get_current_process_id();
-        let Ok(alias) = SYNC_HANDLES.lock().alias(pid, handle) else { win32_set_last_error(6); return u32::MAX };
-        if alias.access & 2 == 0 { win32_set_last_error(5); return u32::MAX; }
-        let resumed = ACTIVE.lock().as_mut().and_then(|p| p.suspended_starts.resume(alias.raw));
-        if let Some(tid) = resumed {
+        let tid = match resolve_thread_tid_with_access(handle, 2) {
+            Ok(tid) => tid,
+            Err(err) => {
+                win32_set_last_error(err);
+                return u32::MAX;
+            }
+        };
+        let res = crate::derpl_bridge::wth_resume(tid);
+        if res.error != 0 {
+            win32_set_last_error(res.error);
+            return u32::MAX;
+        }
+        if res.wake_now {
             win64_event(format_args!("resume tid={tid} handle={handle:#x}"));
             wake_tids(&[tid]);
-            return 1;
         }
-        if query_thread(handle).is_ok() {
-            0
+        res.prev_count
+    })
+}
+
+fn win32_get_thread_context(handle: u64, ctx_ptr: u64) -> i32 {
+    if ctx_ptr == 0 {
+        win32_set_last_error(87);
+        return 0;
+    }
+    let stack_anchor: u64 = 0;
+    let self_rsp = (&raw const stack_anchor) as u64;
+    crate::win64_extended::kernel(|_| {
+        let tid = match resolve_thread_tid_with_access(handle, 8) {
+            Ok(tid) => tid,
+            Err(err) => {
+                win32_set_last_error(err);
+                return 0;
+            }
+        };
+        let snap = crate::derpl_bridge::wth_snapshot(tid);
+        if !snap.live {
+            win32_set_last_error(6);
+            return 0;
+        }
+        let flags = crate::win64_extended::get::<u32>(ctx_ptr + 0x30).unwrap_or(0);
+        let safe_lo = snap.stack_limit.saturating_add(4096);
+        let rsp = if handle == u64::MAX - 1 {
+            self_rsp
+        } else if snap.saved_rsp >= safe_lo && snap.saved_rsp < snap.stack_base {
+            if snap.parked {
+                snap.saved_rsp
+            } else {
+                snap.saved_rsp.saturating_sub(65536).max(safe_lo)
+            }
+        } else if snap.stack_base > safe_lo {
+            snap.stack_base.saturating_sub(256 * 1024).max(safe_lo)
         } else {
-            u32::MAX
+            0
+        };
+        if flags & 0x1 != 0 {
+            crate::win64_extended::put(ctx_ptr + 0x38, 0x33u16); // SegCs
+            crate::win64_extended::put(ctx_ptr + 0x42, 0x2bu16); // SegSs
+            crate::win64_extended::put(ctx_ptr + 0x44, 0x202u32); // EFlags
+            crate::win64_extended::put(ctx_ptr + 0x98, rsp); // Rsp
+            crate::win64_extended::put(ctx_ptr + 0xf8, snap.saved_rip); // Rip
         }
+        if flags & 0x2 != 0 {
+            for off in (0x78u64..=0xf0u64).step_by(8) {
+                let val = if off == 0x98 || off == 0xa0 { rsp } else { 0u64 };
+                crate::win64_extended::put(ctx_ptr + off, val);
+            }
+        }
+        if flags & 0x4 != 0 {
+            crate::win64_extended::put(ctx_ptr + 0x3a, 0x2bu16); // SegDs
+            crate::win64_extended::put(ctx_ptr + 0x3c, 0x2bu16); // SegEs
+            crate::win64_extended::put(ctx_ptr + 0x3e, 0x2bu16); // SegFs
+            crate::win64_extended::put(ctx_ptr + 0x40, 0x2bu16); // SegGs
+        }
+        1
     })
 }
 
@@ -10628,6 +11351,9 @@ fn win32_create_event_ex_w(sec: u64, name: u64, flags: u32, access: u32) -> u64 
 }
 fn win32_create_mutex_w(sec: u64, initial: i32, name: u64) -> u64 {
     named_sync(name, true, SyncKind::Mutex, Some(SyncInitial::Mutex { owner: (initial != 0).then(cp2077::full_tid) }), 0x1000_0000, sync_inherit(sec))
+}
+fn win32_create_mutex_ex_w(sec: u64, name: u64, flags: u32, access: u32) -> u64 {
+    named_sync(name, true, SyncKind::Mutex, Some(SyncInitial::Mutex { owner: (flags & 1 != 0).then(cp2077::full_tid) }), access, sync_inherit(sec))
 }
 fn win32_open_mutex_w(access: u32, inherit: i32, name: u64) -> u64 {
     named_sync(name, true, SyncKind::Mutex, None, access, inherit != 0)
@@ -10813,7 +11539,6 @@ fn win32_close_handle(handle: u64) -> i32 {
             return 0;
         }
         crate::win64_sync_once::cleanup_timer_handle(handle);
-        if let Some(p) = ACTIVE.lock().as_mut() { p.suspended_starts.close(handle); }
         crate::win64_sysinfo_fs::on_file_handle_close(handle, "");
         1
     })
@@ -10855,10 +11580,6 @@ fn win32_duplicate_handle(
                     result
                 })();
                 deliver_wakes(&wakes);
-                if let Some(p) = ACTIVE.lock().as_mut() {
-                    if let Ok(h) = result { p.suspended_starts.duplicate(src_handle, h); }
-                    if closed { p.suspended_starts.close(src_handle); }
-                }
                 if closed { crate::win64_sync_once::cleanup_timer_handle(src_handle); }
                 return match result {
                     Ok(h) => { dst_handle.write(h); 1 }
@@ -10874,7 +11595,13 @@ fn win32_duplicate_handle(
                     src_proc, src_handle, dst_proc, access, inherit != 0, options,
                 ) {
                     Ok(h) => { if !dst_handle.is_null() { dst_handle.write(h); } 1 }
-                    Err(e) => { win32_set_last_error_teb(teb_va, e); 0 }
+                    Err(e) => {
+                        crate::application_runtime::log_line(format_args!(
+                            "AluminOS: win64-dup-pipe-fail src={src_proc:#x} dst={dst_proc:#x} h={src_handle:#x} err={e}"
+                        ));
+                        win32_set_last_error_teb(teb_va, e);
+                        0
+                    }
                 };
             }
             if is_mapping_handle(src_handle)
@@ -11183,7 +11910,7 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
         };
         let va = addr as u64;
         let shard = sync_va_shard(va);
-        let slot = (((va >> 3) ^ (va >> 12)) as usize) & 1023;
+        let slot = ((va ^ (va >> 10) ^ (va >> 20)) as usize) & 1023;
         let deadline = if timeout_ms == INFINITE {
             None
         } else {
@@ -11191,12 +11918,15 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
                 .get()
                 .map(|e| Host::now_ns(e.host).saturating_add(u64::from(timeout_ms) * 1_000_000))
         };
+        // Publish waiter presence BEFORE observing wait_epoch and rechecking *addr,
+        // so a concurrent WakeByAddress cannot bypass wait_wake on ADDR_WAITERS == 0.
+        ADDR_WAITERS[shard].0.fetch_add(1, Ordering::SeqCst);
         let observed = entry.epoch().load(Ordering::Acquire);
         let seen_epoch = crate::derpl_bridge::wait_epoch(slot);
         if !matches_now() {
+            ADDR_WAITERS[shard].0.fetch_sub(1, Ordering::AcqRel);
             return Some(false);
         }
-        ADDR_WAITERS[shard].0.fetch_add(1, Ordering::SeqCst);
         let spin_iters = if timeout_ms == 0 { 0 } else { ADAPTIVE_SYNC_SPIN_ITERS };
         let mut expired = false;
         let mut park_cb = || -> u32 {
@@ -11214,7 +11944,7 @@ fn win32_wait_on_address(addr: *const u8, compare: *const u8, size: usize, timeo
             }
             if worker_exiting(tid) { 6 } else { 1 }
         };
-        let rc = crate::derpl_bridge::wait_park(slot, tid, 0, seen_epoch, false, &mut park_cb);
+        let rc = crate::derpl_bridge::wait_park(slot, tid, 0, va, seen_epoch, false, &mut park_cb);
         if rc == 5 {
             expired = true;
         } else if rc == 3 {
@@ -11246,9 +11976,9 @@ fn win32_wake_addr_single(addr: u64) {
     if ADDR_WAITERS[shard].0.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let slot = (((addr >> 3) ^ (addr >> 12)) as usize) & 1023;
+    let slot = ((addr ^ (addr >> 10) ^ (addr >> 20)) as usize) & 1023;
     crate::win64_extended::kernel(|_| {
-        let list = crate::derpl_bridge::wait_wake(slot, 0, 0, false);
+        let list = crate::derpl_bridge::wait_wake(slot, 0, 0, addr, false);
         let n = list.count.min(list.tids.len());
         if n > 0 {
             wake_tids(&list.tids[..n]);
@@ -11263,9 +11993,9 @@ fn win32_wake_addr_all(addr: u64) {
     if ADDR_WAITERS[shard].0.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let slot = (((addr >> 3) ^ (addr >> 12)) as usize) & 1023;
+    let slot = ((addr ^ (addr >> 10) ^ (addr >> 20)) as usize) & 1023;
     crate::win64_extended::kernel(|_| {
-        let list = crate::derpl_bridge::wait_wake(slot, 0, 0, true);
+        let list = crate::derpl_bridge::wait_wake(slot, 0, 0, addr, true);
         let n = list.count.min(list.tids.len());
         if n > 0 {
             wake_tids(&list.tids[..n]);
@@ -12258,7 +12988,24 @@ fn win32_get_proc_address(module: u64, name: *const u8) -> u64 {
                 return 0;
             };
             if let Some(dll) = builtin_dll_for_hmod(module) {
-                let res = resolve_win32_symbol(dll, &sym).unwrap_or(0);
+                let mut res = resolve_win32_symbol(dll, &sym).unwrap_or(0);
+                if res == 0 {
+                    let pid = u64::from(win32_get_current_process_id());
+                    let lower = canonical_dll_basename(dll);
+                    let loaded_base = ACTIVE
+                        .lock()
+                        .as_ref()
+                        .and_then(|p| p.module_index.address(pid, &lower, teb_va));
+                    if let Some(base) = loaded_base {
+                        res = resolve_loaded_module_export(
+                            base,
+                            ImportSymbol::Name(&sym),
+                            LoaderContext::current(teb_va),
+                            0,
+                        )
+                        .unwrap_or(0);
+                    }
+                }
                 if res == 0 { win32_set_last_error_teb(teb_va, 127); }
                 if res == 0 && !sym.starts_with("wine_") {
                     static GPA_MISS_LOG_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -12818,6 +13565,14 @@ fn win32_reg_not_found_6(_a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64) -
 
 // --- M2 kernel32 additions ---
 fn win32_load_library_a(name: *const u8) -> u64 {
+    win32_load_library_ex_a(name, 0, 0)
+}
+
+fn win32_load_library_w(name: *const u16) -> u64 {
+    win32_load_library_ex_w(name, 0, 0)
+}
+
+fn win32_load_library_ex_a(name: *const u8, _file: u64, flags: u32) -> u64 {
     unsafe {
         with_kernel_gs(|teb_va| {
             let Some(s) = read_ansi_string(name, 260) else {
@@ -12826,7 +13581,7 @@ fn win32_load_library_a(name: *const u8) -> u64 {
             if let Some((_, hmod)) = lookup_builtin_module(&s) {
                 return hmod;
             }
-            load_pe_dll_into_active(&s, LoaderContext::current(teb_va)).unwrap_or_else(|| {
+            load_pe_dll_into_active_ex(&s, LoaderContext::current(teb_va), flags).unwrap_or_else(|| {
                 win64_event(format_args!("load-miss tid={} dll={}", current_win64_tid(teb_va), canonical_dll_basename(&s)));
                 0
             })
@@ -12834,7 +13589,7 @@ fn win32_load_library_a(name: *const u8) -> u64 {
     }
 }
 
-fn win32_load_library_w(name: *const u16) -> u64 {
+fn win32_load_library_ex_w(name: *const u16, _file: u64, flags: u32) -> u64 {
     unsafe {
         with_kernel_gs(|teb_va| {
             let Some(s) = read_wide_string(name, 260) else {
@@ -12843,20 +13598,12 @@ fn win32_load_library_w(name: *const u16) -> u64 {
             if let Some((_, hmod)) = lookup_builtin_module(&s) {
                 return hmod;
             }
-            load_pe_dll_into_active(&s, LoaderContext::current(teb_va)).unwrap_or_else(|| {
+            load_pe_dll_into_active_ex(&s, LoaderContext::current(teb_va), flags).unwrap_or_else(|| {
                 win64_event(format_args!("load-miss tid={} dll={}", current_win64_tid(teb_va), canonical_dll_basename(&s)));
                 0
             })
         })
     }
-}
-
-fn win32_load_library_ex_a(name: *const u8, _file: u64, _flags: u32) -> u64 {
-    win32_load_library_a(name)
-}
-
-fn win32_load_library_ex_w(name: *const u16, _file: u64, _flags: u32) -> u64 {
-    win32_load_library_w(name)
 }
 
 fn win32_get_module_file_name_a(hmod: u64, buf: *mut u8, size: u32) -> u32 {
@@ -12866,29 +13613,22 @@ fn win32_get_module_file_name_a(hmod: u64, buf: *mut u8, size: u32) -> u32 {
                 return 0;
             }
             let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
-            let child_exe = if hmod == 0 {
-                crate::win64_multiprocess::with_child(pid, |c| to_win_path(&c.exe_path))
+            let child_exe = crate::win64_multiprocess::with_child(pid, |c| to_win_path(&c.exe_path));
+            let path = if hmod == 0 {
+                child_exe.unwrap_or_else(|| {
+                    ACTIVE.lock().as_ref().map(|p| to_win_path(&p.exe_path)).unwrap_or_default()
+                })
             } else {
-                None
-            };
-            let path = child_exe.unwrap_or_else(|| {
                 ACTIVE
                     .lock()
                     .as_ref()
-                    .map(|p| {
-                        let s = if hmod != 0 {
-                            p.modules
-                                .iter()
-                                .find(|m| m.base == hmod)
-                                .map(|m| m.full_path.as_str())
-                                .unwrap_or(p.exe_path.as_str())
-                        } else {
-                            p.exe_path.as_str()
-                        };
-                        to_win_path(s)
+                    .and_then(|p| p.modules.iter().find(|m| m.base == hmod).map(|m| to_win_path(&m.full_path)))
+                    .or_else(|| builtin_dll_for_hmod(hmod).map(|dll| alloc::format!("C:\\Windows\\System32\\{dll}")))
+                    .or(child_exe)
+                    .unwrap_or_else(|| {
+                        ACTIVE.lock().as_ref().map(|p| to_win_path(&p.exe_path)).unwrap_or_default()
                     })
-                    .unwrap_or_default()
-            });
+            };
             let n = path.len().min((size as usize).saturating_sub(1));
             ptr::copy_nonoverlapping(path.as_ptr(), buf, n);
             buf.add(n).write(0);
@@ -12904,31 +13644,23 @@ fn win32_get_module_file_name_w(hmod: u64, buf: *mut u16, size: u32) -> u32 {
                 return 0;
             }
             let pid = if teb_va == 0 { 0 } else { ((teb_va + 0x40) as *const u64).read_volatile() as u32 };
-            let child_wide: Option<Vec<u16>> = if hmod == 0 {
-                crate::win64_multiprocess::with_child(pid, |c| {
-                    to_win_path(&c.exe_path).encode_utf16().collect()
+            let child_exe = crate::win64_multiprocess::with_child(pid, |c| to_win_path(&c.exe_path));
+            let path = if hmod == 0 {
+                child_exe.unwrap_or_else(|| {
+                    ACTIVE.lock().as_ref().map(|p| to_win_path(&p.exe_path)).unwrap_or_default()
                 })
             } else {
-                None
-            };
-            let wide: Vec<u16> = child_wide.unwrap_or_else(|| {
                 ACTIVE
                     .lock()
                     .as_ref()
-                    .map(|p| {
-                        let s = if hmod != 0 {
-                            p.modules
-                                .iter()
-                                .find(|m| m.base == hmod)
-                                .map(|m| m.full_path.as_str())
-                                .unwrap_or(p.exe_path.as_str())
-                        } else {
-                            p.exe_path.as_str()
-                        };
-                        to_win_path(s).encode_utf16().collect()
+                    .and_then(|p| p.modules.iter().find(|m| m.base == hmod).map(|m| to_win_path(&m.full_path)))
+                    .or_else(|| builtin_dll_for_hmod(hmod).map(|dll| alloc::format!("C:\\Windows\\System32\\{dll}")))
+                    .or(child_exe)
+                    .unwrap_or_else(|| {
+                        ACTIVE.lock().as_ref().map(|p| to_win_path(&p.exe_path)).unwrap_or_default()
                     })
-                    .unwrap_or_default()
-            });
+            };
+            let wide: Vec<u16> = path.encode_utf16().collect();
             let n = wide.len().min((size as usize).saturating_sub(1));
             ptr::copy_nonoverlapping(wide.as_ptr(), buf, n);
             buf.add(n).write(0);
@@ -12970,18 +13702,7 @@ fn win32_get_env_a(name: *const u8, buf: *mut u8, size: u32) -> u32 {
                 win32_set_last_error_teb(teb, 203); // ERROR_ENVVAR_NOT_FOUND
                 return 0;
             };
-            let val = ACTIVE.lock().as_ref().and_then(|p| {
-                p.env_vars
-                    .get(&key)
-                    .or_else(|| {
-                        p.env_vars
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-                            .map(|(_, v)| v)
-                    })
-                    .cloned()
-            });
-            let Some(val) = val else {
+            let Some(val) = lookup_process_env(&key) else {
                 win32_set_last_error_teb(teb, 203); // ERROR_ENVVAR_NOT_FOUND
                 return 0;
             };
@@ -13003,18 +13724,9 @@ fn win32_get_env_w(name: *const u16, buf: *mut u16, size: u32) -> u32 {
                 win32_set_last_error_teb(teb, 203); // ERROR_ENVVAR_NOT_FOUND
                 return 0;
             };
-            let val: Option<Vec<u16>> = ACTIVE.lock().as_ref().and_then(|p| {
-                p.env_vars
-                    .get(&key)
-                    .or_else(|| {
-                        p.env_vars
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-                            .map(|(_, v)| v)
-                    })
-                    .map(|v| v.encode_utf16().collect())
-            });
-            let Some(wide) = val else {
+            let Some(wide): Option<Vec<u16>> =
+                lookup_process_env(&key).map(|v| v.encode_utf16().collect())
+            else {
                 win32_set_last_error_teb(teb, 203); // ERROR_ENVVAR_NOT_FOUND
                 return 0;
             };
@@ -13035,14 +13747,12 @@ fn win32_set_env_a(name: *const u8, val: *const u8) -> i32 {
             let Some(key) = read_ansi_string(name, 256) else {
                 return 0;
             };
-            let mut guard = ACTIVE.lock();
-            let Some(p) = guard.as_mut() else { return 0 };
-            if val.is_null() {
-                p.env_vars.remove(&key);
-            } else if let Some(v) = read_ansi_string(val, 4096) {
-                p.env_vars.insert(key, v);
-            }
-            1
+            let value = if val.is_null() {
+                None
+            } else {
+                read_ansi_string(val, 4096)
+            };
+            i32::from(update_process_env(key, value))
         })
     }
 }
@@ -13597,7 +14307,7 @@ fn win32_destroy_window(hwnd: u64) -> i32 {
 fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
     crate::win64_extended::kernel(|teb| {
         let visible = cmd != 0;
-        let (old, id) = {
+        let (old, id, activated) = {
             let mut guard = ACTIVE.lock();
             let Some(p) = guard.as_mut() else { return 0 };
             let Some(w) = p.windows.get_mut(hwnd) else { return 0 };
@@ -13605,8 +14315,31 @@ fn win32_show_window(hwnd: u64, cmd: i32) -> i32 {
             let activate = visible && id != 0 && !matches!(cmd, 4 | 7 | 8);
             if !core_api::ww_set_visible(hwnd, visible, activate) { return 0; }
             let old = w.set_visible(visible);
-            (old, id)
+            if activate && old != visible {
+                let focus = p.windows.keyboard_target(hwnd);
+                let _ = p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: WM_ACTIVATEAPP,
+                    wparam: 1,
+                    ..WinMsg::default()
+                });
+                let _ = p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: WM_ACTIVATE,
+                    wparam: 1,
+                    ..WinMsg::default()
+                });
+                let _ = p.windows.post_message(WinMsg {
+                    hwnd: focus,
+                    message: WM_SETFOCUS,
+                    ..WinMsg::default()
+                });
+            }
+            (old, id, activate && old != visible)
         };
+        if activated {
+            win32_msg_wake();
+        }
         if old != visible {
             if id != 0 { sync_window_presentation(hwnd, id, true); }
             sync_subsurfaces_for(hwnd);
@@ -13704,7 +14437,7 @@ fn win32_peek_message(
             .or_else(|| cp2077::peek_synthesized_timer(caller_tid, hwnd_filter, min, max, (remove & 1) != 0));
         if let Some(m) = msg {
             if !out_msg.is_null() {
-                crate::win64_extended::put(out_msg as u64, m);
+                crate::win64_extended::put(out_msg as u64, scale_msg_to_thread(m, teb));
             }
             1
         } else {
@@ -13743,7 +14476,7 @@ fn win32_get_message(out_msg: *mut WinMsg, hwnd_filter: u64, min: u32, max: u32)
                 .or_else(|| cp2077::peek_synthesized_timer(caller_tid, hwnd_filter, min, max, true));
             if let Some(m) = msg {
                 if !out_msg.is_null() {
-                    crate::win64_extended::put(out_msg as u64, m);
+                    crate::win64_extended::put(out_msg as u64, scale_msg_to_thread(m, teb));
                 }
                 return Some(if m.message == aluminos_win64::window::WM_QUIT {
                     0
@@ -13842,6 +14575,7 @@ fn win32_dispatch_message(msg_ptr: *const WinMsg) -> i64 {
                 ) as i64;
                 if cp2077::wndproc(top_hwnd) != top_proc || cp2077::wndproc(msg.hwnd) != wnd_proc { return 0; }
                 if hit == aluminos_win64::window::HTCAPTION {
+                    WIN64_INPUT_LBTN_HTCAP.fetch_add(1, Ordering::Relaxed);
                     crate::native_application::begin_window_move(native_id);
                     return call_wndproc(
                         top_proc,
@@ -13852,6 +14586,9 @@ fn win32_dispatch_message(msg_ptr: *const WinMsg) -> i64 {
                         teb_va,
                     ) as i64;
                 }
+            }
+            if msg.message == WM_LBUTTONDOWN {
+                WIN64_INPUT_LBTN_DISP.fetch_add(1, Ordering::Relaxed);
             }
             if wnd_proc != 0 {
                 call_wndproc(
@@ -14061,6 +14798,7 @@ fn win32_get_system_metrics(index:i32)->i32 {
 }
 
 fn win32_get_cursor_pos(out: *mut WinPoint) -> i32 {
+    WIN64_INPUT_CURSOR_CALLS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         with_kernel_gs(|teb| {
             if out.is_null() {
@@ -14128,7 +14866,18 @@ fn win32_translate_message(msg_ptr: u64) -> i32 {
 
 fn win32_clip_cursor(rect_ptr: u64) -> i32 {
     crate::win64_extended::kernel(|_| {
-        let enable = rect_ptr != 0;
+        // Only treat a tiny lock rectangle (e.g. 1x1 FPS mouse lock) as
+        // relative-pointer capture. Full-window CursorLockMode.Confined rects
+        // keep absolute cursor positioning so UI hover/clicks work normally.
+        let enable = if rect_ptr == 0 {
+            false
+        } else if let Some(r) = crate::win64_extended::get::<WinRect>(rect_ptr) {
+            let w = r.right.saturating_sub(r.left).abs();
+            let h = r.bottom.saturating_sub(r.top).abs();
+            w <= 4 && h <= 4
+        } else {
+            false
+        };
         let native_id = {
             let mut guard = ACTIVE.lock();
             let Some(p) = guard.as_mut() else { return 0 };
@@ -14151,26 +14900,67 @@ fn win32_register_raw_input_devices(devices_ptr: u64, count: u32, cb_size: u32) 
         if devices_ptr == 0 || cb_size < 16 || count > 64 {
             return 0;
         }
-        let mut guard = ACTIVE.lock();
-        let Some(p) = guard.as_mut() else { return 0 };
-        let stride = u64::from(cb_size);
-        for i in 0..u64::from(count) {
-            let base = devices_ptr.wrapping_add(i * stride);
-            let Some(usage_page) = crate::win64_extended::get::<u16>(base) else {
-                return 0;
+        WIN64_INPUT_REG_CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut posted = false;
+        {
+            let mut guard = ACTIVE.lock();
+            let Some(p) = guard.as_mut() else { return 0 };
+            let stride = u64::from(cb_size);
+            let default_hwnd = {
+                let wi = core_api::ww_input();
+                if wi.foreground != 0 {
+                    wi.foreground
+                } else {
+                    p.windows.top_level().next().unwrap_or(0)
+                }
             };
-            let Some(usage) = crate::win64_extended::get::<u16>(base + 2) else {
-                return 0;
-            };
-            let Some(flags) = crate::win64_extended::get::<u32>(base + 4) else {
-                return 0;
-            };
-            let enable = (flags & RIDEV_REMOVE) == 0;
-            if usage_page == 1 && usage == 2 {
-                p.windows.input.raw_mouse_enabled = enable;
-            } else if usage_page == 1 && usage == 6 {
-                p.windows.input.raw_keyboard_enabled = enable;
+            for i in 0..u64::from(count) {
+                let base = devices_ptr.wrapping_add(i * stride);
+                let Some(usage_page) = crate::win64_extended::get::<u16>(base) else {
+                    return 0;
+                };
+                let Some(usage) = crate::win64_extended::get::<u16>(base + 2) else {
+                    return 0;
+                };
+                let Some(flags) = crate::win64_extended::get::<u32>(base + 4) else {
+                    return 0;
+                };
+                let Some(hwnd_target) = crate::win64_extended::get::<u64>(base + 8) else {
+                    return 0;
+                };
+                WIN64_INPUT_REG_FLAGS.store(flags, Ordering::Relaxed);
+                let enable = (flags & RIDEV_REMOVE) == 0;
+                let notify = enable && (flags & RIDEV_DEVNOTIFY) != 0;
+                let target = if hwnd_target != 0 { hwnd_target } else { default_hwnd };
+                if usage_page == 1 && usage == 2 {
+                    p.windows.input.raw_mouse_enabled = enable;
+                    p.windows.input.raw_mouse_target = if enable { hwnd_target } else { 0 };
+                    if notify && target != 0 {
+                        posted |= p.windows.post_message(WinMsg {
+                            hwnd: target,
+                            message: WM_INPUT_DEVICE_CHANGE,
+                            wparam: GIDC_ARRIVAL,
+                            lparam: 0x1001,
+                            ..WinMsg::default()
+                        });
+                    }
+                } else if usage_page == 1 && usage == 6 {
+                    p.windows.input.raw_keyboard_enabled = enable;
+                    p.windows.input.raw_keyboard_target = if enable { hwnd_target } else { 0 };
+                    if notify && target != 0 {
+                        posted |= p.windows.post_message(WinMsg {
+                            hwnd: target,
+                            message: WM_INPUT_DEVICE_CHANGE,
+                            wparam: GIDC_ARRIVAL,
+                            lparam: 0x1002,
+                            ..WinMsg::default()
+                        });
+                    }
+                }
             }
+        }
+        if posted {
+            win32_msg_wake();
         }
         1
     })
@@ -14183,6 +14973,7 @@ fn win32_get_raw_input_data(
     pcb_size: u64,
     cb_size_header: u32,
 ) -> u32 {
+    WIN64_INPUT_RAW_DATA_CALLS.fetch_add(1, Ordering::Relaxed);
     crate::win64_extended::kernel(|_| {
         if pcb_size == 0 || cb_size_header != 24 {
             return u32::MAX;
@@ -14488,8 +15279,32 @@ fn win32_vk_create_instance(
                     }
                 }
             }
+            let mut avail_inst_owned: Vec<String> = Vec::new();
+            if let Some(raw_enum) = aluminos_window_v1_vulkan_proc(
+                ptr::null_mut(),
+                c"vkEnumerateInstanceExtensionProperties".as_ptr(),
+            ) {
+                let enum_fn: unsafe extern "C" fn(*const c_char, *mut u32, *mut VkExtensionProperties) -> i32 =
+                    core::mem::transmute(raw_enum);
+                let mut count = 0u32;
+                if enum_fn(ptr::null(), &mut count, ptr::null_mut()) == 0 && count > 0 {
+                    let mut props: Vec<VkExtensionProperties> = (0..count)
+                        .map(|_| make_extension_properties("", 0))
+                        .collect();
+                    let rc_e = enum_fn(ptr::null(), &mut count, props.as_mut_ptr());
+                    if rc_e == 0 || rc_e == 5 {
+                        for prop in props.iter().take(count as usize) {
+                            let end = prop.extension_name.iter().position(|&b| b == 0).unwrap_or(256);
+                            if let Ok(s) = core::str::from_utf8(&prop.extension_name[..end]) {
+                                avail_inst_owned.push(String::from(s));
+                            }
+                        }
+                    }
+                }
+            }
             let req_refs: Vec<&str> = req_owned.iter().map(String::as_str).collect();
-            let rewritten = rewrite_instance_extensions(&req_refs);
+            let avail_refs: Vec<&str> = avail_inst_owned.iter().map(String::as_str).collect();
+            let rewritten = merge_shared_instance_extensions(&req_refs, &avail_refs);
             let mut c_strings: Vec<Vec<u8>> = Vec::with_capacity(rewritten.len());
             for name in &rewritten {
                 let mut b = Vec::with_capacity(name.len() + 1);
@@ -14500,18 +15315,24 @@ fn win32_vk_create_instance(
             let ptrs: Vec<*const c_char> =
                 c_strings.iter().map(|b| b.as_ptr().cast()).collect();
             let mut patched = orig;
-            let exe_basename = ACTIVE
-                .lock()
-                .as_ref()
-                .map(|p| {
-                    String::from(
-                        p.exe_path
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(p.exe_path.as_str()),
-                    )
-                })
-                .unwrap_or_default();
+            let cur_pid = win32_get_current_process_id();
+            let exe_basename = crate::win64_multiprocess::with_child(cur_pid, |c| {
+                String::from(c.exe_path.rsplit('/').next().unwrap_or(c.exe_path.as_str()))
+            })
+            .unwrap_or_else(|| {
+                ACTIVE
+                    .lock()
+                    .as_ref()
+                    .map(|p| {
+                        String::from(
+                            p.exe_path
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(p.exe_path.as_str()),
+                        )
+                    })
+                    .unwrap_or_default()
+            });
             let mut app_name_cstr: Vec<u8> = Vec::new();
             #[repr(C)]
             #[derive(Clone, Copy)]
@@ -14547,11 +15368,20 @@ fn win32_vk_create_instance(
                     logged_app = exe_basename.clone();
                 } else {
                     let orig_app = *(orig.p_application_info as *const VkApplicationInfoRaw);
-                    if orig_app.p_application_name.is_null() {
+                    let vk13 = (1u32 << 22) | (3u32 << 12);
+                    let need_ver = orig_app.api_version < vk13;
+                    if orig_app.p_application_name.is_null() || need_ver {
                         synth_app_info = orig_app;
-                        synth_app_info.p_application_name = app_name_cstr.as_ptr().cast();
+                        if synth_app_info.p_application_name.is_null() {
+                            synth_app_info.p_application_name = app_name_cstr.as_ptr().cast();
+                            logged_app = exe_basename.clone();
+                        } else if let Some(s) = read_ansi_string(orig_app.p_application_name.cast(), 128) {
+                            logged_app = s;
+                        }
+                        if need_ver {
+                            synth_app_info.api_version = vk13;
+                        }
                         patched.p_application_info = &synth_app_info as *const _ as u64;
-                        logged_app = exe_basename.clone();
                     } else if let Some(s) = read_ansi_string(orig_app.p_application_name.cast(), 128) {
                         logged_app = s;
                     }
@@ -14612,10 +15442,173 @@ fn win32_vk_create_device(
             };
             let create: unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut *mut c_void) -> i32 =
                 core::mem::transmute(raw);
-            let rc = create(physical, info, ptr::null(), p_device);
+
+            // Build a superset VkDeviceCreateInfo enabling all ICD-supported DXVK &
+            // vkd3d-proton extensions and Vulkan 1.0..1.3 + extension features so the
+            // single shared app-owner VkDevice works for both D3D11 (Steam CEF) and
+            // D3D12 (Unity/UE5 games via vkd3d-proton) without missing device procs.
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct VkDeviceCreateInfoRaw {
+                s_type: u32,
+                _pad0: u32,
+                p_next: *const c_void,
+                flags: u32,
+                queue_create_info_count: u32,
+                p_queue_create_infos: *const c_void,
+                enabled_layer_count: u32,
+                _pad1: u32,
+                pp_enabled_layer_names: *const *const c_char,
+                enabled_extension_count: u32,
+                _pad2: u32,
+                pp_enabled_extension_names: *const *const c_char,
+                p_enabled_features: *const c_void,
+            }
+            #[repr(C)]
+            struct VkFeatureBlock<const N: usize> {
+                s_type: u32,
+                _pad: u32,
+                p_next: *mut c_void,
+                flags: [u32; N],
+            }
+
+            let orig = *(info as *const VkDeviceCreateInfoRaw);
+            let mut req_owned: Vec<String> = Vec::new();
+            if orig.enabled_extension_count > 0 && !orig.pp_enabled_extension_names.is_null() {
+                for i in 0..(orig.enabled_extension_count as usize).min(512) {
+                    let p = *orig.pp_enabled_extension_names.add(i);
+                    if let Some(s) = read_ansi_string(p.cast(), 256) {
+                        req_owned.push(s);
+                    }
+                }
+            }
+            let mut avail_owned: Vec<String> = Vec::new();
+            if let Some(raw_enum) = aluminos_window_v1_vulkan_proc(
+                instance,
+                c"vkEnumerateDeviceExtensionProperties".as_ptr(),
+            ) {
+                let enum_fn: unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32, *mut VkExtensionProperties) -> i32 =
+                    core::mem::transmute(raw_enum);
+                let mut count = 0u32;
+                if enum_fn(physical, ptr::null(), &mut count, ptr::null_mut()) == 0 && count > 0 {
+                    let mut props: Vec<VkExtensionProperties> = (0..count)
+                        .map(|_| make_extension_properties("", 0))
+                        .collect();
+                    let rc_e = enum_fn(physical, ptr::null(), &mut count, props.as_mut_ptr());
+                    if rc_e == 0 || rc_e == 5 {
+                        for prop in props.iter().take(count as usize) {
+                            let end = prop.extension_name.iter().position(|&b| b == 0).unwrap_or(256);
+                            if let Ok(s) = core::str::from_utf8(&prop.extension_name[..end]) {
+                                avail_owned.push(String::from(s));
+                            }
+                        }
+                    }
+                }
+            }
+            let req_refs: Vec<&str> = req_owned.iter().map(String::as_str).collect();
+            let avail_refs: Vec<&str> = avail_owned.iter().map(String::as_str).collect();
+            let merged_exts = merge_shared_device_extensions(&req_refs, &avail_refs);
+            let mut ext_cstrs: Vec<Vec<u8>> = Vec::with_capacity(merged_exts.len());
+            for name in &merged_exts {
+                let mut b = Vec::with_capacity(name.len() + 1);
+                b.extend_from_slice(name.as_bytes());
+                b.push(0);
+                ext_cstrs.push(b);
+            }
+            let ext_ptrs: Vec<*const c_char> = ext_cstrs.iter().map(|b| b.as_ptr().cast()).collect();
+
+            let mut rc = -3i32;
+            let mut used_superset = false;
+            if let Some(raw_feat2) = aluminos_window_v1_vulkan_proc(
+                instance,
+                c"vkGetPhysicalDeviceFeatures2".as_ptr(),
+            ) && !ext_ptrs.is_empty()
+            {
+                let get_feat2: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    core::mem::transmute(raw_feat2);
+                let mut feat2 = VkFeatureBlock::<64> {
+                    s_type: 1000059000, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
+                    _pad: 0,
+                    p_next: ptr::null_mut(),
+                    flags: [0; 64],
+                };
+                let mut vk11 = VkFeatureBlock::<16> {
+                    s_type: 49, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
+                    _pad: 0,
+                    p_next: ptr::null_mut(),
+                    flags: [0; 16],
+                };
+                let mut vk12 = VkFeatureBlock::<64> {
+                    s_type: 51, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+                    _pad: 0,
+                    p_next: ptr::null_mut(),
+                    flags: [0; 64],
+                };
+                let mut vk13 = VkFeatureBlock::<32> {
+                    s_type: 53, // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES
+                    _pad: 0,
+                    p_next: ptr::null_mut(),
+                    flags: [0; 32],
+                };
+                let mut ext_blocks: Vec<VkFeatureBlock<40>> = Vec::new();
+                for &(ext_name, s_type) in SHARED_DEVICE_FEATURE_EXTS {
+                    if merged_exts.iter().any(|e| e == ext_name) {
+                        ext_blocks.push(VkFeatureBlock {
+                            s_type,
+                            _pad: 0,
+                            p_next: ptr::null_mut(),
+                            flags: [0; 40],
+                        });
+                    }
+                }
+                let mut head: *mut c_void = ptr::null_mut();
+                for block in ext_blocks.iter_mut().rev() {
+                    block.p_next = head;
+                    head = block as *mut _ as *mut c_void;
+                }
+                vk13.p_next = head;
+                vk12.p_next = &mut vk13 as *mut _ as *mut c_void;
+                vk11.p_next = &mut vk12 as *mut _ as *mut c_void;
+                feat2.p_next = &mut vk11 as *mut _ as *mut c_void;
+                get_feat2(physical, &mut feat2 as *mut _ as *mut c_void);
+
+                let superset_info = VkDeviceCreateInfoRaw {
+                    s_type: orig.s_type,
+                    _pad0: 0,
+                    p_next: &feat2 as *const _ as *const c_void,
+                    flags: orig.flags,
+                    queue_create_info_count: orig.queue_create_info_count,
+                    p_queue_create_infos: orig.p_queue_create_infos,
+                    enabled_layer_count: orig.enabled_layer_count,
+                    _pad1: 0,
+                    pp_enabled_layer_names: orig.pp_enabled_layer_names,
+                    enabled_extension_count: ext_ptrs.len() as u32,
+                    _pad2: 0,
+                    pp_enabled_extension_names: ext_ptrs.as_ptr(),
+                    p_enabled_features: ptr::null(),
+                };
+                rc = create(
+                    physical,
+                    &superset_info as *const _ as *const c_void,
+                    ptr::null(),
+                    p_device,
+                );
+                used_superset = rc == 0;
+                if rc != 0 {
+                    crate::application_runtime::log_line(format_args!(
+                        "AluminOS: win64-vk-create-device superset-fallback rc={rc} exts={}",
+                        ext_ptrs.len()
+                    ));
+                }
+            }
+            if !used_superset {
+                rc = create(physical, info, ptr::null(), p_device);
+            }
             let dev = if rc == 0 { p_device.read() as u64 } else { 0 };
             crate::application_runtime::log_line(format_args!(
-                "AluminOS: win64-vk-create-device rc={rc} dev={dev:#x}"
+                "AluminOS: win64-vk-create-device rc={rc} dev={dev:#x} pid={} exts={} superset={used_superset}",
+                win32_get_current_process_id(),
+                if used_superset { ext_ptrs.len() } else { orig.enabled_extension_count as usize },
             ));
             if rc == 0 {
                 if let Some(p) = ACTIVE.lock().as_mut() {
@@ -14986,6 +15979,72 @@ fn win32_vk_set_device_memory_priority_ext(
             }
         });
     }
+}
+
+fn win32_vk_queue_submit(
+    queue: *mut c_void,
+    submit_count: u32,
+    p_submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    call_vk_queue_serialized(&VK_QUEUE_SUBMIT, c"vkQueueSubmit", None, |raw| unsafe {
+        let f: unsafe extern "C" fn(*mut c_void, u32, *const c_void, u64) -> i32 =
+            core::mem::transmute(raw);
+        f(queue, submit_count, p_submits, fence)
+    })
+}
+
+fn win32_vk_queue_submit2(
+    queue: *mut c_void,
+    submit_count: u32,
+    p_submits: *const c_void,
+    fence: u64,
+) -> i32 {
+    call_vk_queue_serialized(
+        &VK_QUEUE_SUBMIT2,
+        c"vkQueueSubmit2",
+        Some(c"vkQueueSubmit2KHR"),
+        |raw| unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, u32, *const c_void, u64) -> i32 =
+                core::mem::transmute(raw);
+            f(queue, submit_count, p_submits, fence)
+        },
+    )
+}
+
+fn win32_vk_queue_present_khr(queue: *mut c_void, p_present_info: *const c_void) -> i32 {
+    call_vk_queue_serialized(&VK_QUEUE_PRESENT_KHR, c"vkQueuePresentKHR", None, |raw| unsafe {
+        let f: unsafe extern "C" fn(*mut c_void, *const c_void) -> i32 =
+            core::mem::transmute(raw);
+        f(queue, p_present_info)
+    })
+}
+
+fn win32_vk_queue_wait_idle(queue: *mut c_void) -> i32 {
+    call_vk_queue_serialized(&VK_QUEUE_WAIT_IDLE, c"vkQueueWaitIdle", None, |raw| unsafe {
+        let f: unsafe extern "C" fn(*mut c_void) -> i32 = core::mem::transmute(raw);
+        f(queue)
+    })
+}
+
+fn win32_vk_queue_bind_sparse(
+    queue: *mut c_void,
+    bind_info_count: u32,
+    p_bind_info: *const c_void,
+    fence: u64,
+) -> i32 {
+    call_vk_queue_serialized(&VK_QUEUE_BIND_SPARSE, c"vkQueueBindSparse", None, |raw| unsafe {
+        let f: unsafe extern "C" fn(*mut c_void, u32, *const c_void, u64) -> i32 =
+            core::mem::transmute(raw);
+        f(queue, bind_info_count, p_bind_info, fence)
+    })
+}
+
+fn win32_vk_device_wait_idle(device: *mut c_void) -> i32 {
+    call_vk_queue_serialized(&VK_DEVICE_WAIT_IDLE, c"vkDeviceWaitIdle", None, |raw| unsafe {
+        let f: unsafe extern "C" fn(*mut c_void) -> i32 = core::mem::transmute(raw);
+        f(device)
+    })
 }
 
 // --- M3+M4 Win32 thunks (DXVK 3.2 & VKD3D-Proton 3.1) ---
@@ -16607,6 +17666,43 @@ fn scale_rect_to_thread(r: WinRect, teb: u64) -> WinRect {
     }
 }
 
+fn scale_msg_to_thread(mut m: WinMsg, teb: u64) -> WinMsg {
+    if thread_dpi_unaware_scale(teb).is_none() {
+        return m;
+    }
+    m.pt = WinPoint {
+        x: scale_physical_to_thread(m.pt.x, teb),
+        y: scale_physical_to_thread(m.pt.y, teb),
+    };
+    let is_mouse_lparam = matches!(
+        m.message,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_POINTERUPDATE
+            | WM_POINTERDOWN
+            | WM_POINTERUP
+            | 0x0084 // WM_NCHITTEST
+            | 0x00A1 // WM_NCLBUTTONDOWN
+    );
+    if is_mouse_lparam {
+        let x = (m.lparam as u16) as i16 as i32;
+        let y = ((m.lparam >> 16) as u16) as i16 as i32;
+        let sx = scale_physical_to_thread(x, teb) as i16 as u16;
+        let sy = scale_physical_to_thread(y, teb) as i16 as u16;
+        m.lparam = (u64::from(sy) << 16) | u64::from(sx);
+    }
+    m
+}
+
 pub(crate) fn thread_output_size(teb: u64) -> (u32, u32) {
     let (w, h) = primary_output_size();
     match thread_dpi_unaware_scale(teb) {
@@ -17891,8 +18987,13 @@ fn drain_native_input() {
                         vkey: u16::from(vk),
                         message,
                     });
+                    let raw_hwnd = if p.windows.input.raw_keyboard_target != 0 {
+                        p.windows.input.raw_keyboard_target
+                    } else {
+                        hwnd
+                    };
                     posted |= p.windows.post_message(WinMsg {
-                        hwnd,
+                        hwnd: raw_hwnd,
                         message: WM_INPUT,
                         wparam: 0,
                         lparam: h,
@@ -17916,8 +19017,13 @@ fn drain_native_input() {
                             button_flags: 0,
                             button_data: 0,
                         });
+                        let raw_hwnd = if p.windows.input.raw_mouse_target != 0 {
+                            p.windows.input.raw_mouse_target
+                        } else {
+                            hwnd
+                        };
                         posted |= p.windows.post_message(WinMsg {
-                            hwnd,
+                            hwnd: raw_hwnd,
                             message: WM_INPUT,
                             wparam: 0,
                             lparam: h,
@@ -17950,6 +19056,18 @@ fn drain_native_input() {
                     let (hwnd, WinPoint { x, y }) = p.windows.pointer_target(hwnd, pt);
                     let lparam = ((y as u16 as u64) << 16) | (x as u16 as u64);
                     let wparam = p.windows.input.mouse_wparam_modifiers();
+                    if WIN64_MOUSE_IN_POINTER.load(Ordering::Acquire) {
+                        let ptr_lp = ((pt.y as u16 as u64) << 16) | (pt.x as u16 as u64);
+                        posted |= p.windows.post_message(WinMsg {
+                            hwnd,
+                            message: WM_POINTERUPDATE,
+                            wparam: pointer_message_wparam(&p.windows.input),
+                            lparam: ptr_lp,
+                            time,
+                            pt,
+                            ..WinMsg::default()
+                        });
+                    }
                     posted |= p.windows.post_message(WinMsg {
                         hwnd,
                         message: WM_MOUSEMOVE,
@@ -17966,8 +19084,13 @@ fn drain_native_input() {
                             button_flags: 0,
                             button_data: 0,
                         });
+                        let raw_hwnd = if p.windows.input.raw_mouse_target != 0 {
+                            p.windows.input.raw_mouse_target
+                        } else {
+                            hwnd
+                        };
                         posted |= p.windows.post_message(WinMsg {
-                            hwnd,
+                            hwnd: raw_hwnd,
                             message: WM_INPUT,
                             wparam: 0,
                             lparam: h,
@@ -18000,6 +19123,18 @@ fn drain_native_input() {
                 let (hwnd, WinPoint { x, y }) = p.windows.pointer_target(hwnd, pt);
                 let lparam = ((y as u16 as u64) << 16) | (x as u16 as u64);
                 let wparam = p.windows.input.mouse_wparam_modifiers() | (xbtn << 16);
+                if WIN64_MOUSE_IN_POINTER.load(Ordering::Acquire) {
+                    let ptr_lp = ((pt.y as u16 as u64) << 16) | (pt.x as u16 as u64);
+                    posted |= p.windows.post_message(WinMsg {
+                        hwnd,
+                        message: if down { WM_POINTERDOWN } else { WM_POINTERUP },
+                        wparam: pointer_message_wparam(&p.windows.input),
+                        lparam: ptr_lp,
+                        time,
+                        pt,
+                        ..WinMsg::default()
+                    });
+                }
                 posted |= p.windows.post_message(WinMsg {
                     hwnd,
                     message,
@@ -18016,8 +19151,13 @@ fn drain_native_input() {
                         button_flags: ri_flag,
                         button_data: 0,
                     });
+                    let raw_hwnd = if p.windows.input.raw_mouse_target != 0 {
+                        p.windows.input.raw_mouse_target
+                    } else {
+                        hwnd
+                    };
                     posted |= p.windows.post_message(WinMsg {
-                        hwnd,
+                        hwnd: raw_hwnd,
                         message: WM_INPUT,
                         wparam: 0,
                         lparam: h,
@@ -18105,6 +19245,13 @@ fn drain_native_input() {
                 posted |= p.windows.post_message(WinMsg {
                     hwnd,
                     message: WM_ACTIVATEAPP,
+                    wparam: u64::from(active),
+                    time,
+                    ..WinMsg::default()
+                });
+                posted |= p.windows.post_message(WinMsg {
+                    hwnd,
+                    message: WM_ACTIVATE,
                     wparam: u64::from(active),
                     time,
                     ..WinMsg::default()
@@ -18222,6 +19369,13 @@ pub(crate) mod cp2077 {
     pub fn pid() -> u32 {
         win32_get_current_process_id()
     }
+    pub fn image_base() -> u64 {
+        let pid = win32_get_current_process_id();
+        if let Some(base) = crate::win64_multiprocess::with_child(pid, |c| c.image_base) {
+            return base;
+        }
+        ACTIVE.lock().as_ref().map_or(0, |p| p.image_base)
+    }
     pub fn tid() -> u32 {
         win32_get_current_thread_id()
     }
@@ -18265,6 +19419,24 @@ pub(crate) mod cp2077 {
         if signal_exit(handle) { return true; }
         win32_set_event(handle) != 0
     }
+    pub fn set_event_for_pid(owner: u32, handle: u64) -> bool {
+        if signal_exit(handle) { return true; }
+        crate::win64_extended::kernel(|_| {
+            let mut wakes = new_wakes();
+            let alias = SYNC_HANDLES.lock().alias(owner, handle);
+            let status = alias.map_or_else(|e| e, |a| core_api::ws_set_event(owner, a.raw, &mut wakes));
+            deliver_wakes(&wakes);
+            status == 0
+        })
+    }
+    pub fn duplicate_sync_for_pid(owner: u32, handle: u64) -> Option<u64> {
+        crate::win64_extended::kernel(|_| {
+            SYNC_HANDLES
+                .lock()
+                .duplicate(owner, handle, owner, None, false, false)
+                .ok()
+        })
+    }
     pub fn set_window_long_ptr(hwnd: u64, index: i32, value: i64) -> i64 {
         win32_set_window_long_ptr(hwnd, index, value)
     }
@@ -18305,6 +19477,7 @@ pub(crate) mod cp2077 {
         app: Option<&str>,
         cmd: Option<&str>,
         cwd: Option<&str>,
+        env_override: Option<BTreeMap<String, String>>,
         std_handles: Option<[u64; 3]>,
         flags: u32,
         inherit: bool,
@@ -18312,7 +19485,7 @@ pub(crate) mod cp2077 {
         deny_children:bool,
         jobs:&[u64],
     ) -> Result<(u64, u64, u32, u32), u32> {
-        spawn_child_process_impl(identity, app, cmd, cwd, std_handles, inherit, handles, deny_children, jobs, flags)
+        spawn_child_process_impl(identity, app, cmd, cwd, env_override, std_handles, inherit, handles, deny_children, jobs, flags)
     }
     pub fn map_view_of_file(handle: u64, access: u32, off_hi: u32, off_lo: u32, bytes: usize) -> u64 {
         win32_map_view_of_file(handle, access, off_hi, off_lo, bytes)
@@ -18377,11 +19550,10 @@ pub(crate) mod cp2077 {
                     }
                     let idx = ((page - region.base()) / PAGE_BYTES) as usize;
                     let state = region.pages.get(idx);
-                    let prot = state.protection();
-                    let writable = matches!(
-                        prot & 0xff,
-                        PAGE_READWRITE | PAGE_EXECUTE_READWRITE | 0x08 | 0x80
-                    ) && (prot & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+                    // Check actual hardware PTE writability, not logical Win32
+                    // protection: W^X keeps dynamic-code (PAGE_EXECUTE_READWRITE)
+                    // pages RX in hardware until faulted, so kernel writes would #PF.
+                    let writable = state.access == ReservationAccess::ReadWrite && !state.guard;
                     if !state.committed || !writable {
                         return false;
                     }
@@ -18395,8 +19567,11 @@ pub(crate) mod cp2077 {
             if p.stacks.values().any(|s| addr >= s.start && end <= s.end) {
                 return true;
             }
-            if p.modules.iter().any(|m| addr >= m.base && end <= m.end) {
-                return true;
+            if let Some(m) = p.modules.iter().find(|m| addr >= m.base && end <= m.end) {
+                return pe_range_writable(m.base, addr, end);
+            }
+            if builtin_image_for(addr & !(PAGE_BYTES - 1)).is_some() {
+                return false;
             }
         }
         if HEAP_LARGE_COUNT.load(Ordering::Acquire) > 0 {
@@ -18420,6 +19595,11 @@ pub(crate) mod cp2077 {
         let owner = SYNC_HANDLES.lock().exits.remove(&handle);
         if let Some(owner) = owner { close_private(owner, handle); }
         else { let _ = close_sync(pid(), handle); }
+    }
+    pub fn close_sync_handle_for_pid(owner: u32, handle: u64) {
+        let exit_owner = SYNC_HANDLES.lock().exits.remove(&handle);
+        if let Some(exit_owner) = exit_owner { close_private(exit_owner, handle); }
+        else { let _ = close_sync(owner, handle); }
     }
     pub fn physical_output_size() -> (u32, u32) {
         super::physical_output_size()
@@ -18765,6 +19945,15 @@ pub(crate) mod cp2077 {
         flush_mapped_view_range(base, bytes)
     }
     pub fn env_map() -> Vec<(String, String)> {
+        let pid = win32_get_current_process_id();
+        if let Some(list) = crate::win64_multiprocess::with_child(pid, |c| {
+            c.env_vars
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        }) {
+            return list;
+        }
         ACTIVE.lock().as_ref().map_or_else(Vec::new, |p| {
             p.env_vars
                 .iter()
@@ -18858,14 +20047,13 @@ pub(crate) mod cp2077 {
         *slot = handle;
         true
     }
-    pub fn find_files(pattern: &str) -> Option<u64> {
+    fn load_cached_dir_entries(
+        dir_raw: &str,
+    ) -> Option<(Arc<str>, Arc<Vec<crate::win64_page_cache::CachedDirEntry>>)> {
         use aluminos_native_services::DirectorySnapshot;
         use crate::win64_page_cache::{
             CachedDirEntry, fs_meta_generation, get_dir, put_dir_and_child_stats,
         };
-        let path = normalize_win_path_fast(pattern);
-        let (dir, leaf_pat) = path.as_str().rsplit_once('/')?;
-        let dir_raw = if dir.is_empty() { "/" } else { dir };
         let backend = get_backend().ok()?;
         let (dir, _) = resolve_ext4_path_with_stat(backend, dir_raw)?;
         let entries = if let Some(cached) = get_dir(&dir) {
@@ -18908,6 +20096,13 @@ pub(crate) mod cp2077 {
             put_dir_and_child_stats(&dir, Arc::clone(&arc), meta_gen);
             arc
         };
+        Some((dir, entries))
+    }
+    pub fn find_files(pattern: &str) -> Option<u64> {
+        let path = normalize_win_path_fast(pattern);
+        let (dir, leaf_pat) = path.as_str().rsplit_once('/')?;
+        let dir_raw = if dir.is_empty() { "/" } else { dir };
+        let (dir, entries) = load_cached_dir_entries(dir_raw)?;
         let match_all = leaf_pat == "*" || leaf_pat == "*.*";
         let start_idx = if match_all {
             if entries.is_empty() {
@@ -18919,16 +20114,119 @@ pub(crate) mod cp2077 {
                 .iter()
                 .position(|item| crate::win64_extended::matches_filename(leaf_pat, &item.name))?
         };
-        search_insert(SearchState {
+        search_insert(
             dir,
             entries,
-            index: start_idx,
-            pattern: if match_all {
+            start_idx,
+            if match_all { None } else { Some(String::from(leaf_pat)) },
+        )
+    }
+    pub fn query_directory_file<F>(
+        handle: u64,
+        pattern: Option<&str>,
+        restart: bool,
+        single: bool,
+        mut emit: F,
+    ) -> Result<usize, i32>
+    where
+        F: FnMut(&str, u32, u64, [u64; 3], u32) -> bool,
+    {
+        const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+        const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+        const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+        const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+        const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
+
+        let file = fast_file_get(handle).ok_or(STATUS_INVALID_HANDLE)?;
+        let dir_path = {
+            let st = file.state.lock();
+            if !st.is_dir {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            String::from(&*st.path)
+        };
+        let pat = pattern.and_then(|p| {
+            let p = p.trim();
+            if p.is_empty() || p == "*" || p == "*.*" {
                 None
             } else {
-                Some(String::from(leaf_pat))
-            },
-        })
+                Some(String::from(p))
+            }
+        });
+        let probe = crate::derpl_bridge::wds_open_or_restart_dir(handle, 0, pat.is_some(), false);
+        let need_load = !probe.ok || !probe.reused || restart;
+        let scan_open = if need_load {
+            let (resolved, entries) = load_cached_dir_entries(&dir_path)
+                .ok_or(STATUS_INVALID_PARAMETER)?;
+            let total = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+            let opened = crate::derpl_bridge::wds_open_or_restart_dir(
+                handle,
+                total,
+                pat.is_some(),
+                true,
+            );
+            if !opened.ok {
+                return Err(STATUS_INVALID_PARAMETER);
+            }
+            *DIR_SCAN_PAYLOADS[opened.slot as usize].lock() = Some(DirScanPayload {
+                dir: resolved,
+                entries,
+                pattern: pat,
+            });
+            opened
+        } else {
+            probe
+        };
+        let cursor = crate::derpl_bridge::wds_peek(scan_open.handle);
+        if !cursor.valid {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let slot = cursor.slot as usize;
+        let payload_guard = DIR_SCAN_PAYLOADS[slot].lock();
+        let payload = payload_guard.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
+        let mut idx = cursor.index as usize;
+        let mut emitted = 0usize;
+        let mut overflow = false;
+        while idx < payload.entries.len() {
+            let item = &payload.entries[idx];
+            if let Some(p) = payload.pattern.as_deref()
+                && !crate::win64_extended::matches_filename(p, &item.name)
+            {
+                idx += 1;
+                continue;
+            }
+            let attr = if item.is_dir { 0x10 } else { 0x80 };
+            let len = if item.is_dir {
+                item.size
+            } else {
+                crate::win64_page_cache::effective_size_child(&payload.dir, &item.name, item.size)
+            };
+            if !emit(&item.name, attr, len, item.times, item.inode) {
+                if emitted == 0 {
+                    overflow = true;
+                }
+                break;
+            }
+            idx += 1;
+            emitted += 1;
+            if single {
+                break;
+            }
+        }
+        drop(payload_guard);
+        if overflow {
+            return Err(STATUS_BUFFER_OVERFLOW);
+        }
+        let _ = crate::derpl_bridge::wds_advance(scan_open.handle, idx as u32);
+        if emitted == 0 {
+            if cursor.first_scan && cursor.has_pattern {
+                Err(STATUS_NO_SUCH_FILE)
+            } else {
+                Err(STATUS_NO_MORE_FILES)
+            }
+        } else {
+            Ok(emitted)
+        }
     }
     pub fn find_next(handle: u64) -> Option<(String, u32, u64, [u64; 3])> {
         search_next(handle)
@@ -19023,9 +20321,12 @@ pub(crate) mod cp2077 {
         Some(String::from(&*fast_file_get(handle)?.state.lock().path))
     }
     pub fn environment() -> Option<Vec<u16>> {
-        let guard = ACTIVE.lock();
+        let entries = env_map();
+        if entries.is_empty() && ACTIVE.lock().is_none() {
+            return None;
+        }
         let mut block = Vec::new();
-        for (key, value) in &guard.as_ref()?.env_vars {
+        for (key, value) in &entries {
             block.extend(key.encode_utf16());
             block.push(b'=' as u16);
             block.extend(value.encode_utf16());
@@ -19038,16 +20339,7 @@ pub(crate) mod cp2077 {
         Some(block)
     }
     pub fn set_environment(key: String, value: Option<String>) -> bool {
-        let mut guard = ACTIVE.lock();
-        let Some(p) = guard.as_mut() else {
-            return false;
-        };
-        if let Some(value) = value {
-            p.env_vars.insert(key, value);
-        } else {
-            p.env_vars.remove(&key);
-        }
-        true
+        update_process_env(key, value)
     }
     pub fn error_mode(value: Option<u32>) -> u32 {
         ACTIVE.lock().as_mut().map_or(0, |p| {
@@ -19216,6 +20508,158 @@ pub(crate) mod cp2077 {
     }
     pub fn window_from_point(x: i32, y: i32) -> u64 {
         ACTIVE.lock().as_ref().map_or(0, |p| p.windows.hit_child(core_api::ww_hit_test_top(x, y), WinPoint { x, y }))
+    }
+    pub fn window_info(hwnd: u64, info_ptr: u64) -> i32 {
+        crate::win64_extended::kernel(|teb| {
+            if info_ptr == 0 {
+                return 0;
+            }
+            let fg = core_api::ww_input().foreground;
+            let info = ACTIVE.lock().as_ref().and_then(|p| {
+                let w = p.windows.get(hwnd)?;
+                let rc_win = scale_rect_to_thread(p.windows.screen_rect(hwnd)?, teb);
+                let rc_cli = scale_rect_to_thread(w.client_rect(), teb);
+                Some((rc_win, rc_cli, w.style, w.ex_style, fg == hwnd))
+            });
+            let Some((rc_win, rc_cli, style, ex_style, active)) = info else {
+                return 0;
+            };
+            // WINDOWINFO (60 bytes): cbSize(0), rcWindow(4..20), rcClient(20..36),
+            // dwStyle(36), dwExStyle(40), dwWindowStatus(44), cxWindowBorders(48),
+            // cyWindowBorders(52), atomWindowType(56), wCreatorVersion(58).
+            let _ = crate::win64_extended::put(info_ptr, [0u8; 60]);
+            let _ = crate::win64_extended::put(info_ptr, 60u32);
+            let _ = crate::win64_extended::put(info_ptr + 4, rc_win);
+            let _ = crate::win64_extended::put(info_ptr + 20, rc_cli);
+            let _ = crate::win64_extended::put(info_ptr + 36, style);
+            let _ = crate::win64_extended::put(info_ptr + 40, ex_style);
+            let _ = crate::win64_extended::put(info_ptr + 44, u32::from(active));
+            let _ = crate::win64_extended::put(info_ptr + 58, 0x0501u16);
+            1
+        })
+    }
+    pub fn enable_mouse_in_pointer(enable: bool) -> u32 {
+        if enable {
+            WIN64_MOUSE_IN_POINTER.store(true, Ordering::Release);
+        }
+        1
+    }
+    pub fn mouse_in_pointer_enabled() -> u32 {
+        u32::from(WIN64_MOUSE_IN_POINTER.load(Ordering::Acquire))
+    }
+    pub fn pointer_info(id: u32, info_ptr: u64) -> i32 {
+        crate::win64_extended::kernel(|teb| {
+            if id != POINTER_ID_MOUSE || info_ptr == 0 {
+                win32_set_last_error_teb(teb, 87);
+                return 0;
+            }
+            let (pt, hwnd, flags_hi) = {
+                let guard = ACTIVE.lock();
+                let Some(p) = guard.as_ref() else { return 0 };
+                let fg = core_api::ww_input().foreground;
+                let hwnd = if fg != 0 {
+                    fg
+                } else {
+                    p.windows.top_level().next().unwrap_or(0)
+                };
+                (
+                    p.windows.input.cursor_pos,
+                    hwnd,
+                    (pointer_message_wparam(&p.windows.input) >> 16) as u32,
+                )
+            };
+            let sx = scale_physical_to_thread(pt.x, teb);
+            let sy = scale_physical_to_thread(pt.y, teb);
+            let frame = WIN64_POINTER_FRAME.fetch_add(1, Ordering::Relaxed);
+            // POINTER_INFO on Win64 is 96 bytes.
+            let mut buf = [0u8; 96];
+            buf[0..4].copy_from_slice(&PT_MOUSE.to_le_bytes());
+            buf[4..8].copy_from_slice(&POINTER_ID_MOUSE.to_le_bytes());
+            buf[8..12].copy_from_slice(&frame.to_le_bytes());
+            buf[12..16].copy_from_slice(&(flags_hi << 1).to_le_bytes());
+            buf[16..24].copy_from_slice(&0x1001u64.to_le_bytes()); // sourceDevice
+            buf[24..32].copy_from_slice(&hwnd.to_le_bytes()); // hwndTarget
+            buf[32..36].copy_from_slice(&sx.to_le_bytes());
+            buf[36..40].copy_from_slice(&sy.to_le_bytes());
+            buf[40..44].copy_from_slice(&sx.to_le_bytes());
+            buf[44..48].copy_from_slice(&sy.to_le_bytes());
+            buf[48..52].copy_from_slice(&pt.x.to_le_bytes());
+            buf[52..56].copy_from_slice(&pt.y.to_le_bytes());
+            buf[56..60].copy_from_slice(&pt.x.to_le_bytes());
+            buf[60..64].copy_from_slice(&pt.y.to_le_bytes());
+            buf[68..72].copy_from_slice(&1u32.to_le_bytes()); // historyCount
+            if !crate::win64_extended::copy(info_ptr, &buf) {
+                return 0;
+            }
+            1
+        })
+    }
+    pub fn raw_input_buffer(data: u64, size_ptr: u64, hdr_size: u32) -> u32 {
+        WIN64_INPUT_RAW_BUF_CALLS.fetch_add(1, Ordering::Relaxed);
+        crate::win64_extended::kernel(|teb| {
+            if size_ptr == 0 || hdr_size != 24 {
+                win32_set_last_error_teb(teb, 87);
+                return u32::MAX;
+            }
+            ensure_user_queue();
+            drain_native_input();
+            let caller_tid = if teb != 0 {
+                crate::win64_extended::get::<u64>(teb + 72).unwrap_or(0)
+            } else {
+                0
+            };
+            if data == 0 {
+                let needed = ACTIVE
+                    .lock()
+                    .as_mut()
+                    .and_then(|p| {
+                        let m = p.windows.peek_message_for_thread(caller_tid, 0, WM_INPUT, WM_INPUT, 0)?;
+                        let (_, len) = p.windows.input.get_raw_input(m.lparam)?.encode(false);
+                        Some(len as u32)
+                    })
+                    .unwrap_or(0);
+                let _ = crate::win64_extended::put(size_ptr, needed);
+                return 0;
+            }
+            let cap = crate::win64_extended::get::<u32>(size_ptr).unwrap_or(0) as usize;
+            let mut written = 0usize;
+            let mut count = 0u32;
+            loop {
+                let next = ACTIVE.lock().as_mut().and_then(|p| {
+                    let m = p.windows.peek_message_for_thread(caller_tid, 0, WM_INPUT, WM_INPUT, 0)?;
+                    let (bytes, len) = p.windows.input.get_raw_input(m.lparam)?.encode(false);
+                    if written + len > cap {
+                        return Some(Err(len as u32));
+                    }
+                    let _ = p.windows.peek_message_for_thread(caller_tid, 0, WM_INPUT, WM_INPUT, 1);
+                    if p.windows.is_message_queue_empty() {
+                        WIN32_HAS_MESSAGES.store(false, Ordering::Release);
+                    }
+                    Some(Ok((bytes, len)))
+                });
+                match next {
+                    None => break,
+                    Some(Err(needed)) => {
+                        if count == 0 {
+                            let _ = crate::win64_extended::put(size_ptr, needed);
+                            win32_set_last_error_teb(teb, 122); // ERROR_INSUFFICIENT_BUFFER
+                            return u32::MAX;
+                        }
+                        break;
+                    }
+                    Some(Ok((bytes, len))) => {
+                        if !crate::win64_extended::copy(data + written as u64, &bytes[..len]) {
+                            return u32::MAX;
+                        }
+                        written += len;
+                        count += 1;
+                    }
+                }
+            }
+            let _ = crate::win64_extended::put(size_ptr, written as u32);
+            WIN64_INPUT_RAW_BUF_ITEMS.fetch_add(count, Ordering::Relaxed);
+            count
+        })
     }
     pub fn gui_thread_input(thread: u32) -> Option<[u64; 3]> {
         let _guard = ACTIVE.lock();
@@ -19528,6 +20972,9 @@ pub(crate) mod cp2077 {
     }
     pub fn current_dir() -> String {
         (*get_current_dir()).clone()
+    }
+    pub fn yield_thread() -> i32 {
+        win32_switch_to_thread()
     }
     pub fn now_ns() -> u64 {
         if let Some(ns) = crate::arch::fast_now_ns() {
