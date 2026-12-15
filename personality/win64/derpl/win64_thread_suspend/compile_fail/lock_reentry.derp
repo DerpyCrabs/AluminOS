@@ -1,0 +1,13 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wth_suspend };
+
+static INNER: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. Same-rank re-entry into the rank-1 thread table lock is forbidden.
+@max_stack(4096)
+fn reenter_thread_table_lock() -> u32 can(LockLevel <= 1) {
+    return INNER.with::[u32](|inout tid| {
+            var prev = 0u32;
+            return wth_suspend(tid, inout prev);
+        });
+}

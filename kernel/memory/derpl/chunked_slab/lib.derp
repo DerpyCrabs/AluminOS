@@ -1,0 +1,402 @@
+// 2-level pointer-stable Chunked Generational Slab (`ChunkedSlab[T]`).
+// - 0 bytes allocated at boot until first insertion.
+// - Chunks of 64 slots never move once allocated (zero copy-on-grow).
+// - O(1) insert, O(1) lookup, O(1) remove with ABA-proof 64-bit monotonic tags.
+
+import math.{
+    CHUNK_SIZE, FREE_NONE, MAX_CHUNKS, chunk_of, slot_of, compose_index, next_serial, pack_tag,
+    tag_valid_shape, unpack_index, next_dir_cap,
+};
+import alloc.{ alloc_zeroed, free_typed };
+
+pub struct Chunk[T] {
+    pub tags: [u64; CHUNK_SIZE],
+    pub next_free: [u32; CHUNK_SIZE],
+    pub items: [T; CHUNK_SIZE],
+}
+
+@trusted_send
+@trusted_sync_shared
+pub struct ChunkedSlab[T] {
+    dir: *mut*mut Chunk[T],
+    dir_cap: usize,
+    chunks: usize,
+    len: usize,
+    serial: u64,
+    free_head: u32,
+}
+
+impl[T] ChunkedSlab[T] {
+    pub fn new() -> ChunkedSlab[T] {
+        return ChunkedSlab {
+            dir: null_mut::[*mut Chunk[T]](),
+            dir_cap: 0usize,
+            chunks: 0usize,
+            len: 0usize,
+            serial: 0u64,
+            free_head: FREE_NONE,
+        };
+    }
+
+    pub fn len(self) -> usize {
+        return self.len;
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len == 0usize;
+    }
+
+    pub fn chunk_count(self) -> usize {
+        return self.chunks;
+    }
+
+    pub fn slot_capacity(self) -> usize {
+        return self.chunks * CHUNK_SIZE;
+    }
+
+    fn ensure_chunk(inout self) -> bool {
+        if self.chunks >= MAX_CHUNKS {
+            return false;
+        }
+        if self.chunks == self.dir_cap {
+            let next_cap = next_dir_cap(self.dir_cap);
+            if next_cap == 0usize {
+                return false;
+            }
+            let new_dir = alloc_zeroed::[*mut Chunk[T]](next_cap);
+            if ptr_is_null(new_dir) {
+                return false;
+            }
+            for i in 0usize..self.chunks {
+                trust(RawPtr) {
+                    *ptr_add(new_dir, i) = *ptr_add(self.dir, i);
+                }
+            }
+            free_typed::[*mut Chunk[T]](self.dir, self.dir_cap);
+            self.dir = new_dir;
+            self.dir_cap = next_cap;
+        }
+        let chunk = alloc_zeroed::[Chunk[T]](1usize);
+        if ptr_is_null(chunk) {
+            return false;
+        }
+        let ci = self.chunks;
+        // Link the 64 freshly allocated slots in reverse order so slot 0 pops first.
+        var s = CHUNK_SIZE;
+        while s > 0usize {
+            s -= 1usize;
+            let idx = compose_index(ci, s);
+            trust(RawPtr) {
+                (*chunk).tags[s] = 0u64;
+                (*chunk).next_free[s] = self.free_head;
+            }
+            self.free_head = idx as u32;
+        }
+        trust(RawPtr) {
+            *ptr_add(self.dir, ci) = chunk;
+        }
+        self.chunks += 1usize;
+        return true;
+    }
+
+    pub fn insert(inout self, val: T) -> u64 {
+        let next_s = next_serial(self.serial);
+        if next_s == 0u64 {
+            return 0u64;
+        }
+        if self.free_head == FREE_NONE {
+            if !self.ensure_chunk() {
+                return 0u64;
+            }
+        }
+        if self.free_head == FREE_NONE {
+            return 0u64;
+        }
+        let idx = self.free_head as usize;
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return 0u64;
+        }
+        let tag = pack_tag(next_s, idx);
+        trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            self.free_head = (*chunk).next_free[si];
+            (*chunk).next_free[si] = FREE_NONE;
+            (*chunk).tags[si] = tag;
+            (*chunk).items[si] = val;
+        }
+        self.serial = next_s;
+        self.len += 1usize;
+        return tag;
+    }
+
+    pub fn contains(self, tag: u64) -> bool {
+        if !tag_valid_shape(tag) {
+            return false;
+        }
+        let idx = unpack_index(tag);
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return false;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            (*chunk).tags[si] == tag
+        };
+    }
+
+    pub fn get(self, tag: u64) -> Option[T] {
+        if !tag_valid_shape(tag) {
+            return None;
+        }
+        let idx = unpack_index(tag);
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return None;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            if (*chunk).tags[si] != tag {
+                None
+            } else {
+                Some((*chunk).items[si])
+            }
+        };
+    }
+
+    pub fn set(inout self, tag: u64, val: T) -> bool {
+        if !tag_valid_shape(tag) {
+            return false;
+        }
+        let idx = unpack_index(tag);
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return false;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            if (*chunk).tags[si] != tag {
+                false
+            } else {
+                (*chunk).items[si] = val;
+                true
+            }
+        };
+    }
+
+    pub fn remove(inout self, tag: u64) -> Option[T] {
+        if !tag_valid_shape(tag) {
+            return None;
+        }
+        let idx = unpack_index(tag);
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return None;
+        }
+        let found = trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            if (*chunk).tags[si] != tag {
+                None
+            } else {
+                let val = (*chunk).items[si];
+                (*chunk).tags[si] = 0u64;
+                (*chunk).next_free[si] = self.free_head;
+                self.free_head = idx as u32;
+                Some(val)
+            }
+        };
+        if let Some(v) = found {
+            self.len -= 1usize;
+            return Some(v);
+        }
+        return None;
+    }
+
+    pub fn slot_tag(self, ci: usize, si: usize) -> u64 {
+        if ci >= self.chunks || si >= CHUNK_SIZE {
+            return 0u64;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            (*chunk).tags[si]
+        };
+    }
+
+    pub fn slot_get(self, ci: usize, si: usize) -> Option[T] {
+        if ci >= self.chunks || si >= CHUNK_SIZE {
+            return None;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            if (*chunk).tags[si] == 0u64 {
+                None
+            } else {
+                Some((*chunk).items[si])
+            }
+        };
+    }
+
+    pub fn slot_set(inout self, ci: usize, si: usize, val: T) -> bool {
+        if ci >= self.chunks || si >= CHUNK_SIZE {
+            return false;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            if (*chunk).tags[si] == 0u64 {
+                false
+            } else {
+                (*chunk).items[si] = val;
+                true
+            }
+        };
+    }
+
+    pub fn clear_and_free(inout self) {
+        for i in 0usize..self.chunks {
+            trust(RawPtr) {
+                let chunk = *ptr_add(self.dir, i);
+                free_typed::[Chunk[T]](chunk, 1usize);
+            }
+        }
+        free_typed::[*mut Chunk[T]](self.dir, self.dir_cap);
+        self.dir = null_mut::[*mut Chunk[T]]();
+        self.dir_cap = 0usize;
+        self.chunks = 0usize;
+        self.len = 0usize;
+        self.free_head = FREE_NONE;
+    }
+}
+
+pub struct VecChunk[T] {
+    pub items: [T; CHUNK_SIZE],
+}
+
+// 2-level pointer-stable growable array (64-element chunks, 0 bytes at boot,
+// zero copy-on-grow, O(1) indexed get/set). Keeps all RawPtr/Ffi inside chunked_slab.
+@trusted_send
+@trusted_sync_shared
+pub struct ChunkedVec[T] {
+    dir: *mut*mut VecChunk[T],
+    dir_cap: usize,
+    chunks: usize,
+    len: usize,
+}
+
+impl[T] ChunkedVec[T] {
+    pub fn new() -> ChunkedVec[T] {
+        return ChunkedVec {
+            dir: null_mut::[*mut VecChunk[T]](),
+            dir_cap: 0usize,
+            chunks: 0usize,
+            len: 0usize,
+        };
+    }
+
+    pub fn len(self) -> usize {
+        return self.len;
+    }
+
+    fn ensure_chunk(inout self) -> bool {
+        if self.chunks >= MAX_CHUNKS {
+            return false;
+        }
+        if self.chunks == self.dir_cap {
+            let next_cap = next_dir_cap(self.dir_cap);
+            if next_cap == 0usize {
+                return false;
+            }
+            let new_dir = alloc_zeroed::[*mut VecChunk[T]](next_cap);
+            if ptr_is_null(new_dir) {
+                return false;
+            }
+            for i in 0usize..self.chunks {
+                trust(RawPtr) {
+                    *ptr_add(new_dir, i) = *ptr_add(self.dir, i);
+                }
+            }
+            free_typed::[*mut VecChunk[T]](self.dir, self.dir_cap);
+            self.dir = new_dir;
+            self.dir_cap = next_cap;
+        }
+        let chunk = alloc_zeroed::[VecChunk[T]](1usize);
+        if ptr_is_null(chunk) {
+            return false;
+        }
+        trust(RawPtr) {
+            *ptr_add(self.dir, self.chunks) = chunk;
+        }
+        self.chunks += 1usize;
+        return true;
+    }
+
+    pub fn push(inout self, val: T) -> bool {
+        let cap = self.chunks * CHUNK_SIZE;
+        if self.len >= cap {
+            if !self.ensure_chunk() {
+                return false;
+            }
+        }
+        let idx = self.len;
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return false;
+        }
+        trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            (*chunk).items[si] = val;
+        }
+        self.len += 1usize;
+        return true;
+    }
+
+    pub fn get(self, idx: usize) -> Option[T] {
+        if idx >= self.len {
+            return None;
+        }
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return None;
+        }
+        return trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            Some((*chunk).items[si])
+        };
+    }
+
+    pub fn set(inout self, idx: usize, val: T) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        let ci = chunk_of(idx);
+        let si = slot_of(idx);
+        if ci >= self.chunks {
+            return false;
+        }
+        trust(RawPtr) {
+            let chunk = *ptr_add(self.dir, ci);
+            (*chunk).items[si] = val;
+        }
+        return true;
+    }
+
+    pub fn clear_and_free(inout self) {
+        for i in 0usize..self.chunks {
+            trust(RawPtr) {
+                let chunk = *ptr_add(self.dir, i);
+                free_typed::[VecChunk[T]](chunk, 1usize);
+            }
+        }
+        free_typed::[*mut VecChunk[T]](self.dir, self.dir_cap);
+        self.dir = null_mut::[*mut VecChunk[T]]();
+        self.dir_cap = 0usize;
+        self.chunks = 0usize;
+        self.len = 0usize;
+    }
+}

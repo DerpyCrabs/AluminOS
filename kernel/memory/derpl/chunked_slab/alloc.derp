@@ -1,0 +1,70 @@
+// Freestanding/hosted zeroed allocator bridge for DerpL kernel tables.
+// In freestanding kernels, binds directly to `derp_kernel_alloc` / `derp_kernel_free`
+// (implemented over `crate::HEAP` with zero mlibc collision and zero header overhead).
+// In hosted sanitizer tests (`derp test --sanitize`), binds to libc `calloc` / `free`.
+
+@extern("C")
+fn derp_kernel_alloc(size: usize, align: usize) -> *mut u8;
+@extern("C")
+fn derp_kernel_free(ptr: *mut u8, size: usize, align: usize);
+@extern("C")
+fn calloc(nmemb: usize, size: usize) -> *mut u8;
+@extern("C")
+fn free(ptr: *mut u8);
+
+@max_stack(4096)
+pub fn alloc_zeroed_raw(size: usize, align: usize) -> *mut u8 {
+    if size == 0usize {
+        return null_mut::[u8]();
+    }
+    comptime if is_freestanding() {
+        return trust(Ffi) { derp_kernel_alloc(size, align) };
+    } else {
+        let _ = align;
+        return trust(Ffi) { calloc(1usize, size) };
+    }
+}
+
+@max_stack(4096)
+pub fn free_raw(ptr: *mut u8, size: usize, align: usize) {
+    if ptr_is_null(ptr) || size == 0usize {
+        return;
+    }
+    comptime if is_freestanding() {
+        trust(Ffi) {
+            derp_kernel_free(ptr, size, align);
+        }
+    } else {
+        let _ = size;
+        let _ = align;
+        trust(Ffi) {
+            free(ptr);
+        }
+    }
+}
+
+@max_stack(4096)
+pub fn alloc_zeroed[T](count: usize) -> *mut T {
+    if count == 0usize {
+        return null_mut::[T]();
+    }
+    let elem = size_of::[T]();
+    let align = align_of::[T]();
+    let bytes = match checked_mul(count, elem) {
+        Some(b) => b,
+        None => return null_mut::[T](),
+    };
+    return alloc_zeroed_raw(bytes, align) as *mut T;
+}
+
+@max_stack(4096)
+pub fn free_typed[T](ptr: *mut T, count: usize) {
+    if ptr_is_null(ptr) || count == 0usize {
+        return;
+    }
+    let elem = size_of::[T]();
+    let align = align_of::[T]();
+    if let Some(bytes) = checked_mul(count, elem) {
+        free_raw(ptr as *mut u8, bytes, align);
+    }
+}

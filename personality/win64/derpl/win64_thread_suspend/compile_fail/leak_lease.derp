@@ -1,0 +1,5 @@
+import c_abi.{ ThreadLease };
+
+// DL3101. A live thread suspension lease cannot be silently dropped without unregistering.
+@max_stack(4096)
+fn leak_thread_lease(own lease: ThreadLease) {}

@@ -11,6 +11,16 @@ import user_objects.{
 import timers.{
     due_status, has_active, kill_timer, peek_due, reset as tm_reset, retire_timers, set_timer,
 };
+import mm_timers.{
+    MM_MAX_TIMERS, WmmDueEvent, begin_period, end_period, kill_event, min_period, poll_due,
+    reset as mm_reset, set_event,
+};
+import desktop_extras.{
+    ACCEL_BASE, MAX_ACCELS, MAX_AFFINITY, MAX_CLIP_LISTENERS, MAX_CREDS, MAX_HOTKEYS, WueCredSlot,
+    accel_create, accel_destroy, accel_valid, affinity_get, affinity_remove, affinity_set,
+    clip_add, clip_has, clip_remove, cred_delete, cred_find, cred_write, hotkey_register,
+    hotkey_retire_pid, hotkey_unregister, reset as de_reset,
+};
 
 @export("C")
 pub const WUO_STATION_ALL: u32 = STATION_ALL;
@@ -36,6 +46,20 @@ pub const WUO_MAX_OBJECTS: usize = MAX_OBJECTS;
 pub const WUO_MAX_HANDLES: usize = MAX_HANDLES;
 @export("C")
 pub const WUO_MAX_TIMERS: usize = MAX_TIMERS;
+@export("C")
+pub const WMM_MAX_TIMERS: usize = MM_MAX_TIMERS;
+@export("C")
+pub const WUE_MAX_ACCELS: usize = MAX_ACCELS;
+@export("C")
+pub const WUE_MAX_HOTKEYS: usize = MAX_HOTKEYS;
+@export("C")
+pub const WUE_MAX_CLIP_LISTENERS: usize = MAX_CLIP_LISTENERS;
+@export("C")
+pub const WUE_MAX_AFFINITY: usize = MAX_AFFINITY;
+@export("C")
+pub const WUE_MAX_CREDS: usize = MAX_CREDS;
+@export("C")
+pub const WUE_ACCEL_BASE: u64 = ACCEL_BASE;
 
 @max_stack(4096)
 @export("C")
@@ -162,4 +186,149 @@ pub fn wut_retire_timers(has_hwnd: bool, hwnd: u64, tid: u64) can(LockLevel <= 2
 @export("C")
 pub fn wut_reset() can(LockLevel <= 2) {
     tm_reset();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_begin_period(ms: u32) -> u32 can(LockLevel <= 1) {
+    return begin_period(ms);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_end_period(ms: u32) -> u32 can(LockLevel <= 1) {
+    return end_period(ms);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_min_period() -> u32 can(LockLevel <= 1) {
+    return min_period();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_set_event(
+    delay_ms: u32,
+    resolution_ms: u32,
+    cb: u64,
+    user: u64,
+    flags: u32,
+    now_ns: u64,
+) -> u32 can(LockLevel <= 1) {
+    return set_event(delay_ms, resolution_ms, cb, user, flags, now_ns);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_kill_event(id: u32) -> u32 can(LockLevel <= 1) {
+    return kill_event(id);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_poll_due(now_ns: u64) -> WmmDueEvent can(LockLevel <= 1) {
+    return poll_due(now_ns);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wmm_reset() can(LockLevel <= 1) {
+    mm_reset();
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_accel_create(count: u32) -> u64 can(LockLevel <= 1) {
+    return accel_create(count);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_accel_destroy(h: u64) -> bool can(LockLevel <= 1) {
+    return accel_destroy(h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_accel_valid(h: u64) -> bool can(LockLevel <= 1) {
+    return accel_valid(h);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_hotkey_register(pid: u32, hwnd: u64, id: i32, mods: u32, vk: u32) -> u32 can(LockLevel <= 1) {
+    return hotkey_register(pid, hwnd, id, mods, vk);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_hotkey_unregister(pid: u32, hwnd: u64, id: i32) -> bool can(LockLevel <= 1) {
+    return hotkey_unregister(pid, hwnd, id);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_hotkey_retire_pid(pid: u32) -> u32 can(LockLevel <= 1) {
+    return hotkey_retire_pid(pid);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_clip_add(hwnd: u64) -> bool can(LockLevel <= 1) {
+    return clip_add(hwnd);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_clip_remove(hwnd: u64) -> bool can(LockLevel <= 1) {
+    return clip_remove(hwnd);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_clip_has(hwnd: u64) -> bool can(LockLevel <= 1) {
+    return clip_has(hwnd);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_affinity_set(hwnd: u64, affinity: u32) -> bool can(LockLevel <= 1) {
+    return affinity_set(hwnd, affinity);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_affinity_get(hwnd: u64) -> u32 can(LockLevel <= 1) {
+    return affinity_get(hwnd);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_affinity_remove(hwnd: u64) -> bool can(LockLevel <= 1) {
+    return affinity_remove(hwnd);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_cred_write(target_hash: u64, kind: u32, persist: u32, blob_len: u32) -> WueCredSlot can(LockLevel <= 1) {
+    return cred_write(target_hash, kind, persist, blob_len);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_cred_find(target_hash: u64, kind: u32) -> WueCredSlot can(LockLevel <= 1) {
+    return cred_find(target_hash, kind);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_cred_delete(target_hash: u64, kind: u32) -> WueCredSlot can(LockLevel <= 1) {
+    return cred_delete(target_hash, kind);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wue_reset() can(LockLevel <= 1) {
+    de_reset();
 }

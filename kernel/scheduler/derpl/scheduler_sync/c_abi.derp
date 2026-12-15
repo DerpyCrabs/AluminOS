@@ -2,7 +2,7 @@ import std.kernel.arch.{ irqs_enabled };
 import std.kernel.sync.{ SavedIrqMask };
 import std.core.sync.{ IrqGuard };
 import runqueue.{ Entity, enqueue, select, account };
-import waits.{ WakeList, observe, register, finish, signal, INVALID };
+import waits.{ WakeList, observe, register, register_key, finish, signal, signal_key, INVALID };
 import apc.{ Apc, attach, queue_io_apc, retire_thread, take, deliver, complete };
 
 @max_stack(4096)
@@ -58,17 +58,25 @@ pub fn alum_wake(slot: usize, tid: u64, mode: u32, all: bool) -> WakeList can(Lo
     return signal(slot, tid, mode, all);
 }
 
+@export("C")
+@max_stack(4096)
+pub fn alum_wake_key(slot: usize, tid: u64, mode: u32, key: u64, all: bool) -> WakeList can(LockLevel <= 2) {
+    let g = SavedIrqMask.mask();
+    defer (move g).restore();
+    return signal_key(slot, tid, mode, key, all);
+}
+
 // Capture the per-thread scheduler epoch before registration. park(ctx) must
 // recheck the predicate and use that
 // saved epoch for home.wait. Use alum_cv_sleep for guest lock transitions.
 // A direct SRW grant, changed epoch or registration failure skips park.
 @export("C")
 @max_stack(4096)
-pub fn alum_wait(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool,
+pub fn alum_wait_key(slot: usize, tid: u64, mode: u32, key: u64, seen: u64, try_only: bool,
     ctx: u64, park: fn(u64) -> u32 can(Block, LockLevel <= 3)) -> u32 can(Asm, Block, LockLevel <= 3) {
     if !can_park() { return INVALID; }
     let guard = SavedIrqMask.mask();
-    let admission = register(slot, tid, mode, seen, try_only);
+    let admission = register_key(slot, tid, mode, key, seen, try_only);
     (move guard).restore();
     match move admission {
         Err(code) => return code,
@@ -79,6 +87,13 @@ pub fn alum_wait(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool,
             return finish(move ticket, reason);
         }
     }
+}
+
+@export("C")
+@max_stack(4096)
+pub fn alum_wait(slot: usize, tid: u64, mode: u32, seen: u64, try_only: bool,
+    ctx: u64, park: fn(u64) -> u32 can(Block, LockLevel <= 3)) -> u32 can(Asm, Block, LockLevel <= 3) {
+    return alum_wait_key(slot, tid, mode, 0u64, seen, try_only, ctx, park);
 }
 
 @export("C")

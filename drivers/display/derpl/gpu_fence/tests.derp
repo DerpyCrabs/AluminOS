@@ -53,7 +53,7 @@ fn all_engines_must_retire() can(Panic, LockLevel <= 3) {
     assert_eq(submit(e, 0usize, tag), 2u64);
     assert(gf_bo_retire_request(e, tag));
     assert(gf_bo_retire_request(e, tag));
-    assert(!gf_bo_register(e, tag + 256u64));
+    assert(!gf_bo_register(e, tag));
     assert_eq(gf_scanout_present(e, 0usize, tag), 0u64);
     assert(!gf_fence_advance(e, 0usize, 3u64));
     assert_eq(gf_fence_fast_poll(e, 0usize, 2u64, u64.MAX), 0u32);
@@ -287,23 +287,23 @@ fn full_batch_and_two_staging_queues() can(Panic, LockLevel <= 3) {
     let base = e * 512u64;
     let a = gf_submit_begin(e, 0usize);
     let b = gf_submit_begin(e, 15usize);
-    for i in 0usize..256usize {
+    for i in 0usize..400usize {
         let tag = base + (i as u64);
         assert(gf_bo_register(e, tag));
         assert(gf_submit_attach_bo(e, 0usize, a, tag));
         assert(gf_submit_attach_bo(e, 15usize, b, tag));
         assert(gf_bo_retire_request(e, tag));
     }
-    assert(!gf_bo_register(e, base + 256u64));
+    assert(!gf_bo_register(e, base));
     assert(gf_submit_abort(e, 0usize, a));
     assert_eq(gf_bo_pop_reclaim(e), 0u64);
     assert_eq(gf_submit_commit(e, 15usize, b), 1u64);
     assert_eq(gf_bo_pop_reclaim(e), 0u64);
     assert(gf_fence_advance(e, 15usize, 1u64));
-    var seen = [false; 256];
-    for i in 0usize..256usize {
+    var seen = [false; 400];
+    for i in 0usize..400usize {
         let tag = gf_bo_pop_reclaim(e);
-        assert(tag >= base && tag < base + 256u64);
+        assert(tag >= base && tag < base + 400u64);
         let id = (tag - base) as usize;
         assert(!seen[id]);
         seen[id] = true;

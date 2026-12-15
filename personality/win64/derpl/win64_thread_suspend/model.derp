@@ -1,0 +1,169 @@
+pub const MAX_THREADS: usize = 1048576usize;
+pub const MAX_SUSPEND_COUNT: u32 = 127u32;
+pub const ERR_SUCCESS: u32 = 0u32;
+pub const ERR_INVALID_HANDLE: u32 = 6u32;
+pub const ERR_SUSPEND_LIMIT: u32 = 298u32;
+
+@repr(C)
+pub struct WthResumeResult {
+    pub error: u32 = 0u32,
+    pub prev_count: u32 = 0u32,
+    pub wake_now: bool = false,
+}
+
+@repr(C)
+pub struct WthSnapshot {
+    pub live: bool = false,
+    pub parked: bool = false,
+    pub start_pending: bool = false,
+    pub suspend_count: u32 = 0u32,
+    pub teb_va: u64 = 0u64,
+    pub stack_limit: u64 = 0u64,
+    pub stack_base: u64 = 0u64,
+    pub saved_rsp: u64 = 0u64,
+    pub saved_rip: u64 = 0u64,
+}
+
+@max_stack(4096)
+pub fn home_slot(tid: u64) -> usize
+ensures(result < MAX_THREADS) {
+    return (tid % (MAX_THREADS as u64)) as usize;
+}
+
+@max_stack(4096)
+pub fn probe_slot(home: usize, step: usize) -> usize
+requires(home < MAX_THREADS && step < MAX_THREADS)
+ensures(result < MAX_THREADS) {
+    return (home + step) % MAX_THREADS;
+}
+
+@max_stack(4096)
+pub fn initial_suspend_count(initial_suspended: bool) -> u32
+ensures(result <= MAX_SUSPEND_COUNT)
+ensures((result == 1u32) == initial_suspended)
+ensures((result == 0u32) == !initial_suspended) {
+    if initial_suspended {
+        return 1u32;
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn can_suspend(count: u32) -> bool
+ensures(result == (count < MAX_SUSPEND_COUNT)) {
+    return count < MAX_SUSPEND_COUNT;
+}
+
+@max_stack(4096)
+pub fn suspend_next_count(count: u32) -> u32
+requires(count < MAX_SUSPEND_COUNT)
+ensures(result == count + 1u32)
+ensures(result > 0u32 && result <= MAX_SUSPEND_COUNT) {
+    return count + 1u32;
+}
+
+@max_stack(4096)
+pub fn resume_next_count(count: u32) -> u32
+ensures(result <= count)
+ensures(count != 0u32 || result == 0u32)
+ensures(count == 0u32 || result + 1u32 == count) {
+    if count == 0u32 {
+        return 0u32;
+    }
+    return count - 1u32;
+}
+
+@max_stack(4096)
+pub fn resume_transition(count: u32) -> WthResumeResult
+ensures(result.error == ERR_SUCCESS)
+ensures(result.prev_count == count)
+ensures(result.wake_now == (count == 1u32)) {
+    return WthResumeResult {
+        error: ERR_SUCCESS,
+        prev_count: count,
+        wake_now: count == 1u32,
+    };
+}
+
+@max_stack(4096)
+pub fn resume_clears_start_pending(start_pending: bool, next_count: u32) -> bool
+ensures(next_count != 0u32 || !result)
+ensures(next_count == 0u32 || result == start_pending) {
+    if next_count == 0u32 {
+        return false;
+    }
+    return start_pending;
+}
+
+@max_stack(4096)
+pub fn suspend_flag(count: u32) -> u32
+ensures(result <= 1u32)
+ensures((result != 0u32) == (count > 0u32)) {
+    if count > 0u32 {
+        return 1u32;
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn total_suspended_inc(cur: u32) -> u32
+ensures(result >= cur)
+ensures(cur >= (MAX_THREADS as u32) || result == cur + 1u32)
+ensures(cur < (MAX_THREADS as u32) || result == cur) {
+    if cur < (MAX_THREADS as u32) {
+        return cur + 1u32;
+    }
+    return cur;
+}
+
+@max_stack(4096)
+pub fn total_suspended_dec(cur: u32) -> u32
+ensures(result <= cur)
+ensures(cur == 0u32 || result + 1u32 == cur)
+ensures(cur != 0u32 || result == 0u32) {
+    if cur == 0u32 {
+        return 0u32;
+    }
+    return cur - 1u32;
+}
+
+@max_stack(4096)
+pub fn choose_park_rsp(current_rsp: u64, new_rsp: u64) -> u64
+ensures(new_rsp == 0u64 || result == new_rsp)
+ensures(new_rsp != 0u64 || result == current_rsp) {
+    if new_rsp != 0u64 {
+        return new_rsp;
+    }
+    return current_rsp;
+}
+
+@max_stack(4096)
+pub fn empty_snapshot() -> WthSnapshot
+ensures(!result.live)
+ensures(!result.parked)
+ensures(!result.start_pending)
+ensures(result.suspend_count == 0u32) {
+    return WthSnapshot {
+        live: false,
+        parked: false,
+        start_pending: false,
+        suspend_count: 0u32,
+        teb_va: 0u64,
+        stack_limit: 0u64,
+        stack_base: 0u64,
+        saved_rsp: 0u64,
+        saved_rip: 0u64,
+    };
+}
+
+@max_stack(4096)
+pub fn invalid_handle_resume() -> WthResumeResult
+ensures(result.error == ERR_INVALID_HANDLE)
+ensures(result.prev_count == 0u32)
+ensures(!result.wake_now) {
+    return WthResumeResult {
+        error: ERR_INVALID_HANDLE,
+        prev_count: 0u32,
+        wake_now: false,
+    };
+}

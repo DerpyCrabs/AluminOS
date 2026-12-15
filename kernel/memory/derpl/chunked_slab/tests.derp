@@ -1,0 +1,78 @@
+import lib.{ ChunkedSlab };
+import math.{ CHUNK_SIZE, MAX_CHUNKS, chunk_of, slot_of, compose_index, pack_tag, unpack_index, unpack_serial, tag_valid_shape, hash_home, hash_probe, hash_next_cap, hash_should_grow };
+
+struct Item {
+    a: u64 = 0u64,
+    b: u32 = 0u32,
+}
+
+@test
+fn test_math_roundtrip() {
+    for c in 0usize..16usize {
+        for s in 0usize..CHUNK_SIZE {
+            let idx = compose_index(c, s);
+            assert_eq(chunk_of(idx), c);
+            assert_eq(slot_of(idx), s);
+            let tag = pack_tag((idx as u64) + 1u64, idx);
+            assert(tag_valid_shape(tag));
+            assert_eq(unpack_index(tag), idx);
+            assert_eq(unpack_serial(tag), (idx as u64) + 1u64);
+        }
+    }
+    assert(!tag_valid_shape(0u64));
+    assert_eq(hash_next_cap(0usize), 64usize);
+    assert_eq(hash_next_cap(64usize), 128usize);
+    assert(hash_should_grow(0usize, 0usize));
+    assert(!hash_should_grow(40usize, 64usize));
+    assert(hash_should_grow(45usize, 64usize));
+    let h = hash_home(12345u64, 64usize);
+    assert(h < 64usize);
+    assert(hash_probe(h, 63usize, 64usize) < 64usize);
+}
+
+@test
+fn test_dynamic_growth_across_many_chunks() {
+    var slab = ChunkedSlab::[Item].new();
+    assert_eq(slab.len(), 0usize);
+    assert_eq(slab.chunk_count(), 0usize);
+
+    var tags = [0u64; 700];
+    for i in 0usize..700usize {
+        let t = slab.insert(Item { a: i as u64, b: (i * 3usize) as u32 });
+        assert(t != 0u64);
+        tags[i] = t;
+    }
+    assert_eq(slab.len(), 700usize);
+    assert_eq(slab.chunk_count(), 11usize);
+
+    for i in 0usize..700usize {
+        let got = slab.get(tags[i]);
+        assert(match got { Some(v) => v.a == (i as u64) && v.b == ((i * 3usize) as u32), None => false });
+    }
+
+    // Remove half and verify ABA rejection on slot reuse.
+    for i in 0usize..350usize {
+        let removed = slab.remove(tags[i]);
+        assert(match removed { Some(v) => v.a == (i as u64), None => false });
+        assert(!slab.contains(tags[i]));
+        assert(match slab.remove(tags[i]) { None => true, Some(_) => false });
+    }
+    assert_eq(slab.len(), 350usize);
+    assert_eq(slab.chunk_count(), 11usize);
+
+    // Re-insert 350 items: should reuse existing chunks without allocating chunk 12.
+    for i in 0usize..350usize {
+        let fresh = slab.insert(Item { a: (i as u64) + 10000u64, b: 99u32 });
+        assert(fresh != 0u64);
+        assert(fresh != tags[i]);
+        // Old handle MUST still fail ABA check!
+        assert(!slab.contains(tags[i]));
+        assert(match slab.get(fresh) { Some(v) => v.a == (i as u64) + 10000u64, None => false });
+    }
+    assert_eq(slab.len(), 700usize);
+    assert_eq(slab.chunk_count(), 11usize);
+
+    slab.clear_and_free();
+    assert_eq(slab.len(), 0usize);
+    assert_eq(slab.chunk_count(), 0usize);
+}

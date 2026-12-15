@@ -1,0 +1,173 @@
+pub const MAX_SCANS: usize = 256usize;
+pub const HANDLE_BASE: u64 = 0x6800_0000u64;
+pub const KIND_FIND: u32 = 1u32;
+pub const KIND_NT_DIR: u32 = 2u32;
+pub const MAX_GEN: u64 = 0x0000_FFFF_FFFF_FFFFu64;
+
+@repr(C)
+pub struct WdsOpenResult {
+    pub ok: bool = false,
+    pub handle: u64 = 0u64,
+    pub slot: u32 = 0u32,
+    pub reused: bool = false,
+}
+
+@repr(C)
+pub struct WdsCursor {
+    pub valid: bool = false,
+    pub slot: u32 = 0u32,
+    pub index: u32 = 0u32,
+    pub total: u32 = 0u32,
+    pub has_pattern: bool = false,
+    pub first_scan: bool = false,
+    pub kind: u32 = 0u32,
+}
+
+@repr(C)
+pub struct WdsCloseResult {
+    pub closed: bool = false,
+    pub slot: u32 = 0u32,
+}
+
+@max_stack(4096)
+pub fn sanitize_gen(raw: u64) -> u64
+ensures(result >= 1u64 && result <= MAX_GEN)
+ensures((raw < 1u64 || raw > MAX_GEN) || result == raw) {
+    if raw < 1u64 || raw > MAX_GEN {
+        return 1u64;
+    }
+    return raw;
+}
+
+@max_stack(4096)
+pub fn next_gen(gen: u64) -> u64
+requires(gen >= 1u64 && gen <= MAX_GEN)
+ensures(result >= 1u64 && result <= MAX_GEN)
+ensures(gen >= MAX_GEN || result == gen + 1u64)
+ensures(gen < MAX_GEN || result == 1u64) {
+    if gen < MAX_GEN {
+        return gen + 1u64;
+    }
+    return 1u64;
+}
+
+@max_stack(4096)
+pub fn encode_handle(slot: usize, gen: u64) -> u64
+requires(slot < MAX_SCANS && gen >= 1u64 && gen <= MAX_GEN)
+ensures(result >= HANDLE_BASE) {
+    let encoded_gen = gen << 12u64;
+    let encoded_slot = (slot as u64) << 2u64;
+    return HANDLE_BASE + (encoded_gen | encoded_slot);
+}
+
+@max_stack(4096)
+pub fn handle_is_well_formed(handle: u64) -> bool {
+    if handle < HANDLE_BASE {
+        return false;
+    }
+    let rel = handle - HANDLE_BASE;
+    if (rel & 0x3u64) != 0u64 {
+        return false;
+    }
+    if (rel & 0xC00u64) != 0u64 {
+        return false;
+    }
+    let gen = rel >> 12u64;
+    if gen < 1u64 || gen > MAX_GEN {
+        return false;
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn decode_slot(handle: u64) -> usize
+requires(handle >= HANDLE_BASE)
+ensures(result < MAX_SCANS) {
+    let rel = handle - HANDLE_BASE;
+    return ((rel >> 2u64) & 0xFFu64) as usize;
+}
+
+@max_stack(4096)
+pub fn decode_gen(handle: u64) -> u64
+requires(handle >= HANDLE_BASE) {
+    let rel = handle - HANDLE_BASE;
+    return rel >> 12u64;
+}
+
+@max_stack(4096)
+pub fn can_open_find(total_entries: u32, start_index: u32) -> bool
+ensures(result == (start_index <= total_entries)) {
+    return start_index <= total_entries;
+}
+
+@max_stack(4096)
+pub fn can_advance(current_index: u32, total: u32, next_index: u32) -> bool
+ensures(result == (next_index >= current_index && next_index <= total)) {
+    return next_index >= current_index && next_index <= total;
+}
+
+@max_stack(4096)
+pub fn active_count_inc(cur: u32) -> u32
+ensures(result >= cur)
+ensures(cur >= (MAX_SCANS as u32) || result == cur + 1u32)
+ensures(cur < (MAX_SCANS as u32) || result == cur) {
+    if cur < (MAX_SCANS as u32) {
+        return cur + 1u32;
+    }
+    return cur;
+}
+
+@max_stack(4096)
+pub fn active_count_dec(cur: u32) -> u32
+ensures(result <= cur)
+ensures(cur == 0u32 || result + 1u32 == cur)
+ensures(cur != 0u32 || result == 0u32) {
+    if cur == 0u32 {
+        return 0u32;
+    }
+    return cur - 1u32;
+}
+
+@max_stack(4096)
+pub fn empty_open_result() -> WdsOpenResult
+ensures(!result.ok)
+ensures(result.handle == 0u64)
+ensures(result.slot == 0u32)
+ensures(!result.reused) {
+    return WdsOpenResult {
+        ok: false,
+        handle: 0u64,
+        slot: 0u32,
+        reused: false,
+    };
+}
+
+@max_stack(4096)
+pub fn empty_cursor() -> WdsCursor
+ensures(!result.valid)
+ensures(result.slot == 0u32)
+ensures(result.index == 0u32)
+ensures(result.total == 0u32)
+ensures(!result.has_pattern)
+ensures(!result.first_scan)
+ensures(result.kind == 0u32) {
+    return WdsCursor {
+        valid: false,
+        slot: 0u32,
+        index: 0u32,
+        total: 0u32,
+        has_pattern: false,
+        first_scan: false,
+        kind: 0u32,
+    };
+}
+
+@max_stack(4096)
+pub fn empty_close_result() -> WdsCloseResult
+ensures(!result.closed)
+ensures(result.slot == 0u32) {
+    return WdsCloseResult {
+        closed: false,
+        slot: 0u32,
+    };
+}

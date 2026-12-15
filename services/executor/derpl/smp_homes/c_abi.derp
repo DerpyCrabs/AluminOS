@@ -1,5 +1,6 @@
 import std.kernel.sync.{ IrqLinearOrderedMutex };
-import transitions.{ CPUS, TASKS, TIMERS, WakeState, Key, generation, issue, may_park, publish, kick, deadline, minimum, withdraw, drained };
+import chunked_slab.lib.{ ChunkedSlab };
+import transitions.{ CPUS, TIMERS, WakeState, Key, generation, issue, may_park, publish, kick, deadline, minimum, withdraw, drained };
 
 pub const OK: u32 = 0u32;
 pub const STALE: u32 = 1u32;
@@ -34,7 +35,7 @@ struct Home {
     closing: bool,
     wake: WakeState,
     serial: u64,
-    tasks: [u64; TASKS],
+    tasks: ChunkedSlab[u8],
     floor: u64,
     keys: [Key; TIMERS],
     timers: [Slot; TIMERS],
@@ -43,7 +44,9 @@ struct Home {
 impl Home {
     // Required by the generic mutex. Static homes are never moved out.
     pub fn dispose(own self) requires(self.last == 0u64) {
-        let Home { owner, last: _, closing: _, wake: _, serial: _, tasks: _, floor: _, keys: _, timers } = move self;
+        let Home { owner, last: _, closing: _, wake: _, serial: _, tasks, floor: _, keys: _, timers } = move self;
+        var t_slab = tasks;
+        t_slab.clear_and_free();
         if let Owner.Online(h) = move owner { let HomeLease { generation: _ } = move h; }
         for item in move timers {
             if let Slot.Owned(t) = move item { let TimerLease { generation: _, ticket: _ } = move t; }
@@ -57,7 +60,7 @@ impl Bank {
     fn new() -> Bank {
         return Bank { lock: IrqLinearOrderedMutex::[Home, 1].new(Home {
                     owner: Owner.Offline, last: 0u64, closing: false, wake: WakeState { ..default },
-                    serial: 0u64, tasks: [0u64; TASKS], floor: 0u64, keys: [Key { ..default }; TIMERS], timers: [Slot.Free; TIMERS]
+                    serial: 0u64, tasks: ChunkedSlab::[u8].new(), floor: 0u64, keys: [Key { ..default }; TIMERS], timers: [Slot.Free; TIMERS]
                 }) };
     }
 }
@@ -116,15 +119,13 @@ fn signal(inout state: WakeState, inout r: HomeResult) {
 
 @max_stack(4096)
 fn retire(inout h: Home) -> u32 {
-    var tasks = 0usize;
+    let tasks = h.tasks.len();
     var timers = 0usize;
-    for i in 0usize..TASKS {
-        if h.tasks[i] != 0u64 { tasks = 1usize; break; }
-    }
     for i in 0usize..TIMERS {
         if let Slot.Owned(_) = h.timers[i] { timers = 1usize; break; }
     }
     if !drained(h.closing, h.wake.armed, tasks, timers) { return BUSY; }
+    h.tasks.clear_and_free();
     let slot = inout h.owner;
     match move slot {
         Owner.Offline => { slot = Owner.Offline; return STALE; },
@@ -139,19 +140,14 @@ fn retire(inout h: Home) -> u32 {
 @max_stack(4096)
 fn reserve(inout h: Home, inout r: HomeResult, timer: bool, now: u64, delay: u64) -> u32 {
     if h.closing { return CLOSED; }
+    if !timer {
+        let tag = h.tasks.insert(1u8);
+        if tag == 0u64 { return FULL; }
+        r.ticket = tag;
+        return OK;
+    }
     let id = issue(h.serial);
     if id == 0u64 { return RANGE; }
-    if !timer {
-        for i in 0usize..TASKS {
-            if h.tasks[i] == 0u64 {
-                h.tasks[i] = id;
-                h.serial = id;
-                r.ticket = id;
-                return OK;
-            }
-        }
-        return FULL;
-    }
     if delay > u64.MAX - now { return RANGE; }
     let due = deadline(now, delay);
     if due < h.floor { return RANGE; }
@@ -203,9 +199,7 @@ fn select_timer(inout h: Home, inout r: HomeResult, cancel: bool, peek: bool, ti
 @max_stack(4096)
 fn finish(inout h: Home, id: u64) -> u32 {
     if id == 0u64 { return STALE; }
-    for i in 0usize..TASKS {
-        if h.tasks[i] == id { h.tasks[i] = 0u64; return OK; }
-    }
+    if let Some(_) = h.tasks.remove(id) { return OK; }
     for i in 0usize..TIMERS {
         if h.keys[i].ticket != 0u64 { continue; }
         let slot = inout h.timers[i];

@@ -1,4 +1,4 @@
-pub const N: usize = 128usize;
+pub const N: usize = 1024usize;
 pub const PAGE: u64 = 4096u64;
 
 @max_stack(4096)

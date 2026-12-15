@@ -1,0 +1,558 @@
+import std.linux.thread.{ ThreadGroup };
+import model.{
+    MAX_SCANS, HANDLE_BASE, KIND_FIND, KIND_NT_DIR, MAX_GEN, sanitize_gen, next_gen,
+    encode_handle, handle_is_well_formed, decode_slot, decode_gen, can_open_find, can_advance,
+    active_count_inc, active_count_dec,
+};
+import c_abi.{
+    WDS_MAX_SCANS, WDS_HANDLE_BASE, WDS_KIND_FIND, WDS_KIND_NT_DIR, wds_open_find,
+    wds_open_or_restart_dir, wds_peek, wds_advance, wds_close, wds_close_owner, wds_active_count,
+    wds_reset,
+};
+
+@test
+@max_stack(4096)
+fn constants_and_model_helpers() can(Panic) {
+    assert_eq(WDS_MAX_SCANS, 256usize);
+    assert_eq(WDS_HANDLE_BASE, 0x6800_0000u64);
+    assert_eq(WDS_KIND_FIND, 1u32);
+    assert_eq(WDS_KIND_NT_DIR, 2u32);
+
+    assert_eq(sanitize_gen(0u64), 1u64);
+    assert_eq(sanitize_gen(1u64), 1u64);
+    assert_eq(sanitize_gen(42u64), 42u64);
+    assert_eq(sanitize_gen(MAX_GEN), MAX_GEN);
+    assert_eq(sanitize_gen(MAX_GEN + 1u64), 1u64);
+
+    assert_eq(next_gen(1u64), 2u64);
+    assert_eq(next_gen(99u64), 100u64);
+    assert_eq(next_gen(MAX_GEN), 1u64);
+
+    let h0 = encode_handle(0usize, 1u64);
+    assert_eq(h0, HANDLE_BASE + (1u64 << 12u64));
+    assert(handle_is_well_formed(h0));
+    assert_eq(decode_slot(h0), 0usize);
+    assert_eq(decode_gen(h0), 1u64);
+
+    let h255 = encode_handle(255usize, 42u64);
+    assert_eq(h255, HANDLE_BASE + ((42u64 << 12u64) | (255u64 << 2u64)));
+    assert(handle_is_well_formed(h255));
+    assert_eq(decode_slot(h255), 255usize);
+    assert_eq(decode_gen(h255), 42u64);
+
+    let hmax = encode_handle(137usize, MAX_GEN);
+    assert(handle_is_well_formed(hmax));
+    assert_eq(decode_slot(hmax), 137usize);
+    assert_eq(decode_gen(hmax), MAX_GEN);
+
+    // Malformed handles must fail validation.
+    assert(!handle_is_well_formed(0u64));
+    assert(!handle_is_well_formed(HANDLE_BASE - 1u64));
+    assert(!handle_is_well_formed(HANDLE_BASE));
+    assert(!handle_is_well_formed(HANDLE_BASE | (5u64 << 2u64)));
+    assert(!handle_is_well_formed(h0 | 1u64));
+    assert(!handle_is_well_formed(h0 | 2u64));
+    assert(!handle_is_well_formed(h0 | 3u64));
+    assert(!handle_is_well_formed(h0 | 0x400u64));
+    assert(!handle_is_well_formed(h0 | 0x800u64));
+    assert(!handle_is_well_formed(0xFFFF_FFFF_FFFF_FFFFu64));
+
+    assert(can_open_find(0u32, 0u32));
+    assert(can_open_find(10u32, 0u32));
+    assert(can_open_find(10u32, 10u32));
+    assert(!can_open_find(10u32, 11u32));
+    assert(!can_open_find(0u32, 1u32));
+
+    assert(can_advance(0u32, 0u32, 0u32));
+    assert(can_advance(2u32, 5u32, 2u32));
+    assert(can_advance(2u32, 5u32, 5u32));
+    assert(!can_advance(2u32, 5u32, 1u32));
+    assert(!can_advance(2u32, 5u32, 6u32));
+
+    assert_eq(active_count_inc(0u32), 1u32);
+    assert_eq(active_count_inc(256u32), 256u32);
+    assert_eq(active_count_dec(0u32), 0u32);
+    assert_eq(active_count_dec(4u32), 3u32);
+}
+
+@test
+@max_stack(4096)
+fn find_lifecycle_bounds_and_stale_rejection() can(LockLevel <= 1, Panic) {
+    wds_reset();
+    assert_eq(wds_active_count(), 0u32);
+
+    // Reject start_index > total_entries.
+    let bad0 = wds_open_find(0u32, 1u32, false);
+    assert(!bad0.ok);
+    assert_eq(bad0.handle, 0u64);
+    assert_eq(bad0.slot, 0u32);
+    assert(!bad0.reused);
+    assert(!wds_open_find(5u32, 6u32, true).ok);
+    assert_eq(wds_active_count(), 0u32);
+
+    // Empty directory (total=0, start=0) is valid.
+    let empty = wds_open_find(0u32, 0u32, false);
+    assert(empty.ok);
+    assert(!empty.reused);
+    assert_eq(wds_active_count(), 1u32);
+    let ce = wds_peek(empty.handle);
+    assert(ce.valid);
+    assert_eq(ce.slot, empty.slot);
+    assert_eq(ce.index, 0u32);
+    assert_eq(ce.total, 0u32);
+    assert(!ce.has_pattern);
+    assert(ce.first_scan);
+    assert_eq(ce.kind, WDS_KIND_FIND);
+    assert(!wds_advance(empty.handle, 1u32));
+    assert(wds_peek(empty.handle).first_scan);
+    assert(wds_advance(empty.handle, 0u32));
+    assert(!wds_peek(empty.handle).first_scan);
+    let close_empty = wds_close(empty.handle);
+    assert(close_empty.closed);
+    assert_eq(close_empty.slot, empty.slot);
+    assert_eq(wds_active_count(), 0u32);
+
+    // Normal Win32 FindFirstFile scan starting at index 1 of 5.
+    let r1 = wds_open_find(5u32, 1u32, true);
+    assert(r1.ok);
+    assert(!r1.reused);
+    assert_eq(r1.slot, 0u32);
+    assert_eq(wds_active_count(), 1u32);
+
+    let c1 = wds_peek(r1.handle);
+    assert(c1.valid);
+    assert_eq(c1.slot, 0u32);
+    assert_eq(c1.index, 1u32);
+    assert_eq(c1.total, 5u32);
+    assert(c1.has_pattern);
+    assert(c1.first_scan);
+    assert_eq(c1.kind, WDS_KIND_FIND);
+
+    // Bounds checks: backward and past-end advances rejected without mutating state.
+    assert(!wds_advance(r1.handle, 0u32));
+    assert(!wds_advance(r1.handle, 6u32));
+    let c1_after_bad = wds_peek(r1.handle);
+    assert_eq(c1_after_bad.index, 1u32);
+    assert(c1_after_bad.first_scan);
+
+    // Valid monotonic advances.
+    assert(wds_advance(r1.handle, 3u32));
+    let c2 = wds_peek(r1.handle);
+    assert(c2.valid);
+    assert_eq(c2.index, 3u32);
+    assert(!c2.first_scan);
+    assert(!wds_advance(r1.handle, 2u32));
+    assert(wds_advance(r1.handle, 5u32));
+    assert_eq(wds_peek(r1.handle).index, 5u32);
+    assert(!wds_advance(r1.handle, 6u32));
+
+    // Close and verify stale handle rejection.
+    let cl1 = wds_close(r1.handle);
+    assert(cl1.closed);
+    assert_eq(cl1.slot, 0u32);
+    assert_eq(wds_active_count(), 0u32);
+    assert(!wds_close(r1.handle).closed);
+    assert(!wds_peek(r1.handle).valid);
+    assert(!wds_advance(r1.handle, 5u32));
+
+    // Reuse slot 0: generation must bump and stale handle must still be rejected.
+    let r2 = wds_open_find(8u32, 8u32, false);
+    assert(r2.ok);
+    assert_eq(r2.slot, 0u32);
+    assert(r2.handle != r1.handle);
+    assert(decode_gen(r2.handle) > decode_gen(r1.handle));
+    assert(!wds_peek(r1.handle).valid);
+    assert(!wds_advance(r1.handle, 8u32));
+    assert(!wds_close(r1.handle).closed);
+
+    let c_r2 = wds_peek(r2.handle);
+    assert(c_r2.valid);
+    assert_eq(c_r2.index, 8u32);
+    assert_eq(c_r2.total, 8u32);
+    assert(wds_close(r2.handle).closed);
+    assert_eq(wds_active_count(), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn nt_dir_open_continue_restart_and_owner_close() can(LockLevel <= 1, Panic) {
+    wds_reset();
+
+    // owner_handle == 0 is always rejected.
+    assert(!wds_open_or_restart_dir(0u64, 10u32, true, false).ok);
+    assert(!wds_open_or_restart_dir(0u64, 10u32, true, true).ok);
+    assert(!wds_close_owner(0u64).closed);
+    assert_eq(wds_active_count(), 0u32);
+
+    let owner = 0x1004u64;
+    let d1 = wds_open_or_restart_dir(owner, 12u32, true, false);
+    assert(d1.ok);
+    assert(!d1.reused);
+    assert_eq(wds_active_count(), 1u32);
+
+    let c0 = wds_peek(d1.handle);
+    assert(c0.valid);
+    assert_eq(c0.slot, d1.slot);
+    assert_eq(c0.index, 0u32);
+    assert_eq(c0.total, 12u32);
+    assert(c0.has_pattern);
+    assert(c0.first_scan);
+    assert_eq(c0.kind, WDS_KIND_NT_DIR);
+
+    // Advance cursor midway.
+    assert(wds_advance(d1.handle, 4u32));
+    let c1 = wds_peek(d1.handle);
+    assert_eq(c1.index, 4u32);
+    assert(!c1.first_scan);
+
+    // Continue (restart = false): reuses handle/slot and preserves existing state.
+    let d_cont = wds_open_or_restart_dir(owner, 99u32, false, false);
+    assert(d_cont.ok);
+    assert(d_cont.reused);
+    assert_eq(d_cont.handle, d1.handle);
+    assert_eq(d_cont.slot, d1.slot);
+    assert_eq(wds_active_count(), 1u32);
+    let c_cont = wds_peek(d_cont.handle);
+    assert(c_cont.valid);
+    assert_eq(c_cont.index, 4u32);
+    assert_eq(c_cont.total, 12u32);
+    assert(c_cont.has_pattern);
+    assert(!c_cont.first_scan);
+    assert_eq(c_cont.kind, WDS_KIND_NT_DIR);
+
+    // Restart (restart = true): keeps same handle/slot, resets index/total/has_pattern/first_scan.
+    let d_restart = wds_open_or_restart_dir(owner, 7u32, false, true);
+    assert(d_restart.ok);
+    assert(d_restart.reused);
+    assert_eq(d_restart.handle, d1.handle);
+    assert_eq(d_restart.slot, d1.slot);
+    assert_eq(wds_active_count(), 1u32);
+    let c_restart = wds_peek(d_restart.handle);
+    assert(c_restart.valid);
+    assert_eq(c_restart.index, 0u32);
+    assert_eq(c_restart.total, 7u32);
+    assert(!c_restart.has_pattern);
+    assert(c_restart.first_scan);
+    assert_eq(c_restart.kind, WDS_KIND_NT_DIR);
+
+    // Bounds now obey restarted total (7).
+    assert(!wds_advance(d_restart.handle, 8u32));
+    assert(wds_advance(d_restart.handle, 7u32));
+    assert_eq(wds_peek(d_restart.handle).index, 7u32);
+
+    // Owner close retires the scan and invalidates its handle.
+    let co = wds_close_owner(owner);
+    assert(co.closed);
+    assert_eq(co.slot, d1.slot);
+    assert_eq(wds_active_count(), 0u32);
+    assert(!wds_close_owner(owner).closed);
+    assert(!wds_peek(d1.handle).valid);
+    assert(!wds_advance(d1.handle, 7u32));
+    assert(!wds_close(d1.handle).closed);
+
+    // Opening same owner again allocates fresh generation (reused = false).
+    let d2 = wds_open_or_restart_dir(owner, 3u32, true, false);
+    assert(d2.ok);
+    assert(!d2.reused);
+    assert_eq(d2.slot, d1.slot);
+    assert(d2.handle != d1.handle);
+    assert(decode_gen(d2.handle) > decode_gen(d1.handle));
+    assert(!wds_peek(d1.handle).valid);
+    assert(wds_peek(d2.handle).valid);
+    assert(wds_close_owner(owner).closed);
+    assert_eq(wds_active_count(), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn find_and_nt_dir_coexistence() can(LockLevel <= 1, Panic) {
+    wds_reset();
+
+    let f1 = wds_open_find(10u32, 0u32, true);
+    let d1 = wds_open_or_restart_dir(0x2000u64, 20u32, false, false);
+    let f2 = wds_open_find(30u32, 2u32, false);
+    let d2 = wds_open_or_restart_dir(0x2004u64, 40u32, true, true);
+    assert(f1.ok && d1.ok && f2.ok && d2.ok);
+    assert_eq(wds_active_count(), 4u32);
+
+    // wds_close_owner(0) must never close FIND scans (whose internal owner_key is 0).
+    assert(!wds_close_owner(0u64).closed);
+    assert_eq(wds_active_count(), 4u32);
+    assert(wds_peek(f1.handle).valid);
+    assert(wds_peek(f2.handle).valid);
+
+    // Closing owner 0x2000 closes only d1.
+    let cl_d1 = wds_close_owner(0x2000u64);
+    assert(cl_d1.closed);
+    assert_eq(cl_d1.slot, d1.slot);
+    assert_eq(wds_active_count(), 3u32);
+    assert(!wds_peek(d1.handle).valid);
+    assert_eq(wds_peek(f1.handle).kind, WDS_KIND_FIND);
+    assert_eq(wds_peek(f2.handle).kind, WDS_KIND_FIND);
+    assert_eq(wds_peek(d2.handle).kind, WDS_KIND_NT_DIR);
+
+    // Direct wds_close also works on NT_DIR scans; subsequent close_owner returns false.
+    let cl_d2 = wds_close(d2.handle);
+    assert(cl_d2.closed);
+    assert_eq(cl_d2.slot, d2.slot);
+    assert(!wds_close_owner(0x2004u64).closed);
+    assert_eq(wds_active_count(), 2u32);
+
+    assert(wds_close(f1.handle).closed);
+    assert(wds_close(f2.handle).closed);
+    assert_eq(wds_active_count(), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn generation_monotonicity_across_close_and_reset() can(LockLevel <= 1, Panic) {
+    wds_reset();
+
+    var prev_gen = 0u64;
+    var prev_handle = 0u64;
+
+    // Cycle slot 0 through close, close_owner, and reset.
+    for round in 0u32..12u32 {
+        let mode = round % 3u32;
+        var h = 0u64;
+        var slot = 0u32;
+        if mode == 0u32 {
+            let r = wds_open_find(4u32, 0u32, false);
+            assert(r.ok);
+            h = r.handle;
+            slot = r.slot;
+        } else {
+            let r = wds_open_or_restart_dir(0x3000u64 + (round as u64), 4u32, true, false);
+            assert(r.ok);
+            h = r.handle;
+            slot = r.slot;
+        }
+        assert_eq(slot, 0u32);
+        assert(handle_is_well_formed(h));
+        let gen = decode_gen(h);
+        assert(gen >= 1u64);
+        assert_eq(h, WDS_HANDLE_BASE + ((gen << 12u64) | ((slot as u64) << 2u64)));
+        if round > 0u32 {
+            assert(gen > prev_gen);
+            assert(h != prev_handle);
+            assert(!wds_peek(prev_handle).valid);
+            assert(!wds_advance(prev_handle, 1u32));
+            assert(!wds_close(prev_handle).closed);
+        }
+        prev_gen = gen;
+        prev_handle = h;
+
+        if mode == 0u32 {
+            assert(wds_close(h).closed);
+        } else if mode == 1u32 {
+            assert(wds_close_owner(0x3000u64 + (round as u64)).closed);
+        } else {
+            wds_reset();
+        }
+        assert_eq(wds_active_count(), 0u32);
+        assert(!wds_peek(h).valid);
+    }
+}
+
+@test
+@max_stack(4096)
+fn full_capacity_256_and_reuse() can(LockLevel <= 1, Panic) {
+    wds_reset();
+
+    var handles: [u64; MAX_SCANS] = [0u64; MAX_SCANS];
+    for i in 0usize..MAX_SCANS {
+        if i < 128usize {
+            let r = wds_open_find((i as u32) + 1u32, 0u32, (i % 2usize) == 0usize);
+            assert(r.ok);
+            assert(!r.reused);
+            assert_eq(r.slot, i as u32);
+            handles[i] = r.handle;
+        } else {
+            let owner = 0x5000u64 + (i as u64);
+            let r = wds_open_or_restart_dir(owner, (i as u32) + 1u32, true, false);
+            assert(r.ok);
+            assert(!r.reused);
+            assert_eq(r.slot, i as u32);
+            handles[i] = r.handle;
+        }
+    }
+    assert_eq(wds_active_count(), 256u32);
+
+    // 257th allocation must fail for both FIND and new NT_DIR.
+    assert(!wds_open_find(5u32, 0u32, false).ok);
+    assert(!wds_open_or_restart_dir(0x9999u64, 5u32, false, false).ok);
+    assert_eq(wds_active_count(), 256u32);
+
+    // Existing NT_DIR owner still succeeds at full capacity (continue and restart).
+    let existing_owner = 0x5000u64 + 200u64;
+    assert(wds_advance(handles[200usize], 50u32));
+    let cont_full = wds_open_or_restart_dir(existing_owner, 10u32, false, false);
+    assert(cont_full.ok);
+    assert(cont_full.reused);
+    assert_eq(cont_full.handle, handles[200usize]);
+    assert_eq(cont_full.slot, 200u32);
+    assert_eq(wds_peek(handles[200usize]).index, 50u32);
+
+    let restart_full = wds_open_or_restart_dir(existing_owner, 10u32, false, true);
+    assert(restart_full.ok);
+    assert(restart_full.reused);
+    assert_eq(restart_full.handle, handles[200usize]);
+    assert_eq(wds_peek(handles[200usize]).index, 0u32);
+    assert_eq(wds_peek(handles[200usize]).total, 10u32);
+
+    // Free slot 100 (FIND) and slot 200 (NT_DIR via close_owner), then reuse both.
+    let old_100 = handles[100usize];
+    let old_200 = handles[200usize];
+    let cl_100 = wds_close(old_100);
+    assert(cl_100.closed);
+    assert_eq(cl_100.slot, 100u32);
+    let cl_200 = wds_close_owner(existing_owner);
+    assert(cl_200.closed);
+    assert_eq(cl_200.slot, 200u32);
+    assert_eq(wds_active_count(), 254u32);
+
+    let new_100 = wds_open_find(77u32, 3u32, true);
+    assert(new_100.ok);
+    assert_eq(new_100.slot, 100u32);
+    assert(new_100.handle != old_100);
+    assert(decode_gen(new_100.handle) > decode_gen(old_100));
+
+    let new_200 = wds_open_or_restart_dir(0x9999u64, 88u32, false, false);
+    assert(new_200.ok);
+    assert(!new_200.reused);
+    assert_eq(new_200.slot, 200u32);
+    assert(new_200.handle != old_200);
+    assert(decode_gen(new_200.handle) > decode_gen(old_200));
+    assert_eq(wds_active_count(), 256u32);
+
+    // Old handles remain rejected.
+    assert(!wds_peek(old_100).valid);
+    assert(!wds_peek(old_200).valid);
+    assert(!wds_close(old_100).closed);
+    assert(!wds_close(old_200).closed);
+
+    wds_reset();
+    assert_eq(wds_active_count(), 0u32);
+    assert(!wds_peek(new_100.handle).valid);
+    assert(!wds_peek(new_200.handle).valid);
+    assert(!wds_peek(handles[0usize]).valid);
+    assert(!wds_peek(handles[255usize]).valid);
+}
+
+@test
+@max_stack(4096)
+fn malformed_handles_rejected() can(LockLevel <= 1, Panic) {
+    wds_reset();
+    let live = wds_open_find(10u32, 2u32, true);
+    assert(live.ok);
+
+    let bad_handles: [u64; 9] = [
+        0u64,
+        WDS_HANDLE_BASE - 1u64,
+        WDS_HANDLE_BASE,
+        live.handle | 1u64,
+        live.handle | 2u64,
+        live.handle | 3u64,
+        live.handle | 0x400u64,
+        live.handle | 0x800u64,
+        0xFFFF_FFFF_FFFF_FFFFu64,
+    ];
+    for i in 0usize..9usize {
+        let h = bad_handles[i];
+        assert(!wds_peek(h).valid);
+        assert(!wds_advance(h, 3u32));
+        assert(!wds_close(h).closed);
+    }
+
+    // Live scan remained completely untouched.
+    let c = wds_peek(live.handle);
+    assert(c.valid);
+    assert_eq(c.index, 2u32);
+    assert(c.first_scan);
+    assert_eq(wds_active_count(), 1u32);
+    assert(wds_close(live.handle).closed);
+}
+
+static STRESS_ERRORS: AtomicU32 = AtomicU32.new(0u32);
+static STRESS_DONE: AtomicU32 = AtomicU32.new(0u32);
+
+struct WorkerArg {
+    worker_id: u32,
+}
+
+@max_stack(4096)
+fn stress_worker(own arg: WorkerArg) can(LockLevel <= 1) {
+    let wid = arg.worker_id;
+    let owner_base = 0x10000u64 + ((wid as u64) + 1u64) * 0x1000u64;
+    for round in 0u32..40u32 {
+        // Exercise FIND lifecycle.
+        let rf = wds_open_find(10u32, 1u32, true);
+        if !rf.ok || rf.reused {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            continue;
+        }
+        let cf = wds_peek(rf.handle);
+        if !cf.valid || cf.kind != WDS_KIND_FIND || cf.index != 1u32 || !cf.first_scan {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if !wds_advance(rf.handle, 5u32) || wds_advance(rf.handle, 4u32) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        let clf = wds_close(rf.handle);
+        if !clf.closed || clf.slot != rf.slot || wds_peek(rf.handle).valid {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+
+        // Exercise NT_DIR open, advance, continue, restart, and close_owner.
+        let owner = owner_base + (round as u64);
+        let rd = wds_open_or_restart_dir(owner, 16u32, false, false);
+        if !rd.ok || rd.reused {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            continue;
+        }
+        if !wds_advance(rd.handle, 6u32) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        let rd_cont = wds_open_or_restart_dir(owner, 99u32, true, false);
+        if !rd_cont.ok || !rd_cont.reused || rd_cont.handle != rd.handle {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        let cd_cont = wds_peek(rd.handle);
+        if !cd_cont.valid || cd_cont.index != 6u32 || cd_cont.total != 16u32 || cd_cont.first_scan {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        let rd_rst = wds_open_or_restart_dir(owner, 8u32, true, true);
+        if !rd_rst.ok || !rd_rst.reused || rd_rst.handle != rd.handle {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        let cd_rst = wds_peek(rd.handle);
+        if !cd_rst.valid || cd_rst.index != 0u32 || cd_rst.total != 8u32 || !cd_rst.has_pattern || !cd_rst.first_scan {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        let cld = wds_close_owner(owner);
+        if !cld.closed || cld.slot != rd.slot || wds_peek(rd.handle).valid {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+    }
+    let _ = STRESS_DONE.fetch_add(1u32, Ordering.AcqRel);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_scan_stress() can(LockLevel <= 1, Panic, Alloc, Block) {
+    wds_reset();
+    STRESS_ERRORS.store(0u32, Ordering.Release);
+    STRESS_DONE.store(0u32, Ordering.Release);
+
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        match group.start::[WorkerArg](WorkerArg { worker_id: i }, stress_worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(STRESS_DONE.load(Ordering.Acquire), 4u32);
+    assert_eq(STRESS_ERRORS.load(Ordering.Acquire), 0u32);
+    assert_eq(wds_active_count(), 0u32);
+}

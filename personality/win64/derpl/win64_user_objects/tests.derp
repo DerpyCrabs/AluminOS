@@ -1,10 +1,15 @@
 import c_abi.{
-    WUO_CREATE_DESKTOP, WUO_DESKTOP_ALL, WUO_HANDLE_BASE, WUO_MAX_HANDLES, WUO_MAX_OBJECTS,
-    WUO_MAX_TIMERS, WUO_READ_CONTROL, WUO_SESSION_STATION_ACCESS, WUO_STATION_ALL, WUO_WRITE_DAC,
-    WUO_WRITE_OWNER, wuo_check_access, wuo_close, wuo_commit_create, wuo_expand_access,
-    wuo_probe_create, wuo_query_handle, wuo_reset, wuo_retire_process, wuo_select, wuo_station,
-    wut_due_status, wut_has_active, wut_kill_timer, wut_peek_due, wut_reset, wut_retire_timers,
-    wut_set_timer,
+    WMM_MAX_TIMERS, WUE_ACCEL_BASE, WUE_MAX_ACCELS, WUE_MAX_AFFINITY, WUE_MAX_CLIP_LISTENERS,
+    WUE_MAX_CREDS, WUE_MAX_HOTKEYS, WUO_CREATE_DESKTOP, WUO_DESKTOP_ALL, WUO_HANDLE_BASE,
+    WUO_MAX_HANDLES, WUO_MAX_OBJECTS, WUO_MAX_TIMERS, WUO_READ_CONTROL,
+    WUO_SESSION_STATION_ACCESS, WUO_STATION_ALL, WUO_WRITE_DAC, WUO_WRITE_OWNER, wmm_begin_period,
+    wmm_end_period, wmm_kill_event, wmm_min_period, wmm_poll_due, wmm_reset, wmm_set_event,
+    wue_accel_create, wue_accel_destroy, wue_accel_valid, wue_affinity_get, wue_affinity_remove,
+    wue_affinity_set, wue_clip_add, wue_clip_has, wue_clip_remove, wue_cred_delete, wue_cred_find,
+    wue_cred_write, wue_hotkey_register, wue_hotkey_retire_pid, wue_hotkey_unregister, wue_reset,
+    wuo_check_access, wuo_close, wuo_commit_create, wuo_expand_access, wuo_probe_create,
+    wuo_query_handle, wuo_reset, wuo_retire_process, wuo_select, wuo_station, wut_due_status,
+    wut_has_active, wut_kill_timer, wut_peek_due, wut_reset, wut_retire_timers, wut_set_timer,
 };
 import std.linux.thread.{ ThreadGroup };
 
@@ -14,6 +19,8 @@ const WINSTA0: u64 = 0x51000001u64;
 fn reset_all() can(LockLevel <= 2) {
     wut_reset();
     wuo_reset();
+    wmm_reset();
+    wue_reset();
 }
 
 @test
@@ -391,5 +398,418 @@ fn concurrent_user_objects_and_timers_stress() can(LockLevel <= 2, Block, Alloc,
     assert((move group).join_all() == Ok(()));
     assert(!BAD.load(Ordering.Acquire));
     assert(!wut_has_active());
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn wmm_period_refcounts_bounds_and_min() can(LockLevel <= 2, Panic) {
+    reset_all();
+    assert_eq(wmm_min_period(), 0u32);
+
+    // Out-of-range periods are rejected with TIMERR_NOCANDO (97).
+    assert_eq(wmm_begin_period(0u32), 97u32);
+    assert_eq(wmm_begin_period(1001u32), 97u32);
+    assert_eq(wmm_begin_period(u32.MAX), 97u32);
+    assert_eq(wmm_end_period(0u32), 97u32);
+    assert_eq(wmm_end_period(1001u32), 97u32);
+    assert_eq(wmm_end_period(1u32), 97u32);
+    assert_eq(wmm_min_period(), 0u32);
+
+    // Nested refcounts and minimum tracking across valid boundary and middle values.
+    assert_eq(wmm_begin_period(1000u32), 0u32);
+    assert_eq(wmm_min_period(), 1000u32);
+    assert_eq(wmm_begin_period(10u32), 0u32);
+    assert_eq(wmm_begin_period(10u32), 0u32);
+    assert_eq(wmm_min_period(), 10u32);
+    assert_eq(wmm_begin_period(1u32), 0u32);
+    assert_eq(wmm_begin_period(1u32), 0u32);
+    assert_eq(wmm_min_period(), 1u32);
+
+    assert_eq(wmm_end_period(1u32), 0u32);
+    assert_eq(wmm_min_period(), 1u32);
+    assert_eq(wmm_end_period(1u32), 0u32);
+    assert_eq(wmm_min_period(), 10u32);
+    assert_eq(wmm_end_period(1u32), 97u32);
+
+    assert_eq(wmm_end_period(10u32), 0u32);
+    assert_eq(wmm_min_period(), 10u32);
+    assert_eq(wmm_end_period(10u32), 0u32);
+    assert_eq(wmm_min_period(), 1000u32);
+    assert_eq(wmm_end_period(1000u32), 0u32);
+    assert_eq(wmm_min_period(), 0u32);
+    assert_eq(wmm_end_period(1000u32), 97u32);
+
+    // Capacity: 32 distinct periods allowed; 33rd fails, existing refcount still increments.
+    for i in 1u32..33u32 {
+        assert_eq(wmm_begin_period(i), 0u32);
+    }
+    assert_eq(wmm_min_period(), 1u32);
+    assert_eq(wmm_begin_period(33u32), 97u32);
+    assert_eq(wmm_begin_period(1u32), 0u32);
+    assert_eq(wmm_end_period(16u32), 0u32);
+    assert_eq(wmm_begin_period(33u32), 0u32);
+    wmm_reset();
+    assert_eq(wmm_min_period(), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn wmm_events_oneshot_periodic_earliest_and_capacity() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Validation rejections.
+    assert_eq(wmm_set_event(0u32, 1u32, 0x100u64, 1u64, 0u32, 0u64), 0u32);
+    assert_eq(wmm_set_event(1000001u32, 1u32, 0x100u64, 1u64, 0u32, 0u64), 0u32);
+    assert_eq(wmm_set_event(10u32, 1u32, 0u64, 1u64, 0u32, 0u64), 0u32);
+    assert_eq(wmm_kill_event(0u32), 97u32);
+    assert_eq(wmm_kill_event(999u32), 97u32);
+    assert(!wmm_poll_due(0u64).fired);
+
+    // Max valid delay boundary (1_000_000 ms).
+    let max_id = wmm_set_event(1000000u32, 0u32, 0x900u64, 0u64, 0u32, 0u64);
+    assert(max_id != 0u32);
+    assert_eq(wmm_kill_event(max_id), 0u32);
+    assert_eq(wmm_kill_event(max_id), 97u32);
+
+    // Schedule out-of-order due times: A (30ms oneshot), B (10ms periodic), C (20ms oneshot).
+    let id_a = wmm_set_event(30u32, 1u32, 0x111u64, 10u64, 0u32, 1000u64);
+    let id_b = wmm_set_event(10u32, 1u32, 0x222u64, 20u64, 1u32, 1000u64);
+    let id_c = wmm_set_event(20u32, 1u32, 0x333u64, 30u64, 0u32, 1000u64);
+    assert(id_a > 0u32 && id_b > id_a && id_c > id_b);
+
+    // Not due just before B's deadline.
+    assert(!wmm_poll_due(10000999u64).fired);
+
+    // At 35ms all three are due; poll must return earliest due first: B, then C, then A.
+    let e1 = wmm_poll_due(35000000u64);
+    assert(e1.fired);
+    assert_eq(e1.id, id_b);
+    assert_eq(e1.cb, 0x222u64);
+    assert_eq(e1.user, 20u64);
+    assert_eq(e1.flags, 1u32);
+
+    let e2 = wmm_poll_due(35000000u64);
+    assert(e2.fired);
+    assert_eq(e2.id, id_c);
+    assert_eq(e2.cb, 0x333u64);
+    assert_eq(e2.user, 30u64);
+    assert_eq(e2.flags, 0u32);
+
+    let e3 = wmm_poll_due(35000000u64);
+    assert(e3.fired);
+    assert_eq(e3.id, id_a);
+    assert_eq(e3.cb, 0x111u64);
+    assert_eq(e3.user, 10u64);
+    assert_eq(e3.flags, 0u32);
+
+    // None left due at 35ms; oneshots A and C are already deactivated.
+    assert(!wmm_poll_due(35000000u64).fired);
+    assert_eq(wmm_kill_event(id_a), 97u32);
+    assert_eq(wmm_kill_event(id_c), 97u32);
+
+    // Periodic B rescheduled to 35_000_000 + 10_000_000 = 45_000_000.
+    assert(!wmm_poll_due(44999999u64).fired);
+    let e4 = wmm_poll_due(45000000u64);
+    assert(e4.fired && e4.id == id_b);
+    assert_eq(wmm_kill_event(id_b), 0u32);
+    assert(!wmm_poll_due(100000000u64).fired);
+
+    // Saturating next_due_ns near u64.MAX.
+    let sat_id = wmm_set_event(10u32, 1u32, 0x444u64, 40u64, 1u32, u64.MAX - 50u64);
+    assert(sat_id != 0u32);
+    assert(!wmm_poll_due(u64.MAX - 1u64).fired);
+    let esat = wmm_poll_due(u64.MAX);
+    assert(esat.fired && esat.id == sat_id);
+    assert_eq(wmm_kill_event(sat_id), 0u32);
+
+    // Capacity: WMM_MAX_TIMERS (64) active timers.
+    var prev_id = sat_id;
+    var first_cap_id = 0u32;
+    for i in 0usize..WMM_MAX_TIMERS {
+        let tid = wmm_set_event(50u32, 1u32, 0x500u64 + (i as u64), i as u64, 1u32, 0u64);
+        assert(tid > prev_id);
+        if i == 0usize {
+            first_cap_id = tid;
+        }
+        prev_id = tid;
+    }
+    assert_eq(wmm_set_event(50u32, 1u32, 0x999u64, 0u64, 0u32, 0u64), 0u32);
+    assert_eq(wmm_kill_event(first_cap_id), 0u32);
+    let reused = wmm_set_event(50u32, 1u32, 0x999u64, 0u64, 0u32, 0u64);
+    assert(reused > prev_id);
+    wmm_reset();
+    assert(!wmm_poll_due(u64.MAX).fired);
+}
+
+@test
+@max_stack(4096)
+fn wue_accelerators_lifecycle_and_capacity() can(LockLevel <= 2, Panic) {
+    reset_all();
+    assert(!wue_accel_valid(0u64));
+    assert(!wue_accel_destroy(0u64));
+    assert(!wue_accel_valid(WUE_ACCEL_BASE));
+
+    let h0 = wue_accel_create(0u32);
+    let h1 = wue_accel_create(8u32);
+    assert(h0 >= WUE_ACCEL_BASE);
+    assert(h1 >= WUE_ACCEL_BASE && h1 != h0);
+    assert(wue_accel_valid(h0));
+    assert(wue_accel_valid(h1));
+
+    // Destroy invalidates handle and bumps generation on slot reuse.
+    assert(wue_accel_destroy(h0));
+    assert(!wue_accel_destroy(h0));
+    assert(!wue_accel_valid(h0));
+    let h0_next = wue_accel_create(4u32);
+    assert(h0_next >= WUE_ACCEL_BASE && h0_next != h0 && h0_next != h1);
+    assert(!wue_accel_valid(h0));
+    assert(wue_accel_valid(h0_next));
+
+    // Fill remaining capacity up to WUE_MAX_ACCELS.
+    wue_reset();
+    assert(!wue_accel_valid(h1));
+    assert(!wue_accel_valid(h0_next));
+    var first_h = 0u64;
+    for i in 0usize..WUE_MAX_ACCELS {
+        let h = wue_accel_create(i as u32);
+        assert(h >= WUE_ACCEL_BASE);
+        assert(wue_accel_valid(h));
+        if i == 0usize {
+            first_h = h;
+        }
+    }
+    assert_eq(wue_accel_create(1u32), 0u64);
+    assert(wue_accel_destroy(first_h));
+    let replacement = wue_accel_create(1u32);
+    assert(replacement >= WUE_ACCEL_BASE && replacement != first_h);
+    assert(!wue_accel_valid(first_h));
+    assert(wue_accel_valid(replacement));
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn wue_hotkeys_conflicts_retire_and_capacity() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // vk == 0 rejected with 87.
+    assert_eq(wue_hotkey_register(1u32, 0x100u64, 1i32, 2u32, 0u32), 87u32);
+
+    // Basic register and conflict detection.
+    assert_eq(wue_hotkey_register(1u32, 0x100u64, 1i32, 2u32, 0x41u32), 0u32);
+    // Duplicate (hwnd, id) rejected with 1409 even with different (mods, vk) / pid.
+    assert_eq(wue_hotkey_register(2u32, 0x100u64, 1i32, 4u32, 0x42u32), 1409u32);
+    // Global (mods, vk) conflict rejected with 1409 even with different (hwnd, id) / pid.
+    assert_eq(wue_hotkey_register(2u32, 0x200u64, 2i32, 2u32, 0x41u32), 1409u32);
+    // Negative id and hwnd == 0 allowed when distinct.
+    assert_eq(wue_hotkey_register(1u32, 0u64, -1i32, 1u32, 0x43u32), 0u32);
+    assert_eq(wue_hotkey_register(2u32, 0x200u64, 2i32, 1u32, 0x44u32), 0u32);
+
+    // Unregister checks pid + hwnd + id.
+    assert(!wue_hotkey_unregister(99u32, 0x100u64, 1i32));
+    assert(wue_hotkey_unregister(1u32, 0x100u64, 1i32));
+    assert(!wue_hotkey_unregister(1u32, 0x100u64, 1i32));
+    // Re-registering freed key succeeds.
+    assert_eq(wue_hotkey_register(2u32, 0x100u64, 1i32, 2u32, 0x41u32), 0u32);
+
+    // Retire pid 2 removes both of its hotkeys, leaves pid 1's hotkey intact.
+    assert_eq(wue_hotkey_retire_pid(2u32), 2u32);
+    assert_eq(wue_hotkey_retire_pid(2u32), 0u32);
+    assert_eq(wue_hotkey_register(3u32, 0x100u64, 1i32, 2u32, 0x41u32), 0u32);
+    assert_eq(wue_hotkey_retire_pid(1u32), 1u32);
+
+    // Capacity: fill WUE_MAX_HOTKEYS (64), check duplicate still returns 1409 and new returns 8.
+    wue_reset();
+    for i in 0usize..WUE_MAX_HOTKEYS {
+        assert_eq(
+            wue_hotkey_register(10u32, 0x1000u64 + (i as u64), i as i32, 1u32, 0x100u32 + (i as u32)),
+            0u32,
+        );
+    }
+    assert_eq(wue_hotkey_register(10u32, 0x1000u64, 0i32, 9u32, 0x999u32), 1409u32);
+    assert_eq(wue_hotkey_register(10u32, 0x9999u64, 99i32, 1u32, 0x100u32), 1409u32);
+    assert_eq(wue_hotkey_register(10u32, 0x9999u64, 99i32, 9u32, 0x999u32), 8u32);
+    assert_eq(wue_hotkey_retire_pid(10u32), WUE_MAX_HOTKEYS as u32);
+    assert_eq(wue_hotkey_register(10u32, 0x9999u64, 99i32, 9u32, 0x999u32), 0u32);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn wue_clipboard_listeners_and_display_affinity() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Clipboard format listeners.
+    assert(!wue_clip_add(0u64));
+    assert(!wue_clip_remove(0u64));
+    assert(!wue_clip_has(0u64));
+    assert(wue_clip_add(0x1001u64));
+    assert(wue_clip_has(0x1001u64));
+    assert(!wue_clip_add(0x1001u64));
+    assert(wue_clip_remove(0x1001u64));
+    assert(!wue_clip_has(0x1001u64));
+    assert(!wue_clip_remove(0x1001u64));
+
+    for i in 0usize..WUE_MAX_CLIP_LISTENERS {
+        assert(wue_clip_add(0x2000u64 + (i as u64)));
+    }
+    assert(!wue_clip_add(0x9999u64));
+    assert(wue_clip_remove(0x2000u64));
+    assert(wue_clip_add(0x9999u64));
+    assert(wue_clip_has(0x9999u64));
+
+    // Window display affinity.
+    assert(!wue_affinity_set(0u64, 0u32));
+    assert(!wue_affinity_set(0u64, 1u32));
+    assert_eq(wue_affinity_get(0u64), 0u32);
+    assert(!wue_affinity_remove(0u64));
+    assert(!wue_affinity_set(0x3000u64, 2u32));
+    assert(!wue_affinity_set(0x3000u64, 0x10u32));
+    assert(!wue_affinity_set(0x3000u64, 0x12u32));
+
+    assert_eq(wue_affinity_get(0x3000u64), 0u32);
+    assert(!wue_affinity_remove(0x3000u64));
+    assert(wue_affinity_set(0x3000u64, 0u32));
+    assert_eq(wue_affinity_get(0x3000u64), 0u32);
+
+    assert(wue_affinity_set(0x3000u64, 1u32));
+    assert_eq(wue_affinity_get(0x3000u64), 1u32);
+    assert(wue_affinity_set(0x3000u64, 0x11u32));
+    assert_eq(wue_affinity_get(0x3000u64), 0x11u32);
+    assert(wue_affinity_set(0x3000u64, 0u32));
+    assert_eq(wue_affinity_get(0x3000u64), 0u32);
+    assert(!wue_affinity_remove(0x3000u64));
+
+    assert(wue_affinity_set(0x3000u64, 1u32));
+    assert(wue_affinity_remove(0x3000u64));
+    assert_eq(wue_affinity_get(0x3000u64), 0u32);
+
+    // Capacity for display affinity.
+    for i in 0usize..WUE_MAX_AFFINITY {
+        assert(wue_affinity_set(0x4000u64 + (i as u64), 1u32));
+    }
+    assert(!wue_affinity_set(0x8888u64, 1u32));
+    // Updating existing while full succeeds; clearing with 0 frees slot.
+    assert(wue_affinity_set(0x4000u64, 0x11u32));
+    assert_eq(wue_affinity_get(0x4000u64), 0x11u32);
+    assert(wue_affinity_set(0x4000u64, 0u32));
+    assert(wue_affinity_set(0x8888u64, 0x11u32));
+    assert_eq(wue_affinity_get(0x8888u64), 0x11u32);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn wue_cred_index_crud_and_capacity() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Reject target_hash == 0.
+    assert(!wue_cred_write(0u64, 1u32, 2u32, 32u32).ok);
+    assert(!wue_cred_find(0u64, 1u32).ok);
+    assert(!wue_cred_delete(0u64, 1u32).ok);
+    assert(!wue_cred_find(0xabcdu64, 1u32).ok);
+    assert(!wue_cred_delete(0xabcdu64, 1u32).ok);
+
+    // Insert, distinct kind, update in place, find, delete.
+    let w1 = wue_cred_write(0xabcdu64, 1u32, 2u32, 128u32);
+    assert(w1.ok && !w1.replaced);
+    assert_eq(w1.slot, 0u32);
+    assert_eq(w1.persist, 2u32);
+    assert_eq(w1.blob_len, 128u32);
+
+    let w2 = wue_cred_write(0xabcdu64, 2u32, 1u32, 64u32);
+    assert(w2.ok && !w2.replaced);
+    assert_eq(w2.slot, 1u32);
+
+    let w1_upd = wue_cred_write(0xabcdu64, 1u32, 3u32, 256u32);
+    assert(w1_upd.ok && w1_upd.replaced);
+    assert_eq(w1_upd.slot, 0u32);
+    assert_eq(w1_upd.persist, 3u32);
+    assert_eq(w1_upd.blob_len, 256u32);
+
+    let f1 = wue_cred_find(0xabcdu64, 1u32);
+    assert(f1.ok && !f1.replaced);
+    assert_eq(f1.slot, 0u32);
+    assert_eq(f1.persist, 3u32);
+    assert_eq(f1.blob_len, 256u32);
+
+    let d1 = wue_cred_delete(0xabcdu64, 1u32);
+    assert(d1.ok);
+    assert_eq(d1.slot, 0u32);
+    assert_eq(d1.persist, 3u32);
+    assert_eq(d1.blob_len, 256u32);
+    assert(!wue_cred_find(0xabcdu64, 1u32).ok);
+    assert(!wue_cred_delete(0xabcdu64, 1u32).ok);
+
+    // Capacity: fill all WUE_MAX_CREDS (64) slots.
+    wue_reset();
+    for i in 0usize..WUE_MAX_CREDS {
+        let r = wue_cred_write(0x5000u64 + (i as u64), 1u32, 2u32, (i as u32) + 1u32);
+        assert(r.ok && !r.replaced);
+        assert_eq(r.slot, i as u32);
+    }
+    assert(!wue_cred_write(0x9999u64, 1u32, 2u32, 16u32).ok);
+    // In-place update while full still succeeds.
+    let full_upd = wue_cred_write(0x5000u64, 1u32, 3u32, 512u32);
+    assert(full_upd.ok && full_upd.replaced && full_upd.slot == 0u32);
+    // Deleting slot 5 lets a new credential reuse slot 5.
+    let del5 = wue_cred_delete(0x5005u64, 1u32);
+    assert(del5.ok && del5.slot == 5u32);
+    let reused = wue_cred_write(0x9999u64, 1u32, 2u32, 16u32);
+    assert(reused.ok && !reused.replaced && reused.slot == 5u32);
+    wue_reset();
+    assert(!wue_cred_find(0x9999u64, 1u32).ok);
+}
+
+@max_stack(4096)
+fn extras_stress_worker(own j: WorkerJob) can(LockLevel <= 1) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    let base = (j.pid as u64) * 100u64;
+    for k in 0u32..8u32 {
+        let ms = (j.pid % 4u32) + 1u32;
+        if wmm_begin_period(ms) != 0u32 { BAD.store(true, Ordering.Release); }
+        let tid = wmm_set_event(10u32, 1u32, base + (k as u64) + 1u64, k as u64, 0u32, 0u64);
+        if tid == 0u32 { BAD.store(true, Ordering.Release); }
+        if wmm_kill_event(tid) != 0u32 { BAD.store(true, Ordering.Release); }
+        if wmm_end_period(ms) != 0u32 { BAD.store(true, Ordering.Release); }
+
+        let h = wue_accel_create(k);
+        if h < WUE_ACCEL_BASE || !wue_accel_valid(h) { BAD.store(true, Ordering.Release); }
+        if !wue_accel_destroy(h) { BAD.store(true, Ordering.Release); }
+
+        let hwnd = base + (k as u64) + 1u64;
+        if wue_hotkey_register(j.pid, hwnd, k as i32, j.pid, 0x41u32 + k) != 0u32 {
+            BAD.store(true, Ordering.Release);
+        }
+        if !wue_hotkey_unregister(j.pid, hwnd, k as i32) { BAD.store(true, Ordering.Release); }
+
+        if !wue_clip_add(hwnd) || !wue_clip_has(hwnd) || !wue_clip_remove(hwnd) {
+            BAD.store(true, Ordering.Release);
+        }
+        if !wue_affinity_set(hwnd, 0x11u32) || wue_affinity_get(hwnd) != 0x11u32 || !wue_affinity_remove(hwnd) {
+            BAD.store(true, Ordering.Release);
+        }
+        let cw = wue_cred_write(hwnd, 1u32, 2u32, 32u32);
+        if !cw.ok || cw.replaced { BAD.store(true, Ordering.Release); }
+        if !wue_cred_delete(hwnd, 1u32).ok { BAD.store(true, Ordering.Release); }
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_mm_timers_and_desktop_extras_stress() can(LockLevel <= 2, Block, Alloc, Panic) {
+    reset_all();
+    GO.store(false, Ordering.Release);
+    BAD.store(false, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        let job = WorkerJob { pid: 200u32 + i, tid: 2000u64 + (i as u64) };
+        match group.start::[WorkerJob](job, extras_stress_worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert(!BAD.load(Ordering.Acquire));
+    assert_eq(wmm_min_period(), 0u32);
+    assert(!wmm_poll_due(u64.MAX).fired);
     reset_all();
 }

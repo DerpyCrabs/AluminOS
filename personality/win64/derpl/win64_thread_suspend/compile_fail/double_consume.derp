@@ -1,0 +1,8 @@
+import c_abi.{ ThreadLease };
+
+// DL3102. The same thread suspension lease cannot be consumed twice.
+@max_stack(4096)
+fn double_consume_lease(own lease: ThreadLease, consume: fn(own ThreadLease)) {
+    consume(move lease);
+    consume(move lease);
+}

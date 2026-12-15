@@ -1,0 +1,502 @@
+import std.linux.thread.{ ThreadGroup };
+import model.{
+    MAX_THREADS, MAX_SUSPEND_COUNT, ERR_SUCCESS, ERR_INVALID_HANDLE, ERR_SUSPEND_LIMIT,
+    home_slot, probe_slot, initial_suspend_count, can_suspend, suspend_next_count,
+    resume_next_count, resume_transition, resume_clears_start_pending, suspend_flag,
+    total_suspended_inc, total_suspended_dec, choose_park_rsp,
+};
+import c_abi.{
+    WTH_MAX_THREADS, WTH_MAX_SUSPEND_COUNT, WTH_ERR_INVALID_HANDLE, WTH_ERR_SUSPEND_LIMIT,
+    wth_register, wth_bind_stack, wth_unregister, wth_retire_process, wth_reset,
+    wth_is_suspended, wth_suspend, wth_resume, wth_enter_park, wth_leave_park, wth_snapshot,
+};
+
+@test
+@max_stack(4096)
+fn constants_and_model_helpers() can(Panic) {
+    assert_eq(WTH_MAX_THREADS, 1048576usize);
+    assert_eq(WTH_MAX_SUSPEND_COUNT, 127u32);
+    assert_eq(WTH_ERR_INVALID_HANDLE, 6u32);
+    assert_eq(WTH_ERR_SUSPEND_LIMIT, 298u32);
+    assert_eq(home_slot(1048577u64), 1usize);
+    assert_eq(probe_slot(1048575usize, 2usize), 1usize);
+    assert_eq(initial_suspend_count(false), 0u32);
+    assert_eq(initial_suspend_count(true), 1u32);
+    assert(can_suspend(0u32));
+    assert(can_suspend(126u32));
+    assert(!can_suspend(127u32));
+    assert_eq(suspend_next_count(0u32), 1u32);
+    assert_eq(suspend_next_count(126u32), 127u32);
+    assert_eq(resume_next_count(0u32), 0u32);
+    assert_eq(resume_next_count(1u32), 0u32);
+    assert_eq(resume_next_count(127u32), 126u32);
+    let r0 = resume_transition(0u32);
+    assert_eq(r0.error, ERR_SUCCESS);
+    assert_eq(r0.prev_count, 0u32);
+    assert(!r0.wake_now);
+    let r1 = resume_transition(1u32);
+    assert_eq(r1.error, ERR_SUCCESS);
+    assert_eq(r1.prev_count, 1u32);
+    assert(r1.wake_now);
+    let r2 = resume_transition(2u32);
+    assert_eq(r2.error, ERR_SUCCESS);
+    assert_eq(r2.prev_count, 2u32);
+    assert(!r2.wake_now);
+    assert(!resume_clears_start_pending(true, 0u32));
+    assert(resume_clears_start_pending(true, 1u32));
+    assert(!resume_clears_start_pending(false, 1u32));
+    assert_eq(suspend_flag(0u32), 0u32);
+    assert_eq(suspend_flag(1u32), 1u32);
+    assert_eq(suspend_flag(127u32), 1u32);
+    assert_eq(total_suspended_inc(0u32), 1u32);
+    assert_eq(total_suspended_inc(1048576u32), 1048576u32);
+    assert_eq(total_suspended_dec(0u32), 0u32);
+    assert_eq(total_suspended_dec(3u32), 2u32);
+    assert_eq(choose_park_rsp(0x1000u64, 0u64), 0x1000u64);
+    assert_eq(choose_park_rsp(0x1000u64, 0x2000u64), 0x2000u64);
+}
+
+@test
+@max_stack(4096)
+fn register_bind_reregister_and_unregister() can(LockLevel <= 1, Panic) {
+    wth_reset();
+
+    // tid == 0 is always rejected.
+    assert(!wth_register(0u64, 1u32, 0x1000u64, 0x2000u64, 0x4000u64, 0x8000u64, false));
+    assert(!wth_bind_stack(0u64, 0x1000u64, 0x2000u64, 0x4000u64, 0x3800u64));
+    assert(!wth_unregister(0u64));
+    assert(!wth_is_suspended(0u64));
+    var prev = 99u32;
+    assert_eq(wth_suspend(0u64, inout prev), WTH_ERR_INVALID_HANDLE);
+    assert_eq(prev, 0u32);
+    let r_zero = wth_resume(0u64);
+    assert_eq(r_zero.error, WTH_ERR_INVALID_HANDLE);
+    assert(!r_zero.wake_now);
+    assert(!wth_snapshot(0u64).live);
+
+    // Register normal running thread.
+    assert(wth_register(101u64, 10u32, 0x10000u64, 0x20000u64, 0x30000u64, 0x40000u64, false));
+    assert(!wth_is_suspended(101u64));
+    let s1 = wth_snapshot(101u64);
+    assert(s1.live);
+    assert(!s1.parked);
+    assert(!s1.start_pending);
+    assert_eq(s1.suspend_count, 0u32);
+    assert_eq(s1.teb_va, 0x10000u64);
+    assert_eq(s1.stack_limit, 0x20000u64);
+    assert_eq(s1.stack_base, 0x30000u64);
+    assert_eq(s1.saved_rsp, 0u64);
+    assert_eq(s1.saved_rip, 0x40000u64);
+
+    // Bind stack updates teb_va, stack_limit, stack_base, saved_rsp.
+    assert(wth_bind_stack(101u64, 0x11000u64, 0x21000u64, 0x31000u64, 0x2F000u64));
+    assert(!wth_bind_stack(999u64, 0x11000u64, 0x21000u64, 0x31000u64, 0x2F000u64));
+    let s2 = wth_snapshot(101u64);
+    assert_eq(s2.teb_va, 0x11000u64);
+    assert_eq(s2.stack_limit, 0x21000u64);
+    assert_eq(s2.stack_base, 0x31000u64);
+    assert_eq(s2.saved_rsp, 0x2F000u64);
+    assert_eq(s2.saved_rip, 0x40000u64);
+
+    // Suspend once, then re-register same tid: preserves suspend_count, start_pending, saved_rsp.
+    assert_eq(wth_suspend(101u64, inout prev), ERR_SUCCESS);
+    assert_eq(prev, 0u32);
+    assert(wth_is_suspended(101u64));
+    assert(wth_register(101u64, 10u32, 0x12000u64, 0x22000u64, 0x32000u64, 0x42000u64, false));
+    let s3 = wth_snapshot(101u64);
+    assert(s3.live);
+    assert_eq(s3.suspend_count, 1u32);
+    assert(!s3.start_pending);
+    assert_eq(s3.teb_va, 0x12000u64);
+    assert_eq(s3.stack_limit, 0x22000u64);
+    assert_eq(s3.stack_base, 0x32000u64);
+    assert_eq(s3.saved_rsp, 0x2F000u64);
+    assert_eq(s3.saved_rip, 0x42000u64);
+    assert(wth_is_suspended(101u64));
+
+    // Unregister clears lease and mirror.
+    assert(wth_unregister(101u64));
+    assert(!wth_unregister(101u64));
+    assert(!wth_is_suspended(101u64));
+    assert(!wth_snapshot(101u64).live);
+}
+
+@test
+@max_stack(4096)
+fn create_suspended_resume_once_semantics() can(LockLevel <= 1, Panic) {
+    wth_reset();
+
+    assert(wth_register(200u64, 20u32, 0x5000u64, 0x6000u64, 0x7000u64, 0x8000u64, true));
+    assert(wth_is_suspended(200u64));
+    let s0 = wth_snapshot(200u64);
+    assert(s0.live);
+    assert(s0.start_pending);
+    assert_eq(s0.suspend_count, 1u32);
+
+    // Re-registering preserves start_pending and suspend_count.
+    assert(wth_register(200u64, 20u32, 0x5100u64, 0x6100u64, 0x7100u64, 0x8100u64, false));
+    let s1 = wth_snapshot(200u64);
+    assert(s1.start_pending);
+    assert_eq(s1.suspend_count, 1u32);
+    assert_eq(s1.saved_rip, 0x8100u64);
+
+    // Additional SuspendThread before first start keeps start_pending until count hits 0.
+    var prev = 0u32;
+    assert_eq(wth_suspend(200u64, inout prev), ERR_SUCCESS);
+    assert_eq(prev, 1u32);
+    let r1 = wth_resume(200u64);
+    assert_eq(r1.error, ERR_SUCCESS);
+    assert_eq(r1.prev_count, 2u32);
+    assert(!r1.wake_now);
+    assert(wth_is_suspended(200u64));
+    let s2 = wth_snapshot(200u64);
+    assert(s2.start_pending);
+    assert_eq(s2.suspend_count, 1u32);
+
+    // Reaching count 0 clears start_pending and signals wake_now.
+    let r2 = wth_resume(200u64);
+    assert_eq(r2.error, ERR_SUCCESS);
+    assert_eq(r2.prev_count, 1u32);
+    assert(r2.wake_now);
+    assert(!wth_is_suspended(200u64));
+    let s3 = wth_snapshot(200u64);
+    assert(!s3.start_pending);
+    assert_eq(s3.suspend_count, 0u32);
+
+    // Resuming an already running thread is a no-op with prev_count=0, wake_now=false.
+    let r3 = wth_resume(200u64);
+    assert_eq(r3.error, ERR_SUCCESS);
+    assert_eq(r3.prev_count, 0u32);
+    assert(!r3.wake_now);
+
+    // Later suspend/resume does not re-arm start_pending.
+    assert_eq(wth_suspend(200u64, inout prev), ERR_SUCCESS);
+    assert_eq(prev, 0u32);
+    assert(!wth_snapshot(200u64).start_pending);
+    let r4 = wth_resume(200u64);
+    assert_eq(r4.prev_count, 1u32);
+    assert(r4.wake_now);
+    assert(!wth_snapshot(200u64).start_pending);
+}
+
+@test
+@max_stack(4096)
+fn nested_suspend_limit_and_overflow_rejection() can(LockLevel <= 1, Panic) {
+    wth_reset();
+    assert(wth_register(300u64, 30u32, 0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64, false));
+
+    var prev = 0u32;
+    for i in 0u32..MAX_SUSPEND_COUNT {
+        assert_eq(wth_suspend(300u64, inout prev), ERR_SUCCESS);
+        assert_eq(prev, i);
+        assert(wth_is_suspended(300u64));
+    }
+    assert_eq(wth_snapshot(300u64).suspend_count, MAX_SUSPEND_COUNT);
+
+    // 128th suspend must be rejected with WTH_ERR_SUSPEND_LIMIT (298).
+    prev = 42u32;
+    assert_eq(wth_suspend(300u64, inout prev), WTH_ERR_SUSPEND_LIMIT);
+    assert_eq(prev, 0u32);
+    assert_eq(wth_snapshot(300u64).suspend_count, MAX_SUSPEND_COUNT);
+    assert(wth_is_suspended(300u64));
+
+    // Unwind 126 times: stays suspended with wake_now = false.
+    var expected = MAX_SUSPEND_COUNT;
+    while expected > 1u32 {
+        let r = wth_resume(300u64);
+        assert_eq(r.error, ERR_SUCCESS);
+        assert_eq(r.prev_count, expected);
+        assert(!r.wake_now);
+        assert(wth_is_suspended(300u64));
+        expected -= 1u32;
+    }
+
+    // Final resume wakes thread.
+    let last = wth_resume(300u64);
+    assert_eq(last.error, ERR_SUCCESS);
+    assert_eq(last.prev_count, 1u32);
+    assert(last.wake_now);
+    assert(!wth_is_suspended(300u64));
+    assert_eq(wth_snapshot(300u64).suspend_count, 0u32);
+
+    // Non-live handle returns INVALID_HANDLE.
+    assert_eq(wth_suspend(301u64, inout prev), WTH_ERR_INVALID_HANDLE);
+    assert_eq(wth_resume(301u64).error, WTH_ERR_INVALID_HANDLE);
+}
+
+@test
+@max_stack(4096)
+fn total_suspended_fast_path_and_colliding_retirement() can(LockLevel <= 1, Panic) {
+    wth_reset();
+
+    // TIDs 5, 261, 517 all collide at home slot 5 (mod 256).
+    assert(wth_register(5u64, 1u32, 0x100u64, 0x200u64, 0x300u64, 0x400u64, true));
+    assert(wth_register(261u64, 1u32, 0x100u64, 0x200u64, 0x300u64, 0x400u64, false));
+    assert(wth_register(517u64, 2u32, 0x100u64, 0x200u64, 0x300u64, 0x400u64, true));
+    assert(wth_register(773u64, 2u32, 0x100u64, 0x200u64, 0x300u64, 0x400u64, false));
+
+    assert(wth_is_suspended(5u64));
+    assert(!wth_is_suspended(261u64));
+    assert(wth_is_suspended(517u64));
+    assert(!wth_is_suspended(773u64));
+
+    // Unregister home-slot tenant 5 while 261 & 517 live at probe offsets +1/+2.
+    assert(wth_unregister(5u64));
+    assert(!wth_is_suspended(5u64));
+    assert(!wth_is_suspended(261u64));
+    assert(wth_is_suspended(517u64));
+
+    // Suspend 261 (now both 261 and 517 are suspended).
+    var prev = 0u32;
+    assert_eq(wth_suspend(261u64, inout prev), ERR_SUCCESS);
+    assert(wth_is_suspended(261u64));
+    assert(wth_is_suspended(517u64));
+
+    // Retire pid 1: removes 261, leaves pid 2 (517 suspended, 773 running) intact.
+    wth_retire_process(1u32);
+    assert(!wth_snapshot(261u64).live);
+    assert(!wth_is_suspended(261u64));
+    assert(wth_snapshot(517u64).live);
+    assert(wth_is_suspended(517u64));
+    assert(wth_snapshot(773u64).live);
+    assert(!wth_is_suspended(773u64));
+
+    // Retire pid 2: drops TOTAL_SUSPENDED to 0.
+    wth_retire_process(2u32);
+    assert(!wth_snapshot(517u64).live);
+    assert(!wth_snapshot(773u64).live);
+    assert(!wth_is_suspended(517u64));
+
+    // Registering again after TOTAL_SUSPENDED == 0 still works accurately.
+    assert(wth_register(517u64, 3u32, 0x100u64, 0x200u64, 0x300u64, 0x400u64, true));
+    assert(wth_is_suspended(517u64));
+    wth_reset();
+    assert(!wth_is_suspended(517u64));
+    assert(!wth_snapshot(517u64).live);
+}
+
+@test
+@max_stack(4096)
+fn park_unpark_rsp_capture_and_capacity() can(LockLevel <= 1, Panic) {
+    wth_reset();
+
+    assert(wth_register(42u64, 4u32, 0xA000u64, 0xB000u64, 0xC000u64, 0xD000u64, false));
+    assert(wth_bind_stack(42u64, 0xA000u64, 0xB000u64, 0xC000u64, 0xB800u64));
+
+    // Enter park with rsp == 0 preserves saved_rsp and sets parked = true.
+    wth_enter_park(42u64, 0u64);
+    let s1 = wth_snapshot(42u64);
+    assert(s1.parked);
+    assert_eq(s1.saved_rsp, 0xB800u64);
+
+    // Enter park with valid non-zero rsp updates saved_rsp.
+    wth_enter_park(42u64, 0xB420u64);
+    let s2 = wth_snapshot(42u64);
+    assert(s2.parked);
+    assert_eq(s2.saved_rsp, 0xB420u64);
+    assert_eq(s2.saved_rip, 0xD000u64);
+
+    // Leave park clears parked flag while retaining last saved_rsp.
+    wth_leave_park(42u64);
+    let s3 = wth_snapshot(42u64);
+    assert(!s3.parked);
+    assert_eq(s3.saved_rsp, 0xB420u64);
+
+    // Park/unpark on missing or zero tid are safe no-ops.
+    wth_enter_park(0u64, 0x1234u64);
+    wth_leave_park(0u64);
+    wth_enter_park(9999u64, 0x1234u64);
+    wth_leave_park(9999u64);
+
+    // Dynamic growth well past the old 256-thread limit (600 live threads).
+    wth_reset();
+    for i in 1u64..601u64 {
+        assert(wth_register(i, 7u32, i * 16u64, i * 32u64, i * 64u64, i * 128u64, (i % 50u64) == 0u64));
+    }
+    assert(wth_is_suspended(50u64));
+    assert(wth_is_suspended(600u64));
+    assert(!wth_is_suspended(599u64));
+    assert(wth_unregister(128u64));
+    assert(wth_register(9999u64, 7u32, 0u64, 0u64, 0u64, 0u64, true));
+    assert(wth_is_suspended(9999u64));
+    assert(wth_snapshot(600u64).live);
+    wth_reset();
+    assert(!wth_is_suspended(9999u64));
+}
+
+static STRESS_ERRORS: AtomicU32 = AtomicU32.new(0u32);
+static STRESS_DONE: AtomicU32 = AtomicU32.new(0u32);
+static GC_STOP_FLAG: AtomicU32 = AtomicU32.new(0u32);
+
+struct WorkerArg {
+    worker_id: u32,
+}
+
+@max_stack(4096)
+fn stress_worker(own arg: WorkerArg) can(LockLevel <= 1) {
+    let wid = arg.worker_id;
+    // Colliding TIDs modulo 256 across all workers.
+    let base_tid = 10u64 + (wid as u64) * 256u64;
+    let pid = 100u32 + wid;
+    for round in 0u32..40u32 {
+        let tid = base_tid + (round as u64) * 1024u64;
+        let init_susp = (round % 2u32) == 1u32;
+        if !wth_register(tid, pid, 0x1000u64, 0x2000u64, 0x4000u64, 0x8000u64 + (round as u64), init_susp) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            continue;
+        }
+        if wth_is_suspended(tid) != init_susp {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if !wth_bind_stack(tid, 0x1000u64, 0x2000u64, 0x4000u64, 0x3800u64 + (round as u64)) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        var prev = 0u32;
+        let err = wth_suspend(tid, inout prev);
+        let expected_prev = if init_susp { 1u32 } else { 0u32 };
+        if err != ERR_SUCCESS || prev != expected_prev || !wth_is_suspended(tid) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        wth_enter_park(tid, 0x3400u64 + (round as u64));
+        let snap = wth_snapshot(tid);
+        if !snap.live || !snap.parked || snap.saved_rsp != 0x3400u64 + (round as u64) || snap.suspend_count != expected_prev + 1u32 {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        wth_leave_park(tid);
+        if init_susp {
+            let r1 = wth_resume(tid);
+            if r1.error != ERR_SUCCESS || r1.prev_count != 2u32 || r1.wake_now || !wth_is_suspended(tid) {
+                let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            }
+        }
+        let r_last = wth_resume(tid);
+        if r_last.error != ERR_SUCCESS || r_last.prev_count != 1u32 || !r_last.wake_now || wth_is_suspended(tid) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if !wth_unregister(tid) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if wth_is_suspended(tid) {
+            let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+    }
+    let _ = STRESS_DONE.fetch_add(1u32, Ordering.AcqRel);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_colliding_suspend_resume_stress() can(LockLevel <= 1, Panic, Alloc, Block) {
+    wth_reset();
+    STRESS_ERRORS.store(0u32, Ordering.Release);
+    STRESS_DONE.store(0u32, Ordering.Release);
+
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        match group.start::[WorkerArg](WorkerArg { worker_id: i }, stress_worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(STRESS_DONE.load(Ordering.Acquire), 4u32);
+    assert_eq(STRESS_ERRORS.load(Ordering.Acquire), 0u32);
+    assert(!wth_is_suspended(10u64));
+}
+
+struct MutatorArg {
+    tid: u64,
+}
+
+@max_stack(4096)
+fn mutator_worker(own arg: MutatorArg) can(LockLevel <= 1) {
+    let tid = arg.tid;
+    var iter = 0u64;
+    while GC_STOP_FLAG.load(Ordering.Acquire) == 0u32 && iter < 4000u64 {
+        if wth_is_suspended(tid) {
+            wth_enter_park(tid, 0x7FFF_0000u64 - (iter & 0xFFu64) * 16u64);
+            let snap = wth_snapshot(tid);
+            if !snap.live || snap.suspend_count > MAX_SUSPEND_COUNT {
+                let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            }
+            wth_leave_park(tid);
+        }
+        iter += 1u64;
+    }
+    let _ = STRESS_DONE.fetch_add(1u32, Ordering.AcqRel);
+}
+
+@max_stack(4096)
+fn gc_world_stopper(own _arg: WorkerArg) can(LockLevel <= 1) {
+    for cycle in 0u32..60u32 {
+        // Suspend all 3 mutator threads (colliding home slot 7 mod 256).
+        for m in 0u64..3u64 {
+            let tid = 7u64 + m * 256u64;
+            var prev = 0u32;
+            let err = wth_suspend(tid, inout prev);
+            if err != ERR_SUCCESS || prev != 0u32 {
+                let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            }
+            if !wth_is_suspended(tid) {
+                let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            }
+            let snap = wth_snapshot(tid);
+            if !snap.live || snap.suspend_count != 1u32 || snap.teb_va != 0x50000u64 + m * 0x1000u64 {
+                let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            }
+        }
+        // Resume all 3 mutator threads.
+        for m in 0u64..3u64 {
+            let tid = 7u64 + m * 256u64;
+            let r = wth_resume(tid);
+            if r.error != ERR_SUCCESS || r.prev_count != 1u32 || !r.wake_now {
+                let _ = STRESS_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+            }
+        }
+        if cycle == 59u32 {
+            GC_STOP_FLAG.store(1u32, Ordering.Release);
+        }
+    }
+    let _ = STRESS_DONE.fetch_add(1u32, Ordering.AcqRel);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_gc_stop_world_stress() can(LockLevel <= 1, Panic, Alloc, Block) {
+    wth_reset();
+    STRESS_ERRORS.store(0u32, Ordering.Release);
+    STRESS_DONE.store(0u32, Ordering.Release);
+    GC_STOP_FLAG.store(0u32, Ordering.Release);
+
+    for m in 0u64..3u64 {
+        let tid = 7u64 + m * 256u64;
+        assert(wth_register(tid, 50u32, 0x50000u64 + m * 0x1000u64, 0x60000u64, 0x70000u64, 0x80000u64, false));
+        assert(wth_bind_stack(tid, 0x50000u64 + m * 0x1000u64, 0x60000u64, 0x70000u64, 0x6F000u64));
+    }
+
+    var group = ThreadGroup.new();
+    for m in 0u64..3u64 {
+        let tid = 7u64 + m * 256u64;
+        match group.start::[MutatorArg](MutatorArg { tid: tid }, mutator_worker) {
+            Ok(_) => {},
+            Err(_) => panic("mutator start failed"),
+        }
+    }
+    match group.start::[WorkerArg](WorkerArg { worker_id: 0u32 }, gc_world_stopper) {
+        Ok(_) => {},
+        Err(_) => panic("gc stopper start failed"),
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(STRESS_DONE.load(Ordering.Acquire), 4u32);
+    assert_eq(STRESS_ERRORS.load(Ordering.Acquire), 0u32);
+
+    for m in 0u64..3u64 {
+        let tid = 7u64 + m * 256u64;
+        assert(!wth_is_suspended(tid));
+        let snap = wth_snapshot(tid);
+        assert(snap.live);
+        assert(!snap.parked);
+        assert_eq(snap.suspend_count, 0u32);
+    }
+    wth_retire_process(50u32);
+    assert(!wth_snapshot(7u64).live);
+}

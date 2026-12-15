@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wds_advance };
+
+static LOW_LOCK: IrqOrderedMutex[u64, 0] = IrqOrderedMutex::[u64, 0].new(0u64);
+
+// DL4005. Holding rank-0 lock cannot acquire rank-1 scan table lock.
+@max_stack(4096)
+fn invert_scan_lock_order() -> bool can(LockLevel <= 1) {
+    return LOW_LOCK.with::[bool](|inout handle| { return wds_advance(handle, 1u32); });
+}

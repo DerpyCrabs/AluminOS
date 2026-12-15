@@ -229,3 +229,24 @@ fn concurrent_park_cancel_and_shutdown() can(Panic, Alloc, Block, LockLevel <= 1
     }
     assert_eq(smph_retire(c, g).status, OK);
 }
+
+@test
+@max_stack(4096)
+fn dynamic_task_growth_past_256() can(Panic, LockLevel <= 1) {
+    let c = 7usize;
+    let g = start(c);
+    var tickets = [0u64; 520];
+    for i in 0usize..520usize {
+        let t = smph_task_begin(c, g);
+        assert_eq(t.status, OK);
+        assert(t.ticket != 0u64);
+        tickets[i] = t.ticket;
+    }
+    assert_eq(smph_quiesce(c, g).status, OK);
+    assert_eq(smph_retire(c, g).status, BUSY);
+    for i in 0usize..520usize {
+        assert_eq(smph_finish(c, g, tickets[i]).status, OK);
+        assert_eq(smph_finish(c, g, tickets[i]).status, STALE);
+    }
+    assert_eq(smph_retire(c, g).status, OK);
+}

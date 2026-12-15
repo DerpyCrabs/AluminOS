@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wds_advance };
+
+static INNER: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. Same-rank re-entry into the rank-1 scan table lock is forbidden.
+@max_stack(4096)
+fn reenter_scan_table_lock() -> bool can(LockLevel <= 1) {
+    return INNER.with::[bool](|inout handle| { return wds_advance(handle, 1u32); });
+}

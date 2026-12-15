@@ -1,0 +1,8 @@
+import c_abi.{ ScanLease };
+
+// DL3102. The same directory scan lease cannot be consumed twice.
+@max_stack(4096)
+fn double_consume_slot(own lease: ScanLease, consume: fn(own ScanLease)) {
+    consume(move lease);
+    consume(move lease);
+}

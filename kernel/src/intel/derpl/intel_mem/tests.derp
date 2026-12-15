@@ -1,4 +1,5 @@
 import c_abi.{ im_va_open, im_va_claim, im_va_release, im_va_drain_owner, im_va_stop, im_va_drain, im_ct_open, im_ct_send, im_ct_word, im_ct_receive, im_ct_poll, im_ct_stop, im_ct_drain };
+import va.{ Va };
 import ctb.{ Descriptor, Request, Reply };
 import ranges.{ PAGE, LIMIT };
 import ring.{ free, used, writable, padding, produce, consume };
@@ -292,4 +293,22 @@ fn bounded_fences_and_reset() can(Panic, LockLevel <= 2) {
         assert(im_ct_stop(1usize, epoch, true));
         assert_eq(im_ct_drain(1usize, epoch).sequence, p.sequence);
     }
+}
+
+@test
+@max_stack(4096)
+fn dynamic_va_leases_past_256() can(Panic, LockLevel <= 3) {
+    assert(im_va_open(2usize, 2u64, LIMIT));
+    var items = [Va { ..default }; 400];
+    for i in 0usize..400usize {
+        let v = im_va_claim(2usize, 2u64, 10u64, PAGE, LIMIT, 65536u64, 65536u64, false);
+        assert(v.id != 0u64);
+        items[i] = v;
+    }
+    for i in 0usize..400usize {
+        assert(im_va_release(items[i], true));
+        assert(!im_va_release(items[i], true));
+    }
+    assert(im_va_stop(2usize, 2u64, true));
+    assert_eq(im_va_drain(2usize, 2u64).id, 0u64);
 }

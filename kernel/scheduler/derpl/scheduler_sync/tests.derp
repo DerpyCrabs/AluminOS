@@ -4,7 +4,7 @@ import c_abi.{ alum_cv_sleep, host_guard, alum_rq_enqueue, alum_rq_pick, alum_rq
     alum_wait_epoch, alum_wake, alum_wait, alum_apc_attach, alum_apc_queue, alum_apc_retire, alum_alertable_wait };
 import runqueue.{ Entity };
 import fair.{ delta, deadline, lag, place };
-import waits.{ WaitTicket, register, finish, signal, SIGNALED, CHANGED, INVALID, CANCELLED, FULL, TIMEOUT };
+import waits.{ WaitTicket, observe, register, register_key, finish, signal, signal_key, SIGNALED, CHANGED, INVALID, CANCELLED, FULL, TIMEOUT };
 import ring.{ Ring };
 import apc.{ Apc, queue_io_apc, retire_thread };
 
@@ -423,4 +423,39 @@ fn weighted_mean_carries_high_limb_and_wake_clamps_credit() can(Asm, IrqUnsafe, 
     assert_eq(placed.runtime, u64.MAX - 6000001u64);
     assert_eq(alum_rq_pick(3usize, false), 2u64);
     let _ = alum_rq_finish(3usize, 0u64, false);
+}
+
+@test
+fn keyed_wake_never_steals_colliding_slot_waiter() can(Panic, LockLevel <= 2) {
+    let g = guard();
+    defer (move g).release();
+    let slot = 8usize;
+    let e0 = observe(slot);
+    let a = match register_key(slot, 101u64, 0u32, 0x1000u64, e0, false) {
+        Ok(t) => move t,
+        Err(_) => panic("register a"),
+    };
+    let b = match register_key(slot, 202u64, 0u32, 0x1004u64, e0, false) {
+        Ok(t) => move t,
+        Err(_) => panic("register b"),
+    };
+    let c = match register_key(slot, 303u64, 0u32, 0x1004u64, e0, false) {
+        Ok(t) => move t,
+        Err(_) => panic("register c"),
+    };
+    // Wake single on 0x1004 must wake tid=202 (NOT tid=101 on 0x1000!).
+    let w1 = signal_key(slot, 0u64, 0u32, 0x1004u64, false);
+    assert_eq(w1.count, 1usize);
+    assert_eq(w1.tids[0usize], 202u64);
+    // Wake all on 0x1004 must wake tid=303 and still leave tid=101 queued.
+    let w2 = signal_key(slot, 0u64, 0u32, 0x1004u64, true);
+    assert_eq(w2.count, 1usize);
+    assert_eq(w2.tids[0usize], 303u64);
+    // Finally wake 0x1000 -> tid=101.
+    let w3 = signal_key(slot, 0u64, 0u32, 0x1000u64, false);
+    assert_eq(w3.count, 1usize);
+    assert_eq(w3.tids[0usize], 101u64);
+    assert_eq(finish(move a, TIMEOUT), SIGNALED);
+    assert_eq(finish(move b, TIMEOUT), SIGNALED);
+    assert_eq(finish(move c, TIMEOUT), SIGNALED);
 }

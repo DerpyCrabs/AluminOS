@@ -1,0 +1,8 @@
+[package]
+name = "win64_thread_suspend"
+version = "0.1.0"
+entry = "c_abi.derp"
+test = "tests.derp"
+
+[dependencies]
+chunked_slab = { path = "../../../../kernel/memory/derpl/chunked_slab" }

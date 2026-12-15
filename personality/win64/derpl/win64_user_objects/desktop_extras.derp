@@ -1,0 +1,585 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import rules.{ ERR_INVALID_PARAMETER, ERR_NOT_ENOUGH_MEMORY, ERR_OK };
+
+pub const MAX_ACCELS: usize = 64usize;
+pub const MAX_HOTKEYS: usize = 64usize;
+pub const MAX_CLIP_LISTENERS: usize = 64usize;
+pub const MAX_AFFINITY: usize = 64usize;
+pub const MAX_CREDS: usize = 64usize;
+pub const ACCEL_BASE: u64 = 0x4a000000u64;
+
+const ERR_HOTKEY_ALREADY_REGISTERED: u32 = 1409u32;
+const WDA_NONE: u32 = 0u32;
+const WDA_MONITOR: u32 = 1u32;
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11u32;
+
+@repr(C)
+pub struct WueCredSlot {
+    pub ok: bool = false,
+    pub slot: u32 = 0u32,
+    pub replaced: bool = false,
+    pub persist: u32 = 0u32,
+    pub blob_len: u32 = 0u32,
+}
+
+pub linear struct AccelLease {
+    handle: u64,
+    count: u32,
+}
+
+pub linear struct HotkeyLease {
+    pid: u32,
+    hwnd: u64,
+    id: i32,
+    mods: u32,
+    vk: u32,
+}
+
+pub linear struct CredLease {
+    target_hash: u64,
+    kind: u32,
+    persist: u32,
+    blob_len: u32,
+}
+
+enum AccelSlot { Empty, Live(AccelLease) }
+enum HotkeySlot { Empty, Live(HotkeyLease) }
+enum CredSlot { Empty, Live(CredLease) }
+
+struct AffinityEntry {
+    active: bool = false,
+    hwnd: u64 = 0u64,
+    affinity: u32 = 0u32,
+}
+
+struct DesktopExtrasTable {
+    accel_gen: [u32; MAX_ACCELS],
+    accels: [AccelSlot; MAX_ACCELS],
+    hotkeys: [HotkeySlot; MAX_HOTKEYS],
+    clip_listeners: [u64; MAX_CLIP_LISTENERS],
+    affinities: [AffinityEntry; MAX_AFFINITY],
+    creds: [CredSlot; MAX_CREDS],
+}
+
+static DESKTOP_EXTRAS: StaticIrqLinearOrderedMutex[DesktopExtrasTable, 1] = StaticIrqLinearOrderedMutex::[
+    DesktopExtrasTable,
+    1,
+].new(DesktopExtrasTable {
+        accel_gen: [0u32; MAX_ACCELS],
+        accels: [AccelSlot.Empty; MAX_ACCELS],
+        hotkeys: [HotkeySlot.Empty; MAX_HOTKEYS],
+        clip_listeners: [0u64; MAX_CLIP_LISTENERS],
+        affinities: [AffinityEntry { ..default }; MAX_AFFINITY],
+        creds: [CredSlot.Empty; MAX_CREDS],
+    });
+
+@max_stack(4096)
+fn drop_accel(own a: AccelLease) {
+    let AccelLease { handle: _, count: _ } = move a;
+}
+
+@max_stack(4096)
+fn drop_hotkey(own hk: HotkeyLease) {
+    let HotkeyLease { pid: _, hwnd: _, id: _, mods: _, vk: _ } = move hk;
+}
+
+@max_stack(4096)
+fn drop_cred(own c: CredLease) {
+    let CredLease { target_hash: _, kind: _, persist: _, blob_len: _ } = move c;
+}
+
+@max_stack(4096)
+fn find_free_accel(tbl: DesktopExtrasTable) -> usize
+ensures(result <= MAX_ACCELS) {
+    for i in 0usize..MAX_ACCELS {
+        if let AccelSlot.Empty = tbl.accels[i] {
+            return i;
+        }
+    }
+    return MAX_ACCELS;
+}
+
+@max_stack(4096)
+fn find_accel(tbl: DesktopExtrasTable, h: u64) -> usize
+ensures(result <= MAX_ACCELS) {
+    for i in 0usize..MAX_ACCELS {
+        if let AccelSlot.Live(a) = tbl.accels[i] {
+            if a.handle == h {
+                return i;
+            }
+        }
+    }
+    return MAX_ACCELS;
+}
+
+@max_stack(4096)
+pub fn accel_create(count: u32) -> u64 can(LockLevel <= 1) {
+    return DESKTOP_EXTRAS.with::[u64](|inout tbl| {
+            let idx = find_free_accel(tbl);
+            if idx >= MAX_ACCELS {
+                return 0u64;
+            }
+            let gen = tbl.accel_gen[idx];
+            let handle = ACCEL_BASE + (gen as u64) * 256u64 + (idx as u64);
+            tbl.accel_gen[idx] = if gen == u32.MAX { 0u32 } else { gen + 1u32 };
+            let slot = inout tbl.accels[idx];
+            match move slot {
+                AccelSlot.Empty => {
+                    slot = AccelSlot.Live(AccelLease { handle: handle, count: count });
+                },
+                AccelSlot.Live(a) => {
+                    slot = AccelSlot.Live(move a);
+                    return 0u64;
+                },
+            }
+            return handle;
+        });
+}
+
+@max_stack(4096)
+pub fn accel_destroy(h: u64) -> bool can(LockLevel <= 1) {
+    if h == 0u64 {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            let idx = find_accel(tbl, h);
+            if idx >= MAX_ACCELS {
+                return false;
+            }
+            let slot = inout tbl.accels[idx];
+            match move slot {
+                AccelSlot.Empty => {
+                    slot = AccelSlot.Empty;
+                    return false;
+                },
+                AccelSlot.Live(a) => {
+                    drop_accel(move a);
+                    slot = AccelSlot.Empty;
+                    return true;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn accel_valid(h: u64) -> bool can(LockLevel <= 1) {
+    if h == 0u64 {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            return find_accel(tbl, h) < MAX_ACCELS;
+        });
+}
+
+@max_stack(4096)
+pub fn hotkey_register(pid: u32, hwnd: u64, id: i32, mods: u32, vk: u32) -> u32 can(LockLevel <= 1) {
+    if vk == 0u32 {
+        return ERR_INVALID_PARAMETER;
+    }
+    return DESKTOP_EXTRAS.with::[u32](|inout tbl| {
+            var free_idx = MAX_HOTKEYS;
+            for i in 0usize..MAX_HOTKEYS
+            invariant(free_idx <= MAX_HOTKEYS) {
+                if let HotkeySlot.Live(hk) = tbl.hotkeys[i] {
+                    if (hk.hwnd == hwnd && hk.id == id) || (hk.mods == mods && hk.vk == vk) {
+                        return ERR_HOTKEY_ALREADY_REGISTERED;
+                    }
+                } else if free_idx == MAX_HOTKEYS {
+                    free_idx = i;
+                }
+            }
+            if free_idx >= MAX_HOTKEYS {
+                return ERR_NOT_ENOUGH_MEMORY;
+            }
+            let slot = inout tbl.hotkeys[free_idx];
+            match move slot {
+                HotkeySlot.Empty => {
+                    slot = HotkeySlot.Live(HotkeyLease {
+                        pid: pid,
+                        hwnd: hwnd,
+                        id: id,
+                        mods: mods,
+                        vk: vk,
+                    });
+                },
+                HotkeySlot.Live(hk) => {
+                    slot = HotkeySlot.Live(move hk);
+                    return ERR_NOT_ENOUGH_MEMORY;
+                },
+            }
+            return ERR_OK;
+        });
+}
+
+@max_stack(4096)
+pub fn hotkey_unregister(pid: u32, hwnd: u64, id: i32) -> bool can(LockLevel <= 1) {
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            var match_idx = MAX_HOTKEYS;
+            for i in 0usize..MAX_HOTKEYS
+            invariant(match_idx <= MAX_HOTKEYS) {
+                if let HotkeySlot.Live(hk) = tbl.hotkeys[i] {
+                    if hk.pid == pid && hk.hwnd == hwnd && hk.id == id {
+                        match_idx = i;
+                        break;
+                    }
+                }
+            }
+            if match_idx >= MAX_HOTKEYS {
+                return false;
+            }
+            let slot = inout tbl.hotkeys[match_idx];
+            match move slot {
+                HotkeySlot.Empty => {
+                    slot = HotkeySlot.Empty;
+                    return false;
+                },
+                HotkeySlot.Live(hk) => {
+                    drop_hotkey(move hk);
+                    slot = HotkeySlot.Empty;
+                    return true;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn hotkey_retire_pid(pid: u32) -> u32 can(LockLevel <= 1) {
+    return DESKTOP_EXTRAS.with::[u32](|inout tbl| {
+            var removed = 0u32;
+            for i in 0usize..MAX_HOTKEYS
+            invariant(removed <= (i as u32)) {
+                let slot = inout tbl.hotkeys[i];
+                match move slot {
+                    HotkeySlot.Empty => {
+                        slot = HotkeySlot.Empty;
+                    },
+                    HotkeySlot.Live(hk) => {
+                        if hk.pid == pid {
+                            drop_hotkey(move hk);
+                            slot = HotkeySlot.Empty;
+                            removed += 1u32;
+                        } else {
+                            slot = HotkeySlot.Live(move hk);
+                        }
+                    },
+                }
+            }
+            return removed;
+        });
+}
+
+@max_stack(4096)
+pub fn clip_add(hwnd: u64) -> bool can(LockLevel <= 1) {
+    if hwnd == 0u64 {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            var free_idx = MAX_CLIP_LISTENERS;
+            for i in 0usize..MAX_CLIP_LISTENERS
+            invariant(free_idx <= MAX_CLIP_LISTENERS) {
+                let entry = tbl.clip_listeners[i];
+                if entry == hwnd {
+                    return false;
+                }
+                if entry == 0u64 && free_idx == MAX_CLIP_LISTENERS {
+                    free_idx = i;
+                }
+            }
+            if free_idx >= MAX_CLIP_LISTENERS {
+                return false;
+            }
+            tbl.clip_listeners[free_idx] = hwnd;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn clip_remove(hwnd: u64) -> bool can(LockLevel <= 1) {
+    if hwnd == 0u64 {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            for i in 0usize..MAX_CLIP_LISTENERS {
+                if tbl.clip_listeners[i] == hwnd {
+                    tbl.clip_listeners[i] = 0u64;
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+pub fn clip_has(hwnd: u64) -> bool can(LockLevel <= 1) {
+    if hwnd == 0u64 {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            for i in 0usize..MAX_CLIP_LISTENERS {
+                if tbl.clip_listeners[i] == hwnd {
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+pub fn affinity_set(hwnd: u64, affinity: u32) -> bool can(LockLevel <= 1) {
+    if hwnd == 0u64 {
+        return false;
+    }
+    if affinity != WDA_NONE && affinity != WDA_MONITOR && affinity != WDA_EXCLUDEFROMCAPTURE {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            if affinity == WDA_NONE {
+                for i in 0usize..MAX_AFFINITY {
+                    if tbl.affinities[i].active && tbl.affinities[i].hwnd == hwnd {
+                        tbl.affinities[i].active = false;
+                        tbl.affinities[i].hwnd = 0u64;
+                        tbl.affinities[i].affinity = 0u32;
+                        break;
+                    }
+                }
+                return true;
+            }
+            var free_idx = MAX_AFFINITY;
+            for i in 0usize..MAX_AFFINITY
+            invariant(free_idx <= MAX_AFFINITY) {
+                if tbl.affinities[i].active {
+                    if tbl.affinities[i].hwnd == hwnd {
+                        tbl.affinities[i].affinity = affinity;
+                        return true;
+                    }
+                } else if free_idx == MAX_AFFINITY {
+                    free_idx = i;
+                }
+            }
+            if free_idx >= MAX_AFFINITY {
+                return false;
+            }
+            tbl.affinities[free_idx].active = true;
+            tbl.affinities[free_idx].hwnd = hwnd;
+            tbl.affinities[free_idx].affinity = affinity;
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn affinity_get(hwnd: u64) -> u32 can(LockLevel <= 1) {
+    if hwnd == 0u64 {
+        return 0u32;
+    }
+    return DESKTOP_EXTRAS.with::[u32](|inout tbl| {
+            for i in 0usize..MAX_AFFINITY {
+                if tbl.affinities[i].active && tbl.affinities[i].hwnd == hwnd {
+                    return tbl.affinities[i].affinity;
+                }
+            }
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+pub fn affinity_remove(hwnd: u64) -> bool can(LockLevel <= 1) {
+    if hwnd == 0u64 {
+        return false;
+    }
+    return DESKTOP_EXTRAS.with::[bool](|inout tbl| {
+            for i in 0usize..MAX_AFFINITY {
+                if tbl.affinities[i].active && tbl.affinities[i].hwnd == hwnd {
+                    tbl.affinities[i].active = false;
+                    tbl.affinities[i].hwnd = 0u64;
+                    tbl.affinities[i].affinity = 0u32;
+                    return true;
+                }
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+pub fn cred_write(target_hash: u64, kind: u32, persist: u32, blob_len: u32) -> WueCredSlot can(LockLevel <= 1) {
+    if target_hash == 0u64 {
+        return WueCredSlot { ..default };
+    }
+    return DESKTOP_EXTRAS.with::[WueCredSlot](|inout tbl| {
+            var existing_idx = MAX_CREDS;
+            var free_idx = MAX_CREDS;
+            for i in 0usize..MAX_CREDS
+            invariant(existing_idx <= MAX_CREDS && free_idx <= MAX_CREDS) {
+                if let CredSlot.Live(c) = tbl.creds[i] {
+                    if c.target_hash == target_hash && c.kind == kind {
+                        existing_idx = i;
+                        break;
+                    }
+                } else if free_idx == MAX_CREDS {
+                    free_idx = i;
+                }
+            }
+            if existing_idx < MAX_CREDS {
+                let slot = inout tbl.creds[existing_idx];
+                match move slot {
+                    CredSlot.Empty => {
+                        slot = CredSlot.Empty;
+                        return WueCredSlot { ..default };
+                    },
+                    CredSlot.Live(c) => {
+                        var cred = move c;
+                        cred.persist = persist;
+                        cred.blob_len = blob_len;
+                        slot = CredSlot.Live(move cred);
+                    },
+                }
+                return WueCredSlot {
+                    ok: true,
+                    slot: existing_idx as u32,
+                    replaced: true,
+                    persist: persist,
+                    blob_len: blob_len,
+                };
+            }
+            if free_idx >= MAX_CREDS {
+                return WueCredSlot { ..default };
+            }
+            let slot = inout tbl.creds[free_idx];
+            match move slot {
+                CredSlot.Empty => {
+                    slot = CredSlot.Live(CredLease {
+                        target_hash: target_hash,
+                        kind: kind,
+                        persist: persist,
+                        blob_len: blob_len,
+                    });
+                },
+                CredSlot.Live(c) => {
+                    slot = CredSlot.Live(move c);
+                    return WueCredSlot { ..default };
+                },
+            }
+            return WueCredSlot {
+                ok: true,
+                slot: free_idx as u32,
+                replaced: false,
+                persist: persist,
+                blob_len: blob_len,
+            };
+        });
+}
+
+@max_stack(4096)
+pub fn cred_find(target_hash: u64, kind: u32) -> WueCredSlot can(LockLevel <= 1) {
+    if target_hash == 0u64 {
+        return WueCredSlot { ..default };
+    }
+    return DESKTOP_EXTRAS.with::[WueCredSlot](|inout tbl| {
+            for i in 0usize..MAX_CREDS {
+                if let CredSlot.Live(c) = tbl.creds[i] {
+                    if c.target_hash == target_hash && c.kind == kind {
+                        return WueCredSlot {
+                            ok: true,
+                            slot: i as u32,
+                            replaced: false,
+                            persist: c.persist,
+                            blob_len: c.blob_len,
+                        };
+                    }
+                }
+            }
+            return WueCredSlot { ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn cred_delete(target_hash: u64, kind: u32) -> WueCredSlot can(LockLevel <= 1) {
+    if target_hash == 0u64 {
+        return WueCredSlot { ..default };
+    }
+    return DESKTOP_EXTRAS.with::[WueCredSlot](|inout tbl| {
+            var match_idx = MAX_CREDS;
+            for i in 0usize..MAX_CREDS
+            invariant(match_idx <= MAX_CREDS) {
+                if let CredSlot.Live(c) = tbl.creds[i] {
+                    if c.target_hash == target_hash && c.kind == kind {
+                        match_idx = i;
+                        break;
+                    }
+                }
+            }
+            if match_idx >= MAX_CREDS {
+                return WueCredSlot { ..default };
+            }
+            let slot = inout tbl.creds[match_idx];
+            match move slot {
+                CredSlot.Empty => {
+                    slot = CredSlot.Empty;
+                    return WueCredSlot { ..default };
+                },
+                CredSlot.Live(c) => {
+                    let persist = c.persist;
+                    let blob_len = c.blob_len;
+                    drop_cred(move c);
+                    slot = CredSlot.Empty;
+                    return WueCredSlot {
+                        ok: true,
+                        slot: match_idx as u32,
+                        replaced: false,
+                        persist: persist,
+                        blob_len: blob_len,
+                    };
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn reset() can(LockLevel <= 1) {
+    DESKTOP_EXTRAS.with::[()](|inout tbl| {
+            for i in 0usize..MAX_ACCELS {
+                tbl.accel_gen[i] = 0u32;
+                let slot = inout tbl.accels[i];
+                match move slot {
+                    AccelSlot.Empty => {
+                        slot = AccelSlot.Empty;
+                    },
+                    AccelSlot.Live(a) => {
+                        drop_accel(move a);
+                        slot = AccelSlot.Empty;
+                    },
+                }
+            }
+            for i in 0usize..MAX_HOTKEYS {
+                let slot = inout tbl.hotkeys[i];
+                match move slot {
+                    HotkeySlot.Empty => {
+                        slot = HotkeySlot.Empty;
+                    },
+                    HotkeySlot.Live(hk) => {
+                        drop_hotkey(move hk);
+                        slot = HotkeySlot.Empty;
+                    },
+                }
+            }
+            for i in 0usize..MAX_CLIP_LISTENERS {
+                tbl.clip_listeners[i] = 0u64;
+            }
+            for i in 0usize..MAX_AFFINITY {
+                tbl.affinities[i].active = false;
+                tbl.affinities[i].hwnd = 0u64;
+                tbl.affinities[i].affinity = 0u32;
+            }
+            for i in 0usize..MAX_CREDS {
+                let slot = inout tbl.creds[i];
+                match move slot {
+                    CredSlot.Empty => {
+                        slot = CredSlot.Empty;
+                    },
+                    CredSlot.Live(c) => {
+                        drop_cred(move c);
+                        slot = CredSlot.Empty;
+                    },
+                }
+            }
+        });
+}

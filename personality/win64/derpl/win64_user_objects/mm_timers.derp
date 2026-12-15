@@ -1,0 +1,331 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import rules.{ sat_add_u64 };
+
+pub const MM_MAX_PERIODS: usize = 32usize;
+pub const MM_MAX_TIMERS: usize = 64usize;
+pub const TIMERR_NOERROR: u32 = 0u32;
+pub const TIMERR_NOCANDO: u32 = 97u32;
+pub const TIME_PERIODIC: u32 = 1u32;
+
+const MIN_PERIOD_MS: u32 = 1u32;
+const MAX_PERIOD_MS: u32 = 1000u32;
+const MAX_DELAY_MS: u32 = 1000000u32;
+const NS_PER_MS: u64 = 1000000u64;
+
+@repr(C)
+pub struct WmmDueEvent {
+    pub fired: bool = false,
+    pub id: u32 = 0u32,
+    pub cb: u64 = 0u64,
+    pub user: u64 = 0u64,
+    pub flags: u32 = 0u32,
+}
+
+pub linear struct MmTimerLease {
+    id: u32,
+    period_ns: u64,
+    next_due_ns: u64,
+    resolution_ms: u32,
+    cb: u64,
+    user: u64,
+    flags: u32,
+}
+
+enum MmTimerSlot { Empty, Live(MmTimerLease) }
+
+struct PeriodEntry {
+    ms: u32 = 0u32,
+    count: u32 = 0u32,
+}
+
+struct MmTable {
+    next_id: u32,
+    periods: [PeriodEntry; MM_MAX_PERIODS],
+    timers: [MmTimerSlot; MM_MAX_TIMERS],
+}
+
+static MM_TIMERS: StaticIrqLinearOrderedMutex[MmTable, 1] = StaticIrqLinearOrderedMutex::[MmTable, 1].new(MmTable {
+        next_id: 1u32,
+        periods: [PeriodEntry { ..default }; MM_MAX_PERIODS],
+        timers: [MmTimerSlot.Empty; MM_MAX_TIMERS],
+    });
+
+@max_stack(4096)
+fn drop_mm_timer(own t: MmTimerLease) {
+    let MmTimerLease {
+        id: _,
+        period_ns: _,
+        next_due_ns: _,
+        resolution_ms: _,
+        cb: _,
+        user: _,
+        flags: _,
+    } = move t;
+}
+
+@max_stack(4096)
+fn has_timer_id(tbl: MmTable, id: u32) -> bool {
+    for i in 0usize..MM_MAX_TIMERS {
+        if let MmTimerSlot.Live(t) = tbl.timers[i] {
+            if t.id == id {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn find_timer_by_id(tbl: MmTable, id: u32) -> usize
+ensures(result <= MM_MAX_TIMERS) {
+    for i in 0usize..MM_MAX_TIMERS {
+        if let MmTimerSlot.Live(t) = tbl.timers[i] {
+            if t.id == id {
+                return i;
+            }
+        }
+    }
+    return MM_MAX_TIMERS;
+}
+
+@max_stack(4096)
+fn find_free_timer(tbl: MmTable) -> usize
+ensures(result <= MM_MAX_TIMERS) {
+    for i in 0usize..MM_MAX_TIMERS {
+        if let MmTimerSlot.Empty = tbl.timers[i] {
+            return i;
+        }
+    }
+    return MM_MAX_TIMERS;
+}
+
+@max_stack(4096)
+fn next_nonzero_u32(v: u32) -> u32
+ensures(result >= 1u32) {
+    if v == u32.MAX {
+        return 1u32;
+    }
+    return v + 1u32;
+}
+
+@max_stack(4096)
+fn alloc_timer_id(inout tbl: MmTable) -> u32
+ensures(result >= 1u32) {
+    var cand = if tbl.next_id == 0u32 { 1u32 } else { tbl.next_id };
+    for _step in 0usize..(MM_MAX_TIMERS + 1usize)
+    invariant(cand >= 1u32) {
+        if !has_timer_id(tbl, cand) {
+            tbl.next_id = next_nonzero_u32(cand);
+            return cand;
+        }
+        cand = next_nonzero_u32(cand);
+    }
+    tbl.next_id = next_nonzero_u32(cand);
+    return cand;
+}
+
+@max_stack(4096)
+pub fn begin_period(ms: u32) -> u32 can(LockLevel <= 1) {
+    if ms < MIN_PERIOD_MS || ms > MAX_PERIOD_MS {
+        return TIMERR_NOCANDO;
+    }
+    return MM_TIMERS.with::[u32](|inout tbl| {
+            var free_idx = MM_MAX_PERIODS;
+            for i in 0usize..MM_MAX_PERIODS
+            invariant(free_idx <= MM_MAX_PERIODS) {
+                if tbl.periods[i].count > 0u32 {
+                    if tbl.periods[i].ms == ms {
+                        if tbl.periods[i].count == u32.MAX {
+                            return TIMERR_NOCANDO;
+                        }
+                        tbl.periods[i].count += 1u32;
+                        return TIMERR_NOERROR;
+                    }
+                } else if free_idx == MM_MAX_PERIODS {
+                    free_idx = i;
+                }
+            }
+            if free_idx >= MM_MAX_PERIODS {
+                return TIMERR_NOCANDO;
+            }
+            tbl.periods[free_idx].ms = ms;
+            tbl.periods[free_idx].count = 1u32;
+            return TIMERR_NOERROR;
+        });
+}
+
+@max_stack(4096)
+pub fn end_period(ms: u32) -> u32 can(LockLevel <= 1) {
+    if ms < MIN_PERIOD_MS || ms > MAX_PERIOD_MS {
+        return TIMERR_NOCANDO;
+    }
+    return MM_TIMERS.with::[u32](|inout tbl| {
+            for i in 0usize..MM_MAX_PERIODS {
+                if tbl.periods[i].count > 0u32 && tbl.periods[i].ms == ms {
+                    tbl.periods[i].count -= 1u32;
+                    if tbl.periods[i].count == 0u32 {
+                        tbl.periods[i].ms = 0u32;
+                    }
+                    return TIMERR_NOERROR;
+                }
+            }
+            return TIMERR_NOCANDO;
+        });
+}
+
+@max_stack(4096)
+pub fn min_period() -> u32 can(LockLevel <= 1) {
+    return MM_TIMERS.with::[u32](|inout tbl| {
+            var min_ms = 0u32;
+            for i in 0usize..MM_MAX_PERIODS {
+                if tbl.periods[i].count > 0u32 {
+                    if min_ms == 0u32 || tbl.periods[i].ms < min_ms {
+                        min_ms = tbl.periods[i].ms;
+                    }
+                }
+            }
+            return min_ms;
+        });
+}
+
+@max_stack(4096)
+pub fn set_event(
+    delay_ms: u32,
+    resolution_ms: u32,
+    cb: u64,
+    user: u64,
+    flags: u32,
+    now_ns: u64,
+) -> u32 can(LockLevel <= 1) {
+    if delay_ms == 0u32 || delay_ms > MAX_DELAY_MS || cb == 0u64 {
+        return 0u32;
+    }
+    let period_ns = (delay_ms as u64) * NS_PER_MS;
+    let next_due_ns = sat_add_u64(now_ns, period_ns);
+    return MM_TIMERS.with::[u32](|inout tbl| {
+            let free_idx = find_free_timer(tbl);
+            if free_idx >= MM_MAX_TIMERS {
+                return 0u32;
+            }
+            let id = alloc_timer_id(inout tbl);
+            let slot = inout tbl.timers[free_idx];
+            match move slot {
+                MmTimerSlot.Empty => {
+                    slot = MmTimerSlot.Live(MmTimerLease {
+                        id: id,
+                        period_ns: period_ns,
+                        next_due_ns: next_due_ns,
+                        resolution_ms: resolution_ms,
+                        cb: cb,
+                        user: user,
+                        flags: flags,
+                    });
+                },
+                MmTimerSlot.Live(t) => {
+                    slot = MmTimerSlot.Live(move t);
+                    return 0u32;
+                },
+            }
+            return id;
+        });
+}
+
+@max_stack(4096)
+pub fn kill_event(id: u32) -> u32 can(LockLevel <= 1) {
+    if id == 0u32 {
+        return TIMERR_NOCANDO;
+    }
+    return MM_TIMERS.with::[u32](|inout tbl| {
+            let idx = find_timer_by_id(tbl, id);
+            if idx >= MM_MAX_TIMERS {
+                return TIMERR_NOCANDO;
+            }
+            let slot = inout tbl.timers[idx];
+            match move slot {
+                MmTimerSlot.Empty => {
+                    slot = MmTimerSlot.Empty;
+                    return TIMERR_NOCANDO;
+                },
+                MmTimerSlot.Live(t) => {
+                    drop_mm_timer(move t);
+                    slot = MmTimerSlot.Empty;
+                    return TIMERR_NOERROR;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn poll_due(now_ns: u64) -> WmmDueEvent can(LockLevel <= 1) {
+    return MM_TIMERS.with::[WmmDueEvent](|inout tbl| {
+            var best_idx = MM_MAX_TIMERS;
+            var best_due_ns = u64.MAX;
+            var best_id = u32.MAX;
+            for i in 0usize..MM_MAX_TIMERS
+            invariant(best_idx <= MM_MAX_TIMERS) {
+                if let MmTimerSlot.Live(t) = tbl.timers[i] {
+                    if now_ns >= t.next_due_ns {
+                        let better = best_idx == MM_MAX_TIMERS ||
+                        t.next_due_ns < best_due_ns ||
+                        (t.next_due_ns == best_due_ns && t.id < best_id);
+                        if better {
+                            best_idx = i;
+                            best_due_ns = t.next_due_ns;
+                            best_id = t.id;
+                        }
+                    }
+                }
+            }
+            if best_idx >= MM_MAX_TIMERS {
+                return WmmDueEvent { ..default };
+            }
+            let slot = inout tbl.timers[best_idx];
+            match move slot {
+                MmTimerSlot.Empty => {
+                    slot = MmTimerSlot.Empty;
+                    return WmmDueEvent { ..default };
+                },
+                MmTimerSlot.Live(t) => {
+                    var timer = move t;
+                    let ev = WmmDueEvent {
+                        fired: true,
+                        id: timer.id,
+                        cb: timer.cb,
+                        user: timer.user,
+                        flags: timer.flags,
+                    };
+                    if (timer.flags & TIME_PERIODIC) != 0u32 {
+                        timer.next_due_ns = sat_add_u64(now_ns, timer.period_ns);
+                        slot = MmTimerSlot.Live(move timer);
+                    } else {
+                        drop_mm_timer(move timer);
+                        slot = MmTimerSlot.Empty;
+                    }
+                    return ev;
+                },
+            }
+        });
+}
+
+@max_stack(4096)
+pub fn reset() can(LockLevel <= 1) {
+    MM_TIMERS.with::[()](|inout tbl| {
+            tbl.next_id = 1u32;
+            for i in 0usize..MM_MAX_PERIODS {
+                tbl.periods[i].ms = 0u32;
+                tbl.periods[i].count = 0u32;
+            }
+            for i in 0usize..MM_MAX_TIMERS {
+                let slot = inout tbl.timers[i];
+                match move slot {
+                    MmTimerSlot.Empty => {
+                        slot = MmTimerSlot.Empty;
+                    },
+                    MmTimerSlot.Live(t) => {
+                        drop_mm_timer(move t);
+                        slot = MmTimerSlot.Empty;
+                    },
+                }
+            }
+        });
+}

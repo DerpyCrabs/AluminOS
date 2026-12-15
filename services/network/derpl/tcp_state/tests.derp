@@ -226,17 +226,16 @@ fn retransmit_and_expire() can(Panic, LockLevel <= 1) {
 fn capacity_and_generation() can(Panic, LockLevel <= 1) {
     assert_eq(tcp_open(0u32, 0u32, 0u32, 0u32, 0u64), 0u64);
     assert_eq(tcp_open(0u32, LIMIT, 256u32, 0u32, 0u64), 0u64);
-    var tags = [0u64; 256];
-    for i in 0usize..256usize {
+    var tags = [0u64; 520];
+    for i in 0usize..520usize {
         tags[i] = tcp_open(1u32, LIMIT, 0u32, 0u32, 0u64);
         assert(tags[i] != 0u64);
     }
-    assert_eq(tcp_open(0u32, LIMIT, 0u32, 0u32, 0u64), 0u64);
-    for i in 0usize..256usize {
+    for i in 0usize..520usize {
         assert_eq(send_event(tags[i], 1u64, CLOSE, 0u32).status, RETIRED);
     }
     let t = connect(10u32, 0u32);
-    assert(t > tags[255]);
+    assert((t >> 24u64) > (tags[519] >> 24u64));
     assert_eq(send_event(tags[0], 2u64, ABORT, 0u32).status, INVALID);
     assert_eq(tcp_inspect(t).state, ESTABLISHED);
     assert_eq(send_event(t, 3u64, ABORT, 0u32).state, CLOSED);

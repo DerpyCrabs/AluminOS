@@ -1,0 +1,137 @@
+// Z3-verified geometry and bit-vector invariants for 2-level pointer-stable
+// chunked generational slabs and power-of-two dynamic open-addressed tables.
+
+pub const CHUNK_SHIFT: usize = 6usize;
+pub const CHUNK_SIZE: usize = 64usize;
+pub const CHUNK_MASK: usize = 63usize;
+pub const FREE_NONE: u32 = 0xFFFF_FFFFu32;
+
+// 24-bit slot index (1-based inside tag) + 40-bit monotonic serial = 64-bit ABA-proof tag.
+// Supports up to 16,777,152 concurrent live objects and >1 trillion allocations per table.
+pub const INDEX_MASK: u64 = 0x00FF_FFFFu64;
+pub const MAX_SERIAL: u64 = 0x0000_00FF_FFFF_FFFFu64;
+pub const MAX_CHUNKS: usize = 262143usize;
+pub const MAX_SLOTS: usize = MAX_CHUNKS * CHUNK_SIZE;
+pub const MAX_HASH_CAP: usize = 1048576usize;
+
+@max_stack(4096)
+pub fn chunk_of(idx: usize) -> usize
+ensures(result == (idx >> 6usize)) {
+    return idx >> 6usize;
+}
+
+@max_stack(4096)
+pub fn slot_of(idx: usize) -> usize
+ensures(result < CHUNK_SIZE)
+ensures(result == (idx & CHUNK_MASK)) {
+    return idx & CHUNK_MASK;
+}
+
+@max_stack(4096)
+pub fn compose_index(chunk: usize, slot: usize) -> usize
+requires(chunk < MAX_CHUNKS && slot < CHUNK_SIZE)
+ensures(result < MAX_SLOTS)
+ensures(chunk_of(result) == chunk)
+ensures(slot_of(result) == slot) {
+    return (chunk << 6usize) | slot;
+}
+
+@max_stack(4096)
+pub fn next_serial(prev: u64) -> u64
+ensures((result == 0u64) == (prev >= MAX_SERIAL))
+ensures(result == 0u64 || (result > prev && result <= MAX_SERIAL)) {
+    if prev >= MAX_SERIAL {
+        return 0u64;
+    }
+    return prev + 1u64;
+}
+
+@max_stack(4096)
+pub fn pack_tag(serial: u64, idx: usize) -> u64
+requires(serial != 0u64 && serial <= MAX_SERIAL && idx < MAX_SLOTS)
+ensures(result != 0u64)
+ensures((result & INDEX_MASK) == ((idx as u64) + 1u64))
+ensures((result >> 24u64) == serial) {
+    return (serial << 24u64) | ((idx as u64) + 1u64);
+}
+
+@max_stack(4096)
+pub fn tag_valid_shape(tag: u64) -> bool
+ensures(result == (tag != 0u64 && (tag & INDEX_MASK) != 0u64 && (tag & INDEX_MASK) <= (MAX_SLOTS as u64) && (tag >> 24u64) != 0u64)) {
+    let low = tag & INDEX_MASK;
+    return tag != 0u64 && low != 0u64 && low <= (MAX_SLOTS as u64) && (tag >> 24u64) != 0u64;
+}
+
+@max_stack(4096)
+pub fn unpack_index(tag: u64) -> usize
+requires(tag_valid_shape(tag))
+ensures(result < MAX_SLOTS) {
+    return ((tag & INDEX_MASK) - 1u64) as usize;
+}
+
+@max_stack(4096)
+pub fn unpack_serial(tag: u64) -> u64
+requires(tag_valid_shape(tag))
+ensures(result != 0u64 && result <= MAX_SERIAL) {
+    return tag >> 24u64;
+}
+
+@max_stack(4096)
+pub fn next_dir_cap(cur: usize) -> usize
+requires(cur <= MAX_CHUNKS)
+ensures((result == 0usize) == (cur == MAX_CHUNKS))
+ensures(result == 0usize || (result > cur && result <= MAX_CHUNKS)) {
+    if cur >= MAX_CHUNKS {
+        return 0usize;
+    }
+    if cur == 0usize {
+        return 8usize;
+    }
+    if cur > MAX_CHUNKS / 2usize {
+        return MAX_CHUNKS;
+    }
+    return cur * 2usize;
+}
+
+@max_stack(4096)
+pub fn hash_next_cap(cur: usize) -> usize
+requires(cur <= MAX_HASH_CAP)
+ensures((result == 0usize) == (cur >= MAX_HASH_CAP))
+ensures(result == 0usize || (result > cur && result <= MAX_HASH_CAP)) {
+    if cur >= MAX_HASH_CAP {
+        return 0usize;
+    }
+    if cur < 64usize {
+        return 64usize;
+    }
+    if cur > MAX_HASH_CAP / 2usize {
+        return MAX_HASH_CAP;
+    }
+    return cur * 2usize;
+}
+
+@max_stack(4096)
+pub fn hash_should_grow(len: usize, cap: usize) -> bool
+requires(cap <= MAX_HASH_CAP && len <= cap)
+ensures(result == (cap == 0usize || (len * 10usize) >= (cap * 7usize))) {
+    if cap == 0usize {
+        return true;
+    }
+    return (len * 10usize) >= (cap * 7usize);
+}
+
+@max_stack(4096)
+pub fn hash_home(key: u64, cap: usize) -> usize
+requires(cap > 0usize && cap <= MAX_HASH_CAP && (cap & (cap - 1usize)) == 0usize)
+ensures(result < cap) {
+    let h = key ^ (key >> 17u64) ^ (key >> 33u64);
+    return (h as usize) & (cap - 1usize);
+}
+
+@max_stack(4096)
+pub fn hash_probe(home: usize, step: usize, cap: usize) -> usize
+requires(cap > 0usize && cap <= MAX_HASH_CAP && (cap & (cap - 1usize)) == 0usize)
+requires(home < cap && step < cap)
+ensures(result < cap) {
+    return (home + step) & (cap - 1usize);
+}

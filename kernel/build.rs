@@ -302,6 +302,8 @@ const DERPL_CRATES: &[(&str, &str)] = &[
     ("win64_user_objects", "personality/win64/derpl/win64_user_objects"),
     ("win64_sync_timers", "personality/win64/derpl/win64_sync_timers"),
     ("win64_scm", "personality/win64/derpl/win64_scm"),
+    ("win64_thread_suspend", "personality/win64/derpl/win64_thread_suspend"),
+    ("win64_dir_scan", "personality/win64/derpl/win64_dir_scan"),
 ];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {
@@ -316,6 +318,7 @@ fn derpl_libs(root: &std::path::Path, target: &str) {
     for &(_, rel_dir) in DERPL_CRATES {
         watch_derpl_tree(&root.join(rel_dir));
     }
+    watch_derpl_tree(&root.join("kernel/memory/derpl/chunked_slab"));
     std::thread::scope(|s| {
         for &(name, rel_dir) in DERPL_CRATES {
             let derp = &derp;

@@ -1,77 +1,26 @@
 import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import chunked_slab.lib.{ ChunkedSlab };
+import chunked_slab.math.{ CHUNK_SIZE };
 import arithmetic.{ LIMIT };
 import machine.{ CLOSED, LISTEN, ESTABLISHED, CLOSE_WAIT, TIME_WAIT, FIN, ACTIVE };
 import control.{ Control, Report, Input, INVALID, OK, RETIRED, create, cleared, report, apply, tick };
 
-const SIZE: usize = 256usize;
-pub linear struct Lease { tag: u64 }
-enum Slot { Empty, Live(Lease) }
-
-// Split the small linear array from its copyable control blocks.
 struct Table {
-    serial: u64,
-    slots: [Slot; SIZE],
-    controls: [Control; SIZE],
+    slab: ChunkedSlab[Control],
 }
 
 static TCP: StaticIrqLinearOrderedMutex[Table, 1] = StaticIrqLinearOrderedMutex::[Table, 1].new(Table {
-        serial: 0u64, slots: [Slot.Empty; SIZE], controls: [Control { ..default }; SIZE],
+        slab: ChunkedSlab::[Control].new(),
     });
 
 @max_stack(4096)
-fn issue(last: u64) -> u64
-ensures((result == 0u64) == (last == u64.MAX))
-ensures(result == 0u64 || result > last) {
-    if last == u64.MAX { return 0u64; }
-    return last + 1u64;
-}
-
-@max_stack(4096)
-fn lookup(t: Table, tag: u64) -> Option[usize]
-ensures(match result { Some(i) => i < SIZE && tag != 0u64, None => true }) {
-    if tag == 0u64 { return None; }
-    for i in 0usize..SIZE {
-        if let Slot.Live(l) = t.slots[i] {
-            if l.tag == tag { return Some(i); }
-        }
-    }
-    return None;
-}
-
-@max_stack(4096)
 fn insert(inout t: Table, c: Control) -> u64 {
-    let tag = issue(t.serial);
-    if tag == 0u64 { return 0u64; }
-    for i in 0usize..SIZE {
-        let slot = inout t.slots[i];
-        match move slot {
-            Slot.Live(l) => { slot = Slot.Live(move l); },
-            Slot.Empty => {
-                slot = Slot.Live(Lease { tag: tag });
-                t.serial = tag;
-                t.controls[i] = c;
-                return tag;
-            },
-        }
-    }
-    return 0u64;
+    return t.slab.insert(c);
 }
 
 @max_stack(4096)
-fn consume(inout slot: Slot)
-ensures(match slot { Slot.Empty => true, Slot.Live(_) => false }) {
-    match move slot {
-        Slot.Live(l) => { let Lease { tag: _ } = move l; slot = Slot.Empty; },
-        Slot.Empty => { slot = Slot.Empty; },
-    }
-}
-
-@max_stack(4096)
-fn release(inout t: Table, i: usize)
-requires(i < SIZE) {
-    let slot = inout t.slots[i];
-    consume(inout slot);
-    t.controls[i] = cleared();
+fn release(inout t: Table, tag: u64) {
+    let _ = t.slab.remove(tag);
 }
 
 @max_stack(4096)
@@ -86,20 +35,28 @@ pub fn open(iss: u32, capacity: u32, backlog: u32, keep: u32, now: u64) -> u64 c
 pub fn fork(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(LockLevel <= 1) {
     if wnd > LIMIT { return 0u64; }
     return TCP.with::[u64](|inout t| {
-            let Some(i) = lookup(t, listener) else { return 0u64; };
-            let c = t.controls[i];
+            let Some(c0) = t.slab.get(listener) else { return 0u64; };
+            var c = c0;
             if c.state != LISTEN || now < c.now { return 0u64; }
             var pending = 0u32;
-            for j in 0usize..SIZE {
-                if t.controls[j].parent == listener {
-                    if pending >= c.backlog { return 0u64; }
-                    pending += 1u32;
+            let chunks = t.slab.chunk_count();
+            for ci in 0usize..chunks {
+                for si in 0usize..CHUNK_SIZE {
+                    if let Some(child) = t.slab.slot_get(ci, si) {
+                        if child.parent == listener {
+                            if pending >= c.backlog { return 0u64; }
+                            pending += 1u32;
+                        }
+                    }
                 }
             }
             if pending >= c.backlog { return 0u64; }
             let start = Input { now: now, seq: seq, wnd: wnd, ..default };
             let tag = insert(inout t, create(listener, iss, c.capacity, 0u32, c.keep, start));
-            if tag != 0u64 { t.controls[i].now = now; }
+            if tag != 0u64 {
+                c.now = now;
+                let _ = t.slab.set(listener, c);
+            }
             return tag;
         });
 }
@@ -107,21 +64,20 @@ pub fn fork(listener: u64, iss: u32, seq: u32, wnd: u32, now: u64) -> u64 can(Lo
 @max_stack(4096)
 pub fn accept(listener: u64, child: u64) -> bool can(LockLevel <= 1) {
     return TCP.with::[bool](|inout t| {
-            let Some(i) = lookup(t, listener) else { return false; };
-            let Some(j) = lookup(t, child) else { return false; };
-            let c = t.controls[j];
-            if t.controls[i].state != LISTEN || c.parent != listener ||
+            let Some(l) = t.slab.get(listener) else { return false; };
+            let Some(c0) = t.slab.get(child) else { return false; };
+            var c = c0;
+            if l.state != LISTEN || c.parent != listener ||
             (c.state != ESTABLISHED && c.state != CLOSE_WAIT) { return false; }
-            t.controls[j].parent = 0u64;
-            return true;
+            c.parent = 0u64;
+            return t.slab.set(child, c);
         });
 }
 
 @max_stack(4096)
 pub fn inspect(tag: u64) -> Report can(LockLevel <= 1) {
     return TCP.with::[Report](|inout t| {
-            let Some(i) = lookup(t, tag) else { return Report { ..default }; };
-            let c = t.controls[i];
+            let Some(c) = t.slab.get(tag) else { return Report { ..default }; };
             if c.state == TIME_WAIT { return Report { ..default }; }
             return report(c, OK);
         });
@@ -132,28 +88,41 @@ pub fn inspect(tag: u64) -> Report can(LockLevel <= 1) {
 @max_stack(4096)
 pub fn update(tag: u64, e: Input, timer: bool) -> Report can(LockLevel <= 1) {
     return TCP.with::[Report](|inout t| {
-            let Some(i) = lookup(t, tag) else { return Report { ..default }; };
-            var c = t.controls[i];
+            let Some(c0) = t.slab.get(tag) else { return Report { ..default }; };
+            var c = c0;
             let old = c.state;
             if old == TIME_WAIT && !timer && e.kind != FIN { return Report { ..default }; }
             if old == LISTEN && e.kind == ACTIVE {
-                for j in 0usize..SIZE {
-                    if t.controls[j].parent == tag { return Report { ..default }; }
+                let chunks = t.slab.chunk_count();
+                for ci in 0usize..chunks {
+                    for si in 0usize..CHUNK_SIZE {
+                        if let Some(child) = t.slab.slot_get(ci, si) {
+                            if child.parent == tag { return Report { ..default }; }
+                        }
+                    }
                 }
             }
             let status = if timer { tick(inout c, e.now) } else { apply(inout c, e) };
             if status == INVALID || c.state > TIME_WAIT { return Report { ..default }; }
             if c.state == CLOSED {
                 if old == LISTEN {
-                    for j in 0usize..SIZE {
-                        if t.controls[j].parent == tag { release(inout t, j); }
+                    let chunks = t.slab.chunk_count();
+                    for ci in 0usize..chunks {
+                        for si in 0usize..CHUNK_SIZE {
+                            let child_tag = t.slab.slot_tag(ci, si);
+                            if child_tag != 0u64 {
+                                if let Some(child) = t.slab.slot_get(ci, si) {
+                                    if child.parent == tag { release(inout t, child_tag); }
+                                }
+                            }
+                        }
                     }
                 }
-                release(inout t, i);
+                release(inout t, tag);
                 return Report { status: RETIRED, ..default };
             }
             c.now = e.now;
-            t.controls[i] = c;
+            let _ = t.slab.set(tag, c);
             if c.state == TIME_WAIT { return Report { state: TIME_WAIT, status: status, due: c.due, ..default }; }
             return report(c, status);
         });

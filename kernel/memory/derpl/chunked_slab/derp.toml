@@ -1,0 +1,5 @@
+[package]
+name = "chunked_slab"
+version = "0.1.0"
+entry = "lib.derp"
+test = "tests.derp"

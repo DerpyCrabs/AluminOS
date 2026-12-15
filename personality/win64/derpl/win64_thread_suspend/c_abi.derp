@@ -1,0 +1,583 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import chunked_slab.alloc.{ alloc_zeroed, free_typed };
+import chunked_slab.math.{ MAX_HASH_CAP, hash_home, hash_probe, hash_next_cap, hash_should_grow };
+import model.{
+    MAX_THREADS, MAX_SUSPEND_COUNT, ERR_SUCCESS, ERR_INVALID_HANDLE, ERR_SUSPEND_LIMIT,
+    WthResumeResult, WthSnapshot, initial_suspend_count, can_suspend,
+    suspend_next_count, resume_next_count, resume_transition, resume_clears_start_pending,
+    total_suspended_inc, total_suspended_dec, choose_park_rsp, empty_snapshot,
+    invalid_handle_resume,
+};
+
+@export("C")
+pub const WTH_MAX_THREADS: usize = MAX_THREADS;
+@export("C")
+pub const WTH_MAX_SUSPEND_COUNT: u32 = MAX_SUSPEND_COUNT;
+@export("C")
+pub const WTH_ERR_INVALID_HANDLE: u32 = ERR_INVALID_HANDLE;
+@export("C")
+pub const WTH_ERR_SUSPEND_LIMIT: u32 = ERR_SUSPEND_LIMIT;
+
+const SLOT_EMPTY: u8 = 0u8;
+const SLOT_LIVE: u8 = 1u8;
+const SLOT_TOMB: u8 = 2u8;
+
+// Linear lease type enforces explicit thread teardown in compile-fail contracts.
+pub linear struct ThreadLease {
+    tid: u64,
+    pid: u32,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    saved_rsp: u64,
+    saved_rip: u64,
+    suspend_count: u32,
+    parked: bool,
+    start_pending: bool,
+}
+
+struct ThreadEntry {
+    state: u8 = 0u8,
+    parked: bool = false,
+    start_pending: bool = false,
+    pid: u32 = 0u32,
+    suspend_count: u32 = 0u32,
+    tid: u64 = 0u64,
+    teb_va: u64 = 0u64,
+    stack_limit: u64 = 0u64,
+    stack_base: u64 = 0u64,
+    saved_rsp: u64 = 0u64,
+    saved_rip: u64 = 0u64,
+}
+
+@trusted_send
+@trusted_sync_shared
+struct ThreadTable {
+    entries: *mut ThreadEntry,
+    cap: usize,
+    len: usize,
+    tombstones: usize,
+    total_suspended: u32,
+}
+
+static THREAD_TABLE: StaticIrqLinearOrderedMutex[ThreadTable, 1] =
+StaticIrqLinearOrderedMutex::[ThreadTable, 1].new(ThreadTable {
+        entries: null_mut::[ThreadEntry](),
+        cap: 0usize,
+        len: 0usize,
+        tombstones: 0usize,
+        total_suspended: 0u32,
+    });
+
+// Lock-free atomic fast-path counter for `wth_is_suspended`.
+// When zero threads are suspended (99.99% of execution), `wth_is_suspended` returns
+// immediately in a single Acquire load without taking `THREAD_TABLE`.
+static TOTAL_SUSPENDED: AtomicU32 = AtomicU32.new(0u32);
+
+struct SlotLookup {
+    found: usize = MAX_THREADS,
+    free: usize = MAX_THREADS,
+}
+
+@max_stack(4096)
+fn is_pow2_cap(cap: usize) -> bool
+ensures(result == (cap > 0usize && cap <= MAX_HASH_CAP && (cap & (cap - 1usize)) == 0usize)) {
+    return cap > 0usize && cap <= MAX_HASH_CAP && (cap & (cap - 1usize)) == 0usize;
+}
+
+@max_stack(4096)
+fn lookup_slot(t: ThreadTable, tid: u64) -> SlotLookup {
+    if tid == 0u64 || !is_pow2_cap(t.cap) || ptr_is_null(t.entries) {
+        return SlotLookup { found: MAX_THREADS, free: MAX_THREADS };
+    }
+    let cap = t.cap;
+    let home = hash_home(tid, cap);
+    var first_free = MAX_THREADS;
+    var step = 0usize;
+    while step < cap {
+        let idx = hash_probe(home, step, cap);
+        let entry = trust(RawPtr) { *ptr_add(t.entries, idx) };
+        if entry.state == SLOT_LIVE {
+            if entry.tid == tid {
+                return SlotLookup { found: idx, free: first_free };
+            }
+        } else if entry.state == SLOT_TOMB {
+            if first_free == MAX_THREADS {
+                first_free = idx;
+            }
+        } else {
+            if first_free == MAX_THREADS {
+                first_free = idx;
+            }
+            return SlotLookup { found: MAX_THREADS, free: first_free };
+        }
+        step += 1usize;
+    }
+    return SlotLookup { found: MAX_THREADS, free: first_free };
+}
+
+@max_stack(4096)
+fn rehash(inout t: ThreadTable, target_cap: usize) -> bool {
+    if !is_pow2_cap(target_cap) {
+        return false;
+    }
+    let next = alloc_zeroed::[ThreadEntry](target_cap);
+    if ptr_is_null(next) {
+        return false;
+    }
+    if is_pow2_cap(t.cap) && !ptr_is_null(t.entries) {
+        for i in 0usize..t.cap {
+            let entry = trust(RawPtr) { *ptr_add(t.entries, i) };
+            if entry.state == SLOT_LIVE && entry.tid != 0u64 {
+                let home = hash_home(entry.tid, target_cap);
+                var step = 0usize;
+                while step < target_cap {
+                    let dst = hash_probe(home, step, target_cap);
+                    let cur = trust(RawPtr) { (*ptr_add(next, dst)).state };
+                    if cur == SLOT_EMPTY {
+                        trust(RawPtr) {
+                            *ptr_add(next, dst) = entry;
+                        }
+                        break;
+                    }
+                    step += 1usize;
+                }
+            }
+        }
+        free_typed::[ThreadEntry](t.entries, t.cap);
+    }
+    t.entries = next;
+    t.cap = target_cap;
+    t.tombstones = 0usize;
+    return true;
+}
+
+@max_stack(4096)
+fn ensure_capacity(inout t: ThreadTable) -> bool {
+    if t.cap == 0usize {
+        return rehash(inout t, hash_next_cap(0usize));
+    }
+    if !is_pow2_cap(t.cap) || t.len > t.cap || t.tombstones > t.cap {
+        return false;
+    }
+    let occupied = t.len + t.tombstones;
+    if occupied > t.cap || hash_should_grow(occupied, t.cap) {
+        // If tombstones caused high load while live count is low, rehash in place.
+        let target = if t.len <= t.cap && !hash_should_grow(t.len, t.cap) {
+            t.cap
+        } else {
+            hash_next_cap(t.cap)
+        };
+        if target == 0usize {
+            return false;
+        }
+        return rehash(inout t, target);
+    }
+    return true;
+}
+
+@max_stack(4096)
+fn retire_slot(inout t: ThreadTable, idx: usize) -> bool {
+    if idx >= t.cap || ptr_is_null(t.entries) {
+        return false;
+    }
+    let entry = trust(RawPtr) { *ptr_add(t.entries, idx) };
+    if entry.state != SLOT_LIVE {
+        return false;
+    }
+    let was_suspended = entry.suspend_count > 0u32;
+    trust(RawPtr) {
+        *ptr_add(t.entries, idx) = ThreadEntry { state: SLOT_TOMB, ..default };
+    }
+    if t.len > 0usize {
+        t.len -= 1usize;
+    }
+    if t.tombstones < t.cap {
+        t.tombstones += 1usize;
+    }
+    if was_suspended {
+        t.total_suspended = total_suspended_dec(t.total_suspended);
+    }
+    return was_suspended;
+}
+
+@max_stack(4096)
+fn register_inner(
+    inout t: ThreadTable,
+    tid: u64,
+    pid: u32,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    entry_rip: u64,
+    initial_suspended: bool,
+) -> bool {
+    if tid == 0u64 {
+        return false;
+    }
+    let existing = lookup_slot(t, tid);
+    if existing.found < t.cap {
+        let idx = existing.found;
+        trust(RawPtr) {
+            var next = *ptr_add(t.entries, idx);
+            next.teb_va = teb_va;
+            next.stack_limit = stack_limit;
+            next.stack_base = stack_base;
+            next.saved_rip = entry_rip;
+            *ptr_add(t.entries, idx) = next;
+        }
+        return true;
+    }
+    if !ensure_capacity(inout t) {
+        return false;
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.free >= t.cap || ptr_is_null(t.entries) {
+        return false;
+    }
+    let idx = lookup.free;
+    let prev_state = trust(RawPtr) { (*ptr_add(t.entries, idx)).state };
+    if prev_state == SLOT_TOMB && t.tombstones > 0usize {
+        t.tombstones -= 1usize;
+    }
+    let count = initial_suspend_count(initial_suspended);
+    trust(RawPtr) {
+        *ptr_add(t.entries, idx) = ThreadEntry {
+            state: SLOT_LIVE,
+            parked: false,
+            start_pending: initial_suspended,
+            pid: pid,
+            suspend_count: count,
+            tid: tid,
+            teb_va: teb_va,
+            stack_limit: stack_limit,
+            stack_base: stack_base,
+            saved_rsp: 0u64,
+            saved_rip: entry_rip,
+        };
+    }
+    if t.len < t.cap {
+        t.len += 1usize;
+    }
+    if initial_suspended {
+        t.total_suspended = total_suspended_inc(t.total_suspended);
+        TOTAL_SUSPENDED.store(t.total_suspended, Ordering.Release);
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_register(
+    tid: u64,
+    pid: u32,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    entry_rip: u64,
+    initial_suspended: bool,
+) -> bool can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return false;
+    }
+    return THREAD_TABLE.with::[bool](|inout t| {
+            return register_inner(
+            inout t,
+            tid,
+            pid,
+            teb_va,
+            stack_limit,
+            stack_base,
+            entry_rip,
+            initial_suspended,
+        );
+        });
+}
+
+@max_stack(4096)
+fn bind_stack_inner(
+    inout t: ThreadTable,
+    tid: u64,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    rsp: u64,
+) -> bool {
+    if tid == 0u64 {
+        return false;
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap || ptr_is_null(t.entries) {
+        return false;
+    }
+    trust(RawPtr) {
+        var next = *ptr_add(t.entries, lookup.found);
+        next.teb_va = teb_va;
+        next.stack_limit = stack_limit;
+        next.stack_base = stack_base;
+        next.saved_rsp = rsp;
+        *ptr_add(t.entries, lookup.found) = next;
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_bind_stack(
+    tid: u64,
+    teb_va: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    rsp: u64,
+) -> bool can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return false;
+    }
+    return THREAD_TABLE.with::[bool](|inout t| {
+            return bind_stack_inner(inout t, tid, teb_va, stack_limit, stack_base, rsp);
+        });
+}
+
+@max_stack(4096)
+fn unregister_inner(inout t: ThreadTable, tid: u64) -> bool {
+    if tid == 0u64 {
+        return false;
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap {
+        return false;
+    }
+    let was_suspended = retire_slot(inout t, lookup.found);
+    if was_suspended {
+        TOTAL_SUSPENDED.store(t.total_suspended, Ordering.Release);
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_unregister(tid: u64) -> bool can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return false;
+    }
+    return THREAD_TABLE.with::[bool](|inout t| { return unregister_inner(inout t, tid); });
+}
+
+@max_stack(4096)
+fn retire_process_inner(inout t: ThreadTable, pid: u32) {
+    if ptr_is_null(t.entries) || t.cap == 0usize {
+        return;
+    }
+    var any_suspended = false;
+    for idx in 0usize..t.cap {
+        let entry = trust(RawPtr) { *ptr_add(t.entries, idx) };
+        if entry.state == SLOT_LIVE && entry.pid == pid {
+            if retire_slot(inout t, idx) {
+                any_suspended = true;
+            }
+        }
+    }
+    if any_suspended {
+        TOTAL_SUSPENDED.store(t.total_suspended, Ordering.Release);
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_retire_process(pid: u32) can(LockLevel <= 1) {
+    THREAD_TABLE.with::[()](|inout t| { retire_process_inner(inout t, pid); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_reset() can(LockLevel <= 1) {
+    THREAD_TABLE.with::[()](|inout t| {
+            free_typed::[ThreadEntry](t.entries, t.cap);
+            t.entries = null_mut::[ThreadEntry]();
+            t.cap = 0usize;
+            t.len = 0usize;
+            t.tombstones = 0usize;
+            t.total_suspended = 0u32;
+            TOTAL_SUSPENDED.store(0u32, Ordering.Release);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_is_suspended(tid: u64) -> bool can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return false;
+    }
+    if TOTAL_SUSPENDED.load(Ordering.Acquire) == 0u32 {
+        return false;
+    }
+    return THREAD_TABLE.with::[bool](|inout t| {
+            let lookup = lookup_slot(t, tid);
+            if lookup.found >= t.cap || ptr_is_null(t.entries) {
+                return false;
+            }
+            return trust(RawPtr) { (*ptr_add(t.entries, lookup.found)).suspend_count > 0u32 };
+        });
+}
+
+@max_stack(4096)
+fn suspend_inner(inout t: ThreadTable, tid: u64, inout prev_count: u32) -> u32 {
+    prev_count = 0u32;
+    if tid == 0u64 {
+        return ERR_INVALID_HANDLE;
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap || ptr_is_null(t.entries) {
+        return ERR_INVALID_HANDLE;
+    }
+    let idx = lookup.found;
+    var next = trust(RawPtr) { *ptr_add(t.entries, idx) };
+    let old = next.suspend_count;
+    if !can_suspend(old) {
+        return ERR_SUSPEND_LIMIT;
+    }
+    next.suspend_count = suspend_next_count(old);
+    trust(RawPtr) {
+        *ptr_add(t.entries, idx) = next;
+    }
+    if old == 0u32 {
+        t.total_suspended = total_suspended_inc(t.total_suspended);
+        TOTAL_SUSPENDED.store(t.total_suspended, Ordering.Release);
+    }
+    prev_count = old;
+    return ERR_SUCCESS;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_suspend(tid: u64, inout prev_count: u32) -> u32 can(LockLevel <= 1) {
+    prev_count = 0u32;
+    if tid == 0u64 {
+        return ERR_INVALID_HANDLE;
+    }
+    return THREAD_TABLE.with::[u32](|inout t| {
+            return suspend_inner(inout t, tid, inout prev_count);
+        });
+}
+
+@max_stack(4096)
+fn resume_inner(inout t: ThreadTable, tid: u64) -> WthResumeResult {
+    if tid == 0u64 {
+        return invalid_handle_resume();
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap || ptr_is_null(t.entries) {
+        return invalid_handle_resume();
+    }
+    let idx = lookup.found;
+    var next = trust(RawPtr) { *ptr_add(t.entries, idx) };
+    let old = next.suspend_count;
+    if old > 0u32 {
+        let new_count = resume_next_count(old);
+        next.suspend_count = new_count;
+        next.start_pending = resume_clears_start_pending(next.start_pending, new_count);
+        trust(RawPtr) {
+            *ptr_add(t.entries, idx) = next;
+        }
+        if new_count == 0u32 {
+            t.total_suspended = total_suspended_dec(t.total_suspended);
+            TOTAL_SUSPENDED.store(t.total_suspended, Ordering.Release);
+        }
+    }
+    return resume_transition(old);
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_resume(tid: u64) -> WthResumeResult can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return invalid_handle_resume();
+    }
+    return THREAD_TABLE.with::[WthResumeResult](|inout t| { return resume_inner(inout t, tid); });
+}
+
+@max_stack(4096)
+fn enter_park_inner(inout t: ThreadTable, tid: u64, rsp: u64) {
+    if tid == 0u64 {
+        return;
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap || ptr_is_null(t.entries) {
+        return;
+    }
+    trust(RawPtr) {
+        var next = *ptr_add(t.entries, lookup.found);
+        next.saved_rsp = choose_park_rsp(next.saved_rsp, rsp);
+        next.parked = true;
+        *ptr_add(t.entries, lookup.found) = next;
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_enter_park(tid: u64, rsp: u64) can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return;
+    }
+    THREAD_TABLE.with::[()](|inout t| { enter_park_inner(inout t, tid, rsp); });
+}
+
+@max_stack(4096)
+fn leave_park_inner(inout t: ThreadTable, tid: u64) {
+    if tid == 0u64 {
+        return;
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap || ptr_is_null(t.entries) {
+        return;
+    }
+    trust(RawPtr) {
+        var next = *ptr_add(t.entries, lookup.found);
+        next.parked = false;
+        *ptr_add(t.entries, lookup.found) = next;
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_leave_park(tid: u64) can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return;
+    }
+    THREAD_TABLE.with::[()](|inout t| { leave_park_inner(inout t, tid); });
+}
+
+@max_stack(4096)
+fn snapshot_inner(t: ThreadTable, tid: u64) -> WthSnapshot {
+    if tid == 0u64 {
+        return empty_snapshot();
+    }
+    let lookup = lookup_slot(t, tid);
+    if lookup.found >= t.cap || ptr_is_null(t.entries) {
+        return empty_snapshot();
+    }
+    let entry = trust(RawPtr) { *ptr_add(t.entries, lookup.found) };
+    if entry.state != SLOT_LIVE {
+        return empty_snapshot();
+    }
+    return WthSnapshot {
+        live: true,
+        parked: entry.parked,
+        start_pending: entry.start_pending,
+        suspend_count: entry.suspend_count,
+        teb_va: entry.teb_va,
+        stack_limit: entry.stack_limit,
+        stack_base: entry.stack_base,
+        saved_rsp: entry.saved_rsp,
+        saved_rip: entry.saved_rip,
+    };
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wth_snapshot(tid: u64) -> WthSnapshot can(LockLevel <= 1) {
+    if tid == 0u64 {
+        return empty_snapshot();
+    }
+    return THREAD_TABLE.with::[WthSnapshot](|inout t| { return snapshot_inner(t, tid); });
+}

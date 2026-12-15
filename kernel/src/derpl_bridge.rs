@@ -143,6 +143,16 @@ mod win64_scm_ffi {
     include!(concat!(env!("OUT_DIR"), "/win64_scm_ffi.rs"));
 }
 
+#[allow(dead_code, non_camel_case_types)]
+mod win64_thread_suspend_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_thread_suspend_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_dir_scan_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_dir_scan_ffi.rs"));
+}
+
 pub(crate) use scheduler_sync_ffi::{Apc, Entity as SchedEntity, WakeList as SchedWakeList};
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
@@ -224,6 +234,35 @@ pub extern "C" fn derp_trap(msg: *const u8, len: usize) -> ! {
     crate::component_runtime::fatal(text)
 }
 
+/// Freestanding DerpL kernel zeroed allocator backed directly by `crate::HEAP`.
+/// Avoids any symbol collision with userspace `mlibc` and carries zero per-block
+/// size header overhead because callers pass symmetric `(size, align)` to free.
+#[unsafe(no_mangle)]
+pub extern "C" fn derp_kernel_alloc(size: usize, align: usize) -> *mut u8 {
+    if size == 0 {
+        return core::ptr::null_mut();
+    }
+    let Ok(layout) = core::alloc::Layout::from_size_align(size, align.max(1)) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: `size > 0`, `layout` is valid, and `crate::HEAP` is initialized before
+    // any dynamic DerpL kernel table allocates. Returns null on OOM without panicking.
+    unsafe { alloc::alloc::alloc_zeroed(layout) }
+}
+
+/// Symmetric freestanding DerpL kernel deallocator for blocks returned by `derp_kernel_alloc`.
+#[unsafe(no_mangle)]
+pub extern "C" fn derp_kernel_free(ptr: *mut u8, size: usize, align: usize) {
+    if ptr.is_null() || size == 0 {
+        return;
+    }
+    let Ok(layout) = core::alloc::Layout::from_size_align(size, align.max(1)) else {
+        return;
+    };
+    // SAFETY: `ptr` was returned by `derp_kernel_alloc` with the identical `(size, align)`.
+    unsafe { alloc::alloc::dealloc(ptr, layout) }
+}
+
 pub(crate) fn apc_attach(slot: usize, owner: u64) -> bool {
     scheduler_sync_ffi::alum_apc_attach(slot, owner)
 }
@@ -255,28 +294,38 @@ pub(crate) fn wait_epoch(slot: usize) -> u64 {
     scheduler_sync_ffi::alum_wait_epoch(slot)
 }
 
-pub(crate) fn wait_wake(slot: usize, tid: u64, mode: u32, all: bool) -> SchedWakeList {
-    scheduler_sync_ffi::alum_wake(slot, tid, mode, all)
+pub(crate) fn wait_wake(slot: usize, tid: u64, mode: u32, key: u64, all: bool) -> SchedWakeList {
+    scheduler_sync_ffi::alum_wake_key(slot, tid, mode, key, all)
 }
 
 pub(crate) fn wait_park<P: FnMut() -> u32>(
     slot: usize,
     tid: u64,
     mode: u32,
+    key: u64,
     seen: u64,
     try_only: bool,
     park: &mut P,
 ) -> u32 {
     unsafe extern "C" fn trampoline<P: FnMut() -> u32>(ctx: u64) -> u32 {
         // SAFETY: `ctx` points to the live stack-pinned `park` closure for the
-        // synchronous duration of `alum_wait`.
+        // synchronous duration of `alum_wait_key`.
         let cb = unsafe { &mut *(ctx as *mut P) };
         cb()
     }
     let ctx = (park as *mut P) as u64;
-    // SAFETY: `trampoline` and `ctx` remain valid for the synchronous `alum_wait` call.
+    // SAFETY: `trampoline` and `ctx` remain valid for the synchronous `alum_wait_key` call.
     unsafe {
-        scheduler_sync_ffi::alum_wait(slot, tid, mode, seen, try_only, ctx, Some(trampoline::<P>))
+        scheduler_sync_ffi::alum_wait_key(
+            slot,
+            tid,
+            mode,
+            key,
+            seen,
+            try_only,
+            ctx,
+            Some(trampoline::<P>),
+        )
     }
 }
 
@@ -2569,13 +2618,19 @@ pub(crate) use win64_tls_fls_ffi::{
 
 #[allow(unused_imports)]
 pub(crate) use win64_user_objects_ffi::{
-    WUO_CREATE_DESKTOP, WUO_DESKTOP_ALL, WUO_HANDLE_BASE, WUO_HANDLE_END, WUO_MAX_HANDLES,
-    WUO_MAX_OBJECTS, WUO_MAX_TIMERS, WUO_READ_CONTROL, WUO_SESSION_STATION_ACCESS, WUO_STATION_ALL,
-    WUO_WRITE_DAC, WUO_WRITE_OWNER, WuoCloseResult, WuoCreateResult, WuoHandleInfo, WuoProbe,
-    WuoRetireResult, WutDueStatus, WutPeekResult, wuo_check_access, wuo_close, wuo_commit_create,
-    wuo_expand_access, wuo_probe_create, wuo_query_handle, wuo_reset, wuo_retire_process,
-    wuo_select, wuo_station, wut_due_status, wut_has_active, wut_kill_timer, wut_peek_due,
-    wut_reset, wut_retire_timers, wut_set_timer,
+    WMM_MAX_TIMERS, WUE_ACCEL_BASE, WUE_MAX_ACCELS, WUE_MAX_AFFINITY, WUE_MAX_CLIP_LISTENERS,
+    WUE_MAX_CREDS, WUE_MAX_HOTKEYS, WUO_CREATE_DESKTOP, WUO_DESKTOP_ALL, WUO_HANDLE_BASE,
+    WUO_HANDLE_END, WUO_MAX_HANDLES, WUO_MAX_OBJECTS, WUO_MAX_TIMERS, WUO_READ_CONTROL,
+    WUO_SESSION_STATION_ACCESS, WUO_STATION_ALL, WUO_WRITE_DAC, WUO_WRITE_OWNER, WmmDueEvent,
+    WueCredSlot, WuoCloseResult, WuoCreateResult, WuoHandleInfo, WuoProbe, WuoRetireResult,
+    WutDueStatus, WutPeekResult, wmm_begin_period, wmm_end_period, wmm_kill_event, wmm_min_period,
+    wmm_poll_due, wmm_reset, wmm_set_event, wue_accel_create, wue_accel_destroy, wue_accel_valid,
+    wue_affinity_get, wue_affinity_remove, wue_affinity_set, wue_clip_add, wue_clip_has,
+    wue_clip_remove, wue_cred_delete, wue_cred_find, wue_cred_write, wue_hotkey_register,
+    wue_hotkey_retire_pid, wue_hotkey_unregister, wue_reset, wuo_check_access, wuo_close,
+    wuo_commit_create, wuo_expand_access, wuo_probe_create, wuo_query_handle, wuo_reset,
+    wuo_retire_process, wuo_select, wuo_station, wut_due_status, wut_has_active, wut_kill_timer,
+    wut_peek_due, wut_reset, wut_retire_timers, wut_set_timer,
 };
 
 // ============================================================================
@@ -2609,4 +2664,27 @@ pub(crate) use win64_scm_ffi::{
     WscmStatusResult, wscm_close_handle, wscm_control_service, wscm_open_manager,
     wscm_open_service, wscm_query_status, wscm_query_status_ex, wscm_reset, wscm_service_id,
     wscm_set_running, wscm_start_service,
+};
+
+// ============================================================================
+// Wave 7: win64_thread_suspend (Win64 thread suspension & context snapshots)
+// ============================================================================
+
+#[allow(unused_imports)]
+pub(crate) use win64_thread_suspend_ffi::{
+    WTH_ERR_INVALID_HANDLE, WTH_ERR_SUSPEND_LIMIT, WTH_MAX_SUSPEND_COUNT, WTH_MAX_THREADS,
+    WthResumeResult, WthSnapshot, wth_bind_stack, wth_enter_park, wth_is_suspended, wth_leave_park,
+    wth_register, wth_reset, wth_resume, wth_retire_process, wth_snapshot, wth_suspend,
+    wth_unregister,
+};
+
+// ============================================================================
+// Wave 8: win64_dir_scan (Unified FindFirstFile* & NtQueryDirectoryFile* FSM)
+// ============================================================================
+
+#[allow(unused_imports)]
+pub(crate) use win64_dir_scan_ffi::{
+    WDS_HANDLE_BASE, WDS_KIND_FIND, WDS_KIND_NT_DIR, WDS_MAX_SCANS, WdsCloseResult, WdsCursor,
+    WdsOpenResult, wds_active_count, wds_advance, wds_close, wds_close_owner, wds_open_find,
+    wds_open_or_restart_dir, wds_peek, wds_reset,
 };
