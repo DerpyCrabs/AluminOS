@@ -1,0 +1,112 @@
+pub const SLOTS: usize = 1088usize;
+pub const WORDS: usize = 17usize;
+pub const FLS_SLOTS: usize = 128usize;
+pub const MAX_PROCS: usize = 64usize;
+pub const FALLBACK_CAP: usize = 256usize;
+
+@repr(C)
+pub struct FlsCallbacks {
+    pub count: u32,
+    pub slots: [u32; 128],
+    pub gens: [u32; 128],
+    pub callbacks: [u64; 128],
+}
+
+@max_stack(4096)
+pub fn home_bank(pid: u32) -> usize
+ensures(result < MAX_PROCS) {
+    return (pid as usize) % MAX_PROCS;
+}
+
+@max_stack(4096)
+pub fn probe_bank(home: usize, step: usize) -> usize
+requires(home < MAX_PROCS && step < MAX_PROCS)
+ensures(result < MAX_PROCS) {
+    return (home + step) % MAX_PROCS;
+}
+
+@max_stack(4096)
+pub fn slot_word(slot: u32) -> usize
+requires((slot as usize) < SLOTS)
+ensures(result < WORDS) {
+    return (slot / 64u32) as usize;
+}
+
+@max_stack(4096)
+pub fn slot_bit_index(slot: u32) -> u64
+requires((slot as usize) < SLOTS)
+ensures(result < 64u64) {
+    return (slot % 64u32) as u64;
+}
+
+@max_stack(4096)
+pub fn slot_bit(slot: u32) -> u64
+requires((slot as usize) < SLOTS)
+ensures(result != 0u64) {
+    return 1u64 << slot_bit_index(slot);
+}
+
+@max_stack(4096)
+pub fn first_clear_bit(mask: u64) -> u32
+ensures(result <= 64u32)
+ensures((result == 64u32) == (mask == u64.MAX))
+ensures(result == 64u32 || (mask & (1u64 << (result as u64))) == 0u64) {
+    var remaining = ~mask;
+    if remaining == 0u64 { return 64u32; }
+    var bit = 0u32;
+    while bit < 64u32
+    invariant(bit < 64u32)
+    invariant(remaining != 0u64)
+    invariant(remaining == ((~mask) >> (bit as u64)))
+    decreases(64u32 - bit) {
+        if (remaining & 1u64) != 0u64 {
+            return bit;
+        }
+        remaining = remaining >> 1u64;
+        bit += 1u32;
+    }
+    return 64u32;
+}
+
+@max_stack(4096)
+pub fn tls_slot_index(word_idx: usize, bit_idx: u32) -> u32
+requires(word_idx < WORDS && bit_idx < 64u32)
+ensures((result as usize) < SLOTS && result < u32.MAX) {
+    return (word_idx as u32) * 64u32 + bit_idx;
+}
+
+@max_stack(4096)
+pub fn next_gen_after(cur: u32) -> u32
+ensures(result != 0u32)
+ensures(cur == u32.MAX || result == cur + 1u32)
+ensures(cur != u32.MAX || result == 1u32) {
+    if cur == u32.MAX { return 1u32; }
+    return cur + 1u32;
+}
+
+@max_stack(4096)
+pub fn current_gen_or_one(cur: u32) -> u32
+ensures(result != 0u32)
+ensures(cur == 0u32 || result == cur) {
+    if cur == 0u32 { return 1u32; }
+    return cur;
+}
+
+@max_stack(4096)
+pub fn pack_fls_gen(pid: u32, gen: u32) -> u64
+ensures((result >> 32u64) as u32 == pid)
+ensures((result & 0xFFFF_FFFFu64) as u32 == gen) {
+    return ((pid as u64) << 32u64) | (gen as u64);
+}
+
+@max_stack(4096)
+pub fn unpack_fls_pid(packed: u64) -> u32
+ensures(result == (packed >> 32u64) as u32) {
+    return (packed >> 32u64) as u32;
+}
+
+@max_stack(4096)
+pub fn unpack_fls_gen(packed: u64) -> u32
+ensures(result == (packed & 0xFFFF_FFFFu64) as u32) {
+    return (packed & 0xFFFF_FFFFu64) as u32;
+}

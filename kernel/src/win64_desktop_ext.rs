@@ -26,6 +26,62 @@ static NEXT_CERT_STORE: AtomicU64 = AtomicU64::new(0x5800_0001);
 static NEXT_TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
 static CLASS_LONG_PTRS: Mutex<BTreeMap<(u64, i32), u64>> = Mutex::new(BTreeMap::new());
 
+#[repr(C)]
+struct Win32QueryServiceConfigW {
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    _pad0: u32,
+    binary_path_name: u64,
+    load_order_group: u64,
+    tag_id: u32,
+    _pad1: u32,
+    dependencies: u64,
+    service_start_name: u64,
+    display_name: u64,
+}
+
+fn encode_query_service_config_w(
+    binary_path: &str,
+    display_name: &str,
+    base_addr: u64,
+    buf_size: u32,
+) -> Result<Vec<u8>, (u32, u32)> {
+    use core::mem::{offset_of, size_of};
+    let strings = [
+        (offset_of!(Win32QueryServiceConfigW, binary_path_name), binary_path),
+        (offset_of!(Win32QueryServiceConfigW, service_start_name), "LocalSystem"),
+        (offset_of!(Win32QueryServiceConfigW, display_name), display_name),
+    ];
+    let header = size_of::<Win32QueryServiceConfigW>();
+    let bytes = header
+        + strings
+            .iter()
+            .map(|(_, s)| 2 * (s.encode_utf16().count() + 1))
+            .sum::<usize>();
+    let needed = u32::try_from(bytes)
+        .map_err(|_| (crate::derpl_bridge::WSCM_ERR_INVALID_PARAMETER, 0))?;
+    if buf_size < needed {
+        return Err((crate::derpl_bridge::WSCM_ERR_INSUFFICIENT_BUFFER, needed));
+    }
+    if base_addr == 0 || base_addr.checked_add(bytes as u64 - 1).is_none() {
+        return Err((crate::derpl_bridge::WSCM_ERR_INVALID_PARAMETER, 0));
+    }
+    let mut out = alloc::vec![0u8; header];
+    out.reserve(bytes - header);
+    out[..4].copy_from_slice(&crate::derpl_bridge::WSCM_WIN32_OWN_PROCESS.to_le_bytes());
+    out[4..8].copy_from_slice(&crate::derpl_bridge::WSCM_DEMAND_START.to_le_bytes());
+    out[8..12].copy_from_slice(&crate::derpl_bridge::WSCM_ERROR_NORMAL.to_le_bytes());
+    for (field, text) in strings {
+        let ptr = base_addr + out.len() as u64;
+        out[field..field + 8].copy_from_slice(&ptr.to_le_bytes());
+        for unit in text.encode_utf16().chain([0]) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
 struct CertContextRecord {
     der: Vec<u8>,
     der_ptr: u64,
@@ -609,9 +665,10 @@ fn QueryServiceConfigW(svc: u64, cfg: u64, size: u32, needed: u64) -> i32 {
         return 0;
     }
     match kernel(|_| {
-        crate::win64_extended::scm()
-            .lock()
-            .query_service_config_w(svc, cfg, size)
+        let Some((binary_path, display_name)) = crate::win64_extended::scm_service_meta(svc) else {
+            return Err((crate::derpl_bridge::WSCM_ERR_INVALID_HANDLE, 0));
+        };
+        encode_query_service_config_w(binary_path, display_name, cfg, size)
     }) {
         Ok(bytes) => {
             copy(cfg, &bytes);
@@ -637,36 +694,30 @@ fn QueryServiceStatusEx(
         fail(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    match kernel(|_| {
-        crate::win64_extended::scm()
-            .lock()
-            .query_service_status_ex(svc, level, size)
-    }) {
-        Ok(status) => {
-            if buf == 0 {
-                put(needed, 0u32);
-                fail(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            put(buf, status);
-            put(
-                needed,
-                core::mem::size_of::<aluminos_win64::scm::ServiceStatusProcess>() as u32,
-            );
-            1
+    let res = kernel(|_| crate::derpl_bridge::wscm_query_status_ex(svc, level, size));
+    if res.error == 0 {
+        if buf == 0 {
+            put(needed, 0u32);
+            fail(ERROR_INVALID_PARAMETER);
+            return 0;
         }
-        Err((code, req)) => {
-            put(needed, req);
-            fail(code);
-            0
-        }
+        put(buf, res.status);
+        put(
+            needed,
+            core::mem::size_of::<crate::derpl_bridge::WscmStatusProcess>() as u32,
+        );
+        1
+    } else {
+        put(needed, res.needed);
+        fail(res.error);
+        0
     }
 }
 
 fn StartServiceW(svc: u64, _argc: u32, _argv: u64) -> i32 {
-    match kernel(|_| crate::win64_extended::scm().lock().start_service(svc)) {
-        Ok(()) => 1,
-        Err(code) => {
+    match kernel(|_| crate::derpl_bridge::wscm_start_service(svc)) {
+        0 => 1,
+        code => {
             fail(code);
             0
         }

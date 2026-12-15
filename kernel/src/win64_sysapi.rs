@@ -1410,8 +1410,7 @@ fn GetSecurityInfo(
         });
         return 50;
     } // SE_WINDOW_OBJECT
-    let descriptor = kernel(|_| crate::win64_user_gdi_ext::USER_OBJECTS.lock()
-        .descriptor(rt::pid(), handle, fields));
+    let descriptor = kernel(|_| crate::win64_user_gdi_ext::user_object_descriptor(rt::pid(), handle, fields));
     kernel(|_| crate::browser_guest::wait_tracing::win64_event(format_args!(
         "user-object query handle={handle:#x} fields={fields:#x} error={}",
         descriptor.as_ref().err().copied().unwrap_or(0)
@@ -1470,7 +1469,7 @@ fn SetSecurityInfo(
         let sid = if fields & 1 != 0 { Some(get::<[u8; 12]>(owner).ok_or(1337u32)?) } else { None };
         kernel(|_| {
             let acl = if fields & 4 != 0 { Some(crate::win64_security::read_acl(dacl)?) } else { None };
-            crate::win64_user_gdi_ext::USER_OBJECTS.lock().set_security(rt::pid(), handle, sid, acl)
+            crate::win64_user_gdi_ext::user_object_set_security(rt::pid(), handle, sid, acl)
         })
     })();
     kernel(|_| crate::browser_guest::wait_tracing::win64_event(format_args!(

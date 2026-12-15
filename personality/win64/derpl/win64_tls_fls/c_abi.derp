@@ -1,0 +1,739 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import model.{ SLOTS, WORDS, FLS_SLOTS, MAX_PROCS, FALLBACK_CAP, FlsCallbacks,
+    home_bank, probe_bank, slot_word, slot_bit, first_clear_bit, tls_slot_index,
+    next_gen_after, current_gen_or_one, pack_fls_gen, unpack_fls_pid, unpack_fls_gen };
+
+@export("C")
+pub const WTLS_SLOTS: usize = SLOTS;
+@export("C")
+pub const WFLS_SLOTS: usize = FLS_SLOTS;
+@export("C")
+pub const WTLS_MAX_PROCS: usize = MAX_PROCS;
+
+// Linear bank leases enforce explicit process-bank lifecycle management:
+// every admitted process bank must be consumed on retirement or reset.
+pub linear struct TlsBankLease { pid: u32, active: u32 }
+enum TlsBankSlot { Free, Live(TlsBankLease) }
+
+struct TlsTable {
+    leases: [TlsBankSlot; MAX_PROCS],
+    words: [[u64; WORDS]; MAX_PROCS],
+}
+
+static TLS_TABLE: StaticIrqLinearOrderedMutex[TlsTable, 1] = StaticIrqLinearOrderedMutex::[TlsTable, 1].new(TlsTable {
+        leases: [TlsBankSlot.Free; MAX_PROCS],
+        words: [[0u64; WORDS]; MAX_PROCS],
+    });
+
+// Lock-free atomic mirror for O(1) fast-path `wtls_is_allocated`.
+// Mutation is serialized by `TLS_TABLE`; readers use `Acquire` loads and
+// re-verify the owning PID after reading the word to reject concurrent retire+reuse.
+struct TlsFastBank {
+    pid: AtomicU32,
+    words: [AtomicU64; WORDS],
+}
+
+static TLS_FAST: [TlsFastBank; MAX_PROCS] = [TlsFastBank {
+        pid: AtomicU32.new(0u32),
+        words: [AtomicU64.new(0u64); WORDS],
+    }; MAX_PROCS];
+
+pub linear struct FlsBankLease { pid: u32, active: u32 }
+enum FlsBankSlot { Free, Live(FlsBankLease) }
+
+pub linear struct FlsFallbackLease { pid: u32, tid: u32, slot: u32, value: u64 }
+enum FlsFallbackSlot { Free, Live(FlsFallbackLease) }
+
+struct FlsTable {
+    leases: [FlsBankSlot; MAX_PROCS],
+    gens: [[u32; FLS_SLOTS]; MAX_PROCS],
+    callbacks: [[u64; FLS_SLOTS]; MAX_PROCS],
+    fallback: [FlsFallbackSlot; FALLBACK_CAP],
+    next_gen: u32,
+}
+
+static FLS_TABLE: StaticIrqLinearOrderedMutex[FlsTable, 2] = StaticIrqLinearOrderedMutex::[FlsTable, 2].new(FlsTable {
+        leases: [FlsBankSlot.Free; MAX_PROCS],
+        gens: [[0u32; FLS_SLOTS]; MAX_PROCS],
+        callbacks: [[0u64; FLS_SLOTS]; MAX_PROCS],
+        fallback: [FlsFallbackSlot.Free; FALLBACK_CAP],
+        next_gen: 0u32,
+    });
+
+// Lock-free generation cache keyed by bank index. Each slot stores
+// `(pid << 32) | gen` in a single atomic 64-bit word so `wfls_slot_gen`
+// never locks and never attributes a retired bank's generation to a new PID.
+struct FlsGenBank {
+    pid: AtomicU32,
+    slots: [AtomicU64; FLS_SLOTS],
+}
+
+static FLS_FAST: [FlsGenBank; MAX_PROCS] = [FlsGenBank {
+        pid: AtomicU32.new(0u32),
+        slots: [AtomicU64.new(0u64); FLS_SLOTS],
+    }; MAX_PROCS];
+
+// ---------------------------------------------------------------------------
+// Per-PID TLS (`wtls_*`)
+// ---------------------------------------------------------------------------
+
+struct BankLookup { found: usize = MAX_PROCS, free: usize = MAX_PROCS }
+
+@max_stack(4096)
+fn tls_lookup_bank(t: TlsTable, pid: u32) -> BankLookup
+requires(pid != 0u32)
+ensures(result.found <= MAX_PROCS && result.free <= MAX_PROCS) {
+    let home = home_bank(pid);
+    var first_free = MAX_PROCS;
+    var step = 0usize;
+    while step < MAX_PROCS
+    invariant(step <= MAX_PROCS && first_free <= MAX_PROCS)
+    decreases(MAX_PROCS - step) {
+        let idx = probe_bank(home, step);
+        if let TlsBankSlot.Live(lease) = t.leases[idx] {
+            if lease.pid == pid {
+                return BankLookup { found: idx, free: first_free };
+            }
+        } else if first_free == MAX_PROCS {
+            first_free = idx;
+        }
+        step += 1usize;
+    }
+    return BankLookup { found: MAX_PROCS, free: first_free };
+}
+
+@max_stack(4096)
+fn tls_retire_bank(inout t: TlsTable, idx: usize)
+requires(idx < MAX_PROCS) {
+    TLS_FAST[idx].pid.store(0u32, Ordering.Release);
+    var w = 0usize;
+    while w < WORDS
+    invariant(w <= WORDS)
+    decreases(WORDS - w) {
+        t.words[idx][w] = 0u64;
+        TLS_FAST[idx].words[w].store(0u64, Ordering.Release);
+        w += 1usize;
+    }
+    let slot = inout t.leases[idx];
+    match move slot {
+        TlsBankSlot.Free => { slot = TlsBankSlot.Free; },
+        TlsBankSlot.Live(lease) => {
+            let TlsBankLease { pid: _, active: _ } = move lease;
+            slot = TlsBankSlot.Free;
+        },
+    }
+}
+
+@max_stack(4096)
+fn tls_alloc_inner(inout t: TlsTable, pid: u32) -> u32
+ensures(result == u32.MAX || (result as usize) < SLOTS) {
+    if pid == 0u32 { return u32.MAX; }
+    let lookup = tls_lookup_bank(t, pid);
+    if lookup.found < MAX_PROCS {
+        let bank = lookup.found;
+        var w = 0usize;
+        while w < WORDS
+        invariant(w <= WORDS)
+        decreases(WORDS - w) {
+            let mask = t.words[bank][w];
+            let bit = first_clear_bit(mask);
+            if bit < 64u32 {
+                let next_mask = mask | (1u64 << (bit as u64));
+                t.words[bank][w] = next_mask;
+                TLS_FAST[bank].words[w].store(next_mask, Ordering.Release);
+                let entry = inout t.leases[bank];
+                match move entry {
+                    TlsBankSlot.Free => { entry = TlsBankSlot.Free; },
+                    TlsBankSlot.Live(l) => {
+                        var next = move l;
+                        if next.active < (SLOTS as u32) { next.active += 1u32; }
+                        entry = TlsBankSlot.Live(move next);
+                    },
+                }
+                return tls_slot_index(w, bit);
+            }
+            w += 1usize;
+        }
+        return u32.MAX;
+    }
+    if lookup.free >= MAX_PROCS { return u32.MAX; }
+    let bank = lookup.free;
+    var w = 0usize;
+    while w < WORDS
+    invariant(w <= WORDS)
+    decreases(WORDS - w) {
+        t.words[bank][w] = 0u64;
+        TLS_FAST[bank].words[w].store(0u64, Ordering.Release);
+        w += 1usize;
+    }
+    t.words[bank][0] = 1u64;
+    TLS_FAST[bank].words[0].store(1u64, Ordering.Release);
+    TLS_FAST[bank].pid.store(pid, Ordering.Release);
+    let entry = inout t.leases[bank];
+    match move entry {
+        TlsBankSlot.Free => {
+            entry = TlsBankSlot.Live(TlsBankLease { pid: pid, active: 1u32 });
+        },
+        TlsBankSlot.Live(l) => {
+            entry = TlsBankSlot.Live(move l);
+        },
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wtls_alloc(pid: u32) -> u32 can(LockLevel <= 1) {
+    if pid == 0u32 { return u32.MAX; }
+    return TLS_TABLE.with::[u32](|inout t| { return tls_alloc_inner(inout t, pid); });
+}
+
+@max_stack(4096)
+fn tls_free_inner(inout t: TlsTable, pid: u32, slot: u32) -> bool {
+    if pid == 0u32 || (slot as usize) >= SLOTS { return false; }
+    let lookup = tls_lookup_bank(t, pid);
+    if lookup.found >= MAX_PROCS { return false; }
+    let bank = lookup.found;
+    let w = slot_word(slot);
+    let bit = slot_bit(slot);
+    let mask = t.words[bank][w];
+    if (mask & bit) == 0u64 { return false; }
+    let next_mask = mask & ~bit;
+    t.words[bank][w] = next_mask;
+    TLS_FAST[bank].words[w].store(next_mask, Ordering.Release);
+    let entry = inout t.leases[bank];
+    match move entry {
+        TlsBankSlot.Free => { entry = TlsBankSlot.Free; },
+        TlsBankSlot.Live(l) => {
+            var next = move l;
+            if next.active > 0u32 { next.active -= 1u32; }
+            entry = TlsBankSlot.Live(move next);
+        },
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wtls_free(pid: u32, slot: u32) -> bool can(LockLevel <= 1) {
+    if pid == 0u32 || (slot as usize) >= SLOTS { return false; }
+    return TLS_TABLE.with::[bool](|inout t| { return tls_free_inner(inout t, pid, slot); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wtls_is_allocated(pid: u32, slot: u32) -> bool {
+    if pid == 0u32 || (slot as usize) >= SLOTS { return false; }
+    let w = slot_word(slot);
+    let bit = slot_bit(slot);
+    let home = home_bank(pid);
+    if TLS_FAST[home].pid.load(Ordering.Acquire) == pid {
+        let mask = TLS_FAST[home].words[w].load(Ordering.Acquire);
+        if TLS_FAST[home].pid.load(Ordering.Acquire) == pid {
+            return (mask & bit) != 0u64;
+        }
+        return false;
+    }
+    var step = 1usize;
+    while step < MAX_PROCS
+    invariant(step >= 1usize && step <= MAX_PROCS)
+    decreases(MAX_PROCS - step) {
+        let idx = probe_bank(home, step);
+        if TLS_FAST[idx].pid.load(Ordering.Acquire) == pid {
+            let mask = TLS_FAST[idx].words[w].load(Ordering.Acquire);
+            if TLS_FAST[idx].pid.load(Ordering.Acquire) == pid {
+                return (mask & bit) != 0u64;
+            }
+            return false;
+        }
+        step += 1usize;
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn tls_retire_process_inner(inout t: TlsTable, pid: u32) {
+    if pid == 0u32 { return; }
+    let lookup = tls_lookup_bank(t, pid);
+    if lookup.found < MAX_PROCS {
+        tls_retire_bank(inout t, lookup.found);
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wtls_retire_process(pid: u32) can(LockLevel <= 1) {
+    if pid == 0u32 { return; }
+    TLS_TABLE.with::[()](|inout t| { tls_retire_process_inner(inout t, pid); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wtls_reset() can(LockLevel <= 1) {
+    TLS_TABLE.with::[()](|inout t| {
+            var idx = 0usize;
+            while idx < MAX_PROCS
+            invariant(idx <= MAX_PROCS)
+            decreases(MAX_PROCS - idx) {
+                tls_retire_bank(inout t, idx);
+                idx += 1usize;
+            }
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Per-PID FLS (`wfls_*`)
+// ---------------------------------------------------------------------------
+
+@max_stack(4096)
+fn fls_lookup_bank(t: FlsTable, pid: u32) -> BankLookup
+requires(pid != 0u32)
+ensures(result.found <= MAX_PROCS && result.free <= MAX_PROCS) {
+    let home = home_bank(pid);
+    var first_free = MAX_PROCS;
+    var step = 0usize;
+    while step < MAX_PROCS
+    invariant(step <= MAX_PROCS && first_free <= MAX_PROCS)
+    decreases(MAX_PROCS - step) {
+        let idx = probe_bank(home, step);
+        if let FlsBankSlot.Live(lease) = t.leases[idx] {
+            if lease.pid == pid {
+                return BankLookup { found: idx, free: first_free };
+            }
+        } else if first_free == MAX_PROCS {
+            first_free = idx;
+        }
+        step += 1usize;
+    }
+    return BankLookup { found: MAX_PROCS, free: first_free };
+}
+
+@max_stack(4096)
+fn fls_drop_fallback_slot(inout slot: FlsFallbackSlot) {
+    match move slot {
+        FlsFallbackSlot.Free => { slot = FlsFallbackSlot.Free; },
+        FlsFallbackSlot.Live(lease) => {
+            let FlsFallbackLease { pid: _, tid: _, slot: _, value: _ } = move lease;
+            slot = FlsFallbackSlot.Free;
+        },
+    }
+}
+
+@max_stack(4096)
+fn fls_clear_fallback_for_slot(inout t: FlsTable, pid: u32, slot: u32) {
+    var i = 0usize;
+    while i < FALLBACK_CAP
+    invariant(i <= FALLBACK_CAP)
+    decreases(FALLBACK_CAP - i) {
+        var hit = false;
+        if let FlsFallbackSlot.Live(e) = t.fallback[i] {
+            if e.pid == pid && e.slot == slot { hit = true; }
+        }
+        if hit { fls_drop_fallback_slot(inout t.fallback[i]); }
+        i += 1usize;
+    }
+}
+
+@max_stack(4096)
+fn fls_clear_fallback_for_pid(inout t: FlsTable, pid: u32) {
+    var i = 0usize;
+    while i < FALLBACK_CAP
+    invariant(i <= FALLBACK_CAP)
+    decreases(FALLBACK_CAP - i) {
+        var hit = false;
+        if let FlsFallbackSlot.Live(e) = t.fallback[i] {
+            if e.pid == pid { hit = true; }
+        }
+        if hit { fls_drop_fallback_slot(inout t.fallback[i]); }
+        i += 1usize;
+    }
+}
+
+@max_stack(4096)
+fn fls_retire_bank(inout t: FlsTable, idx: usize)
+requires(idx < MAX_PROCS) {
+    FLS_FAST[idx].pid.store(0u32, Ordering.Release);
+    var s = 0usize;
+    while s < FLS_SLOTS
+    invariant(s <= FLS_SLOTS)
+    decreases(FLS_SLOTS - s) {
+        t.gens[idx][s] = 0u32;
+        t.callbacks[idx][s] = 0u64;
+        FLS_FAST[idx].slots[s].store(0u64, Ordering.Release);
+        s += 1usize;
+    }
+    let entry = inout t.leases[idx];
+    match move entry {
+        FlsBankSlot.Free => { entry = FlsBankSlot.Free; },
+        FlsBankSlot.Live(lease) => {
+            let FlsBankLease { pid: _, active: _ } = move lease;
+            entry = FlsBankSlot.Free;
+        },
+    }
+}
+
+@max_stack(4096)
+fn fls_alloc_inner(inout t: FlsTable, pid: u32, callback: u64, inout out_gen: u32) -> u32
+ensures(result == u32.MAX || (result as usize) < FLS_SLOTS) {
+    out_gen = 0u32;
+    if pid == 0u32 { return u32.MAX; }
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found < MAX_PROCS {
+        let bank = lookup.found;
+        var s = 0usize;
+        while s < FLS_SLOTS
+        invariant(s <= FLS_SLOTS)
+        decreases(FLS_SLOTS - s) {
+            if t.gens[bank][s] == 0u32 {
+                let gen = current_gen_or_one(t.next_gen);
+                t.next_gen = next_gen_after(gen);
+                t.gens[bank][s] = gen;
+                t.callbacks[bank][s] = callback;
+                FLS_FAST[bank].slots[s].store(pack_fls_gen(pid, gen), Ordering.Release);
+                let entry = inout t.leases[bank];
+                match move entry {
+                    FlsBankSlot.Free => { entry = FlsBankSlot.Free; },
+                    FlsBankSlot.Live(l) => {
+                        var next = move l;
+                        if next.active < (FLS_SLOTS as u32) { next.active += 1u32; }
+                        entry = FlsBankSlot.Live(move next);
+                    },
+                }
+                out_gen = gen;
+                return s as u32;
+            }
+            s += 1usize;
+        }
+        return u32.MAX;
+    }
+    if lookup.free >= MAX_PROCS { return u32.MAX; }
+    let bank = lookup.free;
+    var s = 0usize;
+    while s < FLS_SLOTS
+    invariant(s <= FLS_SLOTS)
+    decreases(FLS_SLOTS - s) {
+        t.gens[bank][s] = 0u32;
+        t.callbacks[bank][s] = 0u64;
+        FLS_FAST[bank].slots[s].store(0u64, Ordering.Release);
+        s += 1usize;
+    }
+    let gen = current_gen_or_one(t.next_gen);
+    t.next_gen = next_gen_after(gen);
+    t.gens[bank][0] = gen;
+    t.callbacks[bank][0] = callback;
+    FLS_FAST[bank].slots[0].store(pack_fls_gen(pid, gen), Ordering.Release);
+    FLS_FAST[bank].pid.store(pid, Ordering.Release);
+    let entry = inout t.leases[bank];
+    match move entry {
+        FlsBankSlot.Free => {
+            entry = FlsBankSlot.Live(FlsBankLease { pid: pid, active: 1u32 });
+        },
+        FlsBankSlot.Live(l) => {
+            entry = FlsBankSlot.Live(move l);
+        },
+    }
+    out_gen = gen;
+    return 0u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_alloc(pid: u32, callback: u64, inout out_gen: u32) -> u32 can(LockLevel <= 2) {
+    out_gen = 0u32;
+    if pid == 0u32 { return u32.MAX; }
+    return FLS_TABLE.with::[u32](|inout t| { return fls_alloc_inner(inout t, pid, callback, inout out_gen); });
+}
+
+@max_stack(4096)
+fn fls_free_inner(inout t: FlsTable, pid: u32, slot: u32, inout out_gen: u32, inout out_cb: u64) -> bool {
+    out_gen = 0u32;
+    out_cb = 0u64;
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return false; }
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found >= MAX_PROCS { return false; }
+    let bank = lookup.found;
+    let idx = slot as usize;
+    let old_gen = t.gens[bank][idx];
+    if old_gen == 0u32 { return false; }
+    let old_cb = t.callbacks[bank][idx];
+    t.gens[bank][idx] = 0u32;
+    t.callbacks[bank][idx] = 0u64;
+    FLS_FAST[bank].slots[idx].store(pack_fls_gen(pid, 0u32), Ordering.Release);
+    fls_clear_fallback_for_slot(inout t, pid, slot);
+    let entry = inout t.leases[bank];
+    match move entry {
+        FlsBankSlot.Free => { entry = FlsBankSlot.Free; },
+        FlsBankSlot.Live(l) => {
+            var next = move l;
+            if next.active > 0u32 { next.active -= 1u32; }
+            entry = FlsBankSlot.Live(move next);
+        },
+    }
+    out_gen = old_gen;
+    out_cb = old_cb;
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_free(pid: u32, slot: u32, inout out_gen: u32, inout out_cb: u64) -> bool can(LockLevel <= 2) {
+    out_gen = 0u32;
+    out_cb = 0u64;
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return false; }
+    return FLS_TABLE.with::[bool](|inout t| {
+            return fls_free_inner(inout t, pid, slot, inout out_gen, inout out_cb);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_slot_gen(pid: u32, slot: u32) -> u32 {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return 0u32; }
+    let idx = slot as usize;
+    let home = home_bank(pid);
+    let fast = FLS_FAST[home].slots[idx].load(Ordering.Acquire);
+    if unpack_fls_pid(fast) == pid {
+        return unpack_fls_gen(fast);
+    }
+    if FLS_FAST[home].pid.load(Ordering.Acquire) == pid {
+        return 0u32;
+    }
+    var step = 1usize;
+    while step < MAX_PROCS
+    invariant(step >= 1usize && step <= MAX_PROCS)
+    decreases(MAX_PROCS - step) {
+        let bank = probe_bank(home, step);
+        if FLS_FAST[bank].pid.load(Ordering.Acquire) == pid {
+            let v = FLS_FAST[bank].slots[idx].load(Ordering.Acquire);
+            if unpack_fls_pid(v) == pid {
+                return unpack_fls_gen(v);
+            }
+            return 0u32;
+        }
+        step += 1usize;
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+fn fls_slot_callback_inner(t: FlsTable, pid: u32, slot: u32) -> u64 {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return 0u64; }
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found >= MAX_PROCS { return 0u64; }
+    let bank = lookup.found;
+    let idx = slot as usize;
+    if t.gens[bank][idx] == 0u32 { return 0u64; }
+    return t.callbacks[bank][idx];
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_slot_callback(pid: u32, slot: u32) -> u64 can(LockLevel <= 2) {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return 0u64; }
+    return FLS_TABLE.with::[u64](|inout t| { return fls_slot_callback_inner(t, pid, slot); });
+}
+
+@max_stack(4096)
+fn fls_snapshot_callbacks_inner(t: FlsTable, pid: u32, inout out: FlsCallbacks) {
+    out.count = 0u32;
+    if pid == 0u32 { return; }
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found >= MAX_PROCS { return; }
+    let bank = lookup.found;
+    var n = 0usize;
+    var s = 0usize;
+    while s < FLS_SLOTS
+    invariant(n <= s && s <= FLS_SLOTS)
+    decreases(FLS_SLOTS - s) {
+        let gen = t.gens[bank][s];
+        let cb = t.callbacks[bank][s];
+        if gen != 0u32 && cb != 0u64 {
+            out.slots[n] = s as u32;
+            out.gens[n] = gen;
+            out.callbacks[n] = cb;
+            n += 1usize;
+        }
+        s += 1usize;
+    }
+    out.count = n as u32;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_snapshot_callbacks(pid: u32, inout out: FlsCallbacks) can(LockLevel <= 2) {
+    out.count = 0u32;
+    if pid == 0u32 { return; }
+    FLS_TABLE.with::[()](|inout t| { fls_snapshot_callbacks_inner(t, pid, inout out); });
+}
+
+@max_stack(4096)
+fn fls_fallback_get_inner(t: FlsTable, pid: u32, tid: u32, slot: u32) -> u64 {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return 0u64; }
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found >= MAX_PROCS { return 0u64; }
+    if t.gens[lookup.found][slot as usize] == 0u32 { return 0u64; }
+    var i = 0usize;
+    while i < FALLBACK_CAP
+    invariant(i <= FALLBACK_CAP)
+    decreases(FALLBACK_CAP - i) {
+        if let FlsFallbackSlot.Live(e) = t.fallback[i] {
+            if e.pid == pid && e.tid == tid && e.slot == slot {
+                return e.value;
+            }
+        }
+        i += 1usize;
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_fallback_get(pid: u32, tid: u32, slot: u32) -> u64 can(LockLevel <= 2) {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return 0u64; }
+    return FLS_TABLE.with::[u64](|inout t| { return fls_fallback_get_inner(t, pid, tid, slot); });
+}
+
+@max_stack(4096)
+fn fls_fallback_set_inner(inout t: FlsTable, pid: u32, tid: u32, slot: u32, val: u64) -> bool {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return false; }
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found >= MAX_PROCS { return false; }
+    if t.gens[lookup.found][slot as usize] == 0u32 { return false; }
+    var first_free = FALLBACK_CAP;
+    var i = 0usize;
+    while i < FALLBACK_CAP
+    invariant(i <= FALLBACK_CAP && first_free <= FALLBACK_CAP)
+    decreases(FALLBACK_CAP - i) {
+        var matched = false;
+        if let FlsFallbackSlot.Live(e) = t.fallback[i] {
+            if e.pid == pid && e.tid == tid && e.slot == slot {
+                matched = true;
+            }
+        } else if first_free == FALLBACK_CAP {
+            first_free = i;
+        }
+        if matched {
+            if val == 0u64 {
+                fls_drop_fallback_slot(inout t.fallback[i]);
+            } else {
+                let entry = inout t.fallback[i];
+                match move entry {
+                    FlsFallbackSlot.Free => { entry = FlsFallbackSlot.Free; },
+                    FlsFallbackSlot.Live(l) => {
+                        var next = move l;
+                        next.value = val;
+                        entry = FlsFallbackSlot.Live(move next);
+                    },
+                }
+            }
+            return true;
+        }
+        i += 1usize;
+    }
+    if val == 0u64 { return true; }
+    if first_free >= FALLBACK_CAP { return false; }
+    let entry = inout t.fallback[first_free];
+    match move entry {
+        FlsFallbackSlot.Free => {
+            entry = FlsFallbackSlot.Live(FlsFallbackLease {
+                    pid: pid, tid: tid, slot: slot, value: val,
+                });
+        },
+        FlsFallbackSlot.Live(l) => {
+            entry = FlsFallbackSlot.Live(move l);
+        },
+    }
+    return true;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_fallback_set(pid: u32, tid: u32, slot: u32, val: u64) -> bool can(LockLevel <= 2) {
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return false; }
+    return FLS_TABLE.with::[bool](|inout t| { return fls_fallback_set_inner(inout t, pid, tid, slot, val); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_take_fallback(pid: u32, tid: u32, slot: u32, inout out_val: u64) -> bool can(LockLevel <= 2) {
+    out_val = 0u64;
+    if pid == 0u32 || (slot as usize) >= FLS_SLOTS { return false; }
+    return FLS_TABLE.with::[bool](|inout t| {
+            var i = 0usize;
+            while i < FALLBACK_CAP
+            invariant(i <= FALLBACK_CAP)
+            decreases(FALLBACK_CAP - i) {
+                var matched = false;
+                var found_val = 0u64;
+                if let FlsFallbackSlot.Live(e) = t.fallback[i] {
+                    if e.pid == pid && e.tid == tid && e.slot == slot {
+                        matched = true;
+                        found_val = e.value;
+                    }
+                }
+                if matched {
+                    fls_drop_fallback_slot(inout t.fallback[i]);
+                    out_val = found_val;
+                    return true;
+                }
+                i += 1usize;
+            }
+            return false;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_clear_thread(tid: u32) can(LockLevel <= 2) {
+    FLS_TABLE.with::[()](|inout t| {
+            var i = 0usize;
+            while i < FALLBACK_CAP
+            invariant(i <= FALLBACK_CAP)
+            decreases(FALLBACK_CAP - i) {
+                var hit = false;
+                if let FlsFallbackSlot.Live(e) = t.fallback[i] {
+                    if e.tid == tid { hit = true; }
+                }
+                if hit { fls_drop_fallback_slot(inout t.fallback[i]); }
+                i += 1usize;
+            }
+        });
+}
+
+@max_stack(4096)
+fn fls_retire_process_inner(inout t: FlsTable, pid: u32) {
+    if pid == 0u32 { return; }
+    fls_clear_fallback_for_pid(inout t, pid);
+    let lookup = fls_lookup_bank(t, pid);
+    if lookup.found < MAX_PROCS {
+        fls_retire_bank(inout t, lookup.found);
+    }
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_retire_process(pid: u32) can(LockLevel <= 2) {
+    if pid == 0u32 { return; }
+    FLS_TABLE.with::[()](|inout t| { fls_retire_process_inner(inout t, pid); });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wfls_reset() can(LockLevel <= 2) {
+    FLS_TABLE.with::[()](|inout t| {
+            var i = 0usize;
+            while i < FALLBACK_CAP
+            invariant(i <= FALLBACK_CAP)
+            decreases(FALLBACK_CAP - i) {
+                fls_drop_fallback_slot(inout t.fallback[i]);
+                i += 1usize;
+            }
+            var idx = 0usize;
+            while idx < MAX_PROCS
+            invariant(idx <= MAX_PROCS)
+            decreases(MAX_PROCS - idx) {
+                fls_retire_bank(inout t, idx);
+                idx += 1usize;
+            }
+        });
+}

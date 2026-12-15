@@ -298,6 +298,10 @@ const DERPL_CRATES: &[(&str, &str)] = &[
     ("win64_jobs", "personality/win64/derpl/win64_jobs"),
     ("win64_registry", "personality/win64/derpl/win64_registry"),
     ("win64_heap_slab", "personality/win64/derpl/win64_heap_slab"),
+    ("win64_tls_fls", "personality/win64/derpl/win64_tls_fls"),
+    ("win64_user_objects", "personality/win64/derpl/win64_user_objects"),
+    ("win64_sync_timers", "personality/win64/derpl/win64_sync_timers"),
+    ("win64_scm", "personality/win64/derpl/win64_scm"),
 ];
 
 fn derpl_libs(root: &std::path::Path, target: &str) {

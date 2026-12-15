@@ -1,0 +1,5 @@
+import user_objects.{ ObjectLease };
+
+// DL3101
+@max_stack(4096)
+fn leak_object(own o: ObjectLease) {}

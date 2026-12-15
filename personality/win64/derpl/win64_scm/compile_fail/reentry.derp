@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wscm_start_service };
+
+static OUTER: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005. Same-rank table re-entry is forbidden.
+@max_stack(4096)
+fn reenter() -> u32 can(LockLevel <= 1) {
+    return OUTER.with::[u32](|inout h| { return wscm_start_service(h); });
+}

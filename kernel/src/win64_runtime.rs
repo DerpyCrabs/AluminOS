@@ -25,7 +25,7 @@ use aluminos_win64::{
         Win64Context, lookup_runtime_function_index, virtual_unwind_detailed,
     },
     sync::{FileGrant, INFINITE, SyncInitial, SyncKind, WAIT_FAILED, WAIT_TIMEOUT},
-    teb::{Peb, TEB_TLS_EXPANSION_OFFSET, TLS_TOTAL_SLOTS, Teb},
+    teb::{Peb, TEB_TLS_EXPANSION_OFFSET, Teb},
     vulkan::{
         VK_KHR_WIN32_SURFACE_NAME, VkExtensionProperties, VkWin32SurfaceCreateInfoKHR,
         VulkanSpecial, classify_vulkan_proc, make_extension_properties, rewrite_instance_extensions,
@@ -641,7 +641,6 @@ static CV_WAIT_SHARDS: [AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHA
 static ADDR_WAIT_SHARDS: [AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS] =
     [const { AlignedSpinMutex::new(BTreeMap::new()) }; SYNC_WAIT_SHARDS];
 static INIT_ONCE_WAITERS_MAP: spin::Mutex<BTreeMap<u64, Vec<u64>>> = spin::Mutex::new(BTreeMap::new());
-static TLS_ALLOCATED_WORDS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 fn sharded_register_waiter(
     shards: &[AlignedSpinMutex<BTreeMap<u64, Vec<u64>>>; SYNC_WAIT_SHARDS],
@@ -3357,6 +3356,12 @@ fn read_teb_u64(teb_va: u64, offset: u64) -> u64 {
 }
 
 #[inline]
+fn tls_pid_from_teb(teb_va: u64) -> u32 {
+    let pid = if teb_va != 0 { read_teb_u64(teb_va, 0x40) as u32 } else { 0 };
+    if pid != 0 { pid } else { u32::MAX }
+}
+
+#[inline]
 fn read_teb_home_cpu(teb_va: u64) -> Option<usize> {
     if teb_va == 0 {
         return None;
@@ -3565,12 +3570,13 @@ fn finish_worker_tid(pid: u32, tid: u64, exit_code: u32) {
     if let Some((pid, event)) = crate::win64_multiprocess::retire_thread(tid) {
         retire_windows(WindowRemoval::Process(pid));
         crate::win64_multiprocess::retire_pipes(pid);
-        crate::win64_user_gdi_ext::USER_OBJECTS.lock().retire(pid);
+        crate::win64_user_gdi_ext::retire_user_objects(pid);
         release_mappings(pid);
         registered_wait::retire(pid);
         SYNC_HANDLES.lock().retire(pid);
         crate::win64_dwrite::retire(pid);
         crate::win64_extended::retire_fls(pid);
+        crate::derpl_bridge::wtls_retire_process(pid);
         crate::win64_extended::retire_allocator(pid);
         crate::win64_security::retire(pid);
         crate::win64_multiprocess::info::retire(pid);
@@ -6064,6 +6070,9 @@ fn spawn_child_process_impl(
             SYNC_HANDLES.lock().retire(self.0);
             release_mappings(self.0);
             crate::win64_multiprocess::retire_pipes(self.0);
+            crate::win64_user_gdi_ext::retire_user_objects(self.0);
+            crate::win64_extended::retire_fls(self.0);
+            crate::derpl_bridge::wtls_retire_process(self.0);
             crate::win64_jobs::retire(self.0);
             let _=crate::win64_multiprocess::mark_child_exited(self.0,1);
             let _=crate::win64_multiprocess::close_process_handle(self.1);
@@ -6192,6 +6201,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
     DISPLAY_MODE_OVERRIDE.store(0, Ordering::Release);
     crate::win64_crt::reset_crt_state();
     crate::win64_extended::reset_fls();
+    crate::derpl_bridge::wtls_reset();
     ensure_builtin_images(env)?;
     let mut launch_path = String::from(path);
     let mut raw = read_ext4_file_mapped(&launch_path)?;
@@ -6376,9 +6386,7 @@ fn run_pe_file(env: &HostEnv, path: &str, args: &[String], launch_source: u64) -
         }
         *active = Some(proc_state);
     }
-    for w in &TLS_ALLOCATED_WORDS {
-        w.store(0, Ordering::Release);
-    }
+    crate::derpl_bridge::wtls_reset();
     fast_file_reset_all();
     mapping_reset_all();
     search_reset_all();
@@ -6691,6 +6699,7 @@ fn retire_process(env: &HostEnv) {
     reset_sysv_thunks();
     crate::win64_crt::reset_crt_state();
     crate::win64_extended::reset_fls();
+    crate::derpl_bridge::wtls_reset();
     crate::win64_sync_once::reset_process_state();
     crate::win64_sysinfo_fs::reset_process_state();
     crate::win64_crypto::reset_process_state();
@@ -9630,56 +9639,33 @@ fn win32_get_thread_priority(handle: u64) -> i32 {
 fn win32_tls_alloc() -> u32 {
     unsafe {
         with_kernel_gs(|teb_va| {
-            for (word_idx, atom) in TLS_ALLOCATED_WORDS.iter().enumerate() {
-                loop {
-                    let mask = atom.load(Ordering::Acquire);
-                    let bit_idx = mask.trailing_ones();
-                    if bit_idx >= 64 {
-                        break;
-                    }
-                    if atom
-                        .compare_exchange(
-                            mask,
-                            mask | (1u64 << bit_idx),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        let slot = (word_idx as u32) * 64 + bit_idx;
-                        if teb_va != 0 {
-                            if slot < 64 {
-                                ((teb_va + 0x1480 + u64::from(slot) * 8) as *mut u64)
-                                    .write_volatile(0);
-                            } else {
-                                let exp = ((teb_va + TEB_TLS_EXPANSION_OFFSET) as *const u64)
-                                    .read_volatile();
-                                if exp != 0 {
-                                    ((exp + u64::from(slot - 64) * 8) as *mut u64)
-                                        .write_volatile(0);
-                                }
-                            }
-                        }
-                        return slot;
+            let slot = crate::derpl_bridge::wtls_alloc(tls_pid_from_teb(teb_va));
+            if slot == u32::MAX {
+                win32_set_last_error_teb(teb_va, 8);
+                return u32::MAX;
+            }
+            if teb_va != 0 {
+                if slot < 64 {
+                    ((teb_va + 0x1480 + u64::from(slot) * 8) as *mut u64).write_volatile(0);
+                } else {
+                    let exp = ((teb_va + TEB_TLS_EXPANSION_OFFSET) as *const u64).read_volatile();
+                    if exp != 0 {
+                        ((exp + u64::from(slot - 64) * 8) as *mut u64).write_volatile(0);
                     }
                 }
             }
-            win32_set_last_error_teb(teb_va, 8);
-            u32::MAX
+            slot
         })
     }
 }
 
 fn win32_tls_free(slot: u32) -> i32 {
-    if (slot as usize) >= TLS_TOTAL_SLOTS {
+    if (slot as usize) >= crate::derpl_bridge::WTLS_SLOTS {
         return 0;
     }
     unsafe {
         with_kernel_gs(|teb_va| {
-            let word_idx = (slot / 64) as usize;
-            let bit = 1u64 << (slot % 64);
-            let prev = TLS_ALLOCATED_WORDS[word_idx].fetch_and(!bit, Ordering::AcqRel);
-            if prev & bit == 0 {
+            if !crate::derpl_bridge::wtls_free(tls_pid_from_teb(teb_va), slot) {
                 return 0;
             }
             if teb_va != 0 {
@@ -9699,14 +9685,13 @@ fn win32_tls_free(slot: u32) -> i32 {
 
 fn win32_tls_get_value(slot: u32) -> u64 {
     let teb = current_teb_raw();
-    if teb == 0 { return 0; }
+    if teb == 0 {
+        return 0;
+    }
     unsafe {
         let last_error = (teb + 0x68) as *mut u32;
-        if (slot as usize) >= TLS_TOTAL_SLOTS
-            || TLS_ALLOCATED_WORDS[(slot / 64) as usize].load(Ordering::Acquire)
-                & (1u64 << (slot % 64))
-                == 0
-        {
+        let pid = tls_pid_from_teb(teb);
+        if !crate::derpl_bridge::wtls_is_allocated(pid, slot) {
             last_error.write_volatile(87);
             return 0;
         }
@@ -9726,11 +9711,7 @@ fn win32_tls_get_value(slot: u32) -> u64 {
 
 fn win32_tls_set_value(slot: u32, value: u64) -> i32 {
     let teb = current_teb_raw();
-    if teb == 0
-        || (slot as usize) >= TLS_TOTAL_SLOTS
-        || TLS_ALLOCATED_WORDS[(slot / 64) as usize].load(Ordering::Acquire) & (1u64 << (slot % 64))
-            == 0
-    {
+    if teb == 0 || !crate::derpl_bridge::wtls_is_allocated(tls_pid_from_teb(teb), slot) {
         return 0;
     }
     unsafe {

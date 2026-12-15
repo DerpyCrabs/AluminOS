@@ -1,0 +1,5 @@
+import c_abi.{ HandleLease };
+
+// DL3101. A live SCM handle lease cannot be silently dropped.
+@max_stack(4096)
+fn leak(own h: HandleLease) {}

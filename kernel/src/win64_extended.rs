@@ -21,7 +21,7 @@ use alloc::{
 };
 use aluminos_win64::extended_abi::ExtendedWin32Api;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 // Win64 supplies addresses in the active process's shared address space.
 // ABI output structures may be packed, including FILETIME and WIN32_FIND_DATA.
@@ -210,40 +210,30 @@ fn filetime(date: [u16; 8]) -> Option<u64> {
     let ticks = millis.checked_mul(10000)?;
     (calendar(ticks)?[3] == day).then_some(ticks)
 }
-use aluminos_win64::teb::{FlsTable, TEB_FLS_SLOTS};
+use crate::derpl_bridge::{
+    WFLS_SLOTS, WflsCallbacks, wfls_alloc, wfls_clear_thread, wfls_fallback_get, wfls_fallback_set,
+    wfls_free, wfls_reset, wfls_retire_process, wfls_slot_gen, wfls_snapshot_callbacks,
+    wfls_take_fallback,
+};
+use aluminos_win64::teb::TEB_FLS_SLOTS;
 
 const SLIST_SHARDS: usize = 64;
-static FLS: spin::Mutex<BTreeMap<u32, Box<FlsTable>>> = spin::Mutex::new(BTreeMap::new());
-static FLS_NEXT_GEN: AtomicU32 = AtomicU32::new(1);
-// Cache the generation with its PID so common FlsGet/Set operations need no
-// lock. Colliding processes always consult their own table on a tag miss.
-const FLS_BANKS: usize = 32;
-static FLS_SLOT_GEN: [[AtomicU64; TEB_FLS_SLOTS]; FLS_BANKS] =
-    [const { [const { AtomicU64::new(0) }; TEB_FLS_SLOTS] }; FLS_BANKS];
-
-fn fls_publish(pid: u32, slot: usize, generation: u32) {
-    FLS_SLOT_GEN[pid as usize % FLS_BANKS][slot].store(
-        (u64::from(pid) << 32) | u64::from(generation), Ordering::Release,
-    );
-}
-
-fn fls_generation(teb: u64, slot: usize) -> u32 {
-    let pid = get::<u32>(teb + 0x40).unwrap_or_default();
-    let cached = FLS_SLOT_GEN[pid as usize % FLS_BANKS][slot].load(Ordering::Acquire);
-    if cached >> 32 == u64::from(pid) { return cached as u32; }
-    kernel(|_| FLS.lock().get(&pid).map_or(0, |table| table.generations[slot]))
-}
-
 static SLIST_LOCKS: [spin::Mutex<()>; SLIST_SHARDS] =
     [const { spin::Mutex::new(()) }; SLIST_SHARDS];
 
-fn next_fls_gen() -> u32 {
-    loop {
-        let g = FLS_NEXT_GEN.fetch_add(1, Ordering::Relaxed);
-        if g != 0 {
-            return g;
-        }
-    }
+#[inline]
+fn fls_pid_or_default(pid: u32) -> u32 {
+    if pid != 0 { pid } else { u32::MAX }
+}
+
+#[inline]
+fn fls_pid_from_teb(teb: u64) -> u32 {
+    let pid = if teb != 0 {
+        get::<u32>(teb + 0x40).unwrap_or_default()
+    } else {
+        rt::pid()
+    };
+    fls_pid_or_default(pid)
 }
 
 fn slist_lock(head: u64) -> spin::MutexGuard<'static, ()> {
@@ -251,71 +241,51 @@ fn slist_lock(head: u64) -> spin::MutexGuard<'static, ()> {
 }
 
 pub(crate) fn reset_fls() {
-    FLS.lock().clear();
-    for slot in FLS_SLOT_GEN.iter().flatten() {
-        slot.store(0, Ordering::Release);
-    }
+    wfls_reset();
 }
 
 pub(crate) fn retire_fls(pid: u32) {
-    let mut tables = FLS.lock();
-    tables.remove(&pid);
-    for slot in &FLS_SLOT_GEN[pid as usize % FLS_BANKS] {
-        if slot.load(Ordering::Relaxed) >> 32 == u64::from(pid) {
-            slot.store(0, Ordering::Release);
-        }
-    }
+    wfls_retire_process(fls_pid_or_default(pid));
 }
 
 pub(crate) fn take_fls_callbacks_for_thread(tid: u32, teb_va: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
-    if tid == 0 { return out; }
-    let pid = if teb_va != 0 { get::<u32>(teb_va + 0x40).unwrap_or_default() } else { rt::pid() };
-    let mut tables = FLS.lock();
-    let Some(table) = tables.get_mut(&pid) else { return out; };
-    if teb_va != 0 {
-        for slot in 0..TEB_FLS_SLOTS {
-            let expected = table.generations[slot];
-            if expected == 0 {
-                continue;
-            }
+    if tid == 0 {
+        return out;
+    }
+    let pid = fls_pid_from_teb(teb_va);
+    let mut snap = WflsCallbacks {
+        count: 0,
+        slots: [0; WFLS_SLOTS],
+        gens: [0; WFLS_SLOTS],
+        callbacks: [0; WFLS_SLOTS],
+    };
+    wfls_snapshot_callbacks(pid, &mut snap);
+    let count = (snap.count as usize).min(WFLS_SLOTS);
+    for i in 0..count {
+        let slot = snap.slots[i];
+        let expected = snap.gens[i];
+        let cb = snap.callbacks[i];
+        if teb_va != 0 && (slot as usize) < TEB_FLS_SLOTS {
             let gen_addr =
-                teb_va + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + (slot as u64) * 4;
+                teb_va + aluminos_win64::teb::TEB_FLS_SLOT_GENS_OFFSET + u64::from(slot) * 4;
             if get::<u32>(gen_addr) == Some(expected) {
                 let val_addr =
-                    teb_va + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + (slot as u64) * 8;
+                    teb_va + aluminos_win64::teb::TEB_FLS_SLOTS_OFFSET + u64::from(slot) * 8;
                 let val = get::<u64>(val_addr).unwrap_or(0);
                 put(gen_addr, 0u32);
                 put(val_addr, 0u64);
-                if val != 0 {
-                    if let Some(cb) = table.callbacks[slot].filter(|&cb| cb != 0) {
-                        out.push((cb, val));
-                    }
-                }
-            }
-        }
-    }
-    let keys: Vec<(u32, u32)> = table
-        .values
-        .keys()
-        .copied()
-        .filter(|&(_, t)| t == tid)
-        .collect();
-    for key in keys {
-        if let Some(val) = table.values.remove(&key) {
-            if val != 0 {
-                if let Some(cb) = table
-                    .callbacks
-                    .get(key.0 as usize)
-                    .copied()
-                    .flatten()
-                    .filter(|&cb| cb != 0)
-                {
+                if val != 0 && cb != 0 {
                     out.push((cb, val));
                 }
             }
         }
+        let mut fb_val = 0u64;
+        if wfls_take_fallback(pid, tid, slot, &mut fb_val) && fb_val != 0 && cb != 0 {
+            out.push((cb, fb_val));
+        }
     }
+    wfls_clear_thread(tid);
     out
 }
 
@@ -334,9 +304,7 @@ pub(crate) fn clear_fls_for_thread(tid: u32, teb_va: u64) {
         }
     }
     if tid != 0 {
-        for table in FLS.lock().values_mut() {
-            table.values.retain(|&(_, t), _| t != tid);
-        }
+        wfls_clear_thread(tid);
     }
 }
 
@@ -726,21 +694,17 @@ fn CreateEventExA(sec: u64, name: u64, flags: u32, _access: u32) -> u64 {
     rt::event(sec, name, flags)
 }
 fn FlsAlloc(proc: u64) -> u32 {
-    let slot = kernel(|_| {
-        let pid = rt::pid();
-        let mut tables = FLS.lock();
-        let table = tables.entry(pid).or_insert_with(|| Box::new(FlsTable::new()));
-        let index = table.allocate(proc)?;
-        table.generations[index] = next_fls_gen();
-        fls_publish(pid, index, table.generations[index]);
-        Some(index as u32)
-    });
-    slot.unwrap_or_else(|| { fail(8); u32::MAX })
+    let mut generation = 0u32;
+    let slot = kernel(|teb| wfls_alloc(fls_pid_from_teb(teb), proc, &mut generation));
+    if slot == u32::MAX {
+        fail(8);
+    }
+    slot
 }
 fn FlsSetValue(slot: u32, value: u64) -> i32 {
     let teb = rt::teb_va();
-    if teb != 0 && slot < TEB_FLS_SLOTS as u32 {
-        let expected = fls_generation(teb, slot as usize);
+    if teb != 0 && (slot as usize) < TEB_FLS_SLOTS {
+        let expected = wfls_slot_gen(fls_pid_from_teb(teb), slot);
         if expected == 0 {
             return fail(87) as i32;
         }
@@ -753,24 +717,13 @@ fn FlsSetValue(slot: u32, value: u64) -> i32 {
         return 1;
     }
     let tid = rt::tid();
-    let ok = kernel(|_| {
-        let pid = rt::pid();
-        let mut tables = FLS.lock();
-        let Some(table) = tables.get_mut(&pid) else { return false; };
-        if !table.allocated(slot) { return false; }
-        if value == 0 {
-            table.values.remove(&(slot, tid));
-        } else {
-            table.values.insert((slot, tid), value);
-        }
-        true
-    });
+    let ok = kernel(|_| wfls_fallback_set(fls_pid_from_teb(0), tid, slot, value));
     if ok { 1 } else { fail(87) as i32 }
 }
 fn FlsGetValue(slot: u32) -> u64 {
     let teb = rt::teb_va();
-    if teb != 0 && slot < TEB_FLS_SLOTS as u32 {
-        let expected = fls_generation(teb, slot as usize);
+    if teb != 0 && (slot as usize) < TEB_FLS_SLOTS {
+        let expected = wfls_slot_gen(fls_pid_from_teb(teb), slot);
         if expected == 0 {
             rt::error(87);
             return 0;
@@ -786,25 +739,26 @@ fn FlsGetValue(slot: u32) -> u64 {
         return 0;
     }
     let tid = rt::tid();
-    let value = kernel(|_| {
-        let pid = rt::pid();
-        let tables = FLS.lock();
-        let table = tables.get(&pid)?;
-        table.allocated(slot).then(|| table.values.get(&(slot, tid)).copied().unwrap_or(0))
-    });
-    rt::error(if value.is_some() { 0 } else { 87 });
-    value.unwrap_or(0)
+    let pid = fls_pid_from_teb(0);
+    if wfls_slot_gen(pid, slot) == 0 {
+        rt::error(87);
+        return 0;
+    }
+    let value = kernel(|_| wfls_fallback_get(pid, tid, slot));
+    rt::error(0);
+    value
 }
 fn FlsFree(slot: u32) -> i32 {
+    let tid = rt::tid();
     let ok = kernel(|teb| {
-        let pid = rt::pid();
-        let mut tables = FLS.lock();
-        let Some(table) = tables.get_mut(&pid) else { return false; };
-        let Some(proc) = table.callbacks.get_mut(slot as usize).and_then(Option::take) else {
+        let pid = fls_pid_from_teb(teb);
+        let mut fb_val = 0u64;
+        let had_fb = wfls_take_fallback(pid, tid, slot, &mut fb_val);
+        let mut old_gen = 0u32;
+        let mut proc = 0u64;
+        if !wfls_free(pid, slot, &mut old_gen, &mut proc) {
             return false;
-        };
-        let old_gen = core::mem::take(&mut table.generations[slot as usize]);
-        fls_publish(pid, slot as usize, 0);
+        }
         let mut pending = Vec::new();
         if teb != 0 && (slot as usize) < TEB_FLS_SLOTS && old_gen != 0 {
             let gen_addr =
@@ -820,13 +774,12 @@ fn FlsFree(slot: u32) -> i32 {
                 }
             }
         }
-        table.values.retain(|&(index, _), value| {
-            if index != slot { return true; }
-            if proc != 0 { pending.push(*value); }
-            false
-        });
-        drop(tables);
-        for value in pending { callback(proc, [value, 0, 0, 0], teb); }
+        if had_fb && fb_val != 0 && proc != 0 {
+            pending.push(fb_val);
+        }
+        for value in pending {
+            callback(proc, [value, 0, 0, 0], teb);
+        }
         true
     });
     if ok { 1 } else { fail(87) as i32 }
@@ -2341,19 +2294,36 @@ impl LoopbackSockets {
 }
 
 static LOOPBACK: spin::Mutex<LoopbackSockets> = spin::Mutex::new(LoopbackSockets::new(0));
-static SCM: spin::Once<spin::Mutex<aluminos_win64::scm::ScmState>> = spin::Once::new();
 
-pub(crate) fn scm() -> &'static spin::Mutex<aluminos_win64::scm::ScmState> {
-    SCM.call_once(|| spin::Mutex::new(aluminos_win64::scm::ScmState::new()))
+pub(crate) const STEAM_SERVICE_NAME: &str = "Steam Client Service";
+pub(crate) const STEAM_SERVICE_BINARY: &str =
+    r"C:\Program Files (x86)\Common Files\Steam\SteamService.exe";
+
+pub(crate) fn scm_open_service(manager: u64, name: &str) -> Result<u64, u32> {
+    let service_id = if name.eq_ignore_ascii_case(STEAM_SERVICE_NAME) {
+        crate::derpl_bridge::WSCM_STEAM_SERVICE_ID
+    } else {
+        0
+    };
+    let mut handle = 0u64;
+    let err = crate::derpl_bridge::wscm_open_service(manager, service_id, &mut handle);
+    if err == 0 { Ok(handle) } else { Err(err) }
+}
+
+pub(crate) fn scm_service_meta(handle: u64) -> Option<(&'static str, &'static str)> {
+    match crate::derpl_bridge::wscm_service_id(handle) {
+        crate::derpl_bridge::WSCM_STEAM_SERVICE_ID => {
+            Some((STEAM_SERVICE_BINARY, STEAM_SERVICE_NAME))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn reset_process_state() {
     TASK_ALLOCATORS.lock().clear();
     *LOOPBACK.lock() = LoopbackSockets::new(0);
     *CLIPBOARD.lock() = ClipboardState::new();
-    if let Some(scm) = SCM.get() {
-        *scm.lock() = aluminos_win64::scm::ScmState::new();
-    }
+    crate::derpl_bridge::wscm_reset();
 }
 
 fn with_sockets<R>(f: impl FnOnce(&mut LoopbackSockets) -> R) -> R {
@@ -3210,12 +3180,12 @@ fn RegisterClipboardFormatW(name: u64) -> u64 {
     })
 }
 fn OpenSCManagerA(_machine: u64, _database: u64, _access: u32) -> u64 {
-    kernel(|_| scm().lock().open_sc_manager())
+    kernel(|_| crate::derpl_bridge::wscm_open_manager())
 }
 fn OpenServiceA(manager: u64, name: u64, _access: u32) -> u64 {
     let result = kernel(|_| {
-        let name = ansi(name).ok_or(aluminos_win64::scm::ERROR_INVALID_PARAMETER)?;
-        scm().lock().open_service(manager, &name)
+        let name = ansi(name).ok_or(crate::derpl_bridge::WSCM_ERR_INVALID_PARAMETER)?;
+        scm_open_service(manager, &name)
     });
     match result {
         Ok(handle) => handle,
@@ -3226,39 +3196,57 @@ fn OpenServiceA(manager: u64, name: u64, _access: u32) -> u64 {
     }
 }
 fn CloseServiceHandle(handle: u64) -> u32 {
-    match kernel(|_| scm().lock().close_service_handle(handle)) {
-        Ok(()) => 1,
-        Err(code) => fail(code),
+    match kernel(|_| crate::derpl_bridge::wscm_close_handle(handle)) {
+        0 => 1,
+        code => fail(code),
     }
 }
 fn ControlService(handle: u64, control: u32, status_ptr: u64) -> u32 {
     if status_ptr == 0 {
-        return fail(aluminos_win64::scm::ERROR_INVALID_PARAMETER);
+        return fail(crate::derpl_bridge::WSCM_ERR_INVALID_PARAMETER);
     }
-    match kernel(|_| scm().lock().control_service(handle, control)) {
-        Ok(status) => {
+    let mut status = crate::derpl_bridge::WscmStatus {
+        service_type: 0,
+        current_state: 0,
+        controls_accepted: 0,
+        win32_exit_code: 0,
+        service_specific_exit_code: 0,
+        check_point: 0,
+        wait_hint: 0,
+    };
+    match kernel(|_| crate::derpl_bridge::wscm_control_service(handle, control, &mut status)) {
+        0 => {
             put(status_ptr, status);
             1
         }
-        Err(code) => fail(code),
+        code => fail(code),
     }
 }
 fn QueryServiceStatus(handle: u64, status_ptr: u64) -> u32 {
     if status_ptr == 0 {
-        return fail(aluminos_win64::scm::ERROR_INVALID_PARAMETER);
+        return fail(crate::derpl_bridge::WSCM_ERR_INVALID_PARAMETER);
     }
-    match kernel(|_| scm().lock().query_service_status(handle)) {
-        Ok(status) => {
+    let mut status = crate::derpl_bridge::WscmStatus {
+        service_type: 0,
+        current_state: 0,
+        controls_accepted: 0,
+        win32_exit_code: 0,
+        service_specific_exit_code: 0,
+        check_point: 0,
+        wait_hint: 0,
+    };
+    match kernel(|_| crate::derpl_bridge::wscm_query_status(handle, &mut status)) {
+        0 => {
             put(status_ptr, status);
             1
         }
-        Err(code) => fail(code),
+        code => fail(code),
     }
 }
 fn StartServiceA(handle: u64, _argc: u32, _argv: u64) -> u32 {
-    match kernel(|_| scm().lock().start_service(handle)) {
-        Ok(()) => 1,
-        Err(code) => fail(code),
+    match kernel(|_| crate::derpl_bridge::wscm_start_service(handle)) {
+        0 => 1,
+        code => fail(code),
     }
 }
 }

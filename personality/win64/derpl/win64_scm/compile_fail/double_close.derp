@@ -1,0 +1,8 @@
+import c_abi.{ HandleLease };
+
+// DL3102. The same SCM handle lease cannot be retired twice.
+@max_stack(4096)
+fn twice(own h: HandleLease, close: fn(own HandleLease)) {
+    close(move h);
+    close(move h);
+}

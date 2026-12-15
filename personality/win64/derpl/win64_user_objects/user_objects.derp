@@ -1,0 +1,647 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import rules.{
+    CREATE_DESKTOP, ERR_ACCESS_DENIED, ERR_ALREADY_EXISTS, ERR_BUSY, ERR_INVALID_HANDLE,
+    ERR_INVALID_NAME, ERR_NOT_ENOUGH_MEMORY, ERR_OK, HANDLE_BASE, HANDLE_END, MAX_HANDLES,
+    MAX_OBJECTS, WuoCloseResult, WuoCreateResult, WuoHandleInfo, WuoProbe, WuoRetireResult,
+    effective_permitted, grant_allowed, permits, resolve_granted,
+};
+
+pub linear struct ObjectLease {
+    id: u64,
+    pid: u32,
+    parent_station: u64,
+    name_hash: u64,
+    desktop: bool,
+    refcount: u32,
+}
+
+pub linear struct HandleLease {
+    handle: u64,
+    pid: u32,
+    object_id: u64,
+    granted: u32,
+}
+
+enum ObjSlot { Empty, Live(ObjectLease) }
+enum HandleSlot { Empty, Live(HandleLease) }
+
+struct SelectedEntry {
+    active: bool = false,
+    pid: u32 = 0u32,
+    handle: u64 = 0u64,
+}
+
+struct Table {
+    next_handle: u64,
+    objects: [ObjSlot; MAX_OBJECTS],
+    handles: [HandleSlot; MAX_HANDLES],
+    selected: [SelectedEntry; MAX_HANDLES],
+}
+
+static USER_OBJECTS: StaticIrqLinearOrderedMutex[Table, 1] = StaticIrqLinearOrderedMutex::[Table, 1].new(Table {
+        next_handle: HANDLE_BASE,
+        objects: [ObjSlot.Empty; MAX_OBJECTS],
+        handles: [HandleSlot.Empty; MAX_HANDLES],
+        selected: [SelectedEntry { ..default }; MAX_HANDLES],
+    });
+
+@max_stack(4096)
+fn drop_object(own o: ObjectLease) {
+    let ObjectLease { id: _, pid: _, parent_station: _, name_hash: _, desktop: _, refcount: _ } = move o;
+}
+
+@max_stack(4096)
+fn drop_handle(own h: HandleLease) {
+    let HandleLease { handle: _, pid: _, object_id: _, granted: _ } = move h;
+}
+
+@max_stack(4096)
+fn get_selected(t: Table, pid: u32, default_station: u64) -> u64 {
+    for i in 0usize..MAX_HANDLES {
+        if t.selected[i].active && t.selected[i].pid == pid {
+            return t.selected[i].handle;
+        }
+    }
+    return default_station;
+}
+
+@max_stack(4096)
+fn clear_selected(inout t: Table, pid: u32) {
+    for i in 0usize..MAX_HANDLES {
+        if t.selected[i].active && t.selected[i].pid == pid {
+            t.selected[i].active = false;
+            t.selected[i].pid = 0u32;
+            t.selected[i].handle = 0u64;
+        }
+    }
+}
+
+@max_stack(4096)
+fn set_selected(inout t: Table, pid: u32, h: u64) -> bool {
+    var free_idx = MAX_HANDLES;
+    for i in 0usize..MAX_HANDLES {
+        if t.selected[i].active {
+            if t.selected[i].pid == pid {
+                t.selected[i].handle = h;
+                return true;
+            }
+        } else if free_idx == MAX_HANDLES {
+            free_idx = i;
+        }
+    }
+    if free_idx < MAX_HANDLES {
+        t.selected[free_idx].active = true;
+        t.selected[free_idx].pid = pid;
+        t.selected[free_idx].handle = h;
+        return true;
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn find_handle(t: Table, pid: u32, h: u64) -> usize
+ensures(result <= MAX_HANDLES) {
+    for i in 0usize..MAX_HANDLES {
+        if let HandleSlot.Live(e) = t.handles[i] {
+            if e.handle == h && e.pid == pid {
+                return i;
+            }
+        }
+    }
+    return MAX_HANDLES;
+}
+
+@max_stack(4096)
+fn find_object_by_id(t: Table, id: u64) -> usize
+ensures(result <= MAX_OBJECTS) {
+    for i in 0usize..MAX_OBJECTS {
+        if let ObjSlot.Live(o) = t.objects[i] {
+            if o.id == id {
+                return i;
+            }
+        }
+    }
+    return MAX_OBJECTS;
+}
+
+@max_stack(4096)
+fn find_object_by_key(t: Table, pid: u32, desktop: bool, parent_station: u64, name_hash: u64) -> usize
+ensures(result <= MAX_OBJECTS) {
+    for i in 0usize..MAX_OBJECTS {
+        if let ObjSlot.Live(o) = t.objects[i] {
+            if o.pid == pid && o.desktop == desktop && o.parent_station == parent_station && o.name_hash == name_hash {
+                return i;
+            }
+        }
+    }
+    return MAX_OBJECTS;
+}
+
+@max_stack(4096)
+fn find_free_handle(t: Table) -> usize
+ensures(result <= MAX_HANDLES) {
+    for i in 0usize..MAX_HANDLES {
+        if let HandleSlot.Empty = t.handles[i] {
+            return i;
+        }
+    }
+    return MAX_HANDLES;
+}
+
+@max_stack(4096)
+fn find_free_object(t: Table) -> usize
+ensures(result <= MAX_OBJECTS) {
+    for i in 0usize..MAX_OBJECTS {
+        if let ObjSlot.Empty = t.objects[i] {
+            return i;
+        }
+    }
+    return MAX_OBJECTS;
+}
+
+@max_stack(4096)
+fn has_handle_for_object(t: Table, obj_id: u64) -> bool {
+    for i in 0usize..MAX_HANDLES {
+        if let HandleSlot.Live(e) = t.handles[i] {
+            if e.object_id == obj_id {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn has_child_desktop(t: Table, station_id: u64) -> bool {
+    for i in 0usize..MAX_OBJECTS {
+        if let ObjSlot.Live(o) = t.objects[i] {
+            if o.desktop && o.parent_station == station_id {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct ParentCheck {
+    error: u32 = 0u32,
+    parent_object: u64 = 0u64,
+}
+
+@max_stack(4096)
+fn resolve_parent(t: Table, pid: u32, desktop: bool, default_station: u64) -> ParentCheck {
+    if !desktop {
+        return ParentCheck { error: ERR_OK, parent_object: 0u64 };
+    }
+    let sel = get_selected(t, pid, default_station);
+    if sel == default_station {
+        return ParentCheck { error: ERR_OK, parent_object: default_station };
+    }
+    let hi = find_handle(t, pid, sel);
+    if hi >= MAX_HANDLES {
+        return ParentCheck { error: ERR_ACCESS_DENIED, parent_object: 0u64 };
+    }
+    if let HandleSlot.Live(e) = t.handles[hi] {
+        if (e.granted & CREATE_DESKTOP) == 0u32 {
+            return ParentCheck { error: ERR_ACCESS_DENIED, parent_object: 0u64 };
+        }
+        return ParentCheck { error: ERR_OK, parent_object: e.object_id };
+    }
+    return ParentCheck { error: ERR_ACCESS_DENIED, parent_object: 0u64 };
+}
+
+@max_stack(4096)
+pub fn station(pid: u32, default_station: u64) -> u64 can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[u64](|inout t| {
+            return get_selected(t, pid, default_station);
+        });
+}
+
+@max_stack(4096)
+pub fn select(pid: u32, h: u64, default_station: u64) -> u32 can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[u32](|inout t| {
+            if h == default_station {
+                clear_selected(inout t, pid);
+                return ERR_OK;
+            }
+            let hi = find_handle(t, pid, h);
+            if hi >= MAX_HANDLES {
+                return ERR_INVALID_HANDLE;
+            }
+            var obj_id = 0u64;
+            if let HandleSlot.Live(e) = t.handles[hi] {
+                obj_id = e.object_id;
+            } else {
+                return ERR_INVALID_HANDLE;
+            }
+            let oi = find_object_by_id(t, obj_id);
+            if oi >= MAX_OBJECTS {
+                return ERR_INVALID_HANDLE;
+            }
+            if let ObjSlot.Live(o) = t.objects[oi] {
+                if o.desktop {
+                    return ERR_INVALID_HANDLE;
+                }
+            } else {
+                return ERR_INVALID_HANDLE;
+            }
+            if !set_selected(inout t, pid, h) {
+                return ERR_INVALID_HANDLE;
+            }
+            return ERR_OK;
+        });
+}
+
+@max_stack(4096)
+pub fn probe_create(
+    pid: u32,
+    desktop: bool,
+    name_hash: u64,
+    has_name: bool,
+    exclusive: bool,
+    default_station: u64,
+) -> WuoProbe can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[WuoProbe](|inout t| {
+            let p = resolve_parent(t, pid, desktop, default_station);
+            if p.error != ERR_OK {
+                return WuoProbe { error: p.error, ..default };
+            }
+            if !has_name && desktop {
+                return WuoProbe { error: ERR_INVALID_NAME, ..default };
+            }
+            if t.next_handle >= HANDLE_END {
+                return WuoProbe { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+            }
+            var existing_object = 0u64;
+            if has_name {
+                let oi = find_object_by_key(t, pid, desktop, p.parent_object, name_hash);
+                if oi < MAX_OBJECTS {
+                    if exclusive {
+                        return WuoProbe { error: ERR_ALREADY_EXISTS, ..default };
+                    }
+                    if let ObjSlot.Live(o) = t.objects[oi] {
+                        existing_object = o.id;
+                    }
+                }
+            }
+            if find_free_handle(t) >= MAX_HANDLES {
+                return WuoProbe { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+            }
+            if existing_object == 0u64 && find_free_object(t) >= MAX_OBJECTS {
+                return WuoProbe { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+            }
+            return WuoProbe {
+                error: ERR_OK,
+                parent_object: p.parent_object,
+                existing_object: existing_object,
+                next_handle: t.next_handle,
+            };
+        });
+}
+
+@max_stack(4096)
+pub fn commit_create(
+    pid: u32,
+    desktop: bool,
+    name_hash: u64,
+    exclusive: bool,
+    access: u32,
+    permitted: u32,
+    creator_mgmt: bool,
+    default_station: u64,
+) -> WuoCreateResult can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[WuoCreateResult](|inout t| {
+            let p = resolve_parent(t, pid, desktop, default_station);
+            if p.error != ERR_OK {
+                return WuoCreateResult { error: p.error, ..default };
+            }
+            if t.next_handle >= HANDLE_END {
+                return WuoCreateResult { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+            }
+            let h = t.next_handle;
+            let existing_idx = find_object_by_key(t, pid, desktop, p.parent_object, name_hash);
+            if existing_idx < MAX_OBJECTS && exclusive {
+                return WuoCreateResult { error: ERR_ALREADY_EXISTS, ..default };
+            }
+            let created_new = existing_idx >= MAX_OBJECTS;
+            var obj_id = h;
+            if existing_idx < MAX_OBJECTS {
+                if let ObjSlot.Live(o) = t.objects[existing_idx] {
+                    if o.refcount >= u32.MAX {
+                        return WuoCreateResult { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+                    }
+                    obj_id = o.id;
+                }
+            }
+            let eff = effective_permitted(permitted, desktop, created_new, creator_mgmt);
+            let granted = resolve_granted(access, desktop, eff);
+            if !grant_allowed(granted, eff, desktop) {
+                return WuoCreateResult { error: ERR_ACCESS_DENIED, ..default };
+            }
+            let hi = find_free_handle(t);
+            if hi >= MAX_HANDLES {
+                return WuoCreateResult { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+            }
+            var target_oi = existing_idx;
+            if created_new {
+                target_oi = find_free_object(t);
+                if target_oi >= MAX_OBJECTS {
+                    return WuoCreateResult { error: ERR_NOT_ENOUGH_MEMORY, ..default };
+                }
+            }
+            t.next_handle = h + 1u64;
+            if created_new {
+                let slot = inout t.objects[target_oi];
+                match move slot {
+                    ObjSlot.Empty => {
+                        slot = ObjSlot.Live(ObjectLease {
+                            id: h,
+                            pid: pid,
+                            parent_station: p.parent_object,
+                            name_hash: name_hash,
+                            desktop: desktop,
+                            refcount: 1u32,
+                        });
+                    },
+                    ObjSlot.Live(o) => {
+                        slot = ObjSlot.Live(move o);
+                    },
+                }
+            } else {
+                let slot = inout t.objects[target_oi];
+                match move slot {
+                    ObjSlot.Empty => {
+                        slot = ObjSlot.Empty;
+                    },
+                    ObjSlot.Live(o) => {
+                        var obj = move o;
+                        if obj.refcount < u32.MAX {
+                            obj.refcount += 1u32;
+                        }
+                        slot = ObjSlot.Live(move obj);
+                    },
+                }
+            }
+            let hslot = inout t.handles[hi];
+            match move hslot {
+                HandleSlot.Empty => {
+                    hslot = HandleSlot.Live(HandleLease {
+                        handle: h,
+                        pid: pid,
+                        object_id: obj_id,
+                        granted: granted,
+                    });
+                },
+                HandleSlot.Live(e) => {
+                    hslot = HandleSlot.Live(move e);
+                },
+            }
+            return WuoCreateResult {
+                error: ERR_OK,
+                handle: h,
+                object_id: obj_id,
+                created_new: created_new,
+                granted: granted,
+            };
+        });
+}
+
+@max_stack(4096)
+pub fn query_handle(pid: u32, h: u64) -> WuoHandleInfo can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[WuoHandleInfo](|inout t| {
+            let hi = find_handle(t, pid, h);
+            if hi >= MAX_HANDLES {
+                return WuoHandleInfo { error: ERR_INVALID_HANDLE, ..default };
+            }
+            var obj_id = 0u64;
+            var granted = 0u32;
+            if let HandleSlot.Live(e) = t.handles[hi] {
+                obj_id = e.object_id;
+                granted = e.granted;
+            } else {
+                return WuoHandleInfo { error: ERR_INVALID_HANDLE, ..default };
+            }
+            let oi = find_object_by_id(t, obj_id);
+            if oi >= MAX_OBJECTS {
+                return WuoHandleInfo { error: ERR_INVALID_HANDLE, ..default };
+            }
+            if let ObjSlot.Live(o) = t.objects[oi] {
+                return WuoHandleInfo {
+                    error: ERR_OK,
+                    object_id: obj_id,
+                    granted: granted,
+                    desktop: o.desktop,
+                };
+            }
+            return WuoHandleInfo { error: ERR_INVALID_HANDLE, ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn check_access(pid: u32, h: u64, required: u32) -> u32 can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[u32](|inout t| {
+            let hi = find_handle(t, pid, h);
+            if hi >= MAX_HANDLES {
+                return ERR_INVALID_HANDLE;
+            }
+            if let HandleSlot.Live(e) = t.handles[hi] {
+                if !permits(e.granted, required) {
+                    return ERR_ACCESS_DENIED;
+                }
+                return ERR_OK;
+            }
+            return ERR_INVALID_HANDLE;
+        });
+}
+
+@max_stack(4096)
+fn close_locked(inout t: Table, pid: u32, h: u64, desktop: bool, default_station: u64) -> WuoCloseResult
+ensures(result.retired_count <= 4u32)
+ensures(result.error == ERR_OK || result.error == ERR_INVALID_HANDLE || result.error == ERR_BUSY)
+ensures(result.error == ERR_OK || result.retired_count == 0u32) {
+    var res = WuoCloseResult {
+        error: ERR_OK,
+        retired_count: 0u32,
+        retired_objects: [0u64; 4],
+    };
+    let hi = find_handle(t, pid, h);
+    if hi >= MAX_HANDLES {
+        res.error = ERR_INVALID_HANDLE;
+        return res;
+    }
+    var obj_id = 0u64;
+    if let HandleSlot.Live(e) = t.handles[hi] {
+        obj_id = e.object_id;
+    } else {
+        res.error = ERR_INVALID_HANDLE;
+        return res;
+    }
+    let oi = find_object_by_id(t, obj_id);
+    if oi >= MAX_OBJECTS {
+        res.error = ERR_INVALID_HANDLE;
+        return res;
+    }
+    if let ObjSlot.Live(o) = t.objects[oi] {
+        if o.desktop != desktop {
+            res.error = ERR_INVALID_HANDLE;
+            return res;
+        }
+    } else {
+        res.error = ERR_INVALID_HANDLE;
+        return res;
+    }
+    if h == get_selected(t, pid, default_station) {
+        res.error = ERR_BUSY;
+        return res;
+    }
+    {
+        let hslot = inout t.handles[hi];
+        match move hslot {
+            HandleSlot.Empty => {
+                hslot = HandleSlot.Empty;
+            },
+            HandleSlot.Live(e) => {
+                drop_handle(move e);
+                hslot = HandleSlot.Empty;
+            },
+        }
+    }
+    {
+        let oslot = inout t.objects[oi];
+        match move oslot {
+            ObjSlot.Empty => {
+                oslot = ObjSlot.Empty;
+            },
+            ObjSlot.Live(o) => {
+                var obj = move o;
+                if obj.refcount > 0u32 {
+                    obj.refcount -= 1u32;
+                }
+                oslot = ObjSlot.Live(move obj);
+            },
+        }
+    }
+    var current = obj_id;
+    for _step in 0usize..4usize {
+        if current == 0u64 { break; }
+        if has_handle_for_object(t, current) || has_child_desktop(t, current) {
+            break;
+        }
+        let ci = find_object_by_id(t, current);
+        if ci >= MAX_OBJECTS { break; }
+        var next_parent = 0u64;
+        let cslot = inout t.objects[ci];
+        match move cslot {
+            ObjSlot.Empty => {
+                cslot = ObjSlot.Empty;
+                break;
+            },
+            ObjSlot.Live(o) => {
+                if o.desktop {
+                    next_parent = o.parent_station;
+                }
+                drop_object(move o);
+                cslot = ObjSlot.Empty;
+            },
+        }
+        if res.retired_count < 4u32 {
+            res.retired_objects[res.retired_count as usize] = current;
+            res.retired_count += 1u32;
+        }
+        current = next_parent;
+    }
+    return res;
+}
+
+@max_stack(4096)
+pub fn close(pid: u32, h: u64, desktop: bool, default_station: u64) -> WuoCloseResult can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[WuoCloseResult](|inout t| {
+            return close_locked(inout t, pid, h, desktop, default_station);
+        });
+}
+
+@max_stack(4096)
+fn retire_process_locked(inout t: Table, pid: u32) -> WuoRetireResult
+ensures(result.retired_count <= 64u32) {
+    var res = WuoRetireResult {
+        retired_count: 0u32,
+        retired_objects: [0u64; 64],
+    };
+    clear_selected(inout t, pid);
+    for i in 0usize..MAX_HANDLES {
+        let hslot = inout t.handles[i];
+        match move hslot {
+            HandleSlot.Empty => {
+                hslot = HandleSlot.Empty;
+            },
+            HandleSlot.Live(e) => {
+                if e.pid == pid {
+                    drop_handle(move e);
+                    hslot = HandleSlot.Empty;
+                } else {
+                    hslot = HandleSlot.Live(move e);
+                }
+            },
+        }
+    }
+    for i in 0usize..MAX_OBJECTS
+    invariant(res.retired_count <= 64u32) {
+        let oslot = inout t.objects[i];
+        match move oslot {
+            ObjSlot.Empty => {
+                oslot = ObjSlot.Empty;
+            },
+            ObjSlot.Live(o) => {
+                if o.pid == pid {
+                    let oid = o.id;
+                    drop_object(move o);
+                    oslot = ObjSlot.Empty;
+                    if res.retired_count < 64u32 {
+                        res.retired_objects[res.retired_count as usize] = oid;
+                        res.retired_count += 1u32;
+                    }
+                } else {
+                    oslot = ObjSlot.Live(move o);
+                }
+            },
+        }
+    }
+    return res;
+}
+
+@max_stack(4096)
+pub fn retire_process(pid: u32) -> WuoRetireResult can(LockLevel <= 1) {
+    return USER_OBJECTS.with::[WuoRetireResult](|inout t| {
+            return retire_process_locked(inout t, pid);
+        });
+}
+
+@max_stack(4096)
+pub fn reset() can(LockLevel <= 1) {
+    USER_OBJECTS.with::[()](|inout t| {
+            t.next_handle = HANDLE_BASE;
+            for i in 0usize..MAX_HANDLES {
+                t.selected[i].active = false;
+                t.selected[i].pid = 0u32;
+                t.selected[i].handle = 0u64;
+                let hslot = inout t.handles[i];
+                match move hslot {
+                    HandleSlot.Empty => { hslot = HandleSlot.Empty; },
+                    HandleSlot.Live(e) => {
+                        drop_handle(move e);
+                        hslot = HandleSlot.Empty;
+                    },
+                }
+            }
+            for i in 0usize..MAX_OBJECTS {
+                let oslot = inout t.objects[i];
+                match move oslot {
+                    ObjSlot.Empty => { oslot = ObjSlot.Empty; },
+                    ObjSlot.Live(o) => {
+                        drop_object(move o);
+                        oslot = ObjSlot.Empty;
+                    },
+                }
+            }
+        });
+}

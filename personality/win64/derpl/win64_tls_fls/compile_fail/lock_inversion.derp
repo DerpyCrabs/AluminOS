@@ -1,0 +1,13 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wfls_alloc };
+
+static INNER: IrqOrderedMutex[u32, 1] = IrqOrderedMutex::[u32, 1].new(0u32);
+
+// DL4005. Holding rank-1 lock cannot acquire rank-2 FLS table lock.
+@max_stack(4096)
+fn invert_tls_to_fls() -> u32 can(LockLevel <= 2) {
+    return INNER.with::[u32](|inout pid| {
+            var gen = 0u32;
+            return wfls_alloc(pid, 0u64, inout gen);
+        });
+}

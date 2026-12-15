@@ -1045,12 +1045,12 @@ fn UnregisterTraceGuids(_h: u64) -> u32 { 0 }
 fn TraceEvent(_h: u64, _ev: u64) -> u32 { 0 }
 fn GetTraceLoggerHandle(_buf: u64) -> u64 { 0 }
 fn OpenSCManagerW(_m: u64, _db: u64, _access: u32) -> u64 {
-    kernel(|_| crate::win64_extended::scm().lock().open_sc_manager())
+    kernel(|_| crate::derpl_bridge::wscm_open_manager())
 }
 fn OpenServiceW(scm: u64, name: u64, _access: u32) -> u64 {
     let result = kernel(|_| {
-        let name = wide(name).ok_or(aluminos_win64::scm::ERROR_INVALID_PARAMETER)?;
-        crate::win64_extended::scm().lock().open_service(scm, &name)
+        let name = wide(name).ok_or(crate::derpl_bridge::WSCM_ERR_INVALID_PARAMETER)?;
+        crate::win64_extended::scm_open_service(scm, &name)
     });
     match result {
         Ok(handle) => handle,

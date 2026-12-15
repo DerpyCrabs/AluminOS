@@ -2,7 +2,7 @@
 #![allow(non_snake_case, dead_code)]
 
 use crate::arch::win64::win64_fn;
-use crate::win64_user_gdi_ext::USER_OBJECTS;
+use crate::win64_user_gdi_ext::{user_object_info, user_object_station};
 use crate::win64_runtime::cp2077 as rt;
 use crate::win64_extended::kernel;
 use crate::win64_extended::{
@@ -177,10 +177,10 @@ win64_fn! {
         1
     }
     pub(crate) fn GetProcessWindowStation() -> u64 {
-        kernel(|_| USER_OBJECTS.lock().station(rt::pid()))
+        kernel(|_| user_object_station(rt::pid()))
     }
     pub(crate) fn GetUserObjectInformationW(obj: u64, index: i32, info: u64, len: u32, needed: u64) -> u32 {
-        let (desktop, object_name) = match kernel(|_| USER_OBJECTS.lock().info(rt::pid(), obj)) {
+        let (desktop, object_name) = match kernel(|_| user_object_info(rt::pid(), obj)) {
             Ok(info) => info, Err(code) => return fail(code),
         };
         let visible = u32::from(obj == aluminos_win64::window::WINDOW_STATION);

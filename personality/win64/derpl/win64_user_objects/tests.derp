@@ -1,0 +1,395 @@
+import c_abi.{
+    WUO_CREATE_DESKTOP, WUO_DESKTOP_ALL, WUO_HANDLE_BASE, WUO_MAX_HANDLES, WUO_MAX_OBJECTS,
+    WUO_MAX_TIMERS, WUO_READ_CONTROL, WUO_SESSION_STATION_ACCESS, WUO_STATION_ALL, WUO_WRITE_DAC,
+    WUO_WRITE_OWNER, wuo_check_access, wuo_close, wuo_commit_create, wuo_expand_access,
+    wuo_probe_create, wuo_query_handle, wuo_reset, wuo_retire_process, wuo_select, wuo_station,
+    wut_due_status, wut_has_active, wut_kill_timer, wut_peek_due, wut_reset, wut_retire_timers,
+    wut_set_timer,
+};
+import std.linux.thread.{ ThreadGroup };
+
+const WINSTA0: u64 = 0x51000001u64;
+
+@max_stack(4096)
+fn reset_all() can(LockLevel <= 2) {
+    wut_reset();
+    wuo_reset();
+}
+
+@test
+@max_stack(4096)
+fn expand_access_exact_bits() can(Panic) {
+    assert_eq(wuo_expand_access(0x80000000u32, false), WUO_READ_CONTROL | 0x303u32);
+    assert_eq(wuo_expand_access(0x40000000u32, false), WUO_READ_CONTROL | 0x1cu32);
+    assert_eq(wuo_expand_access(0x20000000u32, false), WUO_READ_CONTROL | 0x60u32);
+    assert_eq(wuo_expand_access(0x10000000u32, false), WUO_READ_CONTROL | WUO_STATION_ALL);
+
+    assert_eq(wuo_expand_access(0x80000000u32, true), WUO_READ_CONTROL | 0x41u32);
+    assert_eq(wuo_expand_access(0x40000000u32, true), WUO_READ_CONTROL | 0xbeu32);
+    assert_eq(wuo_expand_access(0x20000000u32, true), WUO_READ_CONTROL | 0x100u32);
+    assert_eq(wuo_expand_access(0x10000000u32, true), WUO_READ_CONTROL | WUO_DESKTOP_ALL);
+
+    assert_eq(wuo_expand_access(0x80000008u32, false), WUO_READ_CONTROL | 0x30bu32);
+    assert_eq(wuo_expand_access(0x02000002u32, true), 0x02000002u32);
+}
+
+@test
+@max_stack(4096)
+fn management_rights_once_and_reopen_recheck() can(LockLevel <= 2, Panic) {
+    reset_all();
+    let name_hash = 0xdeadbeef0001u64;
+    let first = wuo_commit_create(4u32, true, name_hash, false, 0xe0003u32, 0x200c3u32, true, WINSTA0);
+    assert_eq(first.error, 0u32);
+    assert(first.created_new);
+    assert_eq(first.handle, WUO_HANDLE_BASE);
+    assert_eq(first.object_id, first.handle);
+    assert_eq(first.granted, 0xe0003u32);
+
+    assert_eq(wuo_check_access(4u32, first.handle, WUO_READ_CONTROL | WUO_WRITE_DAC | WUO_WRITE_OWNER), 0u32);
+    assert_eq(wuo_check_access(9u32, first.handle, WUO_READ_CONTROL), 6u32);
+
+    let alias = wuo_commit_create(4u32, true, name_hash, false, 0x20003u32, 0x200c3u32, true, WINSTA0);
+    assert_eq(alias.error, 0u32);
+    assert(!alias.created_new);
+    assert(alias.handle != first.handle);
+    assert_eq(alias.object_id, first.object_id);
+    assert_eq(alias.granted, 0x20003u32);
+
+    assert_eq(wuo_check_access(4u32, alias.handle, WUO_READ_CONTROL), 0u32);
+    assert_eq(wuo_check_access(4u32, alias.handle, WUO_WRITE_DAC), 5u32);
+    assert_eq(wuo_check_access(4u32, alias.handle, WUO_WRITE_OWNER), 5u32);
+
+    // Creator management rights are only issued once on object creation.
+    let denied_mgmt = wuo_commit_create(4u32, true, name_hash, false, 0xe0003u32, 0x200c3u32, true, WINSTA0);
+    assert_eq(denied_mgmt.error, 5u32);
+
+    // Tightened ACL denies subsequent reopen requesting bit 2.
+    let denied_acl = wuo_commit_create(4u32, true, name_hash, false, 2u32, 1u32, true, WINSTA0);
+    assert_eq(denied_acl.error, 5u32);
+
+    // Desktop creation always requires DESKTOP_CREATEWINDOW (bit 2).
+    let no_bit2 = wuo_commit_create(4u32, true, 0xdeadbeef0002u64, false, 1u32, WUO_DESKTOP_ALL, true, WINSTA0);
+    assert_eq(no_bit2.error, 5u32);
+
+    // MAXIMUM_ALLOWED grants all permitted rights, and still rejects unpermitted explicit bits.
+    let max_ok = wuo_commit_create(4u32, true, name_hash, false, 0x02000000u32, 0x200c3u32, false, WINSTA0);
+    assert_eq(max_ok.error, 0u32);
+    assert_eq(max_ok.granted, 0x200c3u32);
+
+    let max_bad = wuo_commit_create(4u32, true, name_hash, false, 0x02000000u32 | WUO_WRITE_DAC, 0x200c3u32, false, WINSTA0);
+    assert_eq(max_bad.error, 5u32);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn copied_station_descriptor_grants_creation_not_write() can(LockLevel <= 2, Panic) {
+    reset_all();
+    let mask = WUO_SESSION_STATION_ACCESS;
+    let s1 = wuo_commit_create(5u32, false, 101u64, false, 0x80000008u32, mask, true, WINSTA0);
+    assert_eq(s1.error, 0u32);
+    assert_eq(wuo_select(5u32, s1.handle, WINSTA0), 0u32);
+    let d1 = wuo_commit_create(5u32, true, 201u64, true, 2u32, WUO_DESKTOP_ALL, true, WINSTA0);
+    assert_eq(d1.error, 0u32);
+
+    let s2 = wuo_commit_create(5u32, false, 102u64, false, 0xau32, mask, true, WINSTA0);
+    assert_eq(s2.error, 0u32);
+    assert_eq(wuo_select(5u32, s2.handle, WINSTA0), 0u32);
+    let d2 = wuo_commit_create(5u32, true, 201u64, true, 2u32, WUO_DESKTOP_ALL, true, WINSTA0);
+    assert_eq(d2.error, 0u32);
+    assert(d1.object_id != d2.object_id);
+
+    let denied_write = wuo_commit_create(5u32, false, 103u64, false, 0x40000000u32, mask, true, WINSTA0);
+    assert_eq(denied_write.error, 5u32);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn stations_scope_desktops_and_cascade_retire() can(LockLevel <= 2, Panic) {
+    reset_all();
+    let test_hash = 0x7e57u64;
+    let orig = wuo_commit_create(12u32, true, test_hash, true, WUO_DESKTOP_ALL, WUO_DESKTOP_ALL, true, WINSTA0);
+    assert_eq(orig.error, 0u32);
+
+    let s = wuo_commit_create(12u32, false, test_hash, true, WUO_STATION_ALL, WUO_STATION_ALL, true, WINSTA0);
+    assert_eq(s.error, 0u32);
+    assert_eq(wuo_select(13u32, s.handle, WINSTA0), 6u32);
+    assert_eq(wuo_select(12u32, s.handle, WINSTA0), 0u32);
+    assert_eq(wuo_station(12u32, WINSTA0), s.handle);
+
+    // Busy while selected.
+    let busy = wuo_close(12u32, s.handle, false, WINSTA0);
+    assert_eq(busy.error, 170u32);
+
+    // Desktop under station s has distinct namespace from default station.
+    let d = wuo_commit_create(12u32, true, test_hash, true, WUO_DESKTOP_ALL, WUO_DESKTOP_ALL, true, WINSTA0);
+    assert_eq(d.error, 0u32);
+    assert(orig.handle != d.handle);
+    assert(orig.object_id != d.object_id);
+
+    // Cannot select a desktop, wrong pid cannot query, wrong desktop flag cannot close.
+    assert_eq(wuo_select(12u32, d.handle, WINSTA0), 6u32);
+    assert_eq(wuo_query_handle(13u32, d.handle).error, 6u32);
+    let qd = wuo_query_handle(12u32, d.handle);
+    assert_eq(qd.error, 0u32);
+    assert_eq(qd.object_id, d.object_id);
+    assert_eq(qd.granted, WUO_DESKTOP_ALL);
+    assert(qd.desktop);
+    assert_eq(wuo_close(12u32, d.handle, false, WINSTA0).error, 6u32);
+
+    // Switch back to WINSTA0 and close station handle; object s stays alive while desktop d exists!
+    assert_eq(wuo_select(12u32, WINSTA0, WINSTA0), 0u32);
+    let cs = wuo_close(12u32, s.handle, false, WINSTA0);
+    assert_eq(cs.error, 0u32);
+    assert_eq(cs.retired_count, 0u32);
+
+    // Exclusive create of station "Test" fails with 183 because orphaned station object s is retained by desktop d.
+    let probe_dup = wuo_probe_create(12u32, false, test_hash, true, true, WINSTA0);
+    assert_eq(probe_dup.error, 183u32);
+    let commit_dup = wuo_commit_create(12u32, false, test_hash, true, WUO_STATION_ALL, WUO_STATION_ALL, true, WINSTA0);
+    assert_eq(commit_dup.error, 183u32);
+
+    // Closing desktop d retires BOTH d and its orphaned parent station s!
+    let cd = wuo_close(12u32, d.handle, true, WINSTA0);
+    assert_eq(cd.error, 0u32);
+    assert_eq(cd.retired_count, 2u32);
+    assert_eq(cd.retired_objects[0], d.object_id);
+    assert_eq(cd.retired_objects[1], s.object_id);
+
+    // Now station "Test" can be recreated with restricted access (1).
+    let restricted = wuo_commit_create(12u32, false, test_hash, true, 1u32, 1u32, false, WINSTA0);
+    assert_eq(restricted.error, 0u32);
+    assert_eq(wuo_check_access(12u32, restricted.handle, WUO_READ_CONTROL), 5u32);
+
+    // Reopen requesting STATION_ALL against permitted=1 fails with 5.
+    let reopen_denied = wuo_commit_create(12u32, false, test_hash, false, WUO_STATION_ALL, 1u32, false, WINSTA0);
+    assert_eq(reopen_denied.error, 5u32);
+
+    // Selecting restricted station (no CREATE_DESKTOP) blocks desktop probe & commit with 5.
+    assert_eq(wuo_select(12u32, restricted.handle, WINSTA0), 0u32);
+    assert_eq(wuo_probe_create(12u32, true, test_hash, true, true, WINSTA0).error, 5u32);
+    assert_eq(wuo_commit_create(12u32, true, test_hash, true, WUO_DESKTOP_ALL, WUO_DESKTOP_ALL, true, WINSTA0).error, 5u32);
+
+    // Process retirement clears selected station, handles, and objects.
+    let ret = wuo_retire_process(12u32);
+    assert_eq(ret.retired_count, 2u32);
+    assert_eq(wuo_station(12u32, WINSTA0), WINSTA0);
+    assert_eq(wuo_query_handle(12u32, restricted.handle).error, 6u32);
+    assert_eq(wuo_query_handle(12u32, orig.handle).error, 6u32);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn probe_validation_and_user_object_capacity() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Unnamed desktop is invalid name (123); unnamed station succeeds and returns next_handle.
+    assert_eq(wuo_probe_create(1u32, true, 0u64, false, false, WINSTA0).error, 123u32);
+    let p_auto = wuo_probe_create(1u32, false, 0u64, false, false, WINSTA0);
+    assert_eq(p_auto.error, 0u32);
+    assert_eq(p_auto.parent_object, 0u64);
+    assert_eq(p_auto.existing_object, 0u64);
+    assert_eq(p_auto.next_handle, WUO_HANDLE_BASE);
+
+    // Fill all WUO_MAX_OBJECTS objects.
+    for i in 0usize..WUO_MAX_OBJECTS {
+        let r = wuo_commit_create(1u32, false, (i as u64) + 1u64, true, WUO_STATION_ALL, WUO_STATION_ALL, true, WINSTA0);
+        assert_eq(r.error, 0u32);
+        assert(r.created_new);
+    }
+    // 257th new object fails with 8 (both probe and commit).
+    assert_eq(wuo_probe_create(1u32, false, 999999u64, true, false, WINSTA0).error, 8u32);
+    assert_eq(wuo_commit_create(1u32, false, 999999u64, false, WUO_STATION_ALL, WUO_STATION_ALL, true, WINSTA0).error, 8u32);
+
+    // Aliasing an existing object still succeeds up to WUO_MAX_HANDLES.
+    let remaining = WUO_MAX_HANDLES - WUO_MAX_OBJECTS;
+    for _j in 0usize..remaining {
+        let r = wuo_commit_create(1u32, false, 1u64, false, WUO_STATION_ALL, WUO_STATION_ALL, false, WINSTA0);
+        assert_eq(r.error, 0u32);
+        assert(!r.created_new);
+    }
+    // Handle table now full -> 8 even for existing object.
+    assert_eq(wuo_probe_create(1u32, false, 1u64, true, false, WINSTA0).error, 8u32);
+    assert_eq(wuo_commit_create(1u32, false, 1u64, false, WUO_STATION_ALL, WUO_STATION_ALL, false, WINSTA0).error, 8u32);
+
+    // Retiring process 1 frees everything (capped report of 64, all 256 objects actually retired).
+    let ret = wuo_retire_process(1u32);
+    assert_eq(ret.retired_count, 64u32);
+    let fresh = wuo_commit_create(1u32, false, 1u64, true, WUO_STATION_ALL, WUO_STATION_ALL, true, WINSTA0);
+    assert_eq(fresh.error, 0u32);
+    assert(fresh.created_new);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn timers_coalescing_clamping_and_id_allocation() can(LockLevel <= 2, Panic) {
+    reset_all();
+    assert(!wut_has_active());
+    var out_id = 0u64;
+
+    // Tolerance validation: period clamped to 10ms, max valid tolerance is 0x7fffffff - 10.
+    assert_eq(wut_set_timer(10u64, 0u64, 0u64, 1u32, 0x111u64, 0x7fffffffu32 - 9u32, 1000u64, inout out_id), 87u32);
+    assert_eq(out_id, 0u64);
+    assert(!wut_has_active());
+
+    // u32.MAX tolerance (TIMERV_NO_COALESCING) is accepted, and elapse=1 clamps to 10ms.
+    assert_eq(wut_set_timer(10u64, 0u64, 0u64, 1u32, 0x111u64, u32.MAX, 1000u64, inout out_id), 0u32);
+    assert_eq(out_id, 0x1000u64);
+    assert(wut_has_active());
+
+    // Not due at 1000 + 9_999_999ns; due at 1000 + 10_000_000ns.
+    assert(!wut_due_status(10u64, 10000999u64, false).any_due);
+    let st = wut_due_status(10u64, 10001000u64, false);
+    assert(st.any_due && st.any_unseen);
+
+    // Same thread updating (0, 0x1000) reuses ID 0x1000 in place.
+    var out2 = 0u64;
+    assert_eq(wut_set_timer(10u64, 0u64, 0x1000u64, 50u32, 0x222u64, 0u32, 1000u64, inout out2), 0u32);
+    assert_eq(out2, 0x1000u64);
+
+    // Different thread passing (0, 0x1000) allocates a new ID 0x1001.
+    var out3 = 0u64;
+    assert_eq(wut_set_timer(20u64, 0u64, 0x1000u64, 20u32, 0x333u64, 0u32, 1000u64, inout out3), 0u32);
+    assert_eq(out3, 0x1001u64);
+
+    // Window timer with id == 0 returns out_id == 1, delivers id == 0, and is killed by id == 0.
+    var out4 = 0u64;
+    assert_eq(wut_set_timer(10u64, 0x5000u64, 0u64, 15u32, 0x444u64, 0u32, 0u64, inout out4), 0u32);
+    assert_eq(out4, 1u64);
+    let pk = wut_peek_due(10u64, 0x5000u64, 15000000u64, false);
+    assert(pk.found);
+    assert_eq(pk.hwnd, 0x5000u64);
+    assert_eq(pk.id, 0u64);
+    assert_eq(pk.cb, 0x444u64);
+    assert(wut_kill_timer(10u64, 0x5000u64, 0u64));
+    assert(!wut_kill_timer(10u64, 0x5000u64, 0u64));
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn timers_seen_filter_and_retirement() can(LockLevel <= 2, Panic) {
+    reset_all();
+    var tid1_id = 0u64;
+    var win_id = 0u64;
+    var other_win_id = 0u64;
+    assert_eq(wut_set_timer(10u64, 0u64, 0u64, 10u32, 0xaaau64, 0u32, 0u64, inout tid1_id), 0u32);
+    assert_eq(wut_set_timer(10u64, 0x7001u64, 7u64, 10u32, 0xbbbu64, 0u32, 0u64, inout win_id), 0u32);
+    assert_eq(wut_set_timer(10u64, 0x7002u64, 8u64, 10u32, 0xcccu64, 0u32, 0u64, inout other_win_id), 0u32);
+
+    // GetQueueStatus HIWORD vs LOWORD semantics.
+    let s1 = wut_due_status(10u64, 10000000u64, true);
+    assert(s1.any_due && s1.any_unseen);
+    let s2 = wut_due_status(10u64, 10000000u64, true);
+    assert(s2.any_due && !s2.any_unseen);
+    assert(!wut_due_status(99u64, 10000000u64, true).any_due);
+
+    // Filter u64.MAX selects ONLY thread timers (hwnd == 0).
+    let pt = wut_peek_due(10u64, u64.MAX, 10000000u64, false);
+    assert(pt.found);
+    assert_eq(pt.hwnd, 0u64);
+    assert_eq(pt.id, tid1_id);
+    assert_eq(pt.cb, 0xaaau64);
+
+    // remove=true advances next_fire_ns to now + period_ns and resets seen=false.
+    let pt_rm = wut_peek_due(10u64, u64.MAX, 10000000u64, true);
+    assert(pt_rm.found);
+    assert(!wut_peek_due(10u64, u64.MAX, 19999999u64, false).found);
+    let s3 = wut_due_status(10u64, 20000000u64, false);
+    assert(s3.any_due && s3.any_unseen);
+
+    // Specific hwnd filter selects only that window.
+    let pw = wut_peek_due(10u64, 0x7002u64, 10000000u64, false);
+    assert(pw.found);
+    assert_eq(pw.hwnd, 0x7002u64);
+    assert_eq(pw.id, 8u64);
+    assert(!wut_peek_due(10u64, 0x7999u64, 10000000u64, false).found);
+
+    // Wrong owner cannot kill timer.
+    assert(!wut_kill_timer(99u64, 0x7001u64, 7u64));
+    assert(wut_kill_timer(10u64, 0x7001u64, 7u64));
+
+    // Retire by hwnd removes only 0x7002, leaving thread timer active.
+    wut_retire_timers(true, 0x7002u64, 0u64);
+    assert(!wut_peek_due(10u64, 0x7002u64, 30000000u64, false).found);
+    assert(wut_has_active());
+
+    // Retire by tid removes remaining thread timer and clears ACTIVE_COUNT.
+    wut_retire_timers(false, 0u64, 10u64);
+    assert(!wut_has_active());
+    assert(!wut_due_status(10u64, 30000000u64, false).any_due);
+    reset_all();
+}
+
+@test
+@max_stack(4096)
+fn timers_capacity_and_saturating_time() can(LockLevel <= 2, Panic) {
+    reset_all();
+    var out_id = 0u64;
+    for i in 0usize..WUO_MAX_TIMERS {
+        let rc = wut_set_timer(1u64, 0x8000u64, (i as u64) + 1u64, 10u32, 0u64, 0u32, u64.MAX - 1u64, inout out_id);
+        assert_eq(rc, 0u32);
+        assert_eq(out_id, (i as u64) + 1u64);
+    }
+    // 513th distinct timer fails with 8 (ERROR_NOT_ENOUGH_MEMORY).
+    assert_eq(wut_set_timer(1u64, 0x8000u64, 9999u64, 10u32, 0u64, 0u32, 0u64, inout out_id), 8u32);
+    // Updating an existing slot while full still succeeds!
+    assert_eq(wut_set_timer(1u64, 0x8000u64, 1u64, 25u32, 0x555u64, 0u32, 0u64, inout out_id), 0u32);
+    // Kill one, then inserting a new one succeeds.
+    assert(wut_kill_timer(1u64, 0x8000u64, 2u64));
+    assert_eq(wut_set_timer(1u64, 0x8000u64, 9999u64, 10u32, 0u64, 0u32, 0u64, inout out_id), 0u32);
+    reset_all();
+}
+
+static GO: AtomicBool = AtomicBool.new(false);
+static BAD: AtomicBool = AtomicBool.new(false);
+struct WorkerJob { pid: u32, tid: u64 }
+
+@max_stack(4096)
+fn stress_worker(own j: WorkerJob) can(LockLevel <= 2) {
+    while !GO.load(Ordering.Acquire) { spin_loop_hint(); }
+    for k in 0u64..16u64 {
+        let s = wuo_commit_create(j.pid, false, k + 1u64, true, WUO_STATION_ALL, WUO_STATION_ALL, true, WINSTA0);
+        if s.error != 0u32 { BAD.store(true, Ordering.Release); }
+        if wuo_select(j.pid, s.handle, WINSTA0) != 0u32 { BAD.store(true, Ordering.Release); }
+        let d = wuo_commit_create(j.pid, true, k + 100u64, true, WUO_DESKTOP_ALL, WUO_DESKTOP_ALL, true, WINSTA0);
+        if d.error != 0u32 { BAD.store(true, Ordering.Release); }
+        if wuo_select(j.pid, WINSTA0, WINSTA0) != 0u32 { BAD.store(true, Ordering.Release); }
+        if wuo_close(j.pid, s.handle, false, WINSTA0).error != 0u32 { BAD.store(true, Ordering.Release); }
+        let cd = wuo_close(j.pid, d.handle, true, WINSTA0);
+        if cd.error != 0u32 || cd.retired_count != 2u32 { BAD.store(true, Ordering.Release); }
+
+        var tid_out = 0u64;
+        if wut_set_timer(j.tid, 0u64, 0u64, 10u32, k, 0u32, 0u64, inout tid_out) != 0u32 {
+            BAD.store(true, Ordering.Release);
+        }
+        let pk = wut_peek_due(j.tid, u64.MAX, 10000000u64, true);
+        if !pk.found || pk.id != tid_out { BAD.store(true, Ordering.Release); }
+        if !wut_kill_timer(j.tid, 0u64, tid_out) { BAD.store(true, Ordering.Release); }
+    }
+    let _ = wuo_retire_process(j.pid);
+    wut_retire_timers(false, 0u64, j.tid);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_user_objects_and_timers_stress() can(LockLevel <= 2, Block, Alloc, Panic) {
+    reset_all();
+    GO.store(false, Ordering.Release);
+    BAD.store(false, Ordering.Release);
+    var group = ThreadGroup.new();
+    for i in 0u32..4u32 {
+        let job = WorkerJob { pid: 100u32 + i, tid: 1000u64 + (i as u64) };
+        match group.start::[WorkerJob](job, stress_worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    GO.store(true, Ordering.Release);
+    assert((move group).join_all() == Ok(()));
+    assert(!BAD.load(Ordering.Acquire));
+    assert(!wut_has_active());
+    reset_all();
+}

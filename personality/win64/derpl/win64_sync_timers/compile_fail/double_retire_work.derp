@@ -1,0 +1,8 @@
+import c_abi.{ PoolWorkLease };
+
+// DL3102. A pool work lease cannot be retired twice.
+@max_stack(4096)
+fn double_retire(own lease: PoolWorkLease, close: fn(own PoolWorkLease)) {
+    close(move lease);
+    close(move lease);
+}

@@ -1159,7 +1159,7 @@ pub const SESSION_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 0xe9, 3, 0, 0];
 /// privileges or additional desktops are exposed by this session.
 pub fn user_object_descriptor(handle: u64, fields: u32) -> Result<Vec<u8>, u32> {
     let rights: u32 = match handle {
-        WINDOW_STATION => crate::user_objects::SESSION_STATION_ACCESS,
+        WINDOW_STATION => 0x0002_030f, // READ_CONTROL | 0x307 | CREATE_DESKTOP
         INPUT_DESKTOP => 0x0002_00c3, // READ_CONTROL, enumerate, read/write, create window
         _ => return Err(6),
     };
@@ -1173,7 +1173,7 @@ pub fn owner_acl(rights: u32) -> Vec<u8> {
     acl
 }
 
-pub(crate) fn object_descriptor(acl: &[u8], fields: u32) -> Result<Vec<u8>, u32> {
+pub fn object_descriptor(acl: &[u8], fields: u32) -> Result<Vec<u8>, u32> {
     if fields == 0 { return Err(87); }
     // Private objects without an explicit mandatory label have no SACL.
     if fields & !0x17 != 0 { return Err(50); }

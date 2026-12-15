@@ -237,48 +237,6 @@ const _: () = {
     assert!(core::mem::offset_of!(RtlUserProcessParameters, environment) == 128);
 };
 
-/// DLL data and slot assignments are process-local. Values live in each TEB.
-pub struct FlsTable {
-    pub generations: [u32; TEB_FLS_SLOTS],
-    pub callbacks: [Option<u64>; TEB_FLS_SLOTS],
-    pub values: alloc::collections::BTreeMap<(u32, u32), u64>,
-}
-
-impl FlsTable {
-    pub const fn new() -> Self {
-        Self {
-            generations: [0; TEB_FLS_SLOTS],
-            callbacks: [None; TEB_FLS_SLOTS],
-            values: alloc::collections::BTreeMap::new(),
-        }
-    }
-
-    pub fn allocate(&mut self, callback: u64) -> Option<usize> {
-        let index = self.callbacks.iter().position(Option::is_none)?;
-        self.callbacks[index] = Some(callback);
-        Some(index)
-    }
-
-    pub fn allocated(&self, slot: u32) -> bool {
-        self.callbacks.get(slot as usize).is_some_and(Option::is_some)
-    }
-}
-
-#[test]
-fn each_process_has_its_own_fls_capacity_and_destructors() {
-    let mut parent = FlsTable::new();
-    let mut child = FlsTable::new();
-    for index in 0..TEB_FLS_SLOTS {
-        assert_eq!(parent.allocate(0x1234), Some(index));
-        assert_eq!(child.allocate(0x5678), Some(index));
-    }
-    assert_eq!(child.allocate(0), None);
-    child.callbacks[0] = None;
-    assert_eq!(child.allocate(0x4321), Some(0));
-    assert_eq!(parent.callbacks[0], Some(0x1234));
-    assert_eq!(parent.allocate(0), None);
-}
-
 pub const TEB_DPI_CONTEXT: u64 = core::mem::offset_of!(Teb, dpi_context) as u64;
 
 pub fn dpi_awareness(context: i32) -> Option<u32> {

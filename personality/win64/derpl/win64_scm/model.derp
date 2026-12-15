@@ -1,0 +1,207 @@
+pub const ERR_INVALID_HANDLE: u32 = 6u32;
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32;
+pub const ERR_INVALID_PARAMETER: u32 = 87u32;
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32;
+pub const ERR_INVALID_LEVEL: u32 = 124u32;
+pub const ERR_INVALID_CONTROL: u32 = 1052u32;
+pub const ERR_ALREADY_RUNNING: u32 = 1056u32;
+pub const ERR_DOES_NOT_EXIST: u32 = 1060u32;
+pub const ERR_NOT_ACTIVE: u32 = 1062u32;
+
+pub const SERVICE_STOPPED: u32 = 1u32;
+pub const SERVICE_RUNNING: u32 = 4u32;
+pub const CONTROL_STOP: u32 = 1u32;
+pub const CONTROL_INTERROGATE: u32 = 4u32;
+pub const WIN32_OWN_PROCESS: u32 = 0x10u32;
+pub const DEMAND_START: u32 = 3u32;
+pub const ERROR_NORMAL: u32 = 1u32;
+pub const ACCEPT_STOP: u32 = 1u32;
+
+pub const HANDLE_BASE: u64 = 0x57000001u64;
+pub const STEAM_SERVICE_ID: u32 = 1u32;
+pub const MAX_HANDLES: usize = 128usize;
+pub const MAX_SERVICES: usize = 16usize;
+
+pub const STATUS_PROCESS_SIZE: u32 = 36u32;
+pub const SERVICE_PROCESS_ID: u32 = 4u32;
+pub const SC_STATUS_PROCESS_INFO: u32 = 0u32;
+
+pub const HANDLE_MANAGER: u32 = 1u32;
+pub const HANDLE_SERVICE: u32 = 2u32;
+
+@repr(C)
+pub struct WscmStatus {
+    pub service_type: u32,
+    pub current_state: u32,
+    pub controls_accepted: u32,
+    pub win32_exit_code: u32,
+    pub service_specific_exit_code: u32,
+    pub check_point: u32,
+    pub wait_hint: u32,
+}
+
+@repr(C)
+pub struct WscmStatusProcess {
+    pub status: WscmStatus,
+    pub process_id: u32,
+    pub service_flags: u32,
+}
+
+@repr(C)
+pub struct WscmStatusResult {
+    pub error: u32,
+    pub needed: u32,
+    pub status: WscmStatusProcess,
+}
+
+@max_stack(4096)
+pub fn zero_status() -> WscmStatus
+ensures(result.service_type == 0u32 && result.current_state == 0u32 && result.controls_accepted == 0u32)
+ensures(result.win32_exit_code == 0u32 && result.service_specific_exit_code == 0u32)
+ensures(result.check_point == 0u32 && result.wait_hint == 0u32) {
+    return WscmStatus {
+        service_type: 0u32,
+        current_state: 0u32,
+        controls_accepted: 0u32,
+        win32_exit_code: 0u32,
+        service_specific_exit_code: 0u32,
+        check_point: 0u32,
+        wait_hint: 0u32,
+    };
+}
+
+@max_stack(4096)
+pub fn zero_status_process() -> WscmStatusProcess
+ensures(result.process_id == 0u32 && result.service_flags == 0u32) {
+    return WscmStatusProcess {
+        status: zero_status(),
+        process_id: 0u32,
+        service_flags: 0u32,
+    };
+}
+
+@max_stack(4096)
+pub fn service_index(service_id: u32) -> usize
+ensures(result <= MAX_SERVICES)
+ensures((result < MAX_SERVICES) == (service_id >= 1u32 && service_id <= 16u32))
+ensures(result == MAX_SERVICES || result + 1usize == service_id as usize) {
+    if service_id == 0u32 || service_id > 16u32 {
+        return MAX_SERVICES;
+    }
+    return (service_id - 1u32) as usize;
+}
+
+@max_stack(4096)
+pub fn status_for(running: bool) -> WscmStatus
+ensures(result.service_type == WIN32_OWN_PROCESS)
+ensures(running == (result.current_state == SERVICE_RUNNING))
+ensures((!running) == (result.current_state == SERVICE_STOPPED))
+ensures(running == (result.controls_accepted == ACCEPT_STOP))
+ensures((!running) == (result.controls_accepted == 0u32))
+ensures(result.win32_exit_code == 0u32)
+ensures(result.service_specific_exit_code == 0u32)
+ensures(result.check_point == 0u32)
+ensures(result.wait_hint == 0u32) {
+    let state = if running { SERVICE_RUNNING } else { SERVICE_STOPPED };
+    let controls = if running { ACCEPT_STOP } else { 0u32 };
+    return WscmStatus {
+        service_type: WIN32_OWN_PROCESS,
+        current_state: state,
+        controls_accepted: controls,
+        win32_exit_code: 0u32,
+        service_specific_exit_code: 0u32,
+        check_point: 0u32,
+        wait_hint: 0u32,
+    };
+}
+
+@max_stack(4096)
+pub fn status_process_for(running: bool) -> WscmStatusProcess
+ensures(result.status.service_type == WIN32_OWN_PROCESS)
+ensures(running == (result.status.current_state == SERVICE_RUNNING))
+ensures((!running) == (result.status.current_state == SERVICE_STOPPED))
+ensures(running == (result.status.controls_accepted == ACCEPT_STOP))
+ensures((!running) == (result.status.controls_accepted == 0u32))
+ensures(running == (result.process_id == SERVICE_PROCESS_ID))
+ensures((!running) == (result.process_id == 0u32))
+ensures(result.service_flags == 0u32) {
+    return WscmStatusProcess {
+        status: status_for(running),
+        process_id: if running { SERVICE_PROCESS_ID } else { 0u32 },
+        service_flags: 0u32,
+    };
+}
+
+@max_stack(4096)
+pub fn query_status_ex_value(valid: bool, running: bool, level: u32, size: u32) -> WscmStatusResult
+ensures(valid || (result.error == ERR_INVALID_HANDLE && result.needed == 0u32))
+ensures((!valid || level == SC_STATUS_PROCESS_INFO) || (result.error == ERR_INVALID_LEVEL && result.needed == 0u32))
+ensures((!valid || level != SC_STATUS_PROCESS_INFO || size >= STATUS_PROCESS_SIZE) ||
+    (result.error == ERR_INSUFFICIENT_BUFFER && result.needed == STATUS_PROCESS_SIZE))
+ensures((!valid || level != SC_STATUS_PROCESS_INFO || size < STATUS_PROCESS_SIZE) ||
+    (result.error == 0u32 && result.needed == STATUS_PROCESS_SIZE &&
+    result.status.service_flags == 0u32 &&
+    running == (result.status.process_id == SERVICE_PROCESS_ID) &&
+    running == (result.status.status.current_state == SERVICE_RUNNING))) {
+    if !valid {
+        return WscmStatusResult { error: ERR_INVALID_HANDLE, needed: 0u32, status: zero_status_process() };
+    }
+    if level != SC_STATUS_PROCESS_INFO {
+        return WscmStatusResult { error: ERR_INVALID_LEVEL, needed: 0u32, status: zero_status_process() };
+    }
+    if size < STATUS_PROCESS_SIZE {
+        return WscmStatusResult { error: ERR_INSUFFICIENT_BUFFER, needed: STATUS_PROCESS_SIZE, status: zero_status_process() };
+    }
+    return WscmStatusResult {
+        error: 0u32,
+        needed: STATUS_PROCESS_SIZE,
+        status: status_process_for(running),
+    };
+}
+
+@max_stack(4096)
+pub fn start_error(running: bool) -> u32
+ensures(running == (result == ERR_ALREADY_RUNNING))
+ensures((!running) == (result == 0u32)) {
+    if running {
+        return ERR_ALREADY_RUNNING;
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+pub fn control_error(running: bool, control: u32) -> u32
+ensures((control == CONTROL_STOP && !running) == (result == ERR_NOT_ACTIVE))
+ensures((control != CONTROL_STOP && control != CONTROL_INTERROGATE) == (result == ERR_INVALID_CONTROL))
+ensures(((control == CONTROL_STOP && running) || control == CONTROL_INTERROGATE) == (result == 0u32)) {
+    if control == CONTROL_STOP {
+        if !running {
+            return ERR_NOT_ACTIVE;
+        }
+        return 0u32;
+    }
+    if control == CONTROL_INTERROGATE {
+        return 0u32;
+    }
+    return ERR_INVALID_CONTROL;
+}
+
+@max_stack(4096)
+pub fn control_next_running(running: bool, control: u32) -> bool
+ensures(control != CONTROL_STOP || !result)
+ensures(control == CONTROL_STOP || result == running) {
+    if control == CONTROL_STOP {
+        return false;
+    }
+    return running;
+}
+
+@max_stack(4096)
+pub fn issue_handle(next: u64) -> u64
+ensures(result == 0u64 || (result >= HANDLE_BASE && result < u64.MAX && result == next))
+ensures((result == 0u64) == (next < HANDLE_BASE || next == u64.MAX)) {
+    if next < HANDLE_BASE || next == u64.MAX {
+        return 0u64;
+    }
+    return next;
+}

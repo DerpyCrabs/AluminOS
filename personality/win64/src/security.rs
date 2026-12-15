@@ -200,7 +200,7 @@ impl Token {
 
     /// Access is decided once per bit, by the first matching ACE. Restricted
     /// tokens also need a grant from the restricting SID list.
-    pub(crate) fn allowed(&self, acl: &[u8], generic: [u32; 4]) -> Result<u32, u32> {
+    pub fn allowed(&self, acl: &[u8], generic: [u32; 4]) -> Result<u32, u32> {
         let aces = entries(acl)?;
         let pass = |restricted: bool| -> Result<u32, u32> {
             let mut decided = 0;

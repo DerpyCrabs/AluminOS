@@ -1,0 +1,168 @@
+pub const MAX_WAITABLE_TIMERS: usize = 256usize;
+pub const MAX_POOL_WORK: usize = 256usize;
+pub const MAX_POOL_TIMERS: usize = 256usize;
+pub const MAX_POOL_WAITS: usize = 256usize;
+pub const DUE_BATCH_CAP: usize = 32usize;
+pub const POOL_HANDLE_BASE: u64 = 0x42000000u64;
+
+pub const ERROR_SUCCESS: u32 = 0u32;
+pub const ERROR_INVALID_HANDLE: u32 = 6u32;
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32;
+
+const MAX_TICKS_NO_SAT: u64 = 184467440737095516u64;
+const MIN_REL_DUE_NO_SAT: i64 = -184467440737095516i64;
+const NS_PER_TICK: u64 = 100u64;
+const NS_PER_MS: u64 = 1000000u64;
+
+@repr(C)
+pub struct WtmArmResult {
+    pub error: u32 = 0u32,
+    pub due_now: bool = false,
+    pub manual_reset: bool = false,
+    pub generation: u64 = 0u64,
+}
+
+@repr(C)
+pub struct WtmDueBatch {
+    pub count: u32,
+    pub has_next: bool,
+    pub next_deadline_ns: u64,
+    pub handles: [u64; 32],
+    pub completions: [u64; 32],
+    pub args: [u64; 32],
+}
+
+@repr(C)
+pub struct WtpJob {
+    pub found: bool = false,
+    pub pfn: u64 = 0u64,
+    pub ctx: u64 = 0u64,
+}
+
+@repr(C)
+pub struct WtpWaitProbe {
+    pub armed: bool = false,
+    pub handle: u64 = 0u64,
+    pub has_deadline: bool = false,
+    pub deadline_ns: u64 = 0u64,
+    pub generation: u64 = 0u64,
+}
+
+@max_stack(4096)
+pub fn wrapping_inc_u64(v: u64) -> u64
+ensures(v == u64.MAX || result == v + 1u64)
+ensures(v != u64.MAX || result == 0u64) {
+    if v == u64.MAX {
+        return 0u64;
+    }
+    return v + 1u64;
+}
+
+@max_stack(4096)
+pub fn sat_inc_u32(v: u32) -> u32
+ensures(result >= v)
+ensures(v == u32.MAX || result == v + 1u32)
+ensures(v != u32.MAX || result == u32.MAX) {
+    if v == u32.MAX {
+        return u32.MAX;
+    }
+    return v + 1u32;
+}
+
+@max_stack(4096)
+pub fn sat_dec_u32(v: u32) -> u32
+ensures(result <= v)
+ensures(v == 0u32 || result + 1u32 == v)
+ensures(v != 0u32 || result == 0u32) {
+    if v == 0u32 {
+        return 0u32;
+    }
+    return v - 1u32;
+}
+
+@max_stack(4096)
+pub fn sat_add_u64(a: u64, b: u64) -> u64
+ensures(result >= a && result >= b)
+ensures(b > u64.MAX - a || result == a + b)
+ensures(b <= u64.MAX - a || result == u64.MAX) {
+    if b > u64.MAX - a {
+        return u64.MAX;
+    }
+    return a + b;
+}
+
+@max_stack(4096)
+pub fn period_ms_i32_to_ns(period_ms: i32) -> u64
+requires(period_ms >= 0i32)
+ensures(result == (period_ms as u64) * NS_PER_MS)
+ensures((result == 0u64) == (period_ms == 0i32)) {
+    return (period_ms as u64) * NS_PER_MS;
+}
+
+@max_stack(4096)
+pub fn period_ms_u32_to_ns(period_ms: u32) -> u64
+ensures(result == (period_ms as u64) * NS_PER_MS)
+ensures((result == 0u64) == (period_ms == 0u32)) {
+    return (period_ms as u64) * NS_PER_MS;
+}
+
+@max_stack(4096)
+pub fn compute_deadline_ns(now_ns: u64, now_filetime: u64, raw_due: i64) -> u64
+ensures(result >= now_ns)
+ensures(raw_due != 0i64 || result == now_ns)
+ensures(raw_due >= MIN_REL_DUE_NO_SAT || result == u64.MAX)
+ensures(raw_due <= 0i64 || (raw_due as u64) > now_filetime || result == now_ns) {
+    if raw_due < 0i64 {
+        if raw_due < MIN_REL_DUE_NO_SAT {
+            return u64.MAX;
+        }
+        let abs_ticks = (0i64 - raw_due) as u64;
+        let delta_ns = abs_ticks * NS_PER_TICK;
+        return sat_add_u64(now_ns, delta_ns);
+    }
+    if raw_due == 0i64 {
+        return now_ns;
+    }
+    let due_u = raw_due as u64;
+    if due_u <= now_filetime {
+        return now_ns;
+    }
+    let delta_ticks = due_u - now_filetime;
+    if delta_ticks > MAX_TICKS_NO_SAT {
+        return u64.MAX;
+    }
+    let delta_ns = delta_ticks * NS_PER_TICK;
+    return sat_add_u64(now_ns, delta_ns);
+}
+
+@max_stack(4096)
+pub fn advance_periodic(deadline_ns: u64, now_ns: u64, period_ns: u64) -> u64
+ensures(period_ns != 0u64 || result == 0u64)
+ensures(period_ns == 0u64 || result > now_ns || result == u64.MAX)
+ensures(period_ns == 0u64 || deadline_ns <= now_ns || result == deadline_ns) {
+    if period_ns == 0u64 {
+        return 0u64;
+    }
+    if deadline_ns > now_ns {
+        return deadline_ns;
+    }
+    let diff = now_ns - deadline_ns;
+    let rem = diff % period_ns;
+    let aligned = now_ns - rem;
+    if period_ns > u64.MAX - aligned {
+        return u64.MAX;
+    }
+    return aligned + period_ns;
+}
+
+@max_stack(4096)
+pub fn empty_batch() -> WtmDueBatch {
+    return WtmDueBatch {
+        count: 0u32,
+        has_next: false,
+        next_deadline_ns: 0u64,
+        handles: [0u64; 32],
+        completions: [0u64; 32],
+        args: [0u64; 32],
+    };
+}

@@ -1,0 +1,425 @@
+import c_abi.{
+    WSCM_ERR_INVALID_HANDLE, WSCM_ERR_INVALID_PARAMETER, WSCM_ERR_INSUFFICIENT_BUFFER,
+    WSCM_ERR_INVALID_LEVEL, WSCM_ERR_INVALID_CONTROL, WSCM_ERR_ALREADY_RUNNING,
+    WSCM_ERR_DOES_NOT_EXIST, WSCM_ERR_NOT_ACTIVE, WSCM_SERVICE_STOPPED, WSCM_SERVICE_RUNNING,
+    WSCM_CONTROL_STOP, WSCM_CONTROL_INTERROGATE, WSCM_WIN32_OWN_PROCESS, WSCM_DEMAND_START,
+    WSCM_ERROR_NORMAL, WSCM_ACCEPT_STOP, WSCM_HANDLE_BASE, WSCM_STEAM_SERVICE_ID,
+    WSCM_MAX_HANDLES, WSCM_MAX_SERVICES,
+    wscm_open_manager, wscm_open_service, wscm_close_handle, wscm_service_id,
+    wscm_query_status, wscm_query_status_ex, wscm_start_service, wscm_control_service,
+    wscm_set_running, wscm_reset
+};
+import model.{
+    ERR_NOT_ENOUGH_MEMORY, STATUS_PROCESS_SIZE, SERVICE_PROCESS_ID,
+    WscmStatus, service_index, status_for, status_process_for, query_status_ex_value,
+    start_error, control_error, control_next_running, issue_handle
+};
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn sentinel_status() -> WscmStatus {
+    return WscmStatus {
+        service_type: 99u32,
+        current_state: 88u32,
+        controls_accepted: 77u32,
+        win32_exit_code: 66u32,
+        service_specific_exit_code: 55u32,
+        check_point: 44u32,
+        wait_hint: 33u32,
+    };
+}
+
+@max_stack(4096)
+fn assert_status_eq(a: WscmStatus, b: WscmStatus) can(Panic) {
+    assert_eq(a.service_type, b.service_type);
+    assert_eq(a.current_state, b.current_state);
+    assert_eq(a.controls_accepted, b.controls_accepted);
+    assert_eq(a.win32_exit_code, b.win32_exit_code);
+    assert_eq(a.service_specific_exit_code, b.service_specific_exit_code);
+    assert_eq(a.check_point, b.check_point);
+    assert_eq(a.wait_hint, b.wait_hint);
+}
+
+@test
+@max_stack(4096)
+fn exported_constants_match_win32_abi() can(Panic) {
+    assert_eq(WSCM_ERR_INVALID_HANDLE, 6u32);
+    assert_eq(WSCM_ERR_INVALID_PARAMETER, 87u32);
+    assert_eq(WSCM_ERR_INSUFFICIENT_BUFFER, 122u32);
+    assert_eq(WSCM_ERR_INVALID_LEVEL, 124u32);
+    assert_eq(WSCM_ERR_INVALID_CONTROL, 1052u32);
+    assert_eq(WSCM_ERR_ALREADY_RUNNING, 1056u32);
+    assert_eq(WSCM_ERR_DOES_NOT_EXIST, 1060u32);
+    assert_eq(WSCM_ERR_NOT_ACTIVE, 1062u32);
+    assert_eq(WSCM_SERVICE_STOPPED, 1u32);
+    assert_eq(WSCM_SERVICE_RUNNING, 4u32);
+    assert_eq(WSCM_CONTROL_STOP, 1u32);
+    assert_eq(WSCM_CONTROL_INTERROGATE, 4u32);
+    assert_eq(WSCM_WIN32_OWN_PROCESS, 0x10u32);
+    assert_eq(WSCM_DEMAND_START, 3u32);
+    assert_eq(WSCM_ERROR_NORMAL, 1u32);
+    assert_eq(WSCM_ACCEPT_STOP, 1u32);
+    assert_eq(WSCM_HANDLE_BASE, 0x57000001u64);
+    assert_eq(WSCM_STEAM_SERVICE_ID, 1u32);
+    assert_eq(WSCM_MAX_HANDLES, 128usize);
+    assert_eq(WSCM_MAX_SERVICES, 16usize);
+}
+
+@test
+@max_stack(4096)
+fn typed_handles_and_independent_lifetimes() can(LockLevel <= 1, Panic) {
+    wscm_reset();
+    let m = wscm_open_manager();
+    assert_eq(m, WSCM_HANDLE_BASE);
+    assert_eq(wscm_service_id(m), 0u32);
+
+    var out = 0xdeadbeefu64;
+    assert_eq(wscm_open_service(m, 2u32, inout out), WSCM_ERR_DOES_NOT_EXIST);
+    assert_eq(out, 0xdeadbeefu64);
+    assert_eq(wscm_open_service(m, 0u32, inout out), WSCM_ERR_DOES_NOT_EXIST);
+    assert_eq(wscm_open_service(m, 17u32, inout out), WSCM_ERR_DOES_NOT_EXIST);
+    assert_eq(wscm_open_service(m, u32.MAX, inout out), WSCM_ERR_DOES_NOT_EXIST);
+
+    var st = sentinel_status();
+    assert_eq(wscm_query_status(m, inout st), WSCM_ERR_INVALID_HANDLE);
+    assert_status_eq(st, sentinel_status());
+    let ex_mgr = wscm_query_status_ex(m, 0u32, STATUS_PROCESS_SIZE);
+    assert_eq(ex_mgr.error, WSCM_ERR_INVALID_HANDLE);
+    assert_eq(ex_mgr.needed, 0u32);
+    assert_eq(wscm_start_service(m), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_control_service(m, WSCM_CONTROL_INTERROGATE, inout st), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_set_running(m, true), WSCM_ERR_INVALID_HANDLE);
+
+    var h = 0u64;
+    assert_eq(wscm_open_service(m, WSCM_STEAM_SERVICE_ID, inout h), 0u32);
+    assert_eq(h, WSCM_HANDLE_BASE + 1u64);
+    assert_eq(wscm_service_id(h), WSCM_STEAM_SERVICE_ID);
+
+    var bad_out = 77u64;
+    assert_eq(wscm_open_service(h, WSCM_STEAM_SERVICE_ID, inout bad_out), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(bad_out, 77u64);
+
+    assert_eq(wscm_close_handle(m), 0u32);
+    assert_eq(wscm_close_handle(m), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_open_service(m, WSCM_STEAM_SERVICE_ID, inout bad_out), WSCM_ERR_INVALID_HANDLE);
+
+    assert_eq(wscm_start_service(h), 0u32);
+    assert_eq(wscm_close_handle(h), 0u32);
+    assert_eq(wscm_close_handle(h), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_service_id(h), 0u32);
+    assert_eq(wscm_query_status(h, inout st), WSCM_ERR_INVALID_HANDLE);
+    let ex_closed = wscm_query_status_ex(h, 0u32, 0u32);
+    assert_eq(ex_closed.error, WSCM_ERR_INVALID_HANDLE);
+    assert_eq(ex_closed.needed, 0u32);
+    assert_eq(wscm_start_service(h), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_control_service(h, WSCM_CONTROL_STOP, inout st), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_set_running(h, false), WSCM_ERR_INVALID_HANDLE);
+
+    assert_eq(wscm_close_handle(0u64), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_service_id(0u64), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn status_and_controls_share_service_across_handles() can(LockLevel <= 1, Panic) {
+    wscm_reset();
+    let m = wscm_open_manager();
+    var h = 0u64;
+    var other = 0u64;
+    assert_eq(wscm_open_service(m, WSCM_STEAM_SERVICE_ID, inout h), 0u32);
+    assert_eq(wscm_open_service(m, WSCM_STEAM_SERVICE_ID, inout other), 0u32);
+    assert(other != h);
+
+    var stopped = sentinel_status();
+    assert_eq(wscm_query_status(h, inout stopped), 0u32);
+    assert_eq(stopped.service_type, WSCM_WIN32_OWN_PROCESS);
+    assert_eq(stopped.current_state, WSCM_SERVICE_STOPPED);
+    assert_eq(stopped.controls_accepted, 0u32);
+    assert_eq(stopped.win32_exit_code, 0u32);
+    assert_eq(stopped.service_specific_exit_code, 0u32);
+    assert_eq(stopped.check_point, 0u32);
+    assert_eq(stopped.wait_hint, 0u32);
+
+    var st = sentinel_status();
+    assert_eq(wscm_control_service(h, WSCM_CONTROL_INTERROGATE, inout st), 0u32);
+    assert_status_eq(st, stopped);
+
+    st = sentinel_status();
+    assert_eq(wscm_control_service(h, WSCM_CONTROL_STOP, inout st), WSCM_ERR_NOT_ACTIVE);
+    assert_status_eq(st, sentinel_status());
+    assert_eq(wscm_control_service(h, 2u32, inout st), WSCM_ERR_INVALID_CONTROL);
+    assert_status_eq(st, sentinel_status());
+
+    let ex_stopped = wscm_query_status_ex(h, 0u32, STATUS_PROCESS_SIZE);
+    assert_eq(ex_stopped.error, 0u32);
+    assert_eq(ex_stopped.needed, STATUS_PROCESS_SIZE);
+    assert_eq(ex_stopped.status.process_id, 0u32);
+    assert_eq(ex_stopped.status.service_flags, 0u32);
+    assert_status_eq(ex_stopped.status.status, stopped);
+
+    let ex_bad_level = wscm_query_status_ex(h, 1u32, STATUS_PROCESS_SIZE);
+    assert_eq(ex_bad_level.error, WSCM_ERR_INVALID_LEVEL);
+    assert_eq(ex_bad_level.needed, 0u32);
+
+    let ex_small = wscm_query_status_ex(h, 0u32, 35u32);
+    assert_eq(ex_small.error, WSCM_ERR_INSUFFICIENT_BUFFER);
+    assert_eq(ex_small.needed, STATUS_PROCESS_SIZE);
+
+    assert_eq(wscm_start_service(h), 0u32);
+    assert_eq(wscm_start_service(other), WSCM_ERR_ALREADY_RUNNING);
+
+    let running = wscm_query_status_ex(other, 0u32, STATUS_PROCESS_SIZE);
+    assert_eq(running.error, 0u32);
+    assert_eq(running.needed, STATUS_PROCESS_SIZE);
+    assert_eq(running.status.status.current_state, WSCM_SERVICE_RUNNING);
+    assert_eq(running.status.status.controls_accepted, WSCM_ACCEPT_STOP);
+    assert_eq(running.status.process_id, SERVICE_PROCESS_ID);
+    assert_eq(running.status.service_flags, 0u32);
+
+    assert_eq(wscm_control_service(h, WSCM_CONTROL_INTERROGATE, inout st), 0u32);
+    assert_status_eq(st, running.status.status);
+
+    st = sentinel_status();
+    assert_eq(wscm_control_service(h, 2u32, inout st), WSCM_ERR_INVALID_CONTROL);
+    assert_status_eq(st, sentinel_status());
+
+    assert_eq(wscm_control_service(other, WSCM_CONTROL_STOP, inout st), 0u32);
+    assert_status_eq(st, stopped);
+    assert_eq(wscm_control_service(h, WSCM_CONTROL_STOP, inout st), WSCM_ERR_NOT_ACTIVE);
+
+    assert_eq(wscm_set_running(other, true), 0u32);
+    assert_eq(wscm_query_status(h, inout st), 0u32);
+    assert_status_eq(st, running.status.status);
+    assert_eq(wscm_set_running(h, false), 0u32);
+    assert_eq(wscm_query_status(other, inout st), 0u32);
+    assert_status_eq(st, stopped);
+}
+
+@test
+@max_stack(4096)
+fn service_state_persists_across_handle_close_until_reset() can(LockLevel <= 1, Panic) {
+    wscm_reset();
+    let m1 = wscm_open_manager();
+    var s1 = 0u64;
+    assert_eq(wscm_open_service(m1, WSCM_STEAM_SERVICE_ID, inout s1), 0u32);
+    assert_eq(wscm_start_service(s1), 0u32);
+    assert_eq(wscm_close_handle(s1), 0u32);
+    assert_eq(wscm_close_handle(m1), 0u32);
+
+    let m2 = wscm_open_manager();
+    assert_eq(m2, WSCM_HANDLE_BASE + 2u64);
+    var s2 = 0u64;
+    assert_eq(wscm_open_service(m2, WSCM_STEAM_SERVICE_ID, inout s2), 0u32);
+    assert_eq(s2, WSCM_HANDLE_BASE + 3u64);
+    var st = sentinel_status();
+    assert_eq(wscm_query_status(s2, inout st), 0u32);
+    assert_eq(st.current_state, WSCM_SERVICE_RUNNING);
+    assert_eq(wscm_service_id(s1), 0u32);
+    assert_eq(wscm_query_status(s1, inout st), WSCM_ERR_INVALID_HANDLE);
+
+    wscm_reset();
+    assert_eq(wscm_close_handle(m2), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_close_handle(s2), WSCM_ERR_INVALID_HANDLE);
+    assert_eq(wscm_query_status(s2, inout st), WSCM_ERR_INVALID_HANDLE);
+
+    let m3 = wscm_open_manager();
+    assert_eq(m3, WSCM_HANDLE_BASE);
+    var s3 = 0u64;
+    assert_eq(wscm_open_service(m3, WSCM_STEAM_SERVICE_ID, inout s3), 0u32);
+    assert_eq(wscm_query_status(s3, inout st), 0u32);
+    assert_eq(st.current_state, WSCM_SERVICE_STOPPED);
+}
+
+@test
+@max_stack(4096)
+fn handle_exhaustion_and_stale_handle_rejection() can(LockLevel <= 1, Panic) {
+    wscm_reset();
+    var handles = [0u64; WSCM_MAX_HANDLES];
+    handles[0] = wscm_open_manager();
+    assert_eq(handles[0], WSCM_HANDLE_BASE);
+
+    for i in 1usize..WSCM_MAX_HANDLES {
+        var h = 0u64;
+        assert_eq(wscm_open_service(handles[0], WSCM_STEAM_SERVICE_ID, inout h), 0u32);
+        assert_eq(h, WSCM_HANDLE_BASE + (i as u64));
+        handles[i] = h;
+    }
+
+    assert_eq(wscm_open_manager(), 0u64);
+    var overflow = 0x1234u64;
+    assert_eq(wscm_open_service(handles[0], WSCM_STEAM_SERVICE_ID, inout overflow), ERR_NOT_ENOUGH_MEMORY);
+    assert_eq(overflow, 0x1234u64);
+
+    // Free slot 1 and allocate again; internal slot is reused, handle number is strictly greater.
+    let stale = handles[1];
+    assert_eq(wscm_close_handle(stale), 0u32);
+    var fresh = 0u64;
+    assert_eq(wscm_open_service(handles[0], WSCM_STEAM_SERVICE_ID, inout fresh), 0u32);
+    assert_eq(fresh, WSCM_HANDLE_BASE + (WSCM_MAX_HANDLES as u64));
+    assert(fresh != stale);
+
+    // Table is full again and stale handle stays rejected.
+    assert_eq(wscm_open_manager(), 0u64);
+    assert_eq(wscm_service_id(stale), 0u32);
+    assert_eq(wscm_service_id(fresh), WSCM_STEAM_SERVICE_ID);
+    assert_eq(wscm_close_handle(stale), WSCM_ERR_INVALID_HANDLE);
+
+    // Exhaust with managers only as well.
+    wscm_reset();
+    for i in 0usize..WSCM_MAX_HANDLES {
+        let mgr = wscm_open_manager();
+        assert_eq(mgr, WSCM_HANDLE_BASE + (i as u64));
+    }
+    assert_eq(wscm_open_manager(), 0u64);
+    assert_eq(wscm_close_handle(WSCM_HANDLE_BASE), 0u32);
+    let next_mgr = wscm_open_manager();
+    assert_eq(next_mgr, WSCM_HANDLE_BASE + (WSCM_MAX_HANDLES as u64));
+    assert_eq(wscm_close_handle(WSCM_HANDLE_BASE), WSCM_ERR_INVALID_HANDLE);
+}
+
+@test
+@max_stack(4096)
+fn pure_model_boundary_checks() can(Panic) {
+    assert_eq(service_index(0u32), WSCM_MAX_SERVICES);
+    assert_eq(service_index(1u32), 0usize);
+    assert_eq(service_index(16u32), 15usize);
+    assert_eq(service_index(17u32), WSCM_MAX_SERVICES);
+    assert_eq(issue_handle(0u64), 0u64);
+    assert_eq(issue_handle(WSCM_HANDLE_BASE - 1u64), 0u64);
+    assert_eq(issue_handle(WSCM_HANDLE_BASE), WSCM_HANDLE_BASE);
+    assert_eq(issue_handle(u64.MAX), 0u64);
+
+    assert_eq(start_error(false), 0u32);
+    assert_eq(start_error(true), WSCM_ERR_ALREADY_RUNNING);
+    assert_eq(control_error(false, WSCM_CONTROL_STOP), WSCM_ERR_NOT_ACTIVE);
+    assert_eq(control_error(true, WSCM_CONTROL_STOP), 0u32);
+    assert_eq(control_error(false, WSCM_CONTROL_INTERROGATE), 0u32);
+    assert_eq(control_error(true, WSCM_CONTROL_INTERROGATE), 0u32);
+    assert_eq(control_error(true, 99u32), WSCM_ERR_INVALID_CONTROL);
+    assert(!control_next_running(true, WSCM_CONTROL_STOP));
+    assert(control_next_running(true, WSCM_CONTROL_INTERROGATE));
+    assert(!control_next_running(false, WSCM_CONTROL_INTERROGATE));
+
+    let s0 = status_for(false);
+    let s1 = status_for(true);
+    assert_eq(s0.current_state, WSCM_SERVICE_STOPPED);
+    assert_eq(s1.current_state, WSCM_SERVICE_RUNNING);
+    assert_eq(status_process_for(false).process_id, 0u32);
+    assert_eq(status_process_for(true).process_id, SERVICE_PROCESS_ID);
+    assert_eq(query_status_ex_value(false, true, 0u32, 36u32).error, WSCM_ERR_INVALID_HANDLE);
+    assert_eq(query_status_ex_value(true, true, 1u32, 36u32).error, WSCM_ERR_INVALID_LEVEL);
+    assert_eq(query_status_ex_value(true, true, 0u32, 35u32).error, WSCM_ERR_INSUFFICIENT_BUFFER);
+    assert_eq(query_status_ex_value(true, true, 0u32, 36u32).error, 0u32);
+}
+
+static START_WON: AtomicU32 = AtomicU32.new(0u32);
+static START_ALREADY: AtomicU32 = AtomicU32.new(0u32);
+static STOP_WON: AtomicU32 = AtomicU32.new(0u32);
+static STOP_INACTIVE: AtomicU32 = AtomicU32.new(0u32);
+static CHURN_OK: AtomicU32 = AtomicU32.new(0u32);
+
+struct WorkerArg {
+    handle: u64,
+    rounds: u32,
+}
+
+@max_stack(4096)
+fn race_start(own arg: WorkerArg) can(LockLevel <= 1) {
+    let rc = wscm_start_service(arg.handle);
+    if rc == 0u32 {
+        let _ = START_WON.fetch_add(1u32, Ordering.AcqRel);
+    } else if rc == WSCM_ERR_ALREADY_RUNNING {
+        let _ = START_ALREADY.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@max_stack(4096)
+fn race_stop(own arg: WorkerArg) can(LockLevel <= 1) {
+    var st = sentinel_status();
+    let rc = wscm_control_service(arg.handle, WSCM_CONTROL_STOP, inout st);
+    if rc == 0u32 && st.current_state == WSCM_SERVICE_STOPPED {
+        let _ = STOP_WON.fetch_add(1u32, Ordering.AcqRel);
+    } else if rc == WSCM_ERR_NOT_ACTIVE {
+        let _ = STOP_INACTIVE.fetch_add(1u32, Ordering.AcqRel);
+    }
+}
+
+@max_stack(4096)
+fn churn_handles(own arg: WorkerArg) can(LockLevel <= 1) {
+    var ok = 0u32;
+    for _ in 0u32..arg.rounds {
+        let m = wscm_open_manager();
+        if m == 0u64 {
+            continue;
+        }
+        var svc = 0u64;
+        let open_rc = wscm_open_service(m, WSCM_STEAM_SERVICE_ID, inout svc);
+        if open_rc == 0u32 {
+            var st = sentinel_status();
+            let q_rc = wscm_query_status(svc, inout st);
+            let close_svc = wscm_close_handle(svc);
+            if q_rc == 0u32 && close_svc == 0u32 {
+                ok += 1u32;
+            }
+        }
+        let _ = wscm_close_handle(m);
+    }
+    let _ = CHURN_OK.fetch_add(ok, Ordering.AcqRel);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_start_stop_and_handle_churn() can(LockLevel <= 1, Panic, Alloc, Block) {
+    wscm_reset();
+    let mgr = wscm_open_manager();
+    var svc = 0u64;
+    assert_eq(wscm_open_service(mgr, WSCM_STEAM_SERVICE_ID, inout svc), 0u32);
+
+    START_WON.store(0u32, Ordering.Release);
+    START_ALREADY.store(0u32, Ordering.Release);
+    var start_group = ThreadGroup.new();
+    for _ in 0u32..4u32 {
+        match start_group.start::[WorkerArg](WorkerArg { handle: svc, rounds: 1u32 }, race_start) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move start_group).join_all() == Ok(()));
+    assert_eq(START_WON.load(Ordering.Acquire), 1u32);
+    assert_eq(START_ALREADY.load(Ordering.Acquire), 3u32);
+
+    STOP_WON.store(0u32, Ordering.Release);
+    STOP_INACTIVE.store(0u32, Ordering.Release);
+    var stop_group = ThreadGroup.new();
+    for _ in 0u32..4u32 {
+        match stop_group.start::[WorkerArg](WorkerArg { handle: svc, rounds: 1u32 }, race_stop) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move stop_group).join_all() == Ok(()));
+    assert_eq(STOP_WON.load(Ordering.Acquire), 1u32);
+    assert_eq(STOP_INACTIVE.load(Ordering.Acquire), 3u32);
+
+    assert_eq(wscm_close_handle(svc), 0u32);
+    assert_eq(wscm_close_handle(mgr), 0u32);
+
+    CHURN_OK.store(0u32, Ordering.Release);
+    var churn_group = ThreadGroup.new();
+    for _ in 0u32..4u32 {
+        match churn_group.start::[WorkerArg](WorkerArg { handle: 0u64, rounds: 32u32 }, churn_handles) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move churn_group).join_all() == Ok(()));
+    assert_eq(CHURN_OK.load(Ordering.Acquire), 128u32);
+
+    // Every churned handle was closed, so all 128 slots remain available.
+    for _ in 0usize..WSCM_MAX_HANDLES {
+        let h = wscm_open_manager();
+        assert(h >= WSCM_HANDLE_BASE);
+    }
+    assert_eq(wscm_open_manager(), 0u64);
+    wscm_reset();
+}

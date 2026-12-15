@@ -7,48 +7,214 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use aluminos_win64::extended_abi::ExtendedWin32Api;
+use aluminos_win64::security::Token;
+use aluminos_win64::window::{INPUT_DESKTOP, SESSION_SID, WINDOW_STATION, object_descriptor};
 use spin::Mutex;
-use aluminos_win64::user_objects::{DESKTOP_ALL, STATION_ALL, UserObjects};
-use aluminos_win64::window::{INPUT_DESKTOP, SESSION_SID, WINDOW_STATION};
-pub(crate) static USER_OBJECTS: Mutex<UserObjects> = Mutex::new(UserObjects::new());
 
 use crate::arch::win64::win64_fn;
+use crate::derpl_bridge::{
+    WUO_DESKTOP_ALL, WUO_READ_CONTROL, WUO_STATION_ALL, WUO_WRITE_DAC, WUO_WRITE_OWNER,
+    wuo_close, wuo_commit_create, wuo_expand_access, wuo_probe_create, wuo_query_handle, wuo_reset,
+    wuo_retire_process, wuo_select, wuo_station, wut_due_status, wut_has_active, wut_kill_timer,
+    wut_peek_due, wut_reset, wut_retire_timers, wut_set_timer,
+};
 use crate::win64_extended::{copy, fail, get, kernel, put, wide, write_text};
 use crate::win64_runtime::cp2077 as rt;
 
-#[derive(Clone, Copy)]
-struct Win32Timer {
-    owner_tid: u64,
-    hwnd: u64,
-    id: u64,
-    period_ns: u64,
-    next_fire_ns: u64,
-    cb: u64,
-    seen: bool,
+struct UserObjectMeta {
+    name: String,
+    dacl: Vec<u8>,
 }
 
+static USER_OBJECT_META: Mutex<BTreeMap<u64, UserObjectMeta>> = Mutex::new(BTreeMap::new());
 static NEXT_WIN_MSG: AtomicU32 = AtomicU32::new(0xC000);
 static REGISTERED_MSGS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 static WINDOW_PROPS: Mutex<BTreeMap<(u64, String), u64>> = Mutex::new(BTreeMap::new());
 static NEXT_GDI_HANDLE: AtomicU32 = AtomicU32::new(0x5200_0001);
-static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(0x1000);
-static HAS_ACTIVE_TIMERS: AtomicBool = AtomicBool::new(false);
-static WIN32_TIMERS: Mutex<BTreeMap<(u64, u64), Win32Timer>> = Mutex::new(BTreeMap::new());
+
+fn user_object_name_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn user_object_station(pid: u32) -> u64 {
+    wuo_station(pid, WINDOW_STATION)
+}
+
+pub(crate) fn retire_user_objects(pid: u32) {
+    let mut meta = USER_OBJECT_META.lock();
+    let res = wuo_retire_process(pid);
+    let count = (res.retired_count as usize).min(res.retired_objects.len());
+    for i in 0..count {
+        meta.remove(&res.retired_objects[i]);
+    }
+}
+
+pub(crate) fn user_object_info(pid: u32, h: u64) -> Result<(bool, String), u32> {
+    match h {
+        WINDOW_STATION => Ok((false, String::from("WinSta0"))),
+        INPUT_DESKTOP => Ok((true, String::from("Default"))),
+        _ => {
+            let meta = USER_OBJECT_META.lock();
+            let info = wuo_query_handle(pid, h);
+            if info.error != 0 {
+                return Err(info.error);
+            }
+            let name = meta
+                .get(&info.object_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            Ok((info.desktop, name))
+        }
+    }
+}
+
+pub(crate) fn user_object_descriptor(pid: u32, h: u64, fields: u32) -> Result<Vec<u8>, u32> {
+    if matches!(h, WINDOW_STATION | INPUT_DESKTOP) {
+        return aluminos_win64::window::user_object_descriptor(h, fields);
+    }
+    let meta = USER_OBJECT_META.lock();
+    let info = wuo_query_handle(pid, h);
+    if info.error != 0 {
+        return Err(info.error);
+    }
+    if info.granted & WUO_READ_CONTROL == 0 {
+        return Err(5);
+    }
+    let obj = meta.get(&info.object_id).ok_or(6u32)?;
+    object_descriptor(&obj.dacl, fields)
+}
+
+pub(crate) fn user_object_set_security(
+    pid: u32,
+    h: u64,
+    owner: Option<[u8; 12]>,
+    dacl: Option<Vec<u8>>,
+) -> Result<(), u32> {
+    if matches!(h, WINDOW_STATION | INPUT_DESKTOP) {
+        return Err(5);
+    }
+    let mut meta = USER_OBJECT_META.lock();
+    let info = wuo_query_handle(pid, h);
+    if info.error != 0 {
+        return Err(info.error);
+    }
+    if let Some(sid) = owner {
+        if info.granted & WUO_WRITE_OWNER == 0 {
+            return Err(5);
+        }
+        if sid != SESSION_SID {
+            return Err(1307);
+        }
+    }
+    if let Some(acl) = dacl {
+        if info.granted & WUO_WRITE_DAC == 0 {
+            return Err(5);
+        }
+        let merged = aluminos_win64::security::merge_acl(Some(&acl), &[])?;
+        meta.get_mut(&info.object_id).ok_or(6u32)?.dacl = merged;
+    }
+    Ok(())
+}
+
+fn user_object_create(
+    pid: u32,
+    desktop: bool,
+    name: Option<String>,
+    exclusive: bool,
+    access: u32,
+    dacl: Vec<u8>,
+    token: &Token,
+) -> Result<u64, u32> {
+    let mut meta = USER_OBJECT_META.lock();
+    if desktop && wuo_station(pid, WINDOW_STATION) == WINDOW_STATION
+        && name.as_ref().is_some_and(|s| s.eq_ignore_ascii_case("Default"))
+    {
+        return Err(5);
+    }
+    let (resolved_name, has_name, initial_hash) = match name {
+        Some(s) if !s.is_empty() && !s.contains('\\') && s.encode_utf16().count() < 256 => {
+            if !desktop && s.eq_ignore_ascii_case("WinSta0") {
+                return Err(5);
+            }
+            let hash = user_object_name_hash(&s);
+            (Some(s), true, hash)
+        }
+        None if !desktop => (None, false, 0),
+        _ => return Err(123),
+    };
+    let probe = wuo_probe_create(pid, desktop, initial_hash, has_name, exclusive, WINDOW_STATION);
+    if probe.error != 0 {
+        return Err(probe.error);
+    }
+    let final_name = resolved_name
+        .unwrap_or_else(|| format!("Service-{pid:x}-{:x}", probe.next_handle));
+    let final_hash = if has_name { initial_hash } else { user_object_name_hash(&final_name) };
+    let acl_slice: &[u8] = if probe.existing_object != 0 {
+        meta.get(&probe.existing_object)
+            .map_or(dacl.as_slice(), |m| m.dacl.as_slice())
+    } else {
+        dacl.as_slice()
+    };
+    let all = if desktop { WUO_DESKTOP_ALL } else { WUO_STATION_ALL };
+    let generic = [0x8000_0000, 0x4000_0000, 0x2000_0000, 0x1000_0000]
+        .map(|bit| wuo_expand_access(bit, desktop));
+    let permitted = token.allowed(acl_slice, generic)? & all;
+    let creator_mgmt = !token.restricted && token.member(&SESSION_SID);
+    let committed = wuo_commit_create(
+        pid,
+        desktop,
+        final_hash,
+        exclusive,
+        access,
+        permitted,
+        creator_mgmt,
+        WINDOW_STATION,
+    );
+    if committed.error != 0 {
+        return Err(committed.error);
+    }
+    if committed.created_new {
+        meta.insert(
+            committed.object_id,
+            UserObjectMeta { name: final_name, dacl },
+        );
+    }
+    Ok(committed.handle)
+}
+
+fn user_object_close(pid: u32, h: u64, desktop: bool) -> Result<(), u32> {
+    let mut meta = USER_OBJECT_META.lock();
+    let res = wuo_close(pid, h, desktop, WINDOW_STATION);
+    if res.error != 0 {
+        return Err(res.error);
+    }
+    let count = (res.retired_count as usize).min(res.retired_objects.len());
+    for i in 0..count {
+        meta.remove(&res.retired_objects[i]);
+    }
+    Ok(())
+}
 
 /// Clear process-scoped window properties, registered message atoms, timers,
 /// and extended GDI handles between Win64 process runs.
 pub fn reset() {
-    *USER_OBJECTS.lock() = UserObjects::new();
+    USER_OBJECT_META.lock().clear();
+    wuo_reset();
     NEXT_WIN_MSG.store(0xC000, Ordering::Relaxed);
     REGISTERED_MSGS.lock().clear();
     WINDOW_PROPS.lock().clear();
     NEXT_GDI_HANDLE.store(0x5200_0001, Ordering::Relaxed);
-    NEXT_TIMER_ID.store(0x1000, Ordering::Relaxed);
-    WIN32_TIMERS.lock().clear();
-    HAS_ACTIVE_TIMERS.store(false, Ordering::Release);
+    wut_reset();
 }
 
 #[inline]
@@ -64,31 +230,15 @@ pub(crate) fn register_message(name: Option<String>) -> u32 {
 }
 
 pub fn has_active_timers() -> bool {
-    HAS_ACTIVE_TIMERS.load(Ordering::Acquire)
+    wut_has_active()
 }
 
 /// Check whether any `SetTimer` timer owned by `caller_tid` is due at `now_ns`.
 /// Returns `(any_due, any_unseen)` and marks due timers as seen when `mark_seen`
 /// is true (matching Win32 `GetQueueStatus` HIWORD vs LOWORD semantics).
 pub fn due_timer_status(caller_tid: u64, now_ns: u64, mark_seen: bool) -> (bool, bool) {
-    if !has_active_timers() {
-        return (false, false);
-    }
-    let mut any_due = false;
-    let mut any_unseen = false;
-    let mut timers = WIN32_TIMERS.lock();
-    for t in timers.values_mut() {
-        if t.owner_tid == caller_tid && now_ns >= t.next_fire_ns {
-            any_due = true;
-            if !t.seen {
-                any_unseen = true;
-                if mark_seen {
-                    t.seen = true;
-                }
-            }
-        }
-    }
-    (any_due, any_unseen)
+    let status = wut_due_status(caller_tid, now_ns, mark_seen);
+    (status.any_due, status.any_unseen)
 }
 
 /// Synthesize one due `WM_TIMER` for `caller_tid` (optionally filtered by
@@ -100,32 +250,15 @@ pub fn peek_due_timer(
     now_ns: u64,
     remove: bool,
 ) -> Option<(u64, u64, u64)> {
-    if !has_active_timers() {
-        return None;
-    }
-    let mut timers = WIN32_TIMERS.lock();
-    for t in timers.values_mut() {
-        if t.owner_tid != caller_tid || now_ns < t.next_fire_ns {
-            continue;
-        }
-        if (hwnd_filter == u64::MAX && t.hwnd != 0)
-            || (hwnd_filter != 0 && hwnd_filter != u64::MAX && t.hwnd != hwnd_filter) {
-            continue;
-        }
-        if remove {
-            t.next_fire_ns = now_ns.saturating_add(t.period_ns);
-            t.seen = false;
-        }
-        return Some((t.hwnd, t.id, t.cb));
-    }
-    None
+    let hit = wut_peek_due(caller_tid, hwnd_filter, now_ns, remove);
+    hit.found.then_some((hit.hwnd, hit.id, hit.cb))
 }
 
 pub(crate) fn retire_timers(hwnd: Option<u64>, tid: u64) {
-    if let Some(h) = hwnd { WINDOW_PROPS.lock().retain(|(owner, _), _| *owner != h); }
-    let mut timers = WIN32_TIMERS.lock();
-    timers.retain(|_, t| hwnd.map_or(t.owner_tid != tid, |h| h != t.hwnd));
-    HAS_ACTIVE_TIMERS.store(!timers.is_empty(), Ordering::Release);
+    if let Some(h) = hwnd {
+        WINDOW_PROPS.lock().retain(|(owner, _), _| *owner != h);
+    }
+    wut_retire_timers(hwnd.is_some(), hwnd.unwrap_or(0), tid);
 }
 
 pub(crate) fn set_timer(hwnd: u64, id: u64, elapse: u32, cb: u64, tolerance: u32) -> u64 {
@@ -134,22 +267,12 @@ pub(crate) fn set_timer(hwnd: u64, id: u64, elapse: u32, cb: u64, tolerance: u32
     if hwnd != 0 && !rt::owns_window(hwnd, owner_tid) {
         return u64::from(fail(1400));
     }
-    let period = elapse.clamp(10, 0x7fff_ffff);
-    if tolerance != u32::MAX && tolerance > 0x7fff_ffff - period {
-        return u64::from(fail(87));
+    let mut out_id = 0u64;
+    let err = wut_set_timer(owner_tid, hwnd, id, elapse, cb, tolerance, rt::now_ns(), &mut out_id);
+    if err != 0 {
+        return u64::from(fail(err));
     }
-    // Deliver at the start of the permitted coalescing interval.
-    let period_ns = u64::from(period) * 1_000_000;
-    let next_fire_ns = rt::now_ns().saturating_add(period_ns);
-    let mut timers = WIN32_TIMERS.lock();
-    let id = if hwnd == 0 && !timers.get(&(0, id)).is_some_and(|t| t.owner_tid == owner_tid) {
-        NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed)
-    } else { id };
-    timers.insert((hwnd, id), Win32Timer {
-        owner_tid, hwnd, id, period_ns, next_fire_ns, cb, seen: false,
-    });
-    HAS_ACTIVE_TIMERS.store(true, Ordering::Release);
-    id.max(1)
+    out_id
 }
 
 fn alloc_gdi_handle() -> u64 {
@@ -275,12 +398,12 @@ fn user_acl(sa: u64, all: u32) -> Result<alloc::vec::Vec<u8>, u32> {
 }
 
 fn create_user_object(desktop: bool, name: u64, flags: u32, access: u32, sa: u64) -> u64 {
-    let acl = user_acl(sa, if desktop { DESKTOP_ALL } else { STATION_ALL });
+    let acl = user_acl(sa, if desktop { WUO_DESKTOP_ALL } else { WUO_STATION_ALL });
     let result = acl.and_then(|dacl| {
         if flags > 1 || (desktop && flags != 0) { return Err(50); }
         let name = if name == 0 { None } else { Some(wide(name).ok_or(123u32)?) };
         let pid = rt::pid();
-        USER_OBJECTS.lock().create_with_acl(pid, desktop, name, flags == 1, access, dacl, &crate::win64_security::session())
+        user_object_create(pid, desktop, name, flags == 1, access, dacl, &crate::win64_security::session())
     });
     crate::browser_guest::wait_tracing::win64_event(format_args!(
         "user-object create desktop={desktop} flags={flags:#x} access={access:#x} result={result:?}"
@@ -322,10 +445,13 @@ fn CreateDesktopW(name: u64, device: u64, mode: u64, flags: u32, access: u32, sa
     create_user_object(true, name, flags, access, sa)
 }
 fn SetProcessWindowStation(h: u64) -> u32 {
-    USER_OBJECTS.lock().select(rt::pid(), h).map_or_else(fail, |_| 1)
+    match wuo_select(rt::pid(), h, WINDOW_STATION) {
+        0 => 1,
+        code => fail(code),
+    }
 }
 fn CloseWindowStation(h: u64) -> u32 {
-    USER_OBJECTS.lock().close(rt::pid(), h, false).map_or_else(fail, |_| 1)
+    user_object_close(rt::pid(), h, false).map_or_else(fail, |_| 1)
 }
 fn GetSysColor(index: i32) -> u32 {
     match index {
@@ -486,14 +612,7 @@ fn SetTimer(hwnd: u64, id: u64, elapse: u32, cb: u64) -> u64 {
     kernel(|_| set_timer(hwnd, id, elapse, cb, 0))
 }
 fn KillTimer(hwnd: u64, id: u64) -> u32 {
-    let tid = rt::full_tid();
-    let mut timers = WIN32_TIMERS.lock();
-    let removed = timers.get(&(hwnd, id)).is_some_and(|t| t.owner_tid == tid)
-        && timers.remove(&(hwnd, id)).is_some();
-    if timers.is_empty() {
-        HAS_ACTIVE_TIMERS.store(false, Ordering::Release);
-    }
-    u32::from(removed)
+    u32::from(wut_kill_timer(rt::full_tid(), hwnd, id))
 }
 fn GetWindowTextW(hwnd:u64,buf:u64,max:i32)->i32 {
     kernel(|_|write_window_name(rt::window_title(hwnd),buf,max))
@@ -550,7 +669,7 @@ fn AnimateWindow(_hwnd: u64, _time: u32, _flags: u32) -> u32 { 1 }
 fn BroadcastSystemMessageW(_flags: u32, _info: u64, _msg: u32, _w: u64, _l: u64) -> i32 { 1 }
 fn CallNextHookEx(_hhk: u64, _code: i32, _w: u64, _l: u64) -> i64 { 0 }
 fn CloseDesktop(h: u64) -> u32 {
-    USER_OBJECTS.lock().close(rt::pid(), h, true).map_or_else(fail, |_| 1)
+    user_object_close(rt::pid(), h, true).map_or_else(fail, |_| 1)
 }
 fn CloseGestureInfoHandle(_h: u64) -> u32 { 1 }
 fn CloseTouchInputHandle(_h: u64) -> u32 { 1 }
@@ -627,12 +746,12 @@ fn SetMenuItemInfoW(_menu: u64, _item: u32, _by_pos: u32, _info: u64) -> u32 { 0
 fn TrackPopupMenu(_menu: u64, _flags: u32, _x: i32, _y: i32, _res: i32, _hwnd: u64, _rect: u64) -> u32 { 0 }
 fn GetThreadDesktop(_tid: u32) -> u64 { aluminos_win64::window::INPUT_DESKTOP }
 fn SetThreadDesktop(h: u64) -> u32 {
-    if h == INPUT_DESKTOP && USER_OBJECTS.lock().station(rt::pid()) == WINDOW_STATION { 1 }
+    if h == INPUT_DESKTOP && user_object_station(rt::pid()) == WINDOW_STATION { 1 }
     else { fail(50) }
 }
 fn OpenInputDesktop(flags: u32, inherit: u32, access: u32) -> u64 {
     if flags != 0 || inherit != 0 || access & !0x0202_00c3 != 0
-        || USER_OBJECTS.lock().station(rt::pid()) != WINDOW_STATION { return u64::from(fail(5)); }
+        || user_object_station(rt::pid()) != WINDOW_STATION { return u64::from(fail(5)); }
     INPUT_DESKTOP
 }
 fn GetTouchInputInfo(_h: u64, _cnt: u32, _inputs: u64, _cb: i32) -> u32 { 0 }

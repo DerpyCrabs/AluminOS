@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wtp_work_create };
+
+static LOW: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0x1000u64);
+
+// DL4005. Holding rank-1 lock cannot acquire rank-2 work table lock.
+@max_stack(4096)
+fn invert() -> u64 can(LockLevel <= 2) {
+    return LOW.with::[u64](|inout pfn| { return wtp_work_create(pfn, 0u64); });
+}

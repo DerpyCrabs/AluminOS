@@ -1,0 +1,320 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import model.{
+    ERR_INVALID_HANDLE, ERR_NOT_ENOUGH_MEMORY, ERR_INVALID_PARAMETER, ERR_INSUFFICIENT_BUFFER,
+    ERR_INVALID_LEVEL, ERR_INVALID_CONTROL, ERR_ALREADY_RUNNING, ERR_DOES_NOT_EXIST, ERR_NOT_ACTIVE,
+    SERVICE_STOPPED, SERVICE_RUNNING, CONTROL_STOP, CONTROL_INTERROGATE, WIN32_OWN_PROCESS,
+    DEMAND_START, ERROR_NORMAL, ACCEPT_STOP, HANDLE_BASE, STEAM_SERVICE_ID, MAX_HANDLES, MAX_SERVICES,
+    HANDLE_MANAGER, HANDLE_SERVICE, WscmStatus, WscmStatusProcess, WscmStatusResult,
+    service_index, status_for, query_status_ex_value, start_error, control_error, control_next_running,
+    issue_handle
+};
+
+@export("C")
+pub const WSCM_ERR_INVALID_HANDLE: u32 = ERR_INVALID_HANDLE;
+@export("C")
+pub const WSCM_ERR_INVALID_PARAMETER: u32 = ERR_INVALID_PARAMETER;
+@export("C")
+pub const WSCM_ERR_INSUFFICIENT_BUFFER: u32 = ERR_INSUFFICIENT_BUFFER;
+@export("C")
+pub const WSCM_ERR_INVALID_LEVEL: u32 = ERR_INVALID_LEVEL;
+@export("C")
+pub const WSCM_ERR_INVALID_CONTROL: u32 = ERR_INVALID_CONTROL;
+@export("C")
+pub const WSCM_ERR_ALREADY_RUNNING: u32 = ERR_ALREADY_RUNNING;
+@export("C")
+pub const WSCM_ERR_DOES_NOT_EXIST: u32 = ERR_DOES_NOT_EXIST;
+@export("C")
+pub const WSCM_ERR_NOT_ACTIVE: u32 = ERR_NOT_ACTIVE;
+@export("C")
+pub const WSCM_SERVICE_STOPPED: u32 = SERVICE_STOPPED;
+@export("C")
+pub const WSCM_SERVICE_RUNNING: u32 = SERVICE_RUNNING;
+@export("C")
+pub const WSCM_CONTROL_STOP: u32 = CONTROL_STOP;
+@export("C")
+pub const WSCM_CONTROL_INTERROGATE: u32 = CONTROL_INTERROGATE;
+@export("C")
+pub const WSCM_WIN32_OWN_PROCESS: u32 = WIN32_OWN_PROCESS;
+@export("C")
+pub const WSCM_DEMAND_START: u32 = DEMAND_START;
+@export("C")
+pub const WSCM_ERROR_NORMAL: u32 = ERROR_NORMAL;
+@export("C")
+pub const WSCM_ACCEPT_STOP: u32 = ACCEPT_STOP;
+@export("C")
+pub const WSCM_HANDLE_BASE: u64 = HANDLE_BASE;
+@export("C")
+pub const WSCM_STEAM_SERVICE_ID: u32 = STEAM_SERVICE_ID;
+@export("C")
+pub const WSCM_MAX_HANDLES: usize = MAX_HANDLES;
+@export("C")
+pub const WSCM_MAX_SERVICES: usize = MAX_SERVICES;
+
+pub linear struct HandleLease {
+    handle: u64,
+    kind: u32,
+    service_id: u32,
+}
+
+enum HandleSlot {
+    Empty,
+    Live(HandleLease),
+}
+
+struct ServiceEntry {
+    exists: bool = false,
+    running: bool = false,
+}
+
+const STEAM_ENTRY: ServiceEntry = ServiceEntry { exists: true, running: false };
+const EMPTY_ENTRY: ServiceEntry = ServiceEntry { exists: false, running: false };
+
+struct ScmTable {
+    next: u64,
+    handles: [HandleSlot; MAX_HANDLES],
+    services: [ServiceEntry; MAX_SERVICES],
+}
+
+static TABLE: StaticIrqLinearOrderedMutex[ScmTable, 1] = StaticIrqLinearOrderedMutex::[ScmTable, 1].new(ScmTable {
+        next: HANDLE_BASE,
+        handles: [HandleSlot.Empty; MAX_HANDLES],
+        services: [
+        STEAM_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY,
+        EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY,
+        EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY,
+        EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY, EMPTY_ENTRY,
+    ],
+    });
+
+@max_stack(4096)
+fn retire_lease(own lease: HandleLease) {
+    let HandleLease { handle: _, kind: _, service_id: _ } = move lease;
+}
+
+@max_stack(4096)
+fn is_live_manager(t: ScmTable, handle: u64) -> bool {
+    if handle < HANDLE_BASE {
+        return false;
+    }
+    for i in 0usize..MAX_HANDLES {
+        if let HandleSlot.Live(x) = t.handles[i] {
+            if x.handle == handle && x.kind == HANDLE_MANAGER {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+@max_stack(4096)
+fn lookup_service_id(t: ScmTable, handle: u64) -> u32
+ensures(result == 0u32 || (result >= 1u32 && result <= 16u32)) {
+    if handle < HANDLE_BASE {
+        return 0u32;
+    }
+    for i in 0usize..MAX_HANDLES {
+        if let HandleSlot.Live(x) = t.handles[i] {
+            if x.handle == handle && x.kind == HANDLE_SERVICE {
+                let idx = service_index(x.service_id);
+                if idx < MAX_SERVICES && t.services[idx].exists {
+                    return x.service_id;
+                }
+                return 0u32;
+            }
+        }
+    }
+    return 0u32;
+}
+
+@max_stack(4096)
+fn lookup_service_index(t: ScmTable, handle: u64) -> usize
+ensures(result <= MAX_SERVICES) {
+    let id = lookup_service_id(t, handle);
+    return service_index(id);
+}
+
+@max_stack(4096)
+fn alloc_handle(inout t: ScmTable, kind: u32, service_id: u32) -> u64
+ensures(result == 0u64 || result >= HANDLE_BASE) {
+    let h = issue_handle(t.next);
+    if h == 0u64 {
+        return 0u64;
+    }
+    for i in 0usize..MAX_HANDLES {
+        let slot = inout t.handles[i];
+        match move slot {
+            HandleSlot.Empty => {
+                slot = HandleSlot.Live(HandleLease { handle: h, kind: kind, service_id: service_id });
+                t.next = h + 1u64;
+                return h;
+            },
+            HandleSlot.Live(x) => {
+                slot = HandleSlot.Live(move x);
+            },
+        }
+    }
+    return 0u64;
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_open_manager() -> u64 can(LockLevel <= 1) {
+    return TABLE.with::[u64](|inout t| {
+            return alloc_handle(inout t, HANDLE_MANAGER, 0u32);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_open_service(manager: u64, service_id: u32, inout out_handle: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            if !is_live_manager(t, manager) {
+                return ERR_INVALID_HANDLE;
+            }
+            let idx = service_index(service_id);
+            if idx >= MAX_SERVICES || !t.services[idx].exists {
+                return ERR_DOES_NOT_EXIST;
+            }
+            let h = alloc_handle(inout t, HANDLE_SERVICE, service_id);
+            if h == 0u64 {
+                return ERR_NOT_ENOUGH_MEMORY;
+            }
+            out_handle = h;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_close_handle(handle: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            if handle < HANDLE_BASE {
+                return ERR_INVALID_HANDLE;
+            }
+            for i in 0usize..MAX_HANDLES {
+                let slot = inout t.handles[i];
+                match move slot {
+                    HandleSlot.Empty => {
+                        slot = HandleSlot.Empty;
+                    },
+                    HandleSlot.Live(x) => {
+                        if x.handle == handle {
+                            retire_lease(move x);
+                            slot = HandleSlot.Empty;
+                            return 0u32;
+                        }
+                        slot = HandleSlot.Live(move x);
+                    },
+                }
+            }
+            return ERR_INVALID_HANDLE;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_service_id(handle: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            return lookup_service_id(t, handle);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_query_status(handle: u64, inout out: WscmStatus) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let idx = lookup_service_index(t, handle);
+            if idx >= MAX_SERVICES {
+                return ERR_INVALID_HANDLE;
+            }
+            out = status_for(t.services[idx].running);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_query_status_ex(handle: u64, level: u32, size: u32) -> WscmStatusResult can(LockLevel <= 1) {
+    return TABLE.with::[WscmStatusResult](|inout t| {
+            let idx = lookup_service_index(t, handle);
+            if idx >= MAX_SERVICES {
+                return query_status_ex_value(false, false, level, size);
+            }
+            return query_status_ex_value(true, t.services[idx].running, level, size);
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_start_service(handle: u64) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let idx = lookup_service_index(t, handle);
+            if idx >= MAX_SERVICES {
+                return ERR_INVALID_HANDLE;
+            }
+            let err = start_error(t.services[idx].running);
+            if err != 0u32 {
+                return err;
+            }
+            t.services[idx].running = true;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_control_service(handle: u64, control: u32, inout out: WscmStatus) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let idx = lookup_service_index(t, handle);
+            if idx >= MAX_SERVICES {
+                return ERR_INVALID_HANDLE;
+            }
+            let running = t.services[idx].running;
+            let err = control_error(running, control);
+            if err != 0u32 {
+                return err;
+            }
+            let next_running = control_next_running(running, control);
+            t.services[idx].running = next_running;
+            out = status_for(next_running);
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_set_running(handle: u64, running: bool) -> u32 can(LockLevel <= 1) {
+    return TABLE.with::[u32](|inout t| {
+            let idx = lookup_service_index(t, handle);
+            if idx >= MAX_SERVICES {
+                return ERR_INVALID_HANDLE;
+            }
+            t.services[idx].running = running;
+            return 0u32;
+        });
+}
+
+@max_stack(4096)
+@export("C")
+pub fn wscm_reset() can(LockLevel <= 1) {
+    let _ = TABLE.with::[u32](|inout t| {
+            for i in 0usize..MAX_HANDLES {
+                let slot = inout t.handles[i];
+                match move slot {
+                    HandleSlot.Empty => {
+                        slot = HandleSlot.Empty;
+                    },
+                    HandleSlot.Live(x) => {
+                        retire_lease(move x);
+                        slot = HandleSlot.Empty;
+                    },
+                }
+            }
+            for j in 0usize..MAX_SERVICES {
+                t.services[j] = EMPTY_ENTRY;
+            }
+            t.services[0] = STEAM_ENTRY;
+            t.next = HANDLE_BASE;
+            return 0u32;
+        });
+}

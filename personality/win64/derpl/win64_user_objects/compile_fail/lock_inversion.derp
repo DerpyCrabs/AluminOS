@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wut_kill_timer };
+
+static LOW_LOCK: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0u64);
+
+// DL4005
+@max_stack(4096)
+fn invert_lock_order() -> bool can(LockLevel <= 2) {
+    return LOW_LOCK.with::[bool](|inout tid| { return wut_kill_timer(tid, 0u64, 1u64); });
+}

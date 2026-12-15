@@ -1,0 +1,391 @@
+import c_abi.{ WTLS_SLOTS, WFLS_SLOTS, WTLS_MAX_PROCS,
+    wtls_alloc, wtls_free, wtls_is_allocated, wtls_retire_process, wtls_reset,
+    wfls_alloc, wfls_free, wfls_slot_gen, wfls_slot_callback, wfls_snapshot_callbacks,
+    wfls_fallback_get, wfls_fallback_set, wfls_take_fallback, wfls_clear_thread,
+    wfls_retire_process, wfls_reset };
+import model.{ FlsCallbacks, FALLBACK_CAP, first_clear_bit, next_gen_after, pack_fls_gen, unpack_fls_pid, unpack_fls_gen };
+import std.linux.thread.{ ThreadGroup };
+
+@max_stack(4096)
+fn reset_all() can(LockLevel <= 2) {
+    wtls_reset();
+    wfls_reset();
+}
+
+@test
+@max_stack(4096)
+fn model_helpers_and_wrap() can(Panic) {
+    assert_eq(WTLS_SLOTS, 1088usize);
+    assert_eq(WFLS_SLOTS, 128usize);
+    assert_eq(WTLS_MAX_PROCS, 64usize);
+    assert_eq(first_clear_bit(0u64), 0u32);
+    assert_eq(first_clear_bit(1u64), 1u32);
+    assert_eq(first_clear_bit(0xFFFF_FFFFu64), 32u32);
+    assert_eq(first_clear_bit(u64.MAX), 64u32);
+    assert_eq(first_clear_bit(u64.MAX & ~(1u64 << 63u64)), 63u32);
+    assert_eq(next_gen_after(0u32), 1u32);
+    assert_eq(next_gen_after(41u32), 42u32);
+    assert_eq(next_gen_after(u32.MAX), 1u32);
+    let packed = pack_fls_gen(0x1234_5678u32, 0x9ABC_DEF0u32);
+    assert_eq(unpack_fls_pid(packed), 0x1234_5678u32);
+    assert_eq(unpack_fls_gen(packed), 0x9ABC_DEF0u32);
+}
+
+@test
+@max_stack(4096)
+fn tls_basic_alloc_free_and_full_bitmap() can(LockLevel <= 2, Panic) {
+    reset_all();
+    assert_eq(wtls_alloc(0u32), u32.MAX);
+    assert(!wtls_free(0u32, 0u32));
+    assert(!wtls_is_allocated(0u32, 0u32));
+    assert(!wtls_is_allocated(10u32, 0u32));
+    assert(!wtls_is_allocated(10u32, 1088u32));
+    assert(!wtls_free(10u32, 0u32));
+
+    for i in 0u32..1088u32 {
+        assert_eq(wtls_alloc(10u32), i);
+        assert(wtls_is_allocated(10u32, i));
+    }
+    assert_eq(wtls_alloc(10u32), u32.MAX);
+    assert(!wtls_is_allocated(10u32, 1088u32));
+    assert(!wtls_free(10u32, 1088u32));
+
+    assert(wtls_free(10u32, 64u32));
+    assert(!wtls_free(10u32, 64u32));
+    assert(!wtls_is_allocated(10u32, 64u32));
+    assert(wtls_free(10u32, 1087u32));
+    assert(!wtls_is_allocated(10u32, 1087u32));
+
+    assert_eq(wtls_alloc(10u32), 64u32);
+    assert_eq(wtls_alloc(10u32), 1087u32);
+    assert_eq(wtls_alloc(10u32), u32.MAX);
+
+    wtls_retire_process(10u32);
+    assert(!wtls_is_allocated(10u32, 0u32));
+    assert(!wtls_is_allocated(10u32, 64u32));
+    assert(!wtls_is_allocated(10u32, 1087u32));
+}
+
+@test
+@max_stack(4096)
+fn tls_two_hundred_sequential_child_pids_no_leak() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // 250 sequential child processes each allocating 16 TLS slots (4,000 total > 1,088)
+    // plus 1,000 rapid sequential child spawns must never exhaust slots or banks.
+    for pid in 100u32..350u32 {
+        for expected in 0u32..16u32 {
+            assert_eq(wtls_alloc(pid), expected);
+            assert(wtls_is_allocated(pid, expected));
+        }
+        assert(wtls_free(pid, 7u32));
+        assert(!wtls_is_allocated(pid, 7u32));
+        assert_eq(wtls_alloc(pid), 7u32);
+        wtls_retire_process(pid);
+        assert(!wtls_is_allocated(pid, 0u32));
+        assert(!wtls_is_allocated(pid, 15u32));
+    }
+    for pid in 1000u32..2000u32 {
+        assert_eq(wtls_alloc(pid), 0u32);
+        assert_eq(wtls_alloc(pid), 1u32);
+        assert(wtls_is_allocated(pid, 1u32));
+        wtls_retire_process(pid);
+        assert(!wtls_is_allocated(pid, 0u32));
+    }
+}
+
+@test
+@max_stack(4096)
+fn tls_pid_bank_collisions_and_max_procs() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Four PIDs colliding at home bank 5 (5 % 64 == 69 % 64 == 133 % 64 == 197 % 64 == 5).
+    assert_eq(wtls_alloc(5u32), 0u32);
+    assert_eq(wtls_alloc(69u32), 0u32);
+    assert_eq(wtls_alloc(69u32), 1u32);
+    assert_eq(wtls_alloc(133u32), 0u32);
+    assert_eq(wtls_alloc(197u32), 0u32);
+
+    assert(wtls_is_allocated(5u32, 0u32));
+    assert(!wtls_is_allocated(5u32, 1u32));
+    assert(wtls_is_allocated(69u32, 0u32));
+    assert(wtls_is_allocated(69u32, 1u32));
+    assert(wtls_is_allocated(133u32, 0u32));
+    assert(wtls_is_allocated(197u32, 0u32));
+
+    // Retiring home occupant 5 must leave displaced PIDs 69, 133, 197 intact and reachable.
+    wtls_retire_process(5u32);
+    assert(!wtls_is_allocated(5u32, 0u32));
+    assert(wtls_is_allocated(69u32, 1u32));
+    assert(wtls_is_allocated(133u32, 0u32));
+    assert(wtls_is_allocated(197u32, 0u32));
+    assert_eq(wtls_alloc(69u32), 2u32);
+    assert(wtls_is_allocated(69u32, 2u32));
+
+    // Fill all 64 banks simultaneously and verify the 65th fails until one retires.
+    reset_all();
+    for pid in 1u32..65u32 {
+        assert_eq(wtls_alloc(pid), 0u32);
+        assert(wtls_is_allocated(pid, 0u32));
+    }
+    assert_eq(wtls_alloc(65u32), u32.MAX);
+    wtls_retire_process(32u32);
+    assert(!wtls_is_allocated(32u32, 0u32));
+    assert_eq(wtls_alloc(65u32), 0u32);
+    assert(wtls_is_allocated(65u32, 0u32));
+}
+
+@test
+@max_stack(4096)
+fn fls_alloc_free_generation_monotonicity_and_reuse() can(LockLevel <= 2, Panic) {
+    reset_all();
+    var gen = 99u32;
+    assert_eq(wfls_alloc(0u32, 0x1000u64, inout gen), u32.MAX);
+    assert_eq(gen, 0u32);
+
+    var g0 = 0u32;
+    let s0 = wfls_alloc(11u32, 0xABCDu64, inout g0);
+    assert_eq(s0, 0u32);
+    assert(g0 != 0u32);
+    assert_eq(wfls_slot_gen(11u32, 0u32), g0);
+    assert_eq(wfls_slot_callback(11u32, 0u32), 0xABCDu64);
+    assert_eq(wfls_slot_gen(11u32, 1u32), 0u32);
+    assert_eq(wfls_slot_gen(11u32, 128u32), 0u32);
+
+    var g1 = 0u32;
+    let s1 = wfls_alloc(11u32, 0u64, inout g1);
+    assert_eq(s1, 1u32);
+    assert(g1 > g0);
+    assert_eq(wfls_slot_gen(11u32, 1u32), g1);
+    assert_eq(wfls_slot_callback(11u32, 1u32), 0u64);
+
+    var old_gen = 0u32;
+    var old_cb = 0u64;
+    assert(wfls_free(11u32, 0u32, inout old_gen, inout old_cb));
+    assert_eq(old_gen, g0);
+    assert_eq(old_cb, 0xABCDu64);
+    assert_eq(wfls_slot_gen(11u32, 0u32), 0u32);
+    assert_eq(wfls_slot_callback(11u32, 0u32), 0u64);
+    assert(!wfls_free(11u32, 0u32, inout old_gen, inout old_cb));
+    assert_eq(old_gen, 0u32);
+    assert_eq(old_cb, 0u64);
+
+    // Reusing slot 0 must produce a strictly newer non-zero generation.
+    var g2 = 0u32;
+    assert_eq(wfls_alloc(11u32, 0x2222u64, inout g2), 0u32);
+    assert(g2 > g1);
+    assert_eq(wfls_slot_gen(11u32, 0u32), g2);
+    assert_eq(wfls_slot_callback(11u32, 0u32), 0x2222u64);
+
+    // Fill remaining 126 slots to capacity 128.
+    var prev = g2;
+    for expected in 2u32..128u32 {
+        var g = 0u32;
+        assert_eq(wfls_alloc(11u32, 0u64, inout g), expected);
+        assert(g > prev);
+        assert_eq(wfls_slot_gen(11u32, expected), g);
+        prev = g;
+    }
+    var g_full = 77u32;
+    assert_eq(wfls_alloc(11u32, 0u64, inout g_full), u32.MAX);
+    assert_eq(g_full, 0u32);
+
+    assert(wfls_free(11u32, 73u32, inout old_gen, inout old_cb));
+    var g_re = 0u32;
+    assert_eq(wfls_alloc(11u32, 0x7373u64, inout g_re), 73u32);
+    assert(g_re > prev);
+    assert_eq(wfls_slot_callback(11u32, 73u32), 0x7373u64);
+}
+
+@test
+@max_stack(4096)
+fn fls_collisions_snapshot_and_retire() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Colliding PIDs: 7, 71, 135 (% 64 == 7).
+    var ga = 0u32;
+    var gb = 0u32;
+    var gc = 0u32;
+    var gd = 0u32;
+    assert_eq(wfls_alloc(7u32, 0x100u64, inout ga), 0u32);
+    assert_eq(wfls_alloc(71u32, 0x200u64, inout gb), 0u32);
+    assert_eq(wfls_alloc(71u32, 0u64, inout gc), 1u32);
+    assert_eq(wfls_alloc(71u32, 0x300u64, inout gd), 2u32);
+    var ge = 0u32;
+    assert_eq(wfls_alloc(135u32, 0x400u64, inout ge), 0u32);
+
+    assert_eq(wfls_slot_gen(7u32, 0u32), ga);
+    assert_eq(wfls_slot_gen(71u32, 0u32), gb);
+    assert_eq(wfls_slot_gen(71u32, 1u32), gc);
+    assert_eq(wfls_slot_gen(71u32, 2u32), gd);
+    assert_eq(wfls_slot_gen(135u32, 0u32), ge);
+
+    // Retiring home PID 7 keeps displaced PIDs 71 and 135 intact.
+    wfls_retire_process(7u32);
+    assert_eq(wfls_slot_gen(7u32, 0u32), 0u32);
+    assert_eq(wfls_slot_gen(71u32, 2u32), gd);
+    assert_eq(wfls_slot_gen(135u32, 0u32), ge);
+
+    var snap = FlsCallbacks { count: 99u32, slots: [0u32; 128], gens: [0u32; 128], callbacks: [0u64; 128] };
+    wfls_snapshot_callbacks(71u32, inout snap);
+    assert_eq(snap.count, 2u32);
+    assert_eq(snap.slots[0], 0u32);
+    assert_eq(snap.gens[0], gb);
+    assert_eq(snap.callbacks[0], 0x200u64);
+    assert_eq(snap.slots[1], 2u32);
+    assert_eq(snap.gens[1], gd);
+    assert_eq(snap.callbacks[1], 0x300u64);
+
+    wfls_snapshot_callbacks(7u32, inout snap);
+    assert_eq(snap.count, 0u32);
+
+    // 200 sequential FLS child lifecycles never exhaust banks.
+    reset_all();
+    for pid in 200u32..400u32 {
+        var g = 0u32;
+        assert_eq(wfls_alloc(pid, 0x999u64, inout g), 0u32);
+        assert_eq(wfls_slot_gen(pid, 0u32), g);
+        wfls_retire_process(pid);
+        assert_eq(wfls_slot_gen(pid, 0u32), 0u32);
+    }
+}
+
+@test
+@max_stack(4096)
+fn fls_fallback_get_set_take_clear_and_bounds() can(LockLevel <= 2, Panic) {
+    reset_all();
+    // Unallocated slot rejects fallback set.
+    assert(!wfls_fallback_set(20u32, 1u32, 0u32, 0x55u64));
+    assert(!wfls_fallback_set(20u32, 1u32, 0u32, 0u64));
+    assert_eq(wfls_fallback_get(20u32, 1u32, 0u32), 0u64);
+
+    var g0 = 0u32;
+    var g1 = 0u32;
+    var g2 = 0u32;
+    assert_eq(wfls_alloc(20u32, 0x111u64, inout g0), 0u32);
+    assert_eq(wfls_alloc(20u32, 0x222u64, inout g1), 1u32);
+    assert_eq(wfls_alloc(21u32, 0x333u64, inout g2), 0u32);
+
+    assert(wfls_fallback_set(20u32, 1u32, 0u32, 0xAAAAu64));
+    assert(wfls_fallback_set(20u32, 2u32, 0u32, 0xBBBBu64));
+    assert(wfls_fallback_set(20u32, 1u32, 1u32, 0xCCCCu64));
+    assert(wfls_fallback_set(21u32, 1u32, 0u32, 0xDDDDu64));
+
+    assert_eq(wfls_fallback_get(20u32, 1u32, 0u32), 0xAAAAu64);
+    assert_eq(wfls_fallback_get(20u32, 2u32, 0u32), 0xBBBBu64);
+    assert_eq(wfls_fallback_get(20u32, 1u32, 1u32), 0xCCCCu64);
+    assert_eq(wfls_fallback_get(21u32, 1u32, 0u32), 0xDDDDu64);
+
+    // Overwrite and zero-delete.
+    assert(wfls_fallback_set(20u32, 1u32, 0u32, 0x1234u64));
+    assert_eq(wfls_fallback_get(20u32, 1u32, 0u32), 0x1234u64);
+    assert(wfls_fallback_set(20u32, 1u32, 0u32, 0u64));
+    assert_eq(wfls_fallback_get(20u32, 1u32, 0u32), 0u64);
+    var taken = 99u64;
+    assert(!wfls_take_fallback(20u32, 1u32, 0u32, inout taken));
+    assert_eq(taken, 0u64);
+
+    // Take removes once and returns value.
+    assert(wfls_take_fallback(20u32, 2u32, 0u32, inout taken));
+    assert_eq(taken, 0xBBBBu64);
+    assert(!wfls_take_fallback(20u32, 2u32, 0u32, inout taken));
+    assert_eq(taken, 0u64);
+
+    // Clear thread clears all PIDs for tid=1, leaves other tids intact.
+    assert(wfls_fallback_set(20u32, 3u32, 0u32, 0x3333u64));
+    wfls_clear_thread(1u32);
+    assert_eq(wfls_fallback_get(20u32, 1u32, 1u32), 0u64);
+    assert_eq(wfls_fallback_get(21u32, 1u32, 0u32), 0u64);
+    assert_eq(wfls_fallback_get(20u32, 3u32, 0u32), 0x3333u64);
+
+    // Freeing slot 0 clears fallback entries for (20, 0).
+    var og = 0u32;
+    var ocb = 0u64;
+    assert(wfls_free(20u32, 0u32, inout og, inout ocb));
+    assert_eq(wfls_fallback_get(20u32, 3u32, 0u32), 0u64);
+    assert(!wfls_take_fallback(20u32, 3u32, 0u32, inout taken));
+
+    // Capacity bound: 256 fallback entries.
+    reset_all();
+    var gf = 0u32;
+    assert_eq(wfls_alloc(50u32, 0u64, inout gf), 0u32);
+    for tid in 1u32..((FALLBACK_CAP as u32) + 1u32) {
+        assert(wfls_fallback_set(50u32, tid, 0u32, (tid as u64) + 1000u64));
+    }
+    assert(!wfls_fallback_set(50u32, 999u32, 0u32, 0xBEEFu64));
+    assert(wfls_take_fallback(50u32, 1u32, 0u32, inout taken));
+    assert_eq(taken, 1001u64);
+    assert(wfls_fallback_set(50u32, 999u32, 0u32, 0xBEEFu64));
+    assert_eq(wfls_fallback_get(50u32, 999u32, 0u32), 0xBEEFu64);
+    wfls_retire_process(50u32);
+    assert(!wfls_take_fallback(50u32, 999u32, 0u32, inout taken));
+}
+
+static WORKER_ERRORS: AtomicU32 = AtomicU32.new(0u32);
+static WORKER_DONE: AtomicU32 = AtomicU32.new(0u32);
+
+struct WorkerArg { base_pid: u32, tid: u32 }
+
+@max_stack(4096)
+fn stress_worker(own arg: WorkerArg) can(LockLevel <= 2) {
+    // Each worker runs 32 sequential child PIDs that deliberately collide modulo 64
+    // with other workers' PIDs, exercising lock-free readers and mutex writers concurrently.
+    for round in 0u32..32u32 {
+        let pid = arg.base_pid + round * 64u32;
+        let t0 = wtls_alloc(pid);
+        let t1 = wtls_alloc(pid);
+        if t0 != 0u32 || t1 != 1u32 {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if !wtls_is_allocated(pid, 0u32) || !wtls_is_allocated(pid, 1u32) {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if !wtls_free(pid, 0u32) || wtls_is_allocated(pid, 0u32) {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        var gen = 0u32;
+        let f0 = wfls_alloc(pid, (pid as u64) * 16u64, inout gen);
+        if f0 != 0u32 || gen == 0u32 || wfls_slot_gen(pid, 0u32) != gen {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if !wfls_fallback_set(pid, arg.tid, 0u32, (pid as u64) + 7u64) {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        if wfls_fallback_get(pid, arg.tid, 0u32) != (pid as u64) + 7u64 {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        var val = 0u64;
+        if !wfls_take_fallback(pid, arg.tid, 0u32, inout val) || val != (pid as u64) + 7u64 {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        var old_g = 0u32;
+        var old_cb = 0u64;
+        if !wfls_free(pid, 0u32, inout old_g, inout old_cb) || old_g != gen || old_cb != (pid as u64) * 16u64 {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+        wtls_retire_process(pid);
+        wfls_retire_process(pid);
+        if wtls_is_allocated(pid, 1u32) || wfls_slot_gen(pid, 0u32) != 0u32 {
+            let _ = WORKER_ERRORS.fetch_add(1u32, Ordering.AcqRel);
+        }
+    }
+    let _ = WORKER_DONE.fetch_add(1u32, Ordering.AcqRel);
+}
+
+@test
+@max_stack(4096)
+fn concurrent_threads_colliding_pids_stress() can(LockLevel <= 2, Panic, Alloc, Block) {
+    reset_all();
+    WORKER_ERRORS.store(0u32, Ordering.Release);
+    WORKER_DONE.store(0u32, Ordering.Release);
+    var group = ThreadGroup.new();
+    // Base PIDs 3, 67, 131, 195 all share home bank 3 (mod 64), maximizing
+    // open-addressing probe contention and concurrent lock-free reads.
+    for i in 0u32..4u32 {
+        let base = 3u32 + i * 64u32 * 33u32;
+        match group.start::[WorkerArg](WorkerArg { base_pid: base, tid: i + 1u32 }, stress_worker) {
+            Ok(_) => {},
+            Err(_) => panic("thread creation failed"),
+        }
+    }
+    assert((move group).join_all() == Ok(()));
+    assert_eq(WORKER_DONE.load(Ordering.Acquire), 4u32);
+    assert_eq(WORKER_ERRORS.load(Ordering.Acquire), 0u32);
+}

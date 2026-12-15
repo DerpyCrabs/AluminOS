@@ -1,0 +1,203 @@
+pub const STATION_ALL: u32 = 0x000f037fu32;
+pub const DESKTOP_ALL: u32 = 0x000f01ffu32;
+pub const SESSION_STATION_ACCESS: u32 = 0x0002030fu32;
+pub const READ_CONTROL: u32 = 0x20000u32;
+pub const WRITE_DAC: u32 = 0x40000u32;
+pub const WRITE_OWNER: u32 = 0x80000u32;
+pub const CREATE_DESKTOP: u32 = 8u32;
+pub const MAXIMUM_ALLOWED: u32 = 0x02000000u32;
+pub const DESKTOP_CREATEWINDOW: u32 = 2u32;
+
+pub const HANDLE_BASE: u64 = 0x51010000u64;
+pub const HANDLE_END: u64 = 0x51100000u64;
+pub const MAX_OBJECTS: usize = 256usize;
+pub const MAX_HANDLES: usize = 512usize;
+pub const MAX_TIMERS: usize = 512usize;
+
+pub const ERR_OK: u32 = 0u32;
+pub const ERR_ACCESS_DENIED: u32 = 5u32;
+pub const ERR_INVALID_HANDLE: u32 = 6u32;
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32;
+pub const ERR_INVALID_PARAMETER: u32 = 87u32;
+pub const ERR_INVALID_NAME: u32 = 123u32;
+pub const ERR_BUSY: u32 = 170u32;
+pub const ERR_ALREADY_EXISTS: u32 = 183u32;
+
+pub const TIMER_MIN_MS: u32 = 10u32;
+pub const TIMER_MAX_MS: u32 = 0x7fffffffu32;
+pub const TIMER_NS_PER_MS: u64 = 1000000u64;
+pub const TIMER_INITIAL_ID: u64 = 0x1000u64;
+
+@repr(C)
+pub struct WuoProbe {
+    pub error: u32 = 0u32,
+    pub parent_object: u64 = 0u64,
+    pub existing_object: u64 = 0u64,
+    pub next_handle: u64 = 0u64,
+}
+
+@repr(C)
+pub struct WuoCreateResult {
+    pub error: u32 = 0u32,
+    pub handle: u64 = 0u64,
+    pub object_id: u64 = 0u64,
+    pub created_new: bool = false,
+    pub granted: u32 = 0u32,
+}
+
+@repr(C)
+pub struct WuoHandleInfo {
+    pub error: u32 = 0u32,
+    pub object_id: u64 = 0u64,
+    pub granted: u32 = 0u32,
+    pub desktop: bool = false,
+}
+
+@repr(C)
+pub struct WuoCloseResult {
+    pub error: u32 = 0u32,
+    pub retired_count: u32 = 0u32,
+    pub retired_objects: [u64; 4],
+}
+
+@repr(C)
+pub struct WuoRetireResult {
+    pub retired_count: u32 = 0u32,
+    pub retired_objects: [u64; 64],
+}
+
+@repr(C)
+pub struct WutDueStatus {
+    pub any_due: bool = false,
+    pub any_unseen: bool = false,
+}
+
+@repr(C)
+pub struct WutPeekResult {
+    pub found: bool = false,
+    pub hwnd: u64 = 0u64,
+    pub id: u64 = 0u64,
+    pub cb: u64 = 0u64,
+}
+
+@max_stack(4096)
+pub fn expand_access(access: u32, desktop: bool) -> u32
+ensures((result & 0xf0000000u32) == 0u32)
+ensures((result & (access & 0x0fffffffu32)) == (access & 0x0fffffffu32))
+ensures((access & 0x80000000u32) == 0u32 ||
+    (result & (READ_CONTROL | (if desktop { 0x41u32 } else { 0x303u32 }))) ==
+    (READ_CONTROL | (if desktop { 0x41u32 } else { 0x303u32 })))
+ensures((access & 0x40000000u32) == 0u32 ||
+    (result & (READ_CONTROL | (if desktop { 0xbeu32 } else { 0x1cu32 }))) ==
+    (READ_CONTROL | (if desktop { 0xbeu32 } else { 0x1cu32 })))
+ensures((access & 0x20000000u32) == 0u32 ||
+    (result & (READ_CONTROL | (if desktop { 0x100u32 } else { 0x60u32 }))) ==
+    (READ_CONTROL | (if desktop { 0x100u32 } else { 0x60u32 })))
+ensures((access & 0x10000000u32) == 0u32 ||
+    (result & (READ_CONTROL | (if desktop { DESKTOP_ALL } else { STATION_ALL }))) ==
+    (READ_CONTROL | (if desktop { DESKTOP_ALL } else { STATION_ALL }))) {
+    let read = if desktop { 0x41u32 } else { 0x303u32 };
+    let write = if desktop { 0xbeu32 } else { 0x1cu32 };
+    let execute = if desktop { 0x100u32 } else { 0x60u32 };
+    let all = if desktop { DESKTOP_ALL } else { STATION_ALL };
+    var mask = access & 0x0fffffffu32;
+    if (access & 0x80000000u32) != 0u32 {
+        mask = mask | READ_CONTROL | read;
+    }
+    if (access & 0x40000000u32) != 0u32 {
+        mask = mask | READ_CONTROL | write;
+    }
+    if (access & 0x20000000u32) != 0u32 {
+        mask = mask | READ_CONTROL | execute;
+    }
+    if (access & 0x10000000u32) != 0u32 {
+        mask = mask | READ_CONTROL | all;
+    }
+    return mask;
+}
+
+@max_stack(4096)
+pub fn permits(granted: u32, required: u32) -> bool
+ensures(result == ((required & ~granted) == 0u32)) {
+    return (required & ~granted) == 0u32;
+}
+
+@max_stack(4096)
+pub fn effective_permitted(permitted: u32, desktop: bool, created_new: bool, creator_mgmt: bool) -> u32
+ensures((result & ~(if desktop { DESKTOP_ALL } else { STATION_ALL })) == 0u32)
+ensures(!(created_new && creator_mgmt) || (result & (WRITE_DAC | WRITE_OWNER)) == (WRITE_DAC | WRITE_OWNER))
+ensures((created_new && creator_mgmt) || result == (permitted & (if desktop { DESKTOP_ALL } else { STATION_ALL }))) {
+    let all = if desktop { DESKTOP_ALL } else { STATION_ALL };
+    var eff = permitted & all;
+    if created_new && creator_mgmt {
+        eff = eff | WRITE_DAC | WRITE_OWNER;
+    }
+    return eff;
+}
+
+@max_stack(4096)
+pub fn resolve_granted(access: u32, desktop: bool, eff_permitted: u32) -> u32
+requires((eff_permitted & MAXIMUM_ALLOWED) == 0u32)
+ensures((result & MAXIMUM_ALLOWED) == 0u32)
+ensures((access & MAXIMUM_ALLOWED) == 0u32 || (result & eff_permitted) == eff_permitted) {
+    var granted = expand_access(access, desktop) & ~MAXIMUM_ALLOWED;
+    if (access & MAXIMUM_ALLOWED) != 0u32 {
+        granted = granted | eff_permitted;
+    }
+    return granted;
+}
+
+@max_stack(4096)
+pub fn grant_allowed(granted: u32, eff_permitted: u32, desktop: bool) -> bool
+ensures(result == (((granted & ~eff_permitted) == 0u32) && (!desktop || (granted & DESKTOP_CREATEWINDOW) != 0u32))) {
+    if (granted & ~eff_permitted) != 0u32 {
+        return false;
+    }
+    if desktop && (granted & DESKTOP_CREATEWINDOW) == 0u32 {
+        return false;
+    }
+    return true;
+}
+
+@max_stack(4096)
+pub fn clamp_elapse(elapse: u32) -> u32
+ensures(result >= TIMER_MIN_MS && result <= TIMER_MAX_MS)
+ensures(elapse < TIMER_MIN_MS || elapse > TIMER_MAX_MS || result == elapse) {
+    if elapse < TIMER_MIN_MS { return TIMER_MIN_MS; }
+    if elapse > TIMER_MAX_MS { return TIMER_MAX_MS; }
+    return elapse;
+}
+
+@max_stack(4096)
+pub fn valid_tolerance(period: u32, tolerance: u32) -> bool
+requires(period >= TIMER_MIN_MS && period <= TIMER_MAX_MS)
+ensures(result == (tolerance == u32.MAX || tolerance <= TIMER_MAX_MS - period)) {
+    return tolerance == u32.MAX || tolerance <= TIMER_MAX_MS - period;
+}
+
+@max_stack(4096)
+pub fn sat_add_u64(a: u64, b: u64) -> u64
+ensures(result >= a && result >= b)
+ensures((a > u64.MAX - b && result == u64.MAX) || (a <= u64.MAX - b && result == a + b)) {
+    if a > u64.MAX - b { return u64.MAX; }
+    return a + b;
+}
+
+@max_stack(4096)
+pub fn timer_matches_filter(hwnd: u64, filter: u64) -> bool
+ensures(filter != 0u64 || result)
+ensures(filter != u64.MAX || result == (hwnd == 0u64))
+ensures(filter == 0u64 || filter == u64.MAX || result == (hwnd == filter)) {
+    if filter == u64.MAX { return hwnd == 0u64; }
+    if filter != 0u64 { return hwnd == filter; }
+    return true;
+}
+
+@max_stack(4096)
+pub fn non_zero_id(id: u64) -> u64
+ensures(result >= 1u64)
+ensures(id == 0u64 || result == id)
+ensures(id != 0u64 || result == 1u64) {
+    if id == 0u64 { return 1u64; }
+    return id;
+}

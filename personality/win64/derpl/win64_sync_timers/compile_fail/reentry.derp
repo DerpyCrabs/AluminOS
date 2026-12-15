@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wtm_cancel };
+
+static SAME: IrqOrderedMutex[u64, 1] = IrqOrderedMutex::[u64, 1].new(0x5001u64);
+
+// DL4005. Holding a rank-1 lock cannot re-enter rank-1 waitable timer lock.
+@max_stack(4096)
+fn reenter() -> u32 can(LockLevel <= 1) {
+    return SAME.with::[u32](|inout handle| { return wtm_cancel(handle); });
+}

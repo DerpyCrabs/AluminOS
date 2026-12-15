@@ -1,0 +1,340 @@
+import std.kernel.sync.{ StaticIrqLinearOrderedMutex };
+import rules.{
+    ERR_INVALID_PARAMETER, ERR_NOT_ENOUGH_MEMORY, ERR_OK, MAX_TIMERS, TIMER_INITIAL_ID,
+    TIMER_NS_PER_MS, WutDueStatus, WutPeekResult, clamp_elapse, non_zero_id, sat_add_u64,
+    timer_matches_filter, valid_tolerance,
+};
+
+pub linear struct TimerLease {
+    owner_tid: u64,
+    hwnd: u64,
+    id: u64,
+    period_ns: u64,
+    next_fire_ns: u64,
+    cb: u64,
+    seen: bool,
+}
+
+enum TimerSlot { Empty, Live(TimerLease) }
+
+struct TimerTable {
+    next_timer_id: u64,
+    active_count: u32,
+    slots: [TimerSlot; MAX_TIMERS],
+}
+
+static ACTIVE_COUNT: AtomicU32 = AtomicU32.new(0u32);
+static TIMERS: StaticIrqLinearOrderedMutex[TimerTable, 2] = StaticIrqLinearOrderedMutex::[TimerTable, 2].new(TimerTable {
+        next_timer_id: TIMER_INITIAL_ID,
+        active_count: 0u32,
+        slots: [TimerSlot.Empty; MAX_TIMERS],
+    });
+
+@max_stack(4096)
+fn drop_timer(own t: TimerLease) {
+    let TimerLease { owner_tid: _, hwnd: _, id: _, period_ns: _, next_fire_ns: _, cb: _, seen: _ } = move t;
+}
+
+@max_stack(4096)
+fn find_timer_by_key(tbl: TimerTable, hwnd: u64, id: u64) -> usize
+ensures(result <= MAX_TIMERS) {
+    for i in 0usize..MAX_TIMERS {
+        if let TimerSlot.Live(t) = tbl.slots[i] {
+            if t.hwnd == hwnd && t.id == id {
+                return i;
+            }
+        }
+    }
+    return MAX_TIMERS;
+}
+
+@max_stack(4096)
+fn find_free_timer(tbl: TimerTable) -> usize
+ensures(result <= MAX_TIMERS) {
+    for i in 0usize..MAX_TIMERS {
+        if let TimerSlot.Empty = tbl.slots[i] {
+            return i;
+        }
+    }
+    return MAX_TIMERS;
+}
+
+@max_stack(4096)
+pub fn has_active() -> bool {
+    return ACTIVE_COUNT.load(Ordering.Acquire) != 0u32;
+}
+
+@max_stack(4096)
+fn set_timer_locked(
+    inout tbl: TimerTable,
+    owner_tid: u64,
+    hwnd: u64,
+    id: u64,
+    period_ns: u64,
+    next_fire_ns: u64,
+    cb: u64,
+    inout chosen_id: u64,
+) -> u32
+ensures(result == ERR_OK || result == ERR_NOT_ENOUGH_MEMORY) {
+    var actual_id = id;
+    var allocate_new_id = false;
+    if hwnd == 0u64 {
+        let existing = find_timer_by_key(tbl, 0u64, id);
+        var owned_match = false;
+        if existing < MAX_TIMERS {
+            if let TimerSlot.Live(t) = tbl.slots[existing] {
+                if t.owner_tid == owner_tid {
+                    owned_match = true;
+                }
+            }
+        }
+        if !owned_match {
+            if tbl.next_timer_id == u64.MAX {
+                return ERR_NOT_ENOUGH_MEMORY;
+            }
+            actual_id = tbl.next_timer_id;
+            allocate_new_id = true;
+        }
+    }
+    let slot_idx = find_timer_by_key(tbl, hwnd, actual_id);
+    if slot_idx < MAX_TIMERS {
+        let slot = inout tbl.slots[slot_idx];
+        match move slot {
+            TimerSlot.Empty => {
+                slot = TimerSlot.Empty;
+            },
+            TimerSlot.Live(t) => {
+                var timer = move t;
+                timer.owner_tid = owner_tid;
+                timer.hwnd = hwnd;
+                timer.id = actual_id;
+                timer.period_ns = period_ns;
+                timer.next_fire_ns = next_fire_ns;
+                timer.cb = cb;
+                timer.seen = false;
+                slot = TimerSlot.Live(move timer);
+            },
+        }
+        if allocate_new_id {
+            tbl.next_timer_id += 1u64;
+        }
+        chosen_id = actual_id;
+        return ERR_OK;
+    }
+    let free_idx = find_free_timer(tbl);
+    if free_idx >= MAX_TIMERS || tbl.active_count >= (MAX_TIMERS as u32) {
+        return ERR_NOT_ENOUGH_MEMORY;
+    }
+    let slot = inout tbl.slots[free_idx];
+    match move slot {
+        TimerSlot.Empty => {
+            slot = TimerSlot.Live(TimerLease {
+                    owner_tid: owner_tid,
+                    hwnd: hwnd,
+                    id: actual_id,
+                    period_ns: period_ns,
+                    next_fire_ns: next_fire_ns,
+                    cb: cb,
+                    seen: false,
+                });
+        },
+        TimerSlot.Live(t) => {
+            slot = TimerSlot.Live(move t);
+            return ERR_NOT_ENOUGH_MEMORY;
+        },
+    }
+    if allocate_new_id {
+        tbl.next_timer_id += 1u64;
+    }
+    tbl.active_count += 1u32;
+    ACTIVE_COUNT.store(tbl.active_count, Ordering.Release);
+    chosen_id = actual_id;
+    return ERR_OK;
+}
+
+@max_stack(4096)
+pub fn set_timer(
+    owner_tid: u64,
+    hwnd: u64,
+    id: u64,
+    elapse: u32,
+    cb: u64,
+    tolerance: u32,
+    now_ns: u64,
+    inout out_id: u64,
+) -> u32 can(LockLevel <= 2) {
+    out_id = 0u64;
+    let period = clamp_elapse(elapse);
+    if !valid_tolerance(period, tolerance) {
+        return ERR_INVALID_PARAMETER;
+    }
+    let period_ns = (period as u64) * TIMER_NS_PER_MS;
+    let next_fire_ns = sat_add_u64(now_ns, period_ns);
+    var chosen_id = 0u64;
+    let status = TIMERS.with::[u32](|inout tbl| {
+            return set_timer_locked(inout tbl, owner_tid, hwnd, id, period_ns, next_fire_ns, cb, inout chosen_id);
+        });
+    if status == ERR_OK {
+        out_id = non_zero_id(chosen_id);
+    }
+    return status;
+}
+
+@max_stack(4096)
+pub fn kill_timer(owner_tid: u64, hwnd: u64, id: u64) -> bool can(LockLevel <= 2) {
+    if !has_active() {
+        return false;
+    }
+    return TIMERS.with::[bool](|inout tbl| {
+            let idx = find_timer_by_key(tbl, hwnd, id);
+            if idx >= MAX_TIMERS {
+                return false;
+            }
+            if let TimerSlot.Live(t) = tbl.slots[idx] {
+                if t.owner_tid != owner_tid {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            let slot = inout tbl.slots[idx];
+            match move slot {
+                TimerSlot.Empty => {
+                    slot = TimerSlot.Empty;
+                    return false;
+                },
+                TimerSlot.Live(t) => {
+                    drop_timer(move t);
+                    slot = TimerSlot.Empty;
+                },
+            }
+            if tbl.active_count > 0u32 {
+                tbl.active_count -= 1u32;
+            }
+            ACTIVE_COUNT.store(tbl.active_count, Ordering.Release);
+            return true;
+        });
+}
+
+@max_stack(4096)
+pub fn due_status(caller_tid: u64, now_ns: u64, mark_seen: bool) -> WutDueStatus can(LockLevel <= 2) {
+    if !has_active() {
+        return WutDueStatus { any_due: false, any_unseen: false };
+    }
+    return TIMERS.with::[WutDueStatus](|inout tbl| {
+            var any_due = false;
+            var any_unseen = false;
+            for i in 0usize..MAX_TIMERS {
+                let slot = inout tbl.slots[i];
+                match move slot {
+                    TimerSlot.Empty => {
+                        slot = TimerSlot.Empty;
+                    },
+                    TimerSlot.Live(t) => {
+                        var timer = move t;
+                        if timer.owner_tid == caller_tid && now_ns >= timer.next_fire_ns {
+                            any_due = true;
+                            if !timer.seen {
+                                any_unseen = true;
+                                if mark_seen {
+                                    timer.seen = true;
+                                }
+                            }
+                        }
+                        slot = TimerSlot.Live(move timer);
+                    },
+                }
+            }
+            return WutDueStatus { any_due: any_due, any_unseen: any_unseen };
+        });
+}
+
+@max_stack(4096)
+pub fn peek_due(caller_tid: u64, hwnd_filter: u64, now_ns: u64, remove: bool) -> WutPeekResult can(LockLevel <= 2) {
+    if !has_active() {
+        return WutPeekResult { ..default };
+    }
+    return TIMERS.with::[WutPeekResult](|inout tbl| {
+            for i in 0usize..MAX_TIMERS {
+                var matched = false;
+                var res = WutPeekResult { ..default };
+                let slot = inout tbl.slots[i];
+                match move slot {
+                    TimerSlot.Empty => {
+                        slot = TimerSlot.Empty;
+                    },
+                    TimerSlot.Live(t) => {
+                        var timer = move t;
+                        if timer.owner_tid == caller_tid &&
+                        now_ns >= timer.next_fire_ns &&
+                        timer_matches_filter(timer.hwnd, hwnd_filter) {
+                            matched = true;
+                            res = WutPeekResult {
+                                found: true,
+                                hwnd: timer.hwnd,
+                                id: timer.id,
+                                cb: timer.cb,
+                            };
+                            if remove {
+                                timer.next_fire_ns = sat_add_u64(now_ns, timer.period_ns);
+                                timer.seen = false;
+                            }
+                        }
+                        slot = TimerSlot.Live(move timer);
+                    },
+                }
+                if matched {
+                    return res;
+                }
+            }
+            return WutPeekResult { ..default };
+        });
+}
+
+@max_stack(4096)
+pub fn retire_timers(has_hwnd: bool, hwnd: u64, tid: u64) can(LockLevel <= 2) {
+    TIMERS.with::[()](|inout tbl| {
+            for i in 0usize..MAX_TIMERS {
+                let slot = inout tbl.slots[i];
+                match move slot {
+                    TimerSlot.Empty => {
+                        slot = TimerSlot.Empty;
+                    },
+                    TimerSlot.Live(t) => {
+                        let remove = if has_hwnd { t.hwnd == hwnd } else { t.owner_tid == tid };
+                        if remove {
+                            drop_timer(move t);
+                            slot = TimerSlot.Empty;
+                            if tbl.active_count > 0u32 {
+                                tbl.active_count -= 1u32;
+                            }
+                        } else {
+                            slot = TimerSlot.Live(move t);
+                        }
+                    },
+                }
+            }
+            ACTIVE_COUNT.store(tbl.active_count, Ordering.Release);
+        });
+}
+
+@max_stack(4096)
+pub fn reset() can(LockLevel <= 2) {
+    TIMERS.with::[()](|inout tbl| {
+            for i in 0usize..MAX_TIMERS {
+                let slot = inout tbl.slots[i];
+                match move slot {
+                    TimerSlot.Empty => {
+                        slot = TimerSlot.Empty;
+                    },
+                    TimerSlot.Live(t) => {
+                        drop_timer(move t);
+                        slot = TimerSlot.Empty;
+                    },
+                }
+            }
+            tbl.active_count = 0u32;
+            tbl.next_timer_id = TIMER_INITIAL_ID;
+            ACTIVE_COUNT.store(0u32, Ordering.Release);
+        });
+}

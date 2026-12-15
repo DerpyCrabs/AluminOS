@@ -1,0 +1,10 @@
+import std.kernel.sync.{ IrqOrderedMutex };
+import c_abi.{ wtls_alloc };
+
+static INNER: IrqOrderedMutex[u32, 1] = IrqOrderedMutex::[u32, 1].new(0u32);
+
+// DL4005. Same-rank re-entry into the rank-1 TLS table lock is forbidden.
+@max_stack(4096)
+fn reenter_tls_lock() -> u32 can(LockLevel <= 1) {
+    return INNER.with::[u32](|inout pid| { return wtls_alloc(pid); });
+}

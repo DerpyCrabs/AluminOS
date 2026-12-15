@@ -123,6 +123,26 @@ mod linux_proc_fds_ffi {
     include!(concat!(env!("OUT_DIR"), "/linux_proc_fds_ffi.rs"));
 }
 
+#[allow(dead_code, non_camel_case_types)]
+mod win64_tls_fls_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_tls_fls_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_user_objects_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_user_objects_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_sync_timers_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_sync_timers_ffi.rs"));
+}
+
+#[allow(dead_code, non_camel_case_types)]
+mod win64_scm_ffi {
+    include!(concat!(env!("OUT_DIR"), "/win64_scm_ffi.rs"));
+}
+
 pub(crate) use scheduler_sync_ffi::{Apc, Entity as SchedEntity, WakeList as SchedWakeList};
 pub(crate) use win64_net_io_ffi::{Packet as IocpPacket, Spans as WnioSpans};
 #[allow(unused_imports)]
@@ -2530,3 +2550,63 @@ pub(crate) fn nvc_finish_reset(epoch: u64, dma_fenced: bool) -> bool {
 pub(crate) fn nvc_snapshot(epoch: u64, queue: usize) -> NvcState {
     nvidia_channel_ffi::nvc_snapshot(epoch, queue)
 }
+
+// ============================================================================
+// Wave 7: win64_tls_fls (Per-PID Win64 TLS/FLS slots, generations & callbacks)
+// ============================================================================
+
+#[allow(unused_imports)]
+pub(crate) use win64_tls_fls_ffi::{
+    FlsCallbacks as WflsCallbacks, WFLS_SLOTS, WTLS_MAX_PROCS, WTLS_SLOTS,
+    wfls_alloc, wfls_clear_thread, wfls_fallback_get, wfls_fallback_set, wfls_free, wfls_reset,
+    wfls_retire_process, wfls_slot_callback, wfls_slot_gen, wfls_snapshot_callbacks,
+    wfls_take_fallback, wtls_alloc, wtls_free, wtls_is_allocated, wtls_reset, wtls_retire_process,
+};
+
+// ============================================================================
+// Wave 7: win64_user_objects (Win64 WindowStation/Desktop handles & Win32 timers)
+// ============================================================================
+
+#[allow(unused_imports)]
+pub(crate) use win64_user_objects_ffi::{
+    WUO_CREATE_DESKTOP, WUO_DESKTOP_ALL, WUO_HANDLE_BASE, WUO_HANDLE_END, WUO_MAX_HANDLES,
+    WUO_MAX_OBJECTS, WUO_MAX_TIMERS, WUO_READ_CONTROL, WUO_SESSION_STATION_ACCESS, WUO_STATION_ALL,
+    WUO_WRITE_DAC, WUO_WRITE_OWNER, WuoCloseResult, WuoCreateResult, WuoHandleInfo, WuoProbe,
+    WuoRetireResult, WutDueStatus, WutPeekResult, wuo_check_access, wuo_close, wuo_commit_create,
+    wuo_expand_access, wuo_probe_create, wuo_query_handle, wuo_reset, wuo_retire_process,
+    wuo_select, wuo_station, wut_due_status, wut_has_active, wut_kill_timer, wut_peek_due,
+    wut_reset, wut_retire_timers, wut_set_timer,
+};
+
+// ============================================================================
+// Wave 7: win64_sync_timers (Win64 Waitable Timers & Threadpool Work/Timer/Wait)
+// ============================================================================
+
+#[allow(unused_imports)]
+pub(crate) use win64_sync_timers_ffi::{
+    WST_MAX_POOL_TIMERS, WST_MAX_POOL_WAITS, WST_MAX_POOL_WORK, WST_MAX_WAITABLE_TIMERS,
+    WST_POOL_HANDLE_BASE, WtmArmResult, WtmDueBatch, WtpJob, WtpWaitProbe, wtm_advance_periodic,
+    wtm_arm, wtm_armed_count, wtm_cancel, wtm_compute_deadline_ns, wtm_forget, wtm_poll_due,
+    wtm_register, wtm_reset_all, wtp_timer_cancel, wtp_timer_close, wtp_timer_create,
+    wtp_timer_finish, wtp_timer_is_set, wtp_timer_set, wtp_timer_state, wtp_timer_try_fire,
+    wtp_wait_cancel, wtp_wait_claim, wtp_wait_close, wtp_wait_create, wtp_wait_finish,
+    wtp_wait_is_busy, wtp_wait_probe, wtp_wait_set, wtp_work_cancel_pending, wtp_work_claim,
+    wtp_work_close, wtp_work_create, wtp_work_finish, wtp_work_is_busy, wtp_work_submit,
+};
+
+// ============================================================================
+// Wave 7: win64_scm (Win64 Service Control Manager handles & service state)
+// ============================================================================
+
+#[allow(unused_imports)]
+pub(crate) use win64_scm_ffi::{
+    WSCM_ACCEPT_STOP, WSCM_CONTROL_INTERROGATE, WSCM_CONTROL_STOP, WSCM_DEMAND_START,
+    WSCM_ERR_ALREADY_RUNNING, WSCM_ERR_DOES_NOT_EXIST, WSCM_ERR_INSUFFICIENT_BUFFER,
+    WSCM_ERR_INVALID_CONTROL, WSCM_ERR_INVALID_HANDLE, WSCM_ERR_INVALID_LEVEL,
+    WSCM_ERR_INVALID_PARAMETER, WSCM_ERR_NOT_ACTIVE, WSCM_ERROR_NORMAL, WSCM_HANDLE_BASE,
+    WSCM_MAX_HANDLES, WSCM_MAX_SERVICES, WSCM_SERVICE_RUNNING, WSCM_SERVICE_STOPPED,
+    WSCM_STEAM_SERVICE_ID, WSCM_WIN32_OWN_PROCESS, WscmStatus, WscmStatusProcess,
+    WscmStatusResult, wscm_close_handle, wscm_control_service, wscm_open_manager,
+    wscm_open_service, wscm_query_status, wscm_query_status_ex, wscm_reset, wscm_service_id,
+    wscm_set_running, wscm_start_service,
+};

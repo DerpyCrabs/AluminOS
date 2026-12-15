@@ -1,0 +1,504 @@
+import c_abi.{
+    WST_MAX_WAITABLE_TIMERS, WST_MAX_POOL_WORK, WST_MAX_POOL_TIMERS, WST_MAX_POOL_WAITS,
+    WST_POOL_HANDLE_BASE,
+    wtm_compute_deadline_ns, wtm_advance_periodic,
+    wtm_armed_count, wtm_register, wtm_forget, wtm_arm, wtm_cancel, wtm_poll_due,
+    wtp_work_create, wtp_work_submit, wtp_work_claim, wtp_work_finish,
+    wtp_work_cancel_pending, wtp_work_is_busy, wtp_work_close,
+    wtp_timer_create, wtp_timer_set, wtp_timer_is_set, wtp_timer_try_fire,
+    wtp_timer_finish, wtp_timer_cancel, wtp_timer_state, wtp_timer_close,
+    wtp_wait_create, wtp_wait_set, wtp_wait_probe, wtp_wait_claim,
+    wtp_wait_finish, wtp_wait_cancel, wtp_wait_is_busy, wtp_wait_close,
+    wtm_reset_all,
+};
+import model.{
+    ERROR_SUCCESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    WtmDueBatch, empty_batch,
+};
+import std.linux.thread.{ ThreadGroup };
+
+@test
+@max_stack(4096)
+fn deadline_and_periodic_math() can(Panic) {
+    let now_ns = 1000000000u64;
+    let now_ft = 134118720000000000u64;
+
+    // Zero is immediately due.
+    assert_eq(wtm_compute_deadline_ns(now_ns, now_ft, 0i64), now_ns);
+
+    // Negative values are relative 100ns intervals.
+    assert_eq(wtm_compute_deadline_ns(now_ns, now_ft, -10000i64), now_ns + 1000000u64);
+    assert_eq(wtm_compute_deadline_ns(now_ns, now_ft, -250000i64), now_ns + 25000000u64);
+
+    // i64.MIN and huge negative values saturate safely to u64.MAX.
+    assert_eq(wtm_compute_deadline_ns(now_ns, now_ft, i64.MIN), u64.MAX);
+    assert_eq(wtm_compute_deadline_ns(now_ns, now_ft, -184467440737095517i64), u64.MAX);
+    assert_eq(wtm_compute_deadline_ns(0u64, now_ft, -184467440737095516i64), 18446744073709551600u64);
+    assert_eq(wtm_compute_deadline_ns(16u64, now_ft, -184467440737095516i64), u64.MAX);
+
+    // Positive values are absolute FILETIMEs.
+    assert_eq(
+        wtm_compute_deadline_ns(now_ns, now_ft, (now_ft + 50000u64) as i64),
+        now_ns + 5000000u64,
+    );
+    // Past FILETIME is immediately due.
+    assert_eq(wtm_compute_deadline_ns(now_ns, now_ft, (now_ft - 50000u64) as i64), now_ns);
+    // Huge positive FILETIME saturates safely.
+    assert_eq(wtm_compute_deadline_ns(now_ns, 0u64, i64.MAX), u64.MAX);
+
+    // Periodic advancement advances past current time even across multiple elapsed periods.
+    assert_eq(wtm_advance_periodic(1000u64, 1000u64, 500u64), 1500u64);
+    assert_eq(wtm_advance_periodic(1000u64, 2200u64, 500u64), 2500u64);
+    assert_eq(wtm_advance_periodic(3000u64, 2200u64, 500u64), 3000u64);
+    assert_eq(wtm_advance_periodic(1000u64, 2200u64, 0u64), 0u64);
+    // Extreme u64.MAX boundary saturates without overflow.
+    assert_eq(wtm_advance_periodic(0u64, u64.MAX, 1u64), u64.MAX);
+    assert_eq(wtm_advance_periodic(u64.MAX - 10u64, u64.MAX - 5u64, 100u64), u64.MAX);
+}
+
+@test
+@max_stack(4096)
+fn waitable_timer_schedule_fire_repeat_cancel_and_forget() can(LockLevel <= 4, Panic) {
+    wtm_reset_all();
+    assert_eq(wtm_armed_count(), 0u32);
+
+    let h_oneshot = 0x5001u64;
+    let h_periodic = 0x5002u64;
+    let h_immediate = 0x5003u64;
+
+    assert(!wtm_register(0u64, false));
+    assert(wtm_register(h_oneshot, true));
+    assert(wtm_register(h_periodic, false));
+    assert(wtm_register(h_immediate, true));
+
+    let t0 = 10000000u64;
+    let ft0 = 134118720000000000u64;
+
+    // Negative period is rejected with ERROR_INVALID_PARAMETER (87).
+    let bad_period = wtm_arm(h_oneshot, t0, ft0, -10000i64, -1i32, 0u64, 0u64);
+    assert_eq(bad_period.error, ERROR_INVALID_PARAMETER);
+
+    // Unknown handle is rejected with ERROR_INVALID_HANDLE (6).
+    let bad_handle = wtm_arm(0x9999u64, t0, ft0, -10000i64, 0i32, 0u64, 0u64);
+    assert_eq(bad_handle.error, ERROR_INVALID_HANDLE);
+
+    // Immediate one-shot arm fires immediately and does not stay armed.
+    let imm = wtm_arm(h_immediate, t0, ft0, 0i64, 0i32, 0xaa00u64, 0xbb00u64);
+    assert_eq(imm.error, ERROR_SUCCESS);
+    assert(imm.due_now);
+    assert(imm.manual_reset);
+    assert_eq(imm.generation, 1u64);
+    assert_eq(wtm_armed_count(), 0u32);
+
+    // Immediate periodic arm fires immediately and remains armed for next period.
+    let imm_per = wtm_arm(h_immediate, t0, ft0, 0i64, 10i32, 0xaa01u64, 0xbb01u64);
+    assert_eq(imm_per.error, ERROR_SUCCESS);
+    assert(imm_per.due_now);
+    assert_eq(imm_per.generation, 2u64);
+    assert_eq(wtm_armed_count(), 1u32);
+    assert_eq(wtm_cancel(h_immediate), ERROR_SUCCESS);
+    assert_eq(wtm_armed_count(), 0u32);
+
+    // Arm one-shot for +10ms and periodic for +5ms every 5ms.
+    let r1 = wtm_arm(h_oneshot, t0, ft0, -100000i64, 0i32, 0x1111u64, 0x2222u64);
+    assert_eq(r1.error, ERROR_SUCCESS);
+    assert(!r1.due_now && r1.manual_reset);
+    let r2 = wtm_arm(h_periodic, t0, ft0, -50000i64, 5i32, 0x3333u64, 0x4444u64);
+    assert_eq(r2.error, ERROR_SUCCESS);
+    assert(!r2.due_now && !r2.manual_reset);
+    assert_eq(wtm_armed_count(), 2u32);
+
+    // Before +5ms: neither due, earliest deadline is +5ms.
+    var batch = empty_batch();
+    wtm_poll_due(t0 + 4000000u64, inout batch);
+    assert_eq(batch.count, 0u32);
+    assert(batch.has_next);
+    assert_eq(batch.next_deadline_ns, t0 + 5000000u64);
+
+    // At +5ms: periodic fires and rolls over to +10ms.
+    wtm_poll_due(t0 + 5000000u64, inout batch);
+    assert_eq(batch.count, 1u32);
+    assert_eq(batch.handles[0], h_periodic);
+    assert_eq(batch.completions[0], 0x3333u64);
+    assert_eq(batch.args[0], 0x4444u64);
+    assert(batch.has_next);
+    assert_eq(batch.next_deadline_ns, t0 + 10000000u64);
+    assert_eq(wtm_armed_count(), 2u32);
+
+    // At +10ms: both fire; one-shot disarms, periodic rolls to +15ms.
+    wtm_poll_due(t0 + 10000000u64, inout batch);
+    assert_eq(batch.count, 2u32);
+    assert_eq(batch.handles[0], h_oneshot);
+    assert_eq(batch.completions[0], 0x1111u64);
+    assert_eq(batch.args[0], 0x2222u64);
+    assert_eq(batch.handles[1], h_periodic);
+    assert(batch.has_next);
+    assert_eq(batch.next_deadline_ns, t0 + 15000000u64);
+    assert_eq(wtm_armed_count(), 1u32);
+
+    // Cancel periodic timer and verify invalid handle cancel returns 6.
+    assert_eq(wtm_cancel(h_periodic), ERROR_SUCCESS);
+    assert_eq(wtm_armed_count(), 0u32);
+    assert_eq(wtm_cancel(0x9999u64), ERROR_INVALID_HANDLE);
+
+    // Forget removes handle so subsequent cancel fails.
+    assert(wtm_forget(h_periodic));
+    assert(!wtm_forget(h_periodic));
+    assert_eq(wtm_cancel(h_periodic), ERROR_INVALID_HANDLE);
+}
+
+@test
+@max_stack(4096)
+fn waitable_timer_batch_spillover_over_32() can(LockLevel <= 4, Panic) {
+    wtm_reset_all();
+    let t0 = 1000u64;
+    let ft0 = 500000u64;
+    // Register and arm 40 one-shot timers due at t0 + 1_000_000.
+    for i in 0usize..40usize {
+        let h = 0x7000u64 + i as u64;
+        assert(wtm_register(h, false));
+        let r = wtm_arm(h, t0, ft0, -10000i64, 0i32, 0x100u64 + i as u64, i as u64);
+        assert_eq(r.error, ERROR_SUCCESS);
+        assert(!r.due_now);
+    }
+    assert_eq(wtm_armed_count(), 40u32);
+
+    // First poll returns 32 timers and leaves 8 still armed with next_deadline <= now.
+    var batch = empty_batch();
+    wtm_poll_due(t0 + 1000000u64, inout batch);
+    assert_eq(batch.count, 32u32);
+    assert(batch.has_next);
+    assert_eq(batch.next_deadline_ns, t0 + 1000000u64);
+    assert_eq(wtm_armed_count(), 8u32);
+
+    // Second poll drains the remaining 8 timers.
+    wtm_poll_due(t0 + 1000000u64, inout batch);
+    assert_eq(batch.count, 8u32);
+    assert(!batch.has_next);
+    assert_eq(wtm_armed_count(), 0u32);
+}
+
+@test
+@max_stack(4096)
+fn threadpool_work_lifecycle_cancel_and_deferred_close() can(LockLevel <= 4, Panic) {
+    wtm_reset_all();
+
+    // Null pfn is rejected.
+    assert_eq(wtp_work_create(0u64, 0x1234u64), 0u64);
+
+    let work = wtp_work_create(0x1111u64, 0x2222u64);
+    assert(work >= WST_POOL_HANDLE_BASE);
+    assert(!wtp_work_is_busy(work));
+
+    // Submit 3 items.
+    assert(wtp_work_submit(work));
+    assert(wtp_work_submit(work));
+    assert(wtp_work_submit(work));
+    assert(wtp_work_is_busy(work));
+
+    // Claim 1 item -> pending=2, active=1.
+    let job = wtp_work_claim(work);
+    assert(job.found);
+    assert_eq(job.pfn, 0x1111u64);
+    assert_eq(job.ctx, 0x2222u64);
+    assert(wtp_work_is_busy(work));
+
+    // Cancel pending clears remaining 2 queued items, while active=1 keeps it busy.
+    wtp_work_cancel_pending(work);
+    assert(wtp_work_is_busy(work));
+    assert(!wtp_work_claim(work).found);
+
+    // Close while active=1 defers retirement and rejects new submits.
+    wtp_work_close(work);
+    assert(wtp_work_is_busy(work));
+    assert(!wtp_work_submit(work));
+
+    // Finishing the active callback retires the lease immediately.
+    wtp_work_finish(work);
+    assert(!wtp_work_is_busy(work));
+    assert(!wtp_work_claim(work).found);
+
+    // Orphan finish after reset is a safe no-op.
+    let orphan = wtp_work_create(0x8888u64, 0u64);
+    assert(wtp_work_submit(orphan));
+    assert(wtp_work_claim(orphan).found);
+    wtm_reset_all();
+    wtp_work_finish(orphan);
+    assert(!wtp_work_is_busy(orphan));
+}
+
+@test
+@max_stack(4096)
+fn threadpool_timer_arm_fire_cancel_and_deferred_close() can(LockLevel <= 4, Panic) {
+    wtm_reset_all();
+
+    assert_eq(wtp_timer_create(0u64, 0x4000u64), 0u64);
+    let timer = wtp_timer_create(0x3000u64, 0x4000u64);
+    assert(timer >= WST_POOL_HANDLE_BASE);
+    assert(!wtp_timer_is_set(timer));
+
+    let t0 = 50000000u64;
+    let ft0 = 134118720000000000u64;
+
+    // Arm for +10s with 50ms period: stays armed, does not fire yet.
+    let j0 = wtp_timer_set(timer, t0, ft0, true, -100000000i64, 50u32, 0u32);
+    assert(!j0.found);
+    assert(wtp_timer_is_set(timer));
+
+    var has_dl = false;
+    var dl = 0u64;
+    var active = 99u32;
+    assert(wtp_timer_state(timer, inout has_dl, inout dl, inout active));
+    assert(has_dl);
+    assert_eq(dl, t0 + 10000000000u64);
+    assert_eq(active, 0u32);
+
+    // Disarm with has_due = false.
+    let j1 = wtp_timer_set(timer, t0, ft0, false, 0i64, 0u32, 0u32);
+    assert(!j1.found);
+    assert(!wtp_timer_is_set(timer));
+
+    // Re-arm and cancel.
+    let j2 = wtp_timer_set(timer, t0, ft0, true, -100000i64, 0u32, 0u32);
+    assert(!j2.found);
+    assert(wtp_timer_is_set(timer));
+    wtp_timer_cancel(timer);
+    assert(!wtp_timer_is_set(timer));
+
+    // Immediate fire on due=0 with period 20ms: returns job, increments active, advances deadline.
+    let j3 = wtp_timer_set(timer, t0, ft0, true, 0i64, 20u32, 5u32);
+    assert(j3.found);
+    assert_eq(j3.pfn, 0x3000u64);
+    assert_eq(j3.ctx, 0x4000u64);
+    assert(wtp_timer_is_set(timer));
+    assert(wtp_timer_state(timer, inout has_dl, inout dl, inout active));
+    assert(has_dl);
+    assert_eq(dl, t0 + 20000000u64);
+    assert_eq(active, 1u32);
+
+    // try_fire before deadline does not fire; at +50ms catches up past +50ms to +60ms.
+    assert(!wtp_timer_try_fire(timer, t0 + 19000000u64).found);
+    let j4 = wtp_timer_try_fire(timer, t0 + 50000000u64);
+    assert(j4.found);
+    assert(wtp_timer_state(timer, inout has_dl, inout dl, inout active));
+    assert_eq(dl, t0 + 60000000u64);
+    assert_eq(active, 2u32);
+
+    // Close while active=2 defers retirement and disarms.
+    wtp_timer_close(timer);
+    assert(!wtp_timer_is_set(timer));
+    assert(wtp_timer_state(timer, inout has_dl, inout dl, inout active));
+    assert(!has_dl);
+    assert_eq(active, 2u32);
+    assert(!wtp_timer_try_fire(timer, t0 + 100000000u64).found);
+
+    // Finish both active callbacks -> retired on final finish.
+    wtp_timer_finish(timer);
+    assert(wtp_timer_state(timer, inout has_dl, inout dl, inout active));
+    assert_eq(active, 1u32);
+    wtp_timer_finish(timer);
+    assert(!wtp_timer_state(timer, inout has_dl, inout dl, inout active));
+}
+
+@test
+@max_stack(4096)
+fn threadpool_wait_generation_mismatch_cancel_and_deferred_close() can(LockLevel <= 4, Panic) {
+    wtm_reset_all();
+
+    assert_eq(wtp_wait_create(0u64, 0x6666u64), 0u64);
+    let wait = wtp_wait_create(0x5555u64, 0x6666u64);
+    assert(wait >= WST_POOL_HANDLE_BASE);
+    assert(!wtp_wait_is_busy(wait));
+    assert(!wtp_wait_probe(wait).armed);
+
+    let t0 = 2000000u64;
+    let ft0 = 134118720000000000u64;
+
+    // Arm with handle and relative timeout.
+    assert(wtp_wait_set(wait, 0x7777u64, true, t0, ft0, -50000i64));
+    assert(wtp_wait_is_busy(wait));
+    let p1 = wtp_wait_probe(wait);
+    assert(p1.armed);
+    assert_eq(p1.handle, 0x7777u64);
+    assert(p1.has_deadline);
+    assert_eq(p1.deadline_ns, t0 + 5000000u64);
+    assert_eq(p1.generation, 1u64);
+
+    // Re-arm bumps generation; stale generation claim must fail.
+    assert(wtp_wait_set(wait, 0x8888u64, false, t0, ft0, 0i64));
+    let p2 = wtp_wait_probe(wait);
+    assert(p2.armed);
+    assert_eq(p2.handle, 0x8888u64);
+    assert(!p2.has_deadline);
+    assert_eq(p2.generation, 2u64);
+    assert(!wtp_wait_claim(wait, p1.generation).found);
+
+    // Disarm with handle == 0 returns false and clears state.
+    assert(!wtp_wait_set(wait, 0u64, false, t0, ft0, 0i64));
+    assert(!wtp_wait_probe(wait).armed);
+    assert(!wtp_wait_is_busy(wait));
+
+    // Re-arm, claim with matching generation -> armed becomes false, active becomes 1.
+    assert(wtp_wait_set(wait, 0x9999u64, false, t0, ft0, 0i64));
+    let p3 = wtp_wait_probe(wait);
+    assert(p3.armed);
+    let claimed = wtp_wait_claim(wait, p3.generation);
+    assert(claimed.found);
+    assert_eq(claimed.pfn, 0x5555u64);
+    assert_eq(claimed.ctx, 0x6666u64);
+    // Double claim fails because armed is now false.
+    assert(!wtp_wait_claim(wait, p3.generation).found);
+    assert(wtp_wait_is_busy(wait));
+
+    // Close while active=1 defers retirement until finish.
+    wtp_wait_close(wait);
+    assert(wtp_wait_is_busy(wait));
+    assert(!wtp_wait_set(wait, 0x1234u64, false, t0, ft0, 0i64));
+    wtp_wait_finish(wait);
+    assert(!wtp_wait_is_busy(wait));
+
+    // Cancel disarms and increments generation.
+    let wait2 = wtp_wait_create(0xaaaau64, 0xbbbbu64);
+    assert(wtp_wait_set(wait2, 0x1010u64, false, t0, ft0, 0i64));
+    let p4 = wtp_wait_probe(wait2);
+    wtp_wait_cancel(wait2);
+    assert(!wtp_wait_probe(wait2).armed);
+    assert(!wtp_wait_claim(wait2, p4.generation).found);
+    wtp_wait_close(wait2);
+}
+
+@test
+@max_stack(4096)
+fn table_capacity_and_reset_all() can(LockLevel <= 4, Panic) {
+    wtm_reset_all();
+    for i in 0usize..WST_MAX_WAITABLE_TIMERS {
+        assert(wtm_register(0x10000u64 + i as u64, false));
+    }
+    assert(!wtm_register(0x99999u64, false));
+
+    for i in 0usize..WST_MAX_POOL_WORK {
+        assert(wtp_work_create(0x1000u64, i as u64) >= WST_POOL_HANDLE_BASE);
+    }
+    assert_eq(wtp_work_create(0x1000u64, 0u64), 0u64);
+
+    for i in 0usize..WST_MAX_POOL_TIMERS {
+        assert(wtp_timer_create(0x2000u64, i as u64) >= WST_POOL_HANDLE_BASE);
+    }
+    assert_eq(wtp_timer_create(0x2000u64, 0u64), 0u64);
+
+    for i in 0usize..WST_MAX_POOL_WAITS {
+        assert(wtp_wait_create(0x3000u64, i as u64) >= WST_POOL_HANDLE_BASE);
+    }
+    assert_eq(wtp_wait_create(0x3000u64, 0u64), 0u64);
+
+    wtm_reset_all();
+    assert_eq(wtm_armed_count(), 0u32);
+    assert(wtm_register(0x10000u64, true));
+    assert(wtp_work_create(0x1000u64, 1u64) >= WST_POOL_HANDLE_BASE);
+    assert(wtp_timer_create(0x2000u64, 2u64) >= WST_POOL_HANDLE_BASE);
+    assert(wtp_wait_create(0x3000u64, 3u64) >= WST_POOL_HANDLE_BASE);
+}
+
+static WORK_CLAIMED: AtomicU32 = AtomicU32.new(0u32);
+static WAIT_WINS: AtomicU32 = AtomicU32.new(0u32);
+static TIMER_FIRES: AtomicU32 = AtomicU32.new(0u32);
+
+struct WorkArg { id: u64 }
+struct WaitArg { id: u64, gen: u64 }
+struct PollArg { now_ns: u64 }
+
+@max_stack(4096)
+fn work_racer(own arg: WorkArg) can(LockLevel <= 2) {
+    var i = 0u32;
+    while i < 64u32 {
+        let j = wtp_work_claim(arg.id);
+        if j.found {
+            let _ = WORK_CLAIMED.fetch_add(1u32, Ordering.AcqRel);
+            wtp_work_finish(arg.id);
+        }
+        i += 1u32;
+    }
+}
+
+@max_stack(4096)
+fn wait_racer(own arg: WaitArg) can(LockLevel <= 4) {
+    let j = wtp_wait_claim(arg.id, arg.gen);
+    if j.found {
+        let _ = WAIT_WINS.fetch_add(1u32, Ordering.AcqRel);
+        wtp_wait_finish(arg.id);
+    }
+}
+
+@max_stack(4096)
+fn timer_poller(own arg: PollArg) can(LockLevel <= 1) {
+    var batch = empty_batch();
+    var round = 0u32;
+    while round < 4u32 {
+        wtm_poll_due(arg.now_ns, inout batch);
+        if batch.count > 0u32 {
+            let _ = TIMER_FIRES.fetch_add(batch.count, Ordering.AcqRel);
+        }
+        round += 1u32;
+    }
+}
+
+@test
+@max_stack(4096)
+fn concurrent_work_wait_and_timer_claims() can(LockLevel <= 4, Panic, Alloc, Block) {
+    wtm_reset_all();
+    WORK_CLAIMED.store(0u32, Ordering.Release);
+    WAIT_WINS.store(0u32, Ordering.Release);
+    TIMER_FIRES.store(0u32, Ordering.Release);
+
+    // 1. Concurrent work claims: submit 60 items, 4 threads race to claim and finish.
+    let work = wtp_work_create(0x4444u64, 0x5555u64);
+    for _ in 0u32..60u32 {
+        assert(wtp_work_submit(work));
+    }
+    var g1 = ThreadGroup.new();
+    for _ in 0u32..4u32 {
+        match g1.start::[WorkArg](WorkArg { id: work }, work_racer) {
+            Ok(_) => {},
+            Err(_) => panic("work thread start failed"),
+        }
+    }
+    assert((move g1).join_all() == Ok(()));
+    assert_eq(WORK_CLAIMED.load(Ordering.Acquire), 60u32);
+    assert(!wtp_work_is_busy(work));
+
+    // 2. Concurrent wait claim with same generation: exactly 1 of 4 threads wins.
+    let wait = wtp_wait_create(0x6666u64, 0x7777u64);
+    assert(wtp_wait_set(wait, 0x9001u64, false, 1000u64, 1000u64, 0i64));
+    let probe = wtp_wait_probe(wait);
+    assert(probe.armed);
+    var g2 = ThreadGroup.new();
+    for _ in 0u32..4u32 {
+        match g2.start::[WaitArg](WaitArg { id: wait, gen: probe.generation }, wait_racer) {
+            Ok(_) => {},
+            Err(_) => panic("wait thread start failed"),
+        }
+    }
+    assert((move g2).join_all() == Ok(()));
+    assert_eq(WAIT_WINS.load(Ordering.Acquire), 1u32);
+    assert(!wtp_wait_is_busy(wait));
+
+    // 3. Concurrent waitable timer polling: 48 one-shot timers all due, 4 pollers -> total 48 fires.
+    let t0 = 5000u64;
+    for i in 0usize..48usize {
+        let h = 0x8000u64 + i as u64;
+        assert(wtm_register(h, false));
+        let r = wtm_arm(h, t0, 100000u64, -1000i64, 0i32, 0u64, 0u64);
+        assert_eq(r.error, ERROR_SUCCESS);
+    }
+    assert_eq(wtm_armed_count(), 48u32);
+    var g3 = ThreadGroup.new();
+    for _ in 0u32..4u32 {
+        match g3.start::[PollArg](PollArg { now_ns: t0 + 200000u64 }, timer_poller) {
+            Ok(_) => {},
+            Err(_) => panic("timer thread start failed"),
+        }
+    }
+    assert((move g3).join_all() == Ok(()));
+    assert_eq(TIMER_FIRES.load(Ordering.Acquire), 48u32);
+    assert_eq(wtm_armed_count(), 0u32);
+}

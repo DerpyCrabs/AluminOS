@@ -1,0 +1,8 @@
+import user_objects.{ HandleLease };
+
+// DL3102
+@max_stack(4096)
+fn double_move_handle(own h: HandleLease, consume: fn(own HandleLease)) {
+    consume(move h);
+    consume(move h);
+}
