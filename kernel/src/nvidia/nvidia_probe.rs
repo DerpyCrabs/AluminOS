@@ -3,6 +3,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 use aluminos_pci::Function;
 #[cfg(not(test))]
+#[path="nvidia_channel.rs"]
+mod channel;
+#[cfg(not(test))]
+use channel::{Key,Ledger};
+#[cfg(not(test))]
 #[path="nvidia_retained_shutdown.rs"]
 mod retained_shutdown;
 #[cfg(not(test))]
@@ -936,6 +941,10 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             client,device_handle,subdevice_handle,vaspace_handle,memory_extent.0+65536,&targets)?;
         copy.verify_every_upload = launch.diagnostic == crate::browser_diagnostics::Diagnostic::NvidiaRetained;
         copy.initialize_scanouts()?;
+        // Reserve the first pitch surfaces before the interlocked modeset.
+        for ((_,window,_),(_,extents)) in windows.iter().zip(&targets) {
+            copy.ledger.pin(*window,Key::Pitch(extents[0].0))?;
+        }
         Some(copy)
     } else {None};
     // Establish window ownership while the armed windows are still disabled,
@@ -1077,7 +1086,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         current:0,serial:0,stamp:presentations[i][0],failed:false,pending:None,direct_current:None,direct_pending:None,staging,
                         _handles:(channel,context,memory)});
                 }
-                let copy=retained_copy.take().ok_or(HostError::Invalid)?;
+                let mut copy=retained_copy.take().ok_or(HostError::Invalid)?;
+                for output in &retained_outputs {copy.ledger.acknowledge(output.window)?;}
                 let mut backing=alloc::vec![image,flush_page,gsp_image,loader_image,signature_image,
                     metadata_image,args_image,load_image,ucodes_image,monitor,rm_image];
                 let mut display_table=alloc::vec![0;crate::nvidia_display::INSTANCE_BYTES];
@@ -1125,7 +1135,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         let mut output=ScanoutDisplay {
                             commands,notifier:&mut display_notifier,surface,extents,
                             contexts:[0xc2000000+*window,0xc2000000+*window+256],
-                            notify_context,window:*window,current:1,serial:0,stamp:previous,failed:false,pending:None,copy:None,
+                            notify_context,window:*window,current:1,serial:0,stamp:previous,failed:false,pending:None,copy:None,render:None,direct_images:&[],
                             staging:alloc::vec![0;surface.bytes],
                         };
                         let mut frame=aluminos_scene::Frame::new_with_format(surface.width,surface.height,
@@ -1397,8 +1407,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         // Cross the 512-entry GPFIFO wrap without recreating the
                         // channel. Admission rejects reuse while a batch is live.
                         for _ in 0..514 {
-                            channel.begin_completion()?;
-                            if channel.begin_completion().is_ok() {return Err(HostError::Invalid.into());}
+                            channel.begin_completion(None)?;
+                            if channel.begin_completion(None).is_ok() {return Err(HostError::Invalid.into());}
                             while !channel.poll()? {core::hint::spin_loop();}
                         }
                         if channel.completed()!=514 || channel.poll().is_ok() {return Err(HostError::Invalid.into());}
@@ -2285,10 +2295,13 @@ struct ScanoutDisplay<'a,'b,'d,'h,'p> {
     pending:Option<PendingScanout>,
     staging:alloc::vec::Vec<u8>,
     copy:Option<&'a mut RetainedCopy>,
+    render:Option<&'a mut retained_render::Render>,
+    direct_images:&'a [direct_scanout::Image],
 }
 #[cfg(not(test))]
 enum PendingScanout {
     Copy {next:usize},
+    Producer {gr:Option<u32>,video:Option<u32>,next:usize,tiled:Option<(crate::nvidia_display::BlockLinearSurface,u32)>,mode:crate::nvidia_display::PresentMode},
     Flip {next:usize,offset:u32,begun:bool,mode:crate::nvidia_display::PresentMode,completion:crate::nvidia_ce::ValueCompletion},
 }
 #[cfg(not(test))]
@@ -2332,6 +2345,26 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
     }
     fn submit_surface_mode(&mut self,next:usize,tiled:Option<(crate::nvidia_display::BlockLinearSurface,u32)>,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
         use aluminos_acpi::host::Host;
+        self.failed=true;
+        if let Some(copy)=self.copy.as_deref_mut() {
+            let key=match tiled {
+                Some((_,context))=>Key::Bo(self.direct_images.iter().find(|i|i.context==context)
+                    .ok_or(aluminos_acpi::host::HostError::Invalid)?.memory),
+                None=>Key::Pitch(self.extents[next].0),
+            };
+            // A later stream can conservatively hold this backing even after
+            // the SDK reports engine readiness. Never spin in a masked callback.
+            if let Err(error)=copy.ledger.pin(self.window,key) {
+                let Some(render)=self.render.as_ref() else {return Err(error);};
+                let gr=render.channel.pending_serial();
+                let video=render.video.as_ref().and_then(video_channel::VideoQueue::pending_serial);
+                if gr.is_none() && video.is_none() {return Err(error);}
+                copy.ledger.defer(self.window,key)?;
+                self.pending=Some(PendingScanout::Producer {gr,video,next,tiled,mode});
+                self.failed=false;
+                return Ok(());
+            }
+        }
         if let Some(copy)=self.copy.as_deref() {
             for (i,ns) in copy.timings.iter().enumerate() {self.observe(30+i as u64,*ns);}
         }
@@ -2363,6 +2396,18 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
                 } else {self.pending=Some(PendingScanout::Copy {next});self.failed=false;}
                 Ok(false)
             },
+            PendingScanout::Producer {gr,video,next,tiled,mode}=>{
+                let render=self.render.as_deref_mut().ok_or(HostError::Invalid)?;
+                let copy=self.copy.as_deref_mut().ok_or(HostError::Invalid)?;
+                let ready=if let Some(serial)=gr {
+                    render.channel.poll_serial(serial)?
+                }else if render.video.as_ref().and_then(video_channel::VideoQueue::pending_serial)==video {
+                    RetainedDisplay::observe_video(copy,render)?
+                }else{true};
+                if ready {self.submit_surface_mode(next,tiled,mode)?;}
+                else {self.pending=Some(PendingScanout::Producer {gr,video,next,tiled,mode});self.failed=false;}
+                Ok(false)
+            },
             PendingScanout::Flip {next,offset,mut begun,mode,mut completion}=>{
                 if !begun {
                     let value=crate::nvidia_display::presentation_progress_mode(
@@ -2378,7 +2423,10 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
                     self.pending=Some(PendingScanout::Flip {next,offset,begun,mode,completion});self.failed=false;return Ok(false);
                 }
                 let stamp=stamp.ok_or(HostError::Internal)?;
-                if let Some(copy)=self.copy.as_deref_mut() {copy.irq.acknowledge_display(self.commands.device,self.window)?;}
+                if let Some(copy)=self.copy.as_deref_mut() {
+                    copy.irq.acknowledge_display(self.commands.device,self.window)?;
+                    copy.ledger.acknowledge(self.window)?;
+                }
                 self.observe(29,stamp);
                 self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
                 Ok(true)
@@ -2549,6 +2597,7 @@ impl RetainedOutputIrq {
 }
 #[cfg(not(test))]
 struct RetainedCopy {
+    ledger:Ledger,
     verify_every_upload: bool,
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
@@ -2662,7 +2711,11 @@ impl RetainedCopy {
             Error::DisplayIrqTable {count,entry,categories}
         })?;
         let irq=RetainedOutputIrq::prepare(device,domain,vector,display_vector)?;
-        Ok(Self {verify_every_upload:false,device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,rm_handles:[group,context,channel,copy],
+        let mut ledger=Ledger::open()?;
+        ledger.import(Key::Input)?;
+        ledger.import(Key::Readback)?;
+        for &(_,extent,_) in &scanouts {ledger.import(Key::Pitch(extent.0))?;}
+        Ok(Self {ledger,verify_every_upload:false,device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,rm_handles:[group,context,channel,copy],
             instance,token,class_engine,put:0,serial:0,failed:false,verified:0,timings:[0;4],pending:None,surface,scanouts})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
@@ -2707,6 +2760,8 @@ impl RetainedCopy {
             || bytes==0 || limit>1<<37 || physical.checked_add(bytes).is_none_or(|end|end>limit) {
             return Err(HostError::Invalid.into());
         }
+        let key=Key::Scratch(physical);
+        self.ledger.import(key)?;
         let mut offset=0;
         while offset<bytes {
             let start=self.host.now_ns();
@@ -2716,7 +2771,7 @@ impl RetainedCopy {
             let mut words=[0u32;19];
             words[..13].copy_from_slice(&ce::scrub_physical(self.class_engine,0,physical+offset,chunk).map_err(|_|HostError::Invalid)?);
             words[13..].copy_from_slice(&ce::release(self.class_engine,0,Self::FENCE,serial).map_err(|_|HostError::Invalid)?[2..]);
-            self.submit_words(&words,start,serial,false,0)?;
+            self.submit_words(&words,start,serial,false,0,key)?;
             while !self.poll_upload()? {core::hint::spin_loop();}
             offset+=chunk;
         }
@@ -2743,17 +2798,26 @@ impl RetainedCopy {
             words[17..].copy_from_slice(&copy[2..]);
         }
         let words=&words[..if verify {32}else{17}];
-        self.submit_words(words,start,serial,verify,surface.pitch as usize*surface.height as usize)
+        self.submit_words(words,start,serial,verify,surface.pitch as usize*surface.height as usize,Key::Pitch(extent.0))
     }
     // Sole command publication path for virtual uploads and physical scratch
     // initialization. Errors retain backing in the poisoned owner; completion
     // requires both the matching SYS fence and an empty GPFIFO.
-    fn submit_words(&mut self,words:&[u32],start:u64,serial:u32,verify:bool,bytes:usize)->Result<(),Error> {
+    fn submit_words(&mut self,words:&[u32],start:u64,serial:u32,verify:bool,bytes:usize,target:Key)->Result<(),Error> {
+        let result=self.publish_words(words,start,serial,verify,bytes,target);
+        if result.is_err() {channel::fault(self.ledger.epoch,channel::COPY);}
+        result
+    }
+    fn publish_words(&mut self,words:&[u32],start:u64,serial:u32,verify:bool,bytes:usize,target:Key)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         use crate::nvidia_ce as ce;
         if self.pending.is_some() || words.is_empty() || words.len()>1024 {return Err(HostError::Invalid.into());}
         if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
         let entry=ce::entry(ce::PUSH,words.len()).map_err(|_|HostError::Invalid)?;
+        let mut batch=self.ledger.reserve(channel::COPY,self.put,1,serial,0,words.len()*4)?;
+        self.ledger.attach(&batch,target)?;
+        if matches!(target,Key::Pitch(_)) {self.ledger.attach(&batch,Key::Input)?;}
+        if verify {self.ledger.attach(&batch,Key::Readback)?;}
         for (base,values) in [(0,words),(4096+self.put as usize*8,&entry[..]),(8192,&[0u32][..])] {
             for (i,&word) in values.iter().enumerate() {
                 // SAFETY: previous transfer completed; the ring is empty and
@@ -2761,15 +2825,22 @@ impl RetainedCopy {
                 unsafe {self.commands.write_u16(base+i*4,word as u16).map_err(|_|HostError::Denied)?;self.commands.write_u16(base+i*4+2,(word>>16) as u16).map_err(|_|HostError::Denied)?;}
             }
         }
-        self.commands.before_doorbell();let next=(self.put+1)%512;
+        self.commands.before_doorbell();let next=batch.next;
+        batch.commit()?;
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,self.token)?;drop(doorbell);
         let submitted=self.host.now_ns();
         self.pending=Some(PendingCopy {start,submitted,fenced:None,next,serial,verify,bytes,
             completion:ce::ValueCompletion::new(serial,submitted,2_000_000_000,10_000_000)});
+        batch.published();
         self.failed=false;Ok(())
     }
     fn poll_upload(&mut self)->Result<bool,Error> {
+        let result=self.observe_upload();
+        if result.is_err() && self.failed {channel::fault(self.ledger.epoch,channel::COPY);}
+        result
+    }
+    fn observe_upload(&mut self)->Result<bool,Error> {
         use aluminos_acpi::host::{Host,HostError};
         if self.failed {return Err(HostError::Denied.into());}
         let Some(mut pending)=self.pending.take() else {return Err(HostError::Invalid.into());};
@@ -2807,6 +2878,7 @@ impl RetainedCopy {
         let end=self.host.now_ns();
         let elapsed=|later:u64,earlier:u64|later.checked_sub(earlier).ok_or(HostError::Internal);
         self.timings=[elapsed(submitted,start)?,elapsed(fenced,submitted)?,elapsed(drained,fenced)?,elapsed(end,drained)?];
+        channel::complete(self.ledger.epoch,channel::COPY,serial,get)?;
         self.put=next;self.serial=serial;self.failed=false;Ok(true)
     }
 
@@ -2982,11 +3054,13 @@ impl RetainedDisplay {
         let mut view=ScanoutDisplay {commands:&mut output.commands,notifier:&mut self.notifier,
             surface:output.surface,extents:output.extents,contexts:output.contexts,
             notify_context:self.notify_context,window:output.window,current:output.current,
-            serial:output.serial,stamp:output.stamp,failed:output.failed,pending:output.pending.take(),copy:Some(&mut self.copy),staging:core::mem::take(&mut output.staging)};
+            serial:output.serial,stamp:output.stamp,failed:output.failed,pending:output.pending.take(),copy:Some(&mut self.copy),
+            render:self.render.as_mut(),direct_images:&self.direct_images,staging:core::mem::take(&mut output.staging)};
         output.failed=true;
         let result=run(&mut view);
         output.current=view.current;output.serial=view.serial;output.stamp=view.stamp;
         output.failed=view.failed;output.pending=view.pending;output.staging=view.staging;
+        if output.failed {let _=self.copy.ledger.stop();}
         result
     }
 }

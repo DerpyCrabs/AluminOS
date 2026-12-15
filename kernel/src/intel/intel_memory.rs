@@ -22,7 +22,15 @@ const SLPC_GGTT: u32 = 0x0220_0000;
 const MEDIA_CT: u64 = 0x0e00_0000;
 const MEDIA_LOG: u64 = 0x0d00_0000;
 
+#[path="intel_leases.rs"]
+mod leases;
+use alloc::sync::Arc;
+use leases::{RCS,VCS};
+pub(crate) use leases::{Ledger,Flip};
+
 pub struct Memory {
+    ledger:Arc<Ledger>,
+    boot_va:Option<crate::derpl_bridge::ImVa>,
     pub pci_id: u16,
     pub domain: &'static dma::Domain<'static,'static>,
     scanout: Option<Scanout>,
@@ -395,6 +403,17 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         let ppgtt_staging=allocate_cpu(8192)?;
         let mut cpu=allocate_cpu(8192)?;
         let root=cpu.address().get();
+        let ledger=Arc::new(Ledger::open(geometry.address_bytes(),||{
+            // The PCI claim performed FLR. Before draining a previous epoch,
+            // recheck bus mastering and every available primary plane.
+            let fenced=matches!(device.config_read(4,Width::U16),Ok(command) if command&4==0);
+            let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
+            let blank=bus.read(0x51000).is_ok_and(|dfsm|dfsm!=u32::MAX &&
+                display_timing::Pipe::available(dfsm).all(|pipe|
+                    matches!(bus.read(0x70180+pipe.offset()),Ok(v) if v&(1<<31)==0)));
+            (fenced,blank)
+        })?);
+        let boot_va=Some(ledger.claim(1,1,0x100000,3*ggtt::PAGE).ok_or(HostError::NoMemory)?);
         crate::intel_ppgtt::build(cpu.as_bytes_mut(),root,&[
             crate::intel_ppgtt::Mapping{gpu:0x100000,dma:completion.address().get(),bytes:4096,writable:true,pat:3},
             crate::intel_ppgtt::Mapping{gpu:0x101000,dma:batch.address().get(),bytes:4096,writable:false,pat:3},
@@ -440,7 +459,7 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         let mut parameters=boot::parameters(boot::ADS_BASE,size,boot::LOG_BASE,
             pci_id, pci_revision).map_err(Error::Boot)?;
         parameters[2] |= 1 << 2; // Graphics GuC owns GT frequency selection.
-        Ok(Memory{pci_id,slpc_range_mhz:(0,0),slpc,domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
+        Ok(Memory{ledger,boot_va,pci_id,slpc_range_mhz:(0,0),slpc,domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
             frames,ppgtt_staging,ppgtt,pml5,completion,alternate,fence,context,ring,batch,lrca,golden,hwsp,ppgtt_updates:crate::intel_ppgtt::Updates::default(),rcs_queue:crate::intel_rcs::Queue::default(),rcs_attempted:false,rcs_registered:false,scheduled:false,render_lost:false,retirement_attempted:false,owner_disabled:None,ct,ct_started:false,ct_queue:None,ggtt_pending_reads:0,geometry})
     };
     let mut memory=run()?;
@@ -486,6 +505,11 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             ggtt::Mapping{gpu:crate::intel_lrc::RING_GGTT,dma:memory.ring.address().get(),bytes:memory.ring.len() as u64,pat:3},
             ggtt::Mapping{gpu:boot::GOLDEN_RCS,dma:memory.golden.address().get(),bytes:memory.golden.len() as u64,pat:2},
         ];
+        for mapping in &mappings {
+            // Owner zero reserves permanent boot translations until FLR.
+            memory.ledger.claim(0,0,mapping.gpu,mapping.bytes)
+                .ok_or(gt::Error::Io(Fault::Layout(ggtt::Error::Overlap)))?;
+        }
         ggtt::install_boot(bus,memory.geometry,memory.scratch.address().get(),2,&mappings)
             .map_err(|error|gt::Error::Io(match error {
                 ggtt::InstallError::Io(error)=>error,
@@ -587,11 +611,14 @@ pub fn boot_media(memory:&mut Memory, device:&'static crate::pci_device::Device<
     gt::with_forcewake(&mut MediaRegisters(&mut registers), |bus| gt::start_vcs0_for(bus, VCS_HWSP, pci_id))
         .map_err(Error::Wake)?;
     drop(registers);
-    memory.media_queue = Some(crate::intel_guc_ct::Queue::registered());
+    memory.media_queue = Some(crate::intel_guc_ct::Queue::open(1));
     // One dispatch supplies the saved context used by later video clients.
     // Only the explicit diagnostic exercises resubmission here.
     for _ in 0..if qualify_resume { 2 } else { 1 } {
-        execute_vcs(memory, device, host, 0x101000 + VCS_BATCH_OFFSET as u64)?;
+        let fence=memory.ledger.submit(VCS,[]).ok_or(HostError::NoMemory)?;
+        execute_vcs(memory, device, host, 0x101000 + VCS_BATCH_OFFSET as u64)
+            .inspect_err(|_|memory.ledger.poison())?;
+        memory.ledger.advance(VCS,fence)?;
         // SAFETY: the retired batch wrote this aligned word in the coherent completion page.
         let result = unsafe { memory.completion.read_u32(VCS_RESULT_OFFSET) }.map_err(Error::Mapping)?;
         if result != VCS_RESULT { return Err(Error::MediaBatch { result }); }
@@ -1169,6 +1196,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 irq_event:None,
                 first:index==0,resume:true,held_wake:None,records:None};
             let value=0x51c0ffee+index as u64;
+            let fence=memory.ledger.submit(RCS,[]).ok_or(HostError::NoMemory)?;
             let result=memory.rcs_queue.execute(&mut io,0x101000+index as u64*64,0x07400000,value);
             let completed=match result {
                 Ok(receipt)=>receipt,
@@ -1178,6 +1206,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 },
                 Err(crate::intel_rcs::Error::Protocol(error))=>return Err(Error::Rcs(error)),
             };
+            memory.ledger.advance(RCS,fence)?;
             let target=if index==1{&memory.alternate}else{&memory.completion};
             // SAFETY: queue proved cache retirement, fence and RCS interrupt.
             let batch_value=unsafe{target.read_u32(8)}.map_err(Error::Mapping)?;
@@ -1205,11 +1234,13 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 irq_event:None,
                 first:false,resume:false,held_wake:None,records:None};
             let sequence=(1u64<<32)+index+1;
+            let fence=memory.ledger.submit(RCS,[]).ok_or(HostError::NoMemory)?;
             let receipt=memory.rcs_queue.execute(&mut io,0x101080,0x07400000,sequence)
                 .map_err(|error|match error {
                     crate::intel_rcs::Error::Io(error)=>error,
                     crate::intel_rcs::Error::Protocol(error)=>Error::Rcs(error),
                 })?;
+            memory.ledger.advance(RCS,fence)?;
             if receipt.tail<stream.tail{stream.wraps+=1;}
             stream.count+=1;stream.sequence=receipt.sequence;stream.tail=receipt.tail;
             // SAFETY: exact GPU fence/IRQ retired this batch and its caches.
@@ -1224,12 +1255,15 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 irq_event:None,
                 first:false,resume:false,held_wake:None,records:None};
             let first=stream.sequence+1;
+            // One terminal IRQ retires this pair of immutable batches.
+            let fence=memory.ledger.submit(RCS,[]).ok_or(HostError::NoMemory)?;
             memory.rcs_queue.submit_prefix(&mut io,0x101000,0x07400040,first)
                 .and_then(|()|memory.rcs_queue.execute(&mut io,0x101080,0x07400000,first+1))
                 .map_err(|error|match error {
                     crate::intel_rcs::Error::Io(error)=>error,
                     crate::intel_rcs::Error::Protocol(error)=>Error::Rcs(error),
                 })?;
+            memory.ledger.advance(RCS,fence)?;
             // SAFETY: both immutable GPU batches retired before the final IRQ.
             if unsafe{memory.fence.read_u64(64)}.map_err(Error::Mapping)?!=first ||
                 unsafe{memory.completion.read_u32(8)}.map_err(Error::Mapping)?!=0xba7c0003 {
@@ -1244,7 +1278,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
     })();
     let masked=crate::intel_irq::mask(&mut bus).map_err(Error::Irq);
     let disabled=device.disable_msi(route).map_err(Error::Io);
-    let result=execution?;masked?;disabled?;Ok(result)
+    let result=execution.inspect_err(|_|memory.ledger.poison())?;masked?;disabled?;Ok(result)
 }
 
 fn completion_snapshot(memory:&Memory,bus:&mut Registers<'_>,value:u32,low:u32,high:u32,batch_value:u32)->Result<Error,Error>{
@@ -1384,6 +1418,11 @@ pub fn retire_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<'
         }).map_err(Error::Wake)?.map_err(Error::Ct)?;
     }
     memory.rcs_registered=false;
+    // Both contexts are gone. GuC still owns the CT rings and the GGTT,
+    // so freeze admission now and defer cancellation/reuse to a fresh FLR.
+    if let Some(q)=memory.ct_queue.as_mut(){q.quarantine();}
+    if let Some(q)=memory.media_queue.as_mut(){q.quarantine();}
+    memory.ledger.poison();
     Ok(replies)
 }
 
@@ -1446,7 +1485,7 @@ impl DisplayPortSink {
     /// Both buffers stay bound while changing refresh at the same resolution.
     /// The compositor supplies the GGTT address of its last presented buffer.
     pub(crate) fn select_refresh(&mut self, device: &'static crate::pci_device::Device<'static>,
-        host: &'static crate::acpi_host::BootstrapHost, index: usize, address: u32)
+        host: &'static crate::acpi_host::BootstrapHost, index: usize, address: u32, ledger:&Ledger)
         -> Result<(), crate::intel_dp_aux::TrainFault<Fault>> {
         use crate::intel_dp_aux::TrainFault;
         let previous = self.modes[self.selected];
@@ -1455,6 +1494,9 @@ impl DisplayPortSink {
             || address == 0 || address & 4095 != 0 { return Err(TrainFault::Configuration); }
         let connection = self.connection.as_mut().filter(|c| c.stream_running()).ok_or(TrainFault::Configuration)?;
         if index == self.selected { return Ok(()); }
+        // Both the requested mode and rollback latch the same retained BO.
+        let head=connection.pipe().ok_or(TrainFault::Configuration)?.index() as usize;
+        let flip=ledger.present(head,address).ok_or(TrainFault::Configuration)?;
         let mut bus = Registers { device, host, window:None, base:0, pending_reads:0 };
         let mut apply = |mode: &display_timing::DpMode| {
             let period = connection.retime_stream(&mut bus,mode)?;
@@ -1463,6 +1505,7 @@ impl DisplayPortSink {
         };
         match apply(&requested) {
             Ok(period) => {
+                if !ledger.ack(flip,address){return Err(TrainFault::Configuration);}
                 self.selected = index;
                 crate::application_runtime::record(format_args!("Intel DP port={} mode={}x{} refresh-millihz={:?} vblank-period-us={period}",
                     self.dvo_port,requested.mode.width,requested.mode.height,requested.mode.refresh_millihz()));
@@ -1470,7 +1513,10 @@ impl DisplayPortSink {
             }
             Err(error) => {
                 if let Err(restore) = apply(&previous) {
+                    ledger.poison();
                     crate::application_runtime::record(format_args!("Intel DP mode rollback failed {restore:?}"));
+                } else {
+                    ledger.ack(flip,address);
                 }
                 Err(error)
             }
@@ -1495,6 +1541,7 @@ pub fn read_display_edid_block(gpu:&Retained,pin:u8,block:u8)
 type Scanout = [dma::DeviceBuffer<'static,'static,'static,'static>; 2];
 
 pub struct Display {
+    ledger:Arc<Ledger>,
     pci_id: u16,
     surfaces: Scanout,
     device: &'static crate::pci_device::Device<'static>,
@@ -1641,7 +1688,7 @@ impl Retained {
     }
     pub fn take_display(&mut self) -> Option<Display> {
         if !self.memory.domain.belongs_to(self.device) { return None; }
-        Some(Display { pci_id: self.memory.pci_id, surfaces:self.memory.scanout.take()?, device:self.device, host:self.host })
+        Some(Display { ledger:self.memory.ledger.clone(), pci_id: self.memory.pci_id, surfaces:self.memory.scanout.take()?, device:self.device, host:self.host })
     }
 
     pub fn return_display(&mut self, display:Display) {
@@ -1659,6 +1706,7 @@ pub struct BrowserScanout {
     phy:Option<crate::intel_c10_bus::PhyState>,
     back:usize,
     desktop_surface:Option<(u32,u32)>,
+    direct:Option<Flip>,
     crc:Option<PipeCrc>,
     pub(crate) dp:Option<DisplayPortSink>,
 }
@@ -1694,7 +1742,7 @@ impl Display {
         // Single-pipe Display 30 (eDP) joins both DBUF banks (3986 blocks) like
         // Linux xe/i915 for deeper memory/fabric sleep; MTL DP keeps independent banks.
         let dbuf=power.stage_dbuf_for(&mut bus,!display30,display30)?;
-        Ok(BrowserScanout{output:self,power,clock,dbuf,phy:None,back:1,desktop_surface:None,crc:None,dp:None})
+        Ok(BrowserScanout{output:self,power,clock,dbuf,phy:None,back:1,desktop_surface:None,direct:None,crc:None,dp:None})
     }
 
     pub fn start_browser(mut self,timings:display_timing::Timings,pll:&display_timing::HdmiPll)->BrowserScanout {
@@ -1721,13 +1769,28 @@ impl Display {
         phy.enable_d2d().expect("Intel display link");
         phy.set_hdmi_signal_levels().expect("Intel HDMI levels");
         phy.enable_hdmi_port().expect("Intel HDMI output");
+        let flip=self.ledger.present(0,display_timing::SCANOUT_GGTT).expect("Intel boot surface");
         phy.arm_primary(timings).expect("Intel HDMI primary latch");
+        self.ledger.ack(flip,display_timing::SCANOUT_GGTT);
         let phy=Some(phy.suspend());
-        BrowserScanout{output:self,power,clock,dbuf,phy,back:1,desktop_surface:None,crc:None,dp:None}
+        BrowserScanout{output:self,power,clock,dbuf,phy,back:1,desktop_surface:None,direct:None,crc:None,dp:None}
     }
 }
 
 impl BrowserScanout {
+    pub(crate) fn ledger(&self)->Arc<Ledger>{self.output.ledger.clone()}
+
+    fn present_sync<T>(&mut self,address:u32,
+        publish:impl FnOnce(&mut Self)->Result<T,crate::intel_c10_bus::Error<Fault>>)
+        ->Result<T,crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::Error;
+        let head=self.connector().1 as usize;
+        let flip=self.output.ledger.present(head,address).ok_or(Error::Active)?;
+        let result=publish(self).inspect_err(|_|self.output.ledger.poison())?;
+        if !self.output.ledger.ack(flip,address){return Err(Error::Active);}
+        Ok(result)
+    }
+
     /// Direct presentation requires an active plane owner.
     pub(crate) fn supports_direct_tile4(&self) -> bool { self.phy.is_some() || self.dp.as_ref().is_some_and(DisplayPortSink::active) }
 
@@ -1798,9 +1861,9 @@ impl BrowserScanout {
     pub(crate) fn restore_after_application(&mut self)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         if let Some((address,pitch))=self.desktop_surface {
             self.flip_linear(address,pitch).map(|_|())
-        } else if let Some(sink) = &mut self.dp {
-            sink.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?
-                .retire_plane(&mut self.output.registers())
+        } else if self.dp.is_some() {
+            self.present_sync(0,|s|s.dp.as_mut().and_then(|sink|sink.connection.as_mut())
+                .ok_or(crate::intel_c10_bus::Error::Active)?.retire_plane(&mut s.output.registers()))
         } else {
             self.flip(self.back,false)
         }
@@ -1809,24 +1872,45 @@ impl BrowserScanout {
     pub fn flip(&mut self,slot:usize,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         use crate::intel_c10_bus::Error;
         if slot!=self.back {return Err(Error::Active);}
-        let mut bus=self.output.registers();
-        let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
-        let result=phy.flip_primary([display_timing::SCANOUT_GGTT,display_timing::SECOND_SCANOUT_GGTT][self.back],immediate);
-        self.phy=Some(phy.suspend());
-        if result.is_ok() { self.back^=1; }
-        result
+        let address=[display_timing::SCANOUT_GGTT,display_timing::SECOND_SCANOUT_GGTT][slot];
+        self.present_sync(address,|s|{
+            let mut bus=s.output.registers();
+            let mut phy=s.phy.take().ok_or(Error::Active)?.resume(&mut bus,&s.power);
+            let result=phy.flip_primary(address,immediate);
+            s.phy=Some(phy.suspend());
+            result
+        })?;
+        self.back^=1;
+        Ok(())
     }
     pub fn flip_linear(&mut self,base:u32,pitch:u32)->Result<u64,crate::intel_c10_bus::Error<Fault>> {
-        if let Some(sink)=&mut self.dp {
-            let mode=&sink.modes[sink.selected];
-            if mode.pitch!=pitch {return Err(crate::intel_c10_bus::Error::Address);}
-            return sink.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?
-                .present_linear(&mut self.output.registers(),mode,base);
-        }
-        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,pitch,false)?;
-        crate::intel_c10_bus::frame_timestamp_ns(&mut self.output.registers(),display_timing::Pipe::A)
+        self.present_sync(base,|s|{
+            if let Some(sink)=&mut s.dp {
+                let mode=&sink.modes[sink.selected];
+                if mode.pitch!=pitch {return Err(crate::intel_c10_bus::Error::Address);}
+                return sink.connection.as_mut().ok_or(crate::intel_c10_bus::Error::Active)?
+                    .present_linear(&mut s.output.registers(),mode,base);
+            }
+            s.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,pitch,false)?;
+            crate::intel_c10_bus::frame_timestamp_ns(&mut s.output.registers(),display_timing::Pipe::A)
+        })
     }
     pub fn tile4_flip_step(&mut self,base:u32,pitch:u32,width:u32,height:u32,rgbx:bool,immediate:bool,start:&mut Option<u64>)->Result<bool,crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::Error;
+        if start.is_none() {
+            let head=self.connector().1 as usize;
+            self.direct=Some(self.output.ledger.present(head,base).ok_or(Error::Active)?);
+        }
+        let flip=self.direct.ok_or(Error::Active)?;
+        let live=self.tile4_step(base,pitch,width,height,rgbx,immediate,start)
+            .inspect_err(|_|self.output.ledger.poison())?;
+        if live {
+            if !self.output.ledger.ack(flip,base){return Err(Error::Active);}
+            self.direct=None;
+        }
+        Ok(live)
+    }
+    fn tile4_step(&mut self,base:u32,pitch:u32,width:u32,height:u32,rgbx:bool,immediate:bool,start:&mut Option<u64>)->Result<bool,crate::intel_c10_bus::Error<Fault>> {
         use crate::intel_c10_bus::{Error,PlaneLayout,PlaneSurface};
         let display30 = crate::intel_gpu::is_panther_lake(self.output.pci_id);
         let mut bus=self.output.registers();
@@ -1915,6 +1999,7 @@ impl BrowserScanout {
         if crate::intel_gpu::is_panther_lake(self.output.pci_id) {
             let _ = crate::intel_dmc::shutdown(&mut bus);
         }
+        self.output.ledger.stop_head(pipe as usize);
         self.power.retire_dbuf(&mut bus,self.dbuf).expect("Intel DBUF retirement");
         self.clock.restore(&mut bus).expect("Intel clock retirement");
         self.power.release(&mut bus).expect("Intel display power release");
@@ -1977,7 +2062,8 @@ pub fn qualify_display_power(output:&mut Display, timings:crate::intel_display_t
                 crate::application_runtime::output(alloc::format!(
                     "AluminOS: Intel HDMI port B active status={active:x} lanes=4\n"
                 ).as_bytes());
-                let (first,last,crc) = phy.present_primary(timings)?;
+                let (first,last,crc) = phy.present_primary_with_pins(timings,
+                    |address|output.ledger.present(0,address),|flip,address|output.ledger.ack(flip,address))?;
                 crate::application_runtime::output(alloc::format!(
                     "AluminOS: Intel primary surface live=08000000 flips=2 second-live=09000000 source=anv-readback frame-first={first} frame-last={last} plane-pipe-crc={crc:x?}\n"
                 ).as_bytes());
@@ -1994,7 +2080,10 @@ pub fn qualify_display_power(output:&mut Display, timings:crate::intel_display_t
                     // This serialized owner holds the inactive allocation.
                     unsafe {output.surfaces[back].write_scanout(frame)}
                         .map_err(|e| crate::intel_c10_bus::Error::Io(Fault::Dma(e)))?;
-                    phy.flip_primary([display_timing::SCANOUT_GGTT, display_timing::SECOND_SCANOUT_GGTT][back],false)?;
+                    let address=[display_timing::SCANOUT_GGTT, display_timing::SECOND_SCANOUT_GGTT][back];
+                    let flip=output.ledger.present(0,address).ok_or(crate::intel_c10_bus::Error::Active)?;
+                    phy.flip_primary(address,false)?;
+                    if !output.ledger.ack(flip,address){return Err(crate::intel_c10_bus::Error::Active);}
                     phy.idle_bus().window.take();
                     back ^= 1;
                     Ok(())
@@ -2011,7 +2100,8 @@ pub fn qualify_display_power(output:&mut Display, timings:crate::intel_display_t
                     "AluminOS: Intel C10 PHY B snapshot error={error:?}\n"
                 ).as_bytes());
             }
-            phy.disable()?;
+            phy.disable().inspect_err(|_|output.ledger.poison())?;
+            output.ledger.stop_head(0);
             snapshot
         })();
         let message = match phy_result {

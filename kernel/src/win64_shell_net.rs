@@ -969,7 +969,9 @@ fn WerUnregisterRuntimeExceptionModule(_path: u64, _ctx: u64) -> i32 { 0 }
 fn SetCommState(_h: u64, _dcb: u64) -> u32 { fail(50) }
 fn SetCommTimeouts(_h: u64, _to: u64) -> u32 { fail(50) }
 fn WaitNamedPipeA(_name: u64, _timeout: u32) -> u32 { fail(2) }
-fn TransactNamedPipe(_h: u64, _in: u64, _in_len: u32, _out: u64, _out_len: u32, _read: u64, _ov: u64) -> u32 { fail(50) }
+fn TransactNamedPipe(h: u64, input: u64, in_len: u32, out: u64, out_len: u32, read: u64, ov: u64) -> u32 {
+    crate::win64_multiprocess::transact_named_pipe(h, input, in_len, out, out_len, read, ov)
+}
 
 // --- advapi32.dll ---
 fn CreateWellKnownSid(kind: u32, domain: u64, out: u64, size: u64) -> u32 {

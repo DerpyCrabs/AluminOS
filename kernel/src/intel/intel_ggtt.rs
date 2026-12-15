@@ -8,8 +8,10 @@
 pub const PAGE: u64 = 4096;
 pub const TABLE_OFFSET: u64 = 8 << 20;
 /// Plane buffers above the boot mappings share one GGTT across GPU clients.
+#[cfg(test)]
 #[derive(Default)]
 pub struct ScanoutSlots(u16);
+#[cfg(test)]
 impl ScanoutSlots {
     const BASE: u32 = 256 << 20;
     const UNIT: u32 = 16 << 20;

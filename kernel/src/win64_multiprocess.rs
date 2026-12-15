@@ -1,50 +1,28 @@
-//! Win64 multi-process registry & full-duplex named pipe manager.
-//!
-//! Layers child process identity (PID, PEB, image base, command line, environment,
-//! standard handles, and waitable exit event) and real cross-process named pipes
-//! (`aluminos_win64::process::PipeTable`) on top of AluminOS's SASOS Win64 runtime.
+//! Win64 process metadata and guest resources. DerpL owns process and pipe
+//! leases, worker lifetime, connection state, framing and pending I/O.
 #![forbid(unsafe_code)]
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use aluminos_win64::process::{
-    DEFAULT_PIPE_CAPACITY, MAX_PIPE_CAPACITY, NamedPipeState, PIPE_UNLIMITED_INSTANCES, PipeError,
-    PipeTable, ProcessId, STILL_ACTIVE, normalize_pipe_name,
-};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use spin::Mutex;
 use crate::derpl_bridge;
+use crate::win64_runtime::cp2077 as rt;
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use aluminos_win64::process::STILL_ACTIVE;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use spin::Mutex;
+
+mod pipes;
+pub(crate) use pipes::*;
 
 pub(crate) const NAMED_PIPE_HANDLE_BASE: u64 = 0x5110_0000;
 pub(crate) const NAMED_PIPE_HANDLE_END: u64 = 0x5200_0000;
 pub(crate) const PROCESS_HANDLE_BASE: u64 = 0x5200_0000;
 pub(crate) const PROCESS_HANDLE_END: u64 = 0x5300_0000;
 
-const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_ACCESS_DENIED: u32 = 5;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_BROKEN_PIPE: u32 = 109;
-const ERROR_SEM_TIMEOUT: u32 = 121;
-const ERROR_INVALID_NAME: u32 = 123;
-const ERROR_PIPE_BUSY: u32 = 231;
-const ERROR_NO_DATA: u32 = 232;
-const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
-const ERROR_PIPE_CONNECTED: u32 = 535;
-const ERROR_IO_PENDING: u32 = 997;
-
-const PIPE_NOWAIT: u32 = 0x0000_0001;
-
-// ---------------------------------------------------------------------------
-// Process registry & waitable process handles
-// ---------------------------------------------------------------------------
-
 pub(crate) mod info;
 type Token = aluminos_win64::security::Token;
 pub(crate) struct ChildProcessRecord {
     pub(crate) identity: Token,
     pub(crate) parent: u32,
-    pub(crate) deny_children:bool,
+    pub(crate) deny_children: bool,
     pub(crate) pid: u32,
     pub(crate) image_base: u64,
     pub(crate) peb_va: u64,
@@ -62,11 +40,16 @@ pub(crate) struct ChildProcessRecord {
 
 pub(crate) const PROCESS_QUERY_LIMITED: u32 = 0x1000;
 
+struct Child {
+    record: ChildProcessRecord,
+    cleanup_done: bool,
+}
+
 struct MultiProcessState {
     primary_pid: u32,
     primary_exit_event: u64,
     dpi_contexts: BTreeMap<u32, i32>,
-    children: BTreeMap<u32, ChildProcessRecord>,
+    children: Vec<Child>,
 }
 
 impl MultiProcessState {
@@ -75,13 +58,13 @@ impl MultiProcessState {
             primary_pid: 0,
             primary_exit_event: 0,
             dpi_contexts: BTreeMap::new(),
-            children: BTreeMap::new(),
+            children: Vec::new(),
         }
     }
 }
 
 static PROCESSES: Mutex<MultiProcessState> = Mutex::new(MultiProcessState::new());
-static CANCELLING: AtomicBool = AtomicBool::new(false);
+
 static PRIMARY_PID: AtomicU32 = AtomicU32::new(0);
 static CHILD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -109,7 +92,12 @@ pub(crate) fn is_child_pid(pid: u32) -> bool {
         return false;
     }
     let primary = PRIMARY_PID.load(Ordering::Acquire);
-    pid != primary && PROCESSES.lock().children.contains_key(&pid)
+    pid != primary
+        && PROCESSES
+            .lock()
+            .children
+            .iter()
+            .any(|c| c.record.pid == pid)
 }
 
 pub(crate) fn dpi_context(pid: u32) -> i32 {
@@ -131,50 +119,100 @@ pub(crate) fn set_dpi_context(pid: u32, context: i32) -> bool {
 }
 
 pub(crate) fn init_primary(pid: u32, exit_event: u64) {
-    PRIMARY_PID.store(pid, Ordering::Release);
+    if pid == 0 {
+        return;
+    }
+    let _gate = pipes::GATE.lock();
     let mut state = PROCESSES.lock();
-    let _ = derpl_bridge::wpipe_init_primary(pid, exit_event);
+    if derpl_bridge::wpipe_init_primary(pid, exit_event) != 0 {
+        return;
+    }
     state.primary_pid = pid;
-    CANCELLING.store(false, Ordering::Release);
     state.primary_exit_event = exit_event;
-    state.children.clear();
-    state.dpi_contexts.clear();
-    CHILD_COUNT.store(0, Ordering::Release);
+    PRIMARY_PID.store(pid, Ordering::Release);
 }
 
 pub(crate) fn reset_all() -> Vec<u64> {
-    PRIMARY_PID.store(0, Ordering::Release);
-    let mut events_to_close = Vec::new();
-    {
+    let mut events = Vec::new();
+    loop {
+        let mut gate = pipes::GATE.lock();
         let mut state = PROCESSES.lock();
-        let _ = derpl_bridge::wpipe_init_primary(0, 0);
-        if state.primary_exit_event != 0 {
-            events_to_close.push(state.primary_exit_event);
-            state.primary_exit_event = 0;
+        if derpl_bridge::wpipe_init_primary(0, 0) == 170 {
+            drop(state);
+            drop(gate);
+            core::hint::spin_loop();
+            continue;
         }
-        for (_, rec) in core::mem::take(&mut state.children) {
-            if rec.exit_event != 0 {
-                events_to_close.push(rec.exit_event);
+        PRIMARY_PID.store(0, Ordering::Release);
+        CHILD_COUNT.store(0, Ordering::Release);
+        let old = core::mem::replace(&mut *state, MultiProcessState::new());
+        drop(state);
+        gate.reset();
+        drop(gate);
+        pipes::deliver();
+        let collect = events.try_reserve(old.children.len() + 1).is_ok();
+        for event in core::iter::once(old.primary_exit_event)
+            .chain(old.children.iter().map(|c| c.record.exit_event))
+            .filter(|&event| event != 0)
+        {
+            if collect {
+                events.push(event);
+            } else {
+                rt::close_sync_handle(event);
             }
         }
-        state.dpi_contexts.clear();
-        state.primary_pid = 0;
-        CANCELLING.store(false, Ordering::Release);
-        CHILD_COUNT.store(0, Ordering::Release);
+        info::reset();
+        return events;
     }
-    info::reset();
-    reset_named_pipes();
-    events_to_close
 }
 
 pub(crate) fn register_child(record: ChildProcessRecord) -> Option<u64> {
-    let pid = record.pid;
-    let exit_event = record.exit_event;
+    let owner = rt::pid();
     let mut state = PROCESSES.lock();
-    let handle = derpl_bridge::wpipe_register_child(rt::pid(), pid, exit_event).ok()?;
-    state.children.insert(pid, record);
-    CHILD_COUNT.fetch_add(1, Ordering::Release);
+    state.children.try_reserve(1).ok()?;
+    let handle = derpl_bridge::wpipe_register_child(owner, record.pid, record.exit_event).ok()?;
+    state.children.push(Child {
+        record,
+        cleanup_done: false,
+    });
+    CHILD_COUNT.store(state.children.len(), Ordering::Release);
     Some(handle)
+}
+
+// CloseHandle, CLOSE_SOURCE and automatic owner retirement can all release
+// the last reference. Keep events until runtime cleanup and exit publication.
+fn reap_children() {
+    let mut i = 0;
+    loop {
+        let mut state = PROCESSES.lock();
+        let Some(child) = state.children.get(i) else {
+            break;
+        };
+        let pid = child.record.pid;
+        if !child.cleanup_done || derpl_bridge::wpipe_reap_child(pid) != 0 {
+            i += 1;
+            continue;
+        }
+        let child = state.children.remove(i);
+        state.dpi_contexts.remove(&pid);
+        CHILD_COUNT.store(state.children.len(), Ordering::Release);
+        drop(state);
+        if child.record.exit_event != 0 {
+            rt::close_sync_handle(child.record.exit_event);
+        }
+    }
+}
+
+pub(crate) fn finish_child_cleanup(pid: u32) {
+    if let Some(child) = PROCESSES
+        .lock()
+        .children
+        .iter_mut()
+        .find(|c| c.record.pid == pid)
+    {
+        child.cleanup_done = true;
+    }
+    reap_children();
 }
 
 pub(crate) fn open_process(pid: u32, access: u32) -> Option<u64> {
@@ -185,9 +223,20 @@ pub(crate) fn open_process(pid: u32, access: u32) -> Option<u64> {
 }
 
 pub(crate) fn duplicate_process_handle(
-    src: u64, handle: u64, dst: u64, access: u32, options: u32,
+    src: u64,
+    handle: u64,
+    dst: u64,
+    access: u32,
+    options: u32,
 ) -> Result<u64, u32> {
-    derpl_bridge::wpipe_duplicate_process_handle(rt::pid(), src, handle, dst, access, options)
+    let gate = pipes::GATE.lock();
+    let result =
+        derpl_bridge::wpipe_duplicate_process_handle(rt::pid(), src, handle, dst, access, options);
+    drop(gate);
+    if options & 1 != 0 {
+        reap_children();
+    }
+    result
 }
 
 pub(crate) fn process_identity(owner: u32, handle: u64) -> Result<(u32, Token), u32> {
@@ -199,15 +248,25 @@ pub(crate) fn process_identity(owner: u32, handle: u64) -> Result<(u32, Token), 
     if t.pid == state.primary_pid {
         return Ok((t.pid, crate::win64_security::session()));
     }
-    let record = state.children.get(&t.pid).ok_or(6u32)?;
-    Ok((t.pid, record.identity.clone()))
+    let child = state
+        .children
+        .iter()
+        .find(|c| c.record.pid == t.pid)
+        .ok_or(6u32)?;
+    Ok((t.pid, child.record.identity.clone()))
 }
 
 pub(crate) fn close_process_handle(handle: u64) -> bool {
     if !is_process_handle_range(handle) {
         return false;
     }
-    derpl_bridge::wpipe_close_process_handle(rt::pid(), handle)
+    let gate = pipes::GATE.lock();
+    let closed = derpl_bridge::wpipe_close_process_handle(rt::pid(), handle);
+    drop(gate);
+    if closed {
+        reap_children();
+    }
+    closed
 }
 
 pub(crate) fn process_handle_pid(handle: u64) -> Option<u32> {
@@ -219,7 +278,11 @@ pub(crate) fn process_handle_pid(handle: u64) -> Option<u32> {
 
 pub(crate) fn process_target(handle: u64, access: u32) -> Result<u32, u32> {
     let t = derpl_bridge::wpipe_process_target(rt::pid(), handle, access);
-    if t.error == 0 { Ok(t.pid) } else { Err(t.error) }
+    if t.error == 0 {
+        Ok(t.pid)
+    } else {
+        Err(t.error)
+    }
 }
 
 pub(crate) fn process_wait_event(handle: u64) -> Option<u64> {
@@ -231,17 +294,18 @@ pub(crate) fn process_wait_event(handle: u64) -> Option<u64> {
 }
 
 pub(crate) fn register_thread(pid: u32, tid: u64) -> bool {
-    let rc = derpl_bridge::wpipe_register_thread(pid, tid);
-    rc == 0 || pid == primary_pid()
+    derpl_bridge::wpipe_register_thread(pid, tid) == 0
 }
 
 pub(crate) fn thread_cancelled(tid: u64) -> bool {
-    CANCELLING.load(Ordering::Acquire) && derpl_bridge::wpipe_thread_cancelled(tid)
+    derpl_bridge::wpipe_thread_cancelled(tid)
 }
 
 pub(crate) fn describe_children(out: &mut impl core::fmt::Write) {
-    let Some(state) = PROCESSES.try_lock() else { return };
-    for child in state.children.values().rev().take(32) {
+    let Some(state) = PROCESSES.try_lock() else {
+        return;
+    };
+    for child in state.children.iter().rev().take(32).map(|c| &c.record) {
         let mut rem = Vec::new();
         let mut after = 0u64;
         while rem.len() < 8 {
@@ -252,79 +316,115 @@ pub(crate) fn describe_children(out: &mut impl core::fmt::Write) {
             rem.push(tid);
             after = tid;
         }
-        let _ = writeln!(out, "win64-child pid={} exited={} terminated={} code={:#x} parent={} cancelled_tids={:?}",
-            child.pid, child.exited, child.terminated, child.exit_code, child.parent, rem);
+        let _ = writeln!(
+            out,
+            "win64-child pid={} exited={} terminated={} code={:#x} parent={} cancelled_tids={:?}",
+            child.pid, child.exited, child.terminated, child.exit_code, child.parent, rem
+        );
     }
 }
 
 fn wake_cancelled_threads(pid: u32) {
-    let mut wake = Vec::new();
-    let mut after = 0u64;
+    let mut after = 0;
     loop {
         let tid = derpl_bridge::wpipe_next_cancelled(pid, after);
         if tid == 0 {
             break;
         }
-        wake.push(tid);
+        crate::win64_runtime::wake_tids(&[tid]);
         after = tid;
-    }
-    if !wake.is_empty() {
-        crate::win64_runtime::wake_tids(&wake);
     }
 }
 
+fn retire(tid: u64, io_only: bool) -> Option<(u32, u64)> {
+    loop {
+        let mut pipes = pipes::GATE.lock();
+        let exit = if io_only {
+            derpl_bridge::wpipe_retire_pipe_io(tid)
+        } else {
+            derpl_bridge::wpipe_retire_thread(tid)
+        };
+        if exit.error == 170 {
+            drop(pipes);
+            core::hint::spin_loop();
+            continue;
+        }
+        if exit.error != 0 {
+            return None;
+        }
+        pipes.retired(exit.pid, tid, exit.last);
+        drop(pipes);
+        pipes::deliver();
+        if exit.last {
+            reap_children();
+        }
+        return exit.last.then_some((exit.pid, exit.event));
+    }
+}
+
+pub(crate) fn retire_pipe_io(tid: u64) {
+    let _ = retire(tid, true);
+}
+
 pub(crate) fn retire_thread(tid: u64) -> Option<(u32, u64)> {
-    let exit = derpl_bridge::wpipe_retire_thread(tid);
-    if exit.error == 0 && exit.last && exit.pid != 0 && exit.pid != primary_pid() {
-        Some((exit.pid, exit.event))
-    } else {
-        None
+    retire(tid, false)
+}
+
+fn stop(
+    code: u32,
+    terminated: bool,
+    action: impl Fn() -> derpl_bridge::WpipeExit,
+) -> Option<(u32, bool, u64)> {
+    loop {
+        let mut pipes = pipes::GATE.lock();
+        let exit = action();
+        if exit.error == 170 {
+            drop(pipes);
+            core::hint::spin_loop();
+            continue;
+        }
+        if exit.error != 0 {
+            return None;
+        }
+        if exit.primary {
+            return Some((exit.pid, true, 0));
+        }
+        if let Some(child) = PROCESSES
+            .lock()
+            .children
+            .iter_mut()
+            .find(|c| c.record.pid == exit.pid)
+        {
+            child.record.exited = true;
+            child.record.terminated = terminated;
+            child.record.exit_code = code;
+        }
+        if exit.last {
+            pipes.retired(exit.pid, 0, true);
+        }
+        drop(pipes);
+        pipes::deliver();
+        if exit.last {
+            finish_child_cleanup(exit.pid);
+        } else {
+            wake_cancelled_threads(exit.pid);
+        }
+        return Some((exit.pid, false, exit.event));
     }
 }
 
 pub(crate) fn mark_child_exited(pid: u32, code: u32) -> Option<u64> {
-    let exit = derpl_bridge::wpipe_mark_child_exited(pid, code);
-    if exit.error != 0 {
-        return None;
-    }
-    {
-        let mut state = PROCESSES.lock();
-        if let Some(rec) = state.children.get_mut(&pid) {
-            rec.exit_code = code;
-            rec.exited = true;
-        }
-    }
-    if exit.last {
-        return (exit.event != 0).then_some(exit.event);
-    }
-    CANCELLING.store(true, Ordering::Release);
-    wake_cancelled_threads(pid);
-    // Only the last retiring thread can publish termination.
-    None
+    let (_, _, event) = stop(code, false, || {
+        derpl_bridge::wpipe_mark_child_exited(pid, code)
+    })?;
+    (event != 0).then_some(event)
 }
 
 pub(crate) fn terminate_process_handle(handle: u64, code: u32) -> Option<(u32, bool, u64)> {
-    let exit = derpl_bridge::wpipe_terminate_process_handle(rt::pid(), handle, code);
-    if exit.error != 0 {
-        return None;
-    }
-    if exit.primary {
-        return Some((exit.pid, true, 0));
-    }
-    {
-        let mut state = PROCESSES.lock();
-        if let Some(rec) = state.children.get_mut(&exit.pid) {
-            rec.terminated = true;
-            rec.exited = true;
-            rec.exit_code = code;
-        }
-    }
-    if !exit.last {
-        CANCELLING.store(true, Ordering::Release);
-        wake_cancelled_threads(exit.pid);
-        return Some((exit.pid, false, 0));
-    }
-    Some((exit.pid, false, exit.event))
+    let owner = rt::pid();
+    stop(code, true, || {
+        derpl_bridge::wpipe_terminate_process_handle(owner, handle, code)
+    })
 }
 
 pub(crate) fn get_exit_code(handle: u64) -> Option<u32> {
@@ -342,873 +442,22 @@ pub(crate) fn with_child<R>(pid: u32, f: impl FnOnce(&ChildProcessRecord) -> R) 
         return None;
     }
     let state = PROCESSES.lock();
-    state.children.get(&pid).map(f)
-}
-
-// ---------------------------------------------------------------------------
-// Full-duplex Named Pipes (backed by aluminos_win64::process::PipeTable)
-// ---------------------------------------------------------------------------
-
-use crate::win64_extended::{copy, get};
-use crate::win64_runtime::cp2077 as rt;
-use crate::win64_sync_once as ports;
-use aluminos_win64::pipe_io::{Operation, PendingIo, Transfer};
-
-use crate::win64_overlapped::{CANCELLED, Completion, PENDING, WakeList};
-
-struct Submission {
-    pid: u32,
-    tid: u64,
-    handle: u64,
-    over: u64,
-    destination: u64,
-    completion: Completion,
-}
-
-impl Submission {
-    fn finish(
-        self,
-        result: Result<Transfer, u32>,
-        immediate: bool,
-        wake: &mut WakeList,
-    ) -> Result<usize, u32> {
-        let count = result.and_then(|transfer| match transfer {
-            Transfer::Read(bytes) => {
-                if !bytes.is_empty()
-                    && !rt::is_overlapped_writable(self.pid, self.destination, bytes.len())
-                {
-                    crate::application_runtime::log_line(format_args!(
-                        "AluminOS: win64-pipe-dst-reject pid={} h={:#x} dst={:#x} len={}",
-                        self.pid, self.handle, self.destination, bytes.len()
-                    ));
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                copy(self.destination, &bytes);
-                Ok(bytes.len())
-            }
-            Transfer::Sent(n) => Ok(n),
-        });
-        self.completion.finish(count, immediate, wake);
-        count
-    }
-}
-
-impl NamedPipeManager {
-    fn progress(&mut self, current: Option<(u32, u64)>, wake: &mut WakeList) -> Result<usize, u32> {
-        let mut outcome = Err(ERROR_IO_PENDING);
-        self.pending.progress(&mut self.registry, |tag, transfer| {
-            let immediate = current == Some((tag.pid, tag.over));
-            let result = transfer.map_err(pipe_error_to_win32);
-            if crate::browser_guest::wait_tracing::enabled() {
-                let stats = self.activity.entry((tag.pid, tag.handle)).or_default();
-                match &result {
-                    Ok(Transfer::Read(bytes)) => {
-                        stats.reads += 1;
-                        stats.received += bytes.len() as u64;
-                    }
-                    Ok(Transfer::Sent(bytes)) => {
-                        stats.writes += 1;
-                        stats.sent += *bytes as u64;
-                    }
-                    Err(error) => stats.error = *error,
-                }
-            }
-            let result = tag.finish(result, immediate, wake);
-            if immediate {
-                outcome = result;
-            }
-        });
-        outcome
-    }
-
-    fn pump(&mut self, wake: &mut WakeList) {
-        let _ = self.progress(None, wake);
-    }
-
-    fn cancel(&mut self, predicate: impl Fn(&Submission) -> bool, wake: &mut WakeList) -> bool {
-        let mut found = false;
-        self.pending.cancel(predicate, |tag| {
-            found = true;
-            let _ = tag.finish(Err(CANCELLED), false, wake);
-        });
-        if found {
-            self.pump(wake);
-        }
-        found
-    }
-}
-
-pub(crate) fn notification_modes(handle: u64, modes: u8) -> Result<(), u32> {
-    if modes & !3 != 0 {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let mut guard = NAMED_PIPES.lock();
-    let entry = guard
-        .as_mut()
-        .and_then(|m| m.handles.get_mut(&(rt::pid(), handle)))
-        .ok_or(ERROR_INVALID_HANDLE)?;
-    entry.modes |= modes;
-    Ok(())
-}
-
-pub(crate) fn submit_io(
-    handle: u64,
-    over: u64,
-    destination: u64,
-    operation: Operation,
-) -> Result<usize, u32> {
-    if over < 0x10000 || over.checked_add(32).is_none() {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let pid = rt::pid();
-    let tid = rt::full_tid();
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    let mgr = guard.as_mut().ok_or(ERROR_INVALID_HANDLE)?;
-    let entry = mgr
-        .handles
-        .get(&(rt::pid(), handle))
-        .ok_or(ERROR_INVALID_HANDLE)?;
-    let object = entry.object_id;
-    if mgr
-        .pending
-        .contains(|tag| tag.pid == pid && tag.over == over)
-    {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let kind = match operation {
-        Operation::Connect => {
-            if !entry.is_server {
-                return Err(ERROR_INVALID_HANDLE);
-            }
-            match mgr.registry.named_pipe_state(object) {
-                Some(NamedPipeState::Connected) => return Err(ERROR_PIPE_CONNECTED),
-                Some(NamedPipeState::Disconnected) => mgr
-                    .registry
-                    .reconnect_named_pipe(object)
-                    .map_err(pipe_error_to_win32)?,
-                Some(NamedPipeState::Listening) => {}
-                None => return Err(ERROR_INVALID_HANDLE),
-            }
-            "connect"
-        }
-        Operation::Read(_) if entry.access & 1 == 0 => return Err(ERROR_ACCESS_DENIED),
-        Operation::Write(_) if entry.access & 2 == 0 => return Err(ERROR_ACCESS_DENIED),
-        Operation::Read(_) => "read",
-        Operation::Write(_) => "write",
-    };
-    let completion = Completion::begin(pid, handle, entry.modes, over)?;
-    let associated = completion.associated();
-    let tag = Submission { pid, tid, handle, over, destination, completion };
-    mgr.pending.submit(object, tag, operation);
-    let result = mgr.progress(Some((pid, over)), &mut wake);
-    drop(guard);
-    drop(wake);
-    bump_pipe_epoch();
-    trace_pipe(pid, handle, kind, associated, result.err().unwrap_or(0));
-    result
-}
-
-fn trace_pipe(pid: u32, handle: u64, kind: &str, port: bool, error: u32) {
-    use crate::browser_guest::wait_tracing;
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    if wait_tracing::enabled() && COUNT.fetch_add(1, Ordering::Relaxed) < 120 {
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-pipe pid={pid} h={handle:#x} op={kind} port={port} error={error}"
-        ));
-    }
-}
-
-pub(crate) fn io_status(over: u64) -> Result<u32, u32> {
-    if over < 0x10000 || over.checked_add(16).is_none() {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let _guard = NAMED_PIPES.lock();
-    match get::<u64>(over) {
-        Some(PENDING) => Err(996),
-        Some(0) => Ok(get::<u64>(over + 8).unwrap_or(0) as u32),
-        Some(0xc0000120) => Err(CANCELLED),
-        Some(0xc0000008) => Err(ERROR_INVALID_HANDLE),
-        Some(0xc00000b0) => Err(ERROR_PIPE_NOT_CONNECTED),
-        _ => Err(ERROR_BROKEN_PIPE),
-    }
-}
-
-pub(crate) fn cancel_io(handle: u64, over: u64, current_thread: bool) -> Result<(), u32> {
-    let (pid, tid) = (rt::pid(), rt::full_tid());
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    let mgr = guard
-        .as_mut()
-        .filter(|m| m.handles.contains_key(&(rt::pid(), handle)))
-        .ok_or(ERROR_INVALID_HANDLE)?;
-    let found = mgr.cancel(
-        |tag| {
-            tag.pid == pid
-                && tag.handle == handle
-                && (!current_thread || tag.tid == tid)
-                && (over == 0 || tag.over == over)
-        },
-        &mut wake,
-    );
-    if !found && !current_thread {
-        return Err(1168);
-    }
-    Ok(())
-}
-
-pub(crate) fn retire_pipe_io(tid: u64) {
-    let _ = derpl_bridge::wpipe_retire_pipe_io(tid);
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    if let Some(mgr) = guard.as_mut() {
-        // The retiring worker may have supplied stack buffers. Never
-        // dereference them after return, even to publish cancellation.
-        mgr.pending.cancel(|tag| tag.tid == tid, |_| {});
-        mgr.pump(&mut wake);
-    }
-}
-
-use aluminos_win64::{
-    pipe_io::{self, PipeHandle, PipeHandles},
-    process::HandleFlags,
-};
-
-#[derive(Default)]
-struct PipeActivity {
-    reads: u64,
-    writes: u64,
-    received: u64,
-    sent: u64,
-    error: u32,
-}
-
-pub(crate) fn describe_pipes(out: &mut impl core::fmt::Write) {
-    let Some(guard) = NAMED_PIPES.try_lock() else { return };
-    let Some(mgr) = guard.as_ref() else { return };
-    for (&(pid, h), entry) in mgr.handles.iter().rev().take(64) {
-        let empty = PipeActivity::default();
-        let stats = mgr.activity.get(&(pid, h)).unwrap_or(&empty);
-        let object = entry.object_id;
-        let server = mgr.registry.named_pipe_server_pid(object).map_or(0, ProcessId::generation);
-        let client = mgr.registry.named_pipe_client_pid(object).map_or(0, ProcessId::generation);
-        let unread = mgr.registry.available(object).unwrap_or(0);
-        let pending = mgr.pending.contains(|tag| tag.pid == pid && tag.handle == h);
-        let _ = writeln!(out, "win64-channel pid={pid} h={h:#x} server={server} client={client} unread={unread} pending={pending} reads={} rx={} writes={} tx={} error={}",
-            stats.reads, stats.received, stats.writes, stats.sent, stats.error);
-    }
-}
-
-struct NamedPipeManager {
-    next_handle: u64,
-    registry: PipeTable,
-    pending: PendingIo<Submission>,
-    activity: BTreeMap<(u32, u64), PipeActivity>,
-    handles: PipeHandles,
-}
-
-impl NamedPipeManager {
-    fn new() -> Self {
-        Self {
-            next_handle: NAMED_PIPE_HANDLE_BASE,
-            registry: PipeTable::new(),
-            pending: PendingIo::new(),
-            activity: BTreeMap::new(),
-            handles: BTreeMap::new(),
-        }
-    }
-
-    fn alloc_handle(&mut self, pid: u32, entry: PipeHandle) -> Option<u64> {
-        let h = self.next_handle;
-        if h >= NAMED_PIPE_HANDLE_END {
-            return None;
-        }
-        self.next_handle = h.wrapping_add(4);
-        self.handles.insert((pid, h), entry);
-        NAMED_PIPE_COUNT.fetch_add(1, Ordering::Release);
-        Some(h)
-    }
-}
-
-static NAMED_PIPES: Mutex<Option<NamedPipeManager>> = Mutex::new(None);
-static NAMED_PIPE_COUNT: AtomicUsize = AtomicUsize::new(0);
-static NAMED_PIPE_EPOCH: AtomicU64 = AtomicU64::new(1);
-static NAMED_PIPE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
-#[inline]
-fn pipe_pid(raw_pid: u32) -> ProcessId {
-    let generation = (raw_pid.max(4) & 0x00FF_FFFF).max(4);
-    let slot = raw_pid & 0x3F;
-    let encoded = (generation << 8) | (slot << 2);
-    ProcessId::from_raw(encoded).unwrap_or_else(|| ProcessId::from_raw(0x0000_0400).unwrap())
-}
-
-#[inline]
-fn bump_pipe_epoch() {
-    NAMED_PIPE_EPOCH.fetch_add(1, Ordering::Release);
-}
-
-#[inline]
-pub(crate) fn is_named_pipe_handle_range(handle: u64) -> bool {
-    (NAMED_PIPE_HANDLE_BASE..NAMED_PIPE_HANDLE_END).contains(&handle)
-}
-
-#[inline]
-pub(crate) fn is_named_pipe_handle(handle: u64) -> bool {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return false;
-    }
-    NAMED_PIPES
-        .lock()
-        .as_ref()
-        .is_some_and(|m| m.handles.contains_key(&(rt::pid(), handle)))
-}
-
-pub(crate) fn is_named_pipe_path(raw: &str) -> bool {
-    normalize_pipe_name(raw).is_ok()
-}
-
-pub(crate) fn reset_named_pipes() {
-    NAMED_PIPE_SHUTDOWN.store(false, Ordering::Release);
-    let mut guard = NAMED_PIPES.lock();
-    *guard = None;
-    NAMED_PIPE_COUNT.store(0, Ordering::Release);
-    bump_pipe_epoch();
-}
-
-pub(crate) fn signal_shutdown() {
-    NAMED_PIPE_SHUTDOWN.store(true, Ordering::Release);
-    bump_pipe_epoch();
-}
-
-fn pipe_error_to_win32(err: PipeError) -> u32 {
-    match err {
-        PipeError::WouldBlock => ERROR_NO_DATA,
-        PipeError::BrokenPipe | PipeError::Eof => ERROR_BROKEN_PIPE,
-        PipeError::InvalidPipe => ERROR_INVALID_HANDLE,
-        PipeError::InvalidName => ERROR_INVALID_NAME,
-        PipeError::InvalidCapacity => ERROR_INVALID_PARAMETER,
-        PipeError::NotFound => ERROR_FILE_NOT_FOUND,
-        PipeError::NoInstances | PipeError::LimitExceeded => ERROR_PIPE_BUSY,
-        PipeError::NotConnected => ERROR_PIPE_NOT_CONNECTED,
-    }
-}
-
-pub(crate) fn create_named_pipe(
-    name: &str,
-    server_pid: u32,
-    open_mode: u32,
-    inherit: bool,
-    pipe_mode: u32,
-    max_instances: u32,
-    out_buf: u32,
-    in_buf: u32,
-) -> Result<u64, u32> {
-    let max_inst = if max_instances == 0 {
-        1
-    } else {
-        max_instances.min(PIPE_UNLIMITED_INSTANCES)
-    };
-    let out_cap = if out_buf == 0 {
-        DEFAULT_PIPE_CAPACITY
-    } else {
-        (out_buf as usize).clamp(4096, MAX_PIPE_CAPACITY)
-    };
-    let in_cap = if in_buf == 0 {
-        DEFAULT_PIPE_CAPACITY
-    } else {
-        (in_buf as usize).clamp(4096, MAX_PIPE_CAPACITY)
-    };
-    let mut guard = NAMED_PIPES.lock();
-    let mgr = guard.get_or_insert_with(NamedPipeManager::new);
-    let srv = mgr
-        .registry
-        .create_named_pipe(
-            name,
-            pipe_pid(server_pid),
-            max_inst,
-            Some(out_cap),
-            Some(in_cap),
-        )
-        .map_err(pipe_error_to_win32)?;
-    let handle = mgr
-        .alloc_handle(
-            server_pid,
-            PipeHandle {
-                access: pipe_io::file_rights(match open_mode & 3 {
-                    1 => 0x80000000,
-                    2 => 0x40000000,
-                    3 => 0xc0000000,
-                    _ => 0,
-                }),
-                flags: HandleFlags(u32::from(inherit)),
-                object_id: srv.server_object,
-                is_server: true,
-                pipe_mode,
-                modes: 0,
-            },
-        )
-        .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
-    bump_pipe_epoch();
-    Ok(handle)
-}
-
-pub(crate) fn open_named_pipe_client(
-    name: &str,
-    client_pid: u32,
-    access: u32,
-    inherit: bool,
-) -> Result<u64, u32> {
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    let mgr = guard.as_mut().ok_or(ERROR_FILE_NOT_FOUND)?;
-    let cli = mgr
-        .registry
-        .connect_named_pipe(name, pipe_pid(client_pid))
-        .map_err(pipe_error_to_win32)?;
-    let handle = mgr
-        .alloc_handle(
-            client_pid,
-            PipeHandle {
-                flags: HandleFlags(u32::from(inherit)),
-                access: pipe_io::file_rights(access),
-                object_id: cli.client_object,
-                is_server: false,
-                pipe_mode: 0,
-                modes: 0,
-            },
-        )
-        .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
-    mgr.pump(&mut wake);
-    bump_pipe_epoch();
-    Ok(handle)
-}
-
-pub(crate) fn connect_named_pipe(
-    handle: u64,
-    over: u64,
-    sleep_fn: impl Fn(u32),
-) -> Result<(), u32> {
-    if over != 0 {
-        return submit_io(handle, over, 0, Operation::Connect).map(|_| ());
-    }
-    let mut waiting = false;
-    loop {
-        {
-            let mut guard = NAMED_PIPES.lock();
-            let mgr = guard.as_mut().ok_or(ERROR_INVALID_HANDLE)?;
-            let entry = mgr
-                .handles
-                .get(&(rt::pid(), handle))
-                .filter(|e| e.is_server)
-                .ok_or(ERROR_INVALID_HANDLE)?;
-            let obj = entry.object_id;
-            match mgr.registry.named_pipe_state(obj) {
-                Some(NamedPipeState::Connected) if waiting => return Ok(()),
-                Some(NamedPipeState::Connected) => return Err(ERROR_PIPE_CONNECTED),
-                Some(NamedPipeState::Disconnected) => {
-                    mgr.registry
-                        .reconnect_named_pipe(obj)
-                        .map_err(pipe_error_to_win32)?;
-                    bump_pipe_epoch();
-                }
-                Some(NamedPipeState::Listening) => {}
-                None => return Err(ERROR_INVALID_HANDLE),
-            }
-            if entry.pipe_mode & PIPE_NOWAIT != 0 {
-                return Err(ERROR_PIPE_LISTENING);
-            }
-        }
-        if NAMED_PIPE_SHUTDOWN.load(Ordering::Acquire) {
-            return Err(ERROR_BROKEN_PIPE);
-        }
-        waiting = true;
-        sleep_fn(1);
-    }
-}
-
-const ERROR_PIPE_LISTENING: u32 = 536;
-
-pub(crate) fn wait_named_pipe(
-    name: &str,
-    timeout_ms: u32,
-    now_ms: impl Fn() -> u64,
-    sleep_fn: impl Fn(u32),
-) -> Result<(), u32> {
-    let deadline = if timeout_ms == u32::MAX {
-        None
-    } else {
-        let ms = if timeout_ms == 0 {
-            50
-        } else {
-            u64::from(timeout_ms)
-        };
-        Some(now_ms().saturating_add(ms))
-    };
-    loop {
-        let ready = {
-            let guard = NAMED_PIPES.lock();
-            match guard.as_ref() {
-                None => return Err(ERROR_FILE_NOT_FOUND),
-                Some(mgr) => mgr.registry.has_listening_instance(name),
-            }
-        };
-        match ready {
-            Ok(true) => return Ok(()),
-            Ok(false) => {
-                if NAMED_PIPE_SHUTDOWN.load(Ordering::Acquire) {
-                    return Err(ERROR_SEM_TIMEOUT);
-                }
-                if deadline.is_some_and(|d| now_ms() >= d) {
-                    return Err(ERROR_SEM_TIMEOUT);
-                }
-                sleep_fn(1);
-            }
-            Err(e) => return Err(pipe_error_to_win32(e)),
-        }
-    }
-}
-
-pub(crate) fn disconnect_named_pipe(handle: u64) -> Result<(), u32> {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return Err(ERROR_INVALID_HANDLE);
-    }
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    let Some(mgr) = guard.as_mut() else {
-        return Err(ERROR_INVALID_HANDLE);
-    };
-    let obj = mgr
-        .handles
-        .get(&(rt::pid(), handle))
-        .filter(|e| e.is_server)
-        .ok_or(ERROR_INVALID_HANDLE)?
-        .object_id;
-    mgr.registry
-        .disconnect_named_pipe(obj)
-        .map_err(pipe_error_to_win32)?;
-    mgr.pump(&mut wake);
-    bump_pipe_epoch();
-    Ok(())
-}
-
-pub(crate) fn named_pipe_read(
-    handle: u64,
-    dst: &mut [u8],
-    sleep_fn: impl Fn(u32),
-) -> Option<Result<usize, u32>> {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return None;
-    }
-    if dst.is_empty() {
-        return Some(Ok(0));
-    }
-    loop {
-        let nonblocking;
-        let res = {
-            let mut wake = WakeList::default();
-            let mut guard = NAMED_PIPES.lock();
-            let Some(mgr) = guard.as_mut() else {
-                return None;
-            };
-            let Some(entry) = mgr.handles.get(&(rt::pid(), handle)) else {
-                return None;
-            };
-            if entry.access & 1 == 0 {
-                return Some(Err(ERROR_ACCESS_DENIED));
-            }
-            nonblocking = (entry.pipe_mode & PIPE_NOWAIT) != 0;
-            let obj = entry.object_id;
-            let result = mgr.registry.read(obj, dst);
-            if result.is_ok() {
-                mgr.pump(&mut wake);
-            }
-            result
-        };
-        match res {
-            Ok(n) => {
-                bump_pipe_epoch();
-                return Some(Ok(n));
-            }
-            Err(PipeError::WouldBlock) => {
-                if nonblocking {
-                    return Some(Err(ERROR_NO_DATA));
-                }
-                if NAMED_PIPE_SHUTDOWN.load(Ordering::Acquire) {
-                    return Some(Err(ERROR_BROKEN_PIPE));
-                }
-                sleep_fn(1);
-            }
-            Err(e) => return Some(Err(pipe_error_to_win32(e))),
-        }
-    }
-}
-
-pub(crate) fn named_pipe_write(
-    handle: u64,
-    src: &[u8],
-    sleep_fn: impl Fn(u32),
-) -> Option<Result<usize, u32>> {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return None;
-    }
-    if src.is_empty() {
-        return Some(Ok(0));
-    }
-    let mut written = 0usize;
-    while written < src.len() {
-        let nonblocking;
-        let res = {
-            let mut wake = WakeList::default();
-            let mut guard = NAMED_PIPES.lock();
-            let Some(mgr) = guard.as_mut() else {
-                return None;
-            };
-            let Some(entry) = mgr.handles.get(&(rt::pid(), handle)) else {
-                return None;
-            };
-            if entry.access & 2 == 0 {
-                return Some(Err(ERROR_ACCESS_DENIED));
-            }
-            nonblocking = (entry.pipe_mode & PIPE_NOWAIT) != 0;
-            let obj = entry.object_id;
-            let result = mgr.registry.write(obj, &src[written..]);
-            if result.is_ok() {
-                mgr.pump(&mut wake);
-            }
-            result
-        };
-        match res {
-            Ok(n) => {
-                written += n;
-                bump_pipe_epoch();
-                if nonblocking {
-                    break;
-                }
-            }
-            Err(PipeError::WouldBlock) => {
-                if written > 0 || nonblocking {
-                    return Some(if written > 0 {
-                        Ok(written)
-                    } else {
-                        Err(ERROR_NO_DATA)
-                    });
-                }
-                if NAMED_PIPE_SHUTDOWN.load(Ordering::Acquire) {
-                    return Some(Err(ERROR_BROKEN_PIPE));
-                }
-                sleep_fn(1);
-            }
-            Err(e) => {
-                return Some(if written > 0 {
-                    Ok(written)
-                } else {
-                    Err(pipe_error_to_win32(e))
-                });
-            }
-        }
-    }
-    Some(Ok(written))
-}
-
-pub(crate) fn named_pipe_peek(handle: u64, dst: &mut [u8]) -> Option<Result<(usize, usize), u32>> {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return None;
-    }
-    let guard = NAMED_PIPES.lock();
-    let mgr = guard.as_ref()?;
-    let entry = mgr.handles.get(&(rt::pid(), handle))?;
-    let obj = entry.object_id;
-    let avail = match mgr.registry.available(obj) {
-        Ok(a) => a,
-        Err(e) => return Some(Err(pipe_error_to_win32(e))),
-    };
-    let copied = if dst.is_empty() || avail == 0 {
-        0
-    } else {
-        match mgr.registry.peek(obj, dst) {
-            Ok(n) => n,
-            Err(PipeError::WouldBlock) => 0,
-            Err(e) => return Some(Err(pipe_error_to_win32(e))),
-        }
-    };
-    Some(Ok((copied, avail)))
-}
-
-pub(crate) fn named_pipe_pid(handle: u64, server: bool) -> Result<u32, u32> {
-    let guard = NAMED_PIPES.lock();
-    let mgr = guard.as_ref().ok_or(6u32)?;
-    let object = mgr.handles.get(&(rt::pid(), handle)).ok_or(6u32)?.object_id;
-    let pid = if server {
-        mgr.registry.named_pipe_server_pid(object)
-    } else {
-        mgr.registry.named_pipe_client_pid(object)
-    };
-    // pipe_pid stores the caller-visible id in the generation field.
-    pid.map(ProcessId::generation).ok_or(233) // ERROR_PIPE_NOT_CONNECTED
-}
-
-pub(crate) fn named_pipe_get_state(handle: u64) -> Option<(u32, u32)> {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return None;
-    }
-    let guard = NAMED_PIPES.lock();
-    let mgr = guard.as_ref()?;
-    let entry = mgr.handles.get(&(rt::pid(), handle))?;
-    Some((entry.pipe_mode, 1))
-}
-
-pub(crate) fn named_pipe_set_state(handle: u64, mode: Option<u32>) -> bool {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 || !is_named_pipe_handle_range(handle) {
-        return false;
-    }
-    let mut guard = NAMED_PIPES.lock();
-    let Some(mgr) = guard.as_mut() else {
-        return false;
-    };
-    let Some(entry) = mgr.handles.get_mut(&(rt::pid(), handle)) else {
-        return false;
-    };
-    if let Some(m) = mode {
-        entry.pipe_mode = m;
-    }
-    true
-}
-
-pub(crate) fn pipe_flags(handle: u64, mask: u32, bits: u32) -> Result<u32, u32> {
-    if mask & !3 != 0 {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let pid = rt::pid();
-    let mut guard = NAMED_PIPES.lock();
-    let entry = guard
-        .as_mut()
-        .and_then(|m| m.handles.get_mut(&(pid, handle)))
-        .ok_or(ERROR_INVALID_HANDLE)?;
-    entry.flags = entry
-        .flags
-        .without(HandleFlags(mask))
-        .union(HandleFlags(bits & mask));
-    Ok(entry.flags.raw())
-}
-
-pub(crate) fn inherit_pipes(parent: u32, child: u32, list: Option<&[u64]>) -> Result<(), u32> {
-    if NAMED_PIPE_COUNT.load(Ordering::Acquire) == 0 {
-        return Ok(());
-    }
-    let mut guard = NAMED_PIPES.lock();
-    let Some(mgr) = guard.as_mut() else {
-        return Ok(());
-    };
-    let n = pipe_io::inherit(&mut mgr.registry, &mut mgr.handles, parent, child, list)
-        .map_err(pipe_error_to_win32)?;
-    NAMED_PIPE_COUNT.fetch_add(n, Ordering::Release);
-    if crate::browser_guest::wait_tracing::enabled() {
-        crate::application_runtime::log_line(format_args!(
-            "AluminOS: win64-pipe-inherit parent={parent} pid={child} count={n} listed={}",
-            list.map_or(0, |l| l
-                .iter()
-                .filter(|&&h| is_named_pipe_handle_range(h))
-                .count())
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn duplicate_pipe(
-    src: u32,
-    h: u64,
-    dst: Option<u32>,
-    access: u32,
-    inherit: bool,
-    options: u32,
-) -> Result<u64, u32> {
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    let mgr = guard.as_mut().ok_or(ERROR_INVALID_HANDLE)?;
-    let entry = *mgr.handles.get(&(src, h)).ok_or(ERROR_INVALID_HANDLE)?;
-    let result = (|| {
-        let dst = dst.ok_or(ERROR_INVALID_HANDLE)?;
-        let alias = entry
-            .duplicate((options & 2 == 0).then_some(access), inherit)
-            .ok_or(ERROR_ACCESS_DENIED)?;
-        mgr.registry
-            .add_ref(alias.object_id)
-            .map_err(pipe_error_to_win32)?;
-        if let Some(new) = mgr.alloc_handle(dst, alias) {
-            return Ok(new);
-        }
-        let _ = mgr.registry.close(alias.object_id);
-        Err(ERROR_NOT_ENOUGH_MEMORY)
-    })();
-    if options & 1 != 0 {
-        mgr.close(src, h, false, &mut wake);
-    }
-    result
-}
-
-impl NamedPipeManager {
-    fn close(&mut self, pid: u32, h: u64, retire: bool, wake: &mut WakeList) -> bool {
-        if !retire
-            && self
-                .handles
-                .get(&(pid, h))
-                .is_some_and(|e| e.flags.is_protected_from_close())
-        {
-            return false;
-        }
-        let Some(entry) = self.handles.remove(&(pid, h)) else {
-            return false;
-        };
-        NAMED_PIPE_COUNT.fetch_sub(1, Ordering::Release);
-        self.cancel(|tag| tag.pid == pid && tag.handle == h, wake);
-        self.activity.remove(&(pid, h));
-        ports::forget_association(pid, h);
-        let _ = self.registry.close(entry.object_id);
-        self.pump(wake);
-        bump_pipe_epoch();
-        true
-    }
-}
-
-pub(crate) fn named_pipe_close(handle: u64) -> bool {
-    if !is_named_pipe_handle_range(handle) {
-        return false;
-    }
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    guard
-        .as_mut()
-        .is_some_and(|mgr| mgr.close(rt::pid(), handle, false, &mut wake))
+    state
+        .children
+        .iter()
+        .find(|c| c.record.pid == pid)
+        .map(|c| f(&c.record))
 }
 
 pub(crate) fn is_process_alive(pid: u32) -> bool {
     let state = PROCESSES.lock();
-    state.children.get(&pid).map_or(true, |c| !c.exited)
+    pid != 0
+        && (pid == state.primary_pid
+            || state
+                .children
+                .iter()
+                .any(|c| c.record.pid == pid && !c.record.exited))
 }
-
-pub(crate) fn retire_pipes(pid: u32) {
-    let mut wake = WakeList::default();
-    let mut guard = NAMED_PIPES.lock();
-    if let Some(mgr) = guard.as_mut() {
-        mgr.pending.cancel(|tag| tag.pid == pid, |_| {});
-        let owned = mgr
-            .handles
-            .range((pid, 0)..=(pid, u64::MAX))
-            .map(|((_, h), _)| *h)
-            .collect::<Vec<_>>();
-        for h in owned {
-            mgr.close(pid, h, true, &mut wake);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CreateProcess command-line / executable path parsing
-// ---------------------------------------------------------------------------
 
 /// Extracts `(executable_token, full_command_line)` following Windows
 /// `CreateProcessW` rules for `lpApplicationName` + `lpCommandLine`.
@@ -1252,5 +501,8 @@ pub(crate) fn parse_create_process_spec(
 
 #[allow(dead_code)]
 pub(crate) const fn pipe_access_denied() -> u32 {
-    ERROR_ACCESS_DENIED
+    5
 }
+
+#[cfg(test)]
+mod tests;

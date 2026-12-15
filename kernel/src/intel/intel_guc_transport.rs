@@ -57,6 +57,7 @@ fn message_size(header: u32) -> Result<usize, Error> {
 /// Stage a complete H2G packet. Returns the tail to publish after DMA visibility.
 /// One dword remains unused so head == tail always means empty. On any error
 /// the ring is unchanged. The local tail guards our exclusively owned field.
+#[cfg(test)]
 pub fn stage(ring: &mut [u32], descriptor: Descriptor, local_tail: u32,
              packet: &[u32]) -> Result<u32, Error> {
     let used = descriptor.used(ring.len())?;

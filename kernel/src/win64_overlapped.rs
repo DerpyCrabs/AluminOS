@@ -66,10 +66,6 @@ impl Completion {
         })
     }
 
-    pub fn associated(&self) -> bool {
-        self.port.is_some()
-    }
-
     pub fn finish(self, result: Result<usize, u32>, immediate: bool, wake: &mut WakeList) {
         if !rt::is_overlapped_writable(self.pid, self.over, 16) {
             let n = FINISH_DROPPED.fetch_add(1, Ordering::Relaxed);

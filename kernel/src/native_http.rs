@@ -250,7 +250,9 @@ impl Worker {
                 }
                 let has_primary = primary.ipv4_configuration().and_then(|c| c.gateway).is_some();
                 let has_alternate = alternate.ipv4_configuration().and_then(|c| c.gateway).is_some();
-                if has_alternate && (!has_primary || prefer_alternate) && standby.ready() {
+                if has_alternate && (!has_primary || prefer_alternate) && standby.ready()
+                    && !crate::win64_winsock::has_pending_network_work()
+                {
                     core::mem::swap(&mut owned.engine, standby);
                     core::mem::swap(&mut owned.net, device);
                     owned.paths.swap(0, 1);

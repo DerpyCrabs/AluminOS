@@ -977,6 +977,11 @@ pub fn mark_unlinked(key: InodeKey) {
     apply_delta(&CLEAN_BYTES, cd);
 }
 
+pub fn is_unlinked(key: InodeKey) -> bool {
+    let (key, shard) = read_shard_resolved(key);
+    shard.is_unlinked(key)
+}
+
 pub fn mark_unlinked_if_gen(key: InodeKey, expected_gen: u32) {
     let (key, mut shard) = write_shard_resolved(key);
     let was_dirty = shard.is_dirty(key);

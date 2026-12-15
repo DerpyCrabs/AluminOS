@@ -2,7 +2,7 @@
 //! Win64 launch group. Toolhelp cursors own their snapshot across process exit.
 #![forbid(unsafe_code)]
 use super::*;
-use crate::win64_extended::{cpu_count, cpu_mask, fail, kernel, put};
+use crate::win64_extended::{copy, cpu_count, cpu_mask, fail, get, kernel, put};
 
 const SNAPSHOT_BASE: u64 = 0x5300_0000;
 const SNAPSHOT_END: u64 = 0x5400_0000;
@@ -33,7 +33,12 @@ fn rows() -> Vec<Row> {
     });
     {
         let state = PROCESSES.lock();
-        for c in state.children.values().filter(|c| !c.exited) {
+        for c in state
+            .children
+            .iter()
+            .map(|c| &c.record)
+            .filter(|c| !c.exited)
+        {
             list.push(Row {
                 pid: c.pid,
                 parent: c.parent,

@@ -416,7 +416,8 @@ pub(crate) struct BrowserRenderer {
     pub extent:(u32,u32),
     next_slot:Vec<usize>,
     dirty_regions:Vec<aluminos_scene::DamageRegion>,
-    pending_flip:Vec<Option<PendingFlip<crate::intel_display_timing::Pipe>>>,
+    ledger:alloc::sync::Arc<crate::intel_memory::Ledger>,
+    pending_flip:Vec<Option<(PendingFlip<crate::intel_display_timing::Pipe>,crate::intel_memory::Flip)>>,
     next_crc_poll:u64,
 }
 
@@ -478,10 +479,11 @@ impl BrowserRenderer {
                 (address,p.scanout_address(address).expect("Intel compositor output"))
             })
         }).collect();
+        let ledger=scanout.ledger();
         let scanout=crate::native_application::GameScanout::for_desktop(core::ptr::from_ref(&graphics.desktop.as_ref().unwrap().clients[1]) as usize,graphics.dispatch(),scanout);
         let direct = scanout.display.lock().supports_direct_tile4().then(|| core::ptr::from_ref(&*scanout) as usize);
         crate::desktop_window::install(direct,graphics.desktop.as_ref().unwrap().application,graphics.snapshot,frames,timing);
-        Self{graphics,session,outputs,scene:unsafe {crate::intel_scene::Renderer::new(session,slot_count as usize/2)},
+        Self{graphics,session,outputs,ledger,scene:unsafe {crate::intel_scene::Renderer::new(session,slot_count as usize/2)},
             scanout,output_pitch,output_bytes,extent:(timing.width,timing.height),next_slot:alloc::vec![0;slot_count as usize/2],dirty_regions:alloc::vec![aluminos_scene::DamageRegion::Full;slot_count as usize],pending_flip:alloc::vec![None;slot_count as usize/2],next_crc_poll:0}
     }
 
@@ -516,8 +518,9 @@ impl BrowserRenderer {
             let sink=if index==0 {
                 primary=scanout.display.lock();
                 if primary.dp.is_none() {
+                    let Some(cookie)=self.ledger.present(0,base) else{return 4;};
                     if primary.primary_linear_step(base,self.output_pitch,true,&frame_damage).is_err(){return 4;}
-                    self.pending_flip[index]=Some(PendingFlip::new(crate::intel_display_timing::Pipe::A, base, gpu.host.now_ns(), 75_000_000));
+                    self.pending_flip[index]=Some((PendingFlip::new(crate::intel_display_timing::Pipe::A, base, gpu.host.now_ns(), 75_000_000),cookie));
                     return 0;
                 }
                 primary.dp.as_mut()
@@ -526,11 +529,12 @@ impl BrowserRenderer {
             };
             let Some(sink)=sink else{return 4;};
             let Some(pipe)=sink.pipe() else{return 4;};
+            let Some(cookie)=self.ledger.present(pipe.index() as usize,base) else{return 4;};
             if sink.arm(gpu.device,gpu.host,base,&frame_damage).is_err(){return 4;}
-            self.pending_flip[index]=Some(PendingFlip::new(pipe, base, gpu.host.now_ns(), 200_000_000));
+            self.pending_flip[index]=Some((PendingFlip::new(pipe, base, gpu.host.now_ns(), 200_000_000),cookie));
             0
         })};
-        if status!=0{return Err(-4);}
+        if status!=0{self.ledger.poison();return Err(-4);}
         crate::browser_idle::page_flip();
         self.dirty_regions[slot]=aluminos_scene::DamageRegion::Clean;
         self.next_slot[index] ^= 1;
@@ -539,7 +543,7 @@ impl BrowserRenderer {
 
     pub fn poll_output(&mut self,index:usize)->Result<Option<u64>,i32> {
         let pending=self.pending_flip.get_mut(index).ok_or(-13)?;
-        let flip = pending.as_mut().ok_or(-13)?;
+        let (flip,cookie) = pending.as_mut().ok_or(-13)?;
         let (pipe, address) = (flip.pipe, flip.address);
         let gpu=&self.graphics.gpu;
         let mut stamp=None;
@@ -552,6 +556,7 @@ impl BrowserRenderer {
             };
             match result {
                 Ok(result)=>{
+                    if result.is_some() && !self.ledger.ack(*cookie,address){return 4;}
                     stamp=result;
                     0
                 }
@@ -562,6 +567,7 @@ impl BrowserRenderer {
             }
         })};
         if status != 0 {
+            self.ledger.poison();
             crate::browser_guest::native_failure(format_args!("intel-poll-output-failed index={index} status={status} address={address:#x}"));
             return Err(-4);
         }
@@ -571,6 +577,7 @@ impl BrowserRenderer {
                 PollDelay::Late => crate::application_runtime::record(format_args!(
                     "intel-poll-output-late index={index} address={address:#x}")),
                 PollDelay::Stalled => {
+                    self.ledger.poison();
                     // There is no safe plane reset here. Keep the pending slot
                     // and display power ownership intact on device failure.
                     crate::browser_guest::native_failure(format_args!(
@@ -601,7 +608,7 @@ impl BrowserRenderer {
             let Some(sink)=sink else {return 4;};
             let index=sink.refresh_modes().find(|(_,r)|*r==rate).map(|(i,_)|i);
             let Some(index)=index else {return 4;};
-            match sink.select_refresh(gpu.device,gpu.host,index,address) {
+            match sink.select_refresh(gpu.device,gpu.host,index,address,&self.ledger) {
                 Ok(())=>0, Err(error)=>{crate::application_runtime::record(format_args!("Intel DP mode failed {error:?}"));4}
             }
         })};
@@ -614,7 +621,9 @@ impl BrowserRenderer {
         crate::desktop_window::uninstall();
         let reclaimed=self.graphics.scene_provider(|p|(p.allocation_count(),p.allocated_bytes()));
         self.scene.release_all()?;
-        self.graphics.gpu.stop_secondary_link().map_err(|_|-4)?;
+        let primary=self.scanout.display.lock().connector().1 as usize;
+        self.graphics.gpu.stop_secondary_link().map_err(|_|{self.ledger.poison();-4})?;
+        self.ledger.stop_head(primary^1);
         let output=self.scanout.display.into_inner().stop();
         for (address,_) in self.outputs {self.graphics.scene_provider(|p|p.scanout_mapping(address,false))?;}
         unsafe{aluminos_anv_session_close(self.session);}

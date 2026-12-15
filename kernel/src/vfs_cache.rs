@@ -950,7 +950,7 @@ pub fn bump_namespace_gen() -> u64 {
     let prev = NAMESPACE_GEN.load(Ordering::Acquire);
     let _ = crate::derpl_bridge::vj_epoch_bump(1);
     let e = crate::derpl_bridge::vj_epoch_read();
-    NAMESPACE_GEN.store(e.dcache.saturating_add(1), Ordering::Release);
+    NAMESPACE_GEN.fetch_max(e.dcache.saturating_add(1), Ordering::AcqRel);
     prev
 }
 
@@ -964,8 +964,8 @@ pub fn bump_icache_epoch() -> u64 {
     let prev = ICACHE_EPOCH.load(Ordering::Acquire);
     let _ = crate::derpl_bridge::vj_epoch_bump(6);
     let e = crate::derpl_bridge::vj_epoch_read();
-    DIR_TREE_EPOCH.store(e.dircache.saturating_add(1), Ordering::Release);
-    ICACHE_EPOCH.store(e.icache.saturating_add(1), Ordering::Release);
+    DIR_TREE_EPOCH.fetch_max(e.dircache.saturating_add(1), Ordering::AcqRel);
+    ICACHE_EPOCH.fetch_max(e.icache.saturating_add(1), Ordering::AcqRel);
     prev
 }
 
@@ -979,7 +979,7 @@ pub fn bump_dir_tree_epoch() -> u64 {
     let prev = DIR_TREE_EPOCH.load(Ordering::Acquire);
     let _ = crate::derpl_bridge::vj_epoch_bump(4);
     let e = crate::derpl_bridge::vj_epoch_read();
-    DIR_TREE_EPOCH.store(e.dircache.saturating_add(1), Ordering::Release);
+    DIR_TREE_EPOCH.fetch_max(e.dircache.saturating_add(1), Ordering::AcqRel);
     prev
 }
 
@@ -2070,10 +2070,6 @@ pub fn on_rename_commit_inodes(
     prep: RenamePrep,
     known_regular: bool,
 ) {
-    let ticket = crate::derpl_bridge::vj_reserve(
-        u64::from(src_parent.max(1)),
-        u64::from(dst_parent.max(1)),
-    );
     let prev_gen = bump_namespace_gen();
     let fresh_prep = prev_gen == prep.ns_gen;
     let src_is_regular = known_regular
@@ -2102,9 +2098,6 @@ pub fn on_rename_commit_inodes(
         if inodes[1] != 0 && inodes[1] != inodes[0] {
             invalidate_inode(mount, inodes[1]);
         }
-        if ticket != 0 {
-            let _ = crate::derpl_bridge::vj_release(ticket);
-        }
         return;
     }
     if fresh_prep {
@@ -2123,9 +2116,6 @@ pub fn on_rename_commit_inodes(
         }
     } else {
         bump_icache_epoch();
-    }
-    if ticket != 0 {
-        let _ = crate::derpl_bridge::vj_release(ticket);
     }
 }
 

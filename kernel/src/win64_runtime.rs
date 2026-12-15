@@ -3430,6 +3430,8 @@ fn execute_win64_pthread_job(
         let code = child.run(job.pid, job.tid, || worker_exiting(job.tid));
         if let Some(event) = crate::win64_multiprocess::mark_child_exited(job.pid as u32, code) {
             let _ = win32_set_event(event);
+            crate::win64_multiprocess::finish_child_cleanup(job.pid as u32);
+            crate::win64_winsock::retire_process(job.pid as u32);
         }
         finish_worker_tid(job.pid as u32, job.tid, code);
         return;
@@ -3601,6 +3603,8 @@ fn execute_win64_pthread_job(
     if job.is_child_main {
         if let Some(ev) = crate::win64_multiprocess::mark_child_exited(job.pid as u32, exit_code) {
             let _ = win32_set_event(ev);
+            crate::win64_multiprocess::finish_child_cleanup(job.pid as u32);
+            crate::win64_winsock::retire_process(job.pid as u32);
         }
     }
     finish_worker_tid(job.pid as u32, job.tid, exit_code);
@@ -9389,6 +9393,8 @@ fn win32_exit_process(code: u32) -> ! {
             if crate::win64_multiprocess::is_child_pid(pid) {
                 if let Some(ev) = crate::win64_multiprocess::mark_child_exited(pid, code) {
                     let _ = win32_set_event(ev);
+                    crate::win64_multiprocess::finish_child_cleanup(pid);
+                    crate::win64_winsock::retire_process(pid);
                 }
             } else {
                 let _ = PRIMARY_EXIT_CODE.compare_exchange(
@@ -10929,9 +10935,16 @@ fn win32_duplicate_handle(
                 win32_set_last_error_teb(teb_va,50);
                 return 0;
             }
+            if crate::win64_multiprocess::is_named_pipe_handle_range(src_handle) {
+                return match crate::win64_multiprocess::duplicate_pipe_handles(
+                    src_proc, src_handle, dst_proc, access, inherit != 0, options,
+                ) {
+                    Ok(h) => { if !dst_handle.is_null() { dst_handle.write(h); } 1 }
+                    Err(e) => { win32_set_last_error_teb(teb_va, e); 0 }
+                };
+            }
             if is_mapping_handle(src_handle)
                 || crate::win64_security::is_token(src_handle)
-                || crate::win64_multiprocess::is_named_pipe_handle_range(src_handle)
                 || crate::win64_registry::is_registry_handle(src_handle)
             {
                 let process = |h| if h == u64::MAX {
@@ -10944,12 +10957,6 @@ fn win32_duplicate_handle(
                     return match crate::win64_registry::duplicate(src, src_handle, process(dst_proc), access, options) {
                         Ok(h) => { if !dst_handle.is_null() { dst_handle.write(h); } 1 }
                         Err(e) => { win32_set_last_error_teb(teb_va, e); 0 }
-                    };
-                }
-                if crate::win64_multiprocess::is_named_pipe_handle_range(src_handle) {
-                    return match crate::win64_multiprocess::duplicate_pipe(src,src_handle,process(dst_proc),access,inherit!=0,options) {
-                        Ok(h) => {if !dst_handle.is_null(){dst_handle.write(h);} 1}
-                        Err(e) => {win32_set_last_error_teb(teb_va,e);0}
                     };
                 }
                 if crate::win64_security::is_token(src_handle) {
@@ -11494,7 +11501,7 @@ fn win32_read_file(
                     }
                     Err(code) => {
                         if !read_out.is_null() {
-                            read_out.write(0);
+                            read_out.write(if code == 234 { dst.len() as u32 } else { 0 });
                         }
                         win32_set_last_error_teb(teb, code);
                         0
@@ -11511,7 +11518,7 @@ fn win32_read_file(
                     }
                     Err(code) => {
                         if !read_out.is_null() {
-                            read_out.write(0);
+                            read_out.write(if code == 234 { dst.len() as u32 } else { 0 });
                         }
                         win32_set_last_error_teb(teb, code);
                         0
@@ -12600,7 +12607,10 @@ fn win32_heap_realloc(heap: u64, flags: u32, old_ptr: u64, new_size: usize) -> u
     }
     PROF_HEAP_REALLOC.fetch_add(1, Ordering::Relaxed);
     let old_size = win32_heap_size(heap, 0, old_ptr);
-    if old_size == usize::MAX {
+    if old_size == usize::MAX
+        || crate::win64_multiprocess::pipe_range_pinned(old_ptr, old_size)
+        || crate::win64_winsock::range_pinned(old_ptr, old_size)
+    {
         return 0;
     }
     let fresh = win32_heap_alloc(heap, flags, new_size);
@@ -12641,9 +12651,20 @@ fn heap_free_inner(_heap: u64, _flags: u32, ptr_val: u64) -> i32 {
             if (ptr_val & 15) == 0 && crate::win64_heap::free_teb_fast(teb, ptr_val) {
                 return 1;
             }
+            if crate::derpl_bridge::wh_chunk_lookup(ptr_val) != 0 {
+                return 0;
+            }
             let Some(env) = HOST_ENV.get() else { return 0 };
             if (ptr_val & 4095) == 0 && HEAP_LARGE_COUNT.load(Ordering::Acquire) > 0 {
-                if let Some(b) = HEAP_LARGE[heap_large_shard(ptr_val)].lock().remove(&ptr_val) {
+                let mut shard = HEAP_LARGE[heap_large_shard(ptr_val)].lock();
+                if let Some(b) = shard.get(&ptr_val)
+                    && (crate::win64_multiprocess::pipe_range_pinned(ptr_val, b.capacity)
+                        || crate::win64_winsock::range_pinned(ptr_val, b.capacity))
+                {
+                    return 0;
+                }
+                if let Some(b) = shard.remove(&ptr_val) {
+                    drop(shard);
                     PROF_HEAP_LARGE_FREE.fetch_add(1, Ordering::Relaxed);
                     HEAP_LARGE_COUNT.fetch_sub(1, Ordering::Release);
                     if !matches!(b.backing, HeapBacking::Slab)
@@ -12690,6 +12711,11 @@ fn heap_free_inner(_heap: u64, _flags: u32, ptr_val: u64) -> i32 {
                 let hdr_ptr = (ptr_val - 16) as *mut FastHeapHeader;
                 let hdr = hdr_ptr.read();
                 if hdr.magic == FAST_HEAP_MAGIC {
+                    if crate::win64_multiprocess::pipe_range_pinned(ptr_val, hdr.size)
+                        || crate::win64_winsock::range_pinned(ptr_val, hdr.size)
+                    {
+                        return 0;
+                    }
                     (*hdr_ptr).magic = 0;
                     if let Some(total) = hdr.size.checked_add(16)
                         && let Ok(layout) = AllocLayout::from_size_align(total, 16)
@@ -12721,6 +12747,9 @@ fn win32_heap_size(_heap: u64, _flags: u32, ptr_val: u64) -> usize {
         if let Some(sz) = crate::win64_heap::size(ptr_val) {
             return sz;
         }
+    }
+    if crate::derpl_bridge::wh_chunk_lookup(ptr_val) != 0 {
+        return usize::MAX;
     }
     unsafe {
         with_kernel_gs(|_| {

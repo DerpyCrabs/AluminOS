@@ -1364,7 +1364,7 @@ fn GetOverlappedResultEx(handle: u64, over: u64, count: u64, ms: u32, alert: u32
     let start=rt::clock();
     loop {
         match kernel(|_| if pipe {
-            crate::win64_multiprocess::io_status(over)
+            crate::win64_multiprocess::io_status_for(handle, over)
         } else {
             crate::win64_winsock::overlapped::status(handle, over).map_err(|e| e as u32)
         }) {

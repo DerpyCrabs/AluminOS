@@ -2,8 +2,8 @@
 use alloc::{boxed::Box,sync::Arc};
 use core::{ptr,sync::atomic::{AtomicBool,AtomicPtr,AtomicU64,Ordering}};
 use aluminos_acpi::host::Host;
-use aluminos_scheduler::{home::Homes,wait::{Notify,WaitDomain},Scheduler,RunResult};
-use crate::{arch,acpi_host::BootstrapHost,frame_owner::Frames,thread_runtime::ClockIrq};
+use aluminos_scheduler::{home::Homes,wait::{Notify,WaitDomain},Error,Scheduler,RunResult,Thread};
+use crate::{arch,acpi_host::BootstrapHost,derpl_bridge as bridge,frame_owner::Frames,local_lock::LocalLock,thread_runtime::ClockIrq};
 pub(crate) trait HomeService {
     /// Capture before before_run drains a device notification. Idle rechecks
     /// this read-only observation under its local mask; no service callback is
@@ -24,6 +24,76 @@ static READY:AtomicU64=AtomicU64::new(0);
 static STOP:AtomicBool=AtomicBool::new(false);
 static FINISHED:AtomicU64=AtomicU64::new(0);
 static DISPATCHERS:[AtomicU64;arch::CPU_CAPACITY]=[const{AtomicU64::new(0)};arch::CPU_CAPACITY];
+
+// Serialize the running/parked distinction with the corresponding DerpL
+// transition. A wake with needs_ipi=false can still preempt a running task.
+struct Home {
+    generation: u64,
+    parked: bool,
+}
+static HOMES: [LocalLock<Home>; arch::CPU_CAPACITY] =
+    [const { LocalLock::new(Home { generation: 0, parked: false }) }; arch::CPU_CAPACITY];
+static TRANSFERS: AtomicU64 = AtomicU64::new(0);
+
+const OK: u32 = 0;
+const CLOSED: u32 = 3;
+const FULL: u32 = 4;
+const RANGE: u32 = 5;
+const RETRY: u32 = 7;
+
+fn checked(result: bridge::SmphResult) -> bridge::SmphResult {
+    assert_eq!(result.status, OK, "native SMP home {result:?}");
+    result
+}
+
+impl Home {
+    fn wake_target(&self, cpu: usize) -> Option<usize> {
+        if self.generation == 0 { return None; }
+        let wake = checked(bridge::smph_wake(cpu, self.generation));
+        (wake.needs_ipi || !self.parked).then_some(wake.cpu)
+    }
+
+    fn park(&mut self, cpu: usize, seen: u64) -> bool {
+        let park = bridge::smph_park(cpu, self.generation, seen);
+        if park.status == RETRY { return false; }
+        checked(park);
+        self.parked = true;
+        true
+    }
+
+    fn resume(&mut self, cpu: usize) {
+        checked(bridge::smph_resume(cpu, self.generation));
+        self.parked = false;
+    }
+}
+
+// Reserve before publication. Quiesce takes the same lock, so it cannot
+// observe a successful reservation before it is counted for the drain.
+#[allow(dead_code)]
+pub(crate) fn begin_transfer(cpu: usize) -> Result<(u64, u64), Error> {
+    let home = HOMES.get(cpu).ok_or(Error::UnknownThread)?;
+    home.with(|home| {
+        if home.generation == 0 { return Err(Error::UnknownThread); }
+        let task = bridge::smph_task_begin(cpu, home.generation);
+        match task.status {
+            OK => {
+                TRANSFERS.fetch_add(1, Ordering::Release);
+                Ok((task.generation, task.ticket))
+            }
+            CLOSED => Err(Error::Busy),
+            FULL => Err(Error::Capacity),
+            RANGE => Err(Error::Exhausted),
+            _ => panic!("native SMP transfer {task:?}"),
+        }
+    })
+}
+
+// The lifecycle home stays fixed even when the execution CPU changes.
+#[allow(dead_code)]
+pub(crate) fn finish_transfer(cpu: usize, generation: u64, ticket: u64) {
+    checked(bridge::smph_finish(cpu, generation, ticket));
+    TRANSFERS.fetch_sub(1, Ordering::Release);
+}
 #[derive(Default)]
 struct IdleTime { completed_ns: u64, entered_ns: Option<u64> }
 static IDLE: [crate::local_lock::LocalLock<IdleTime>; arch::CPU_CAPACITY] =
@@ -94,7 +164,16 @@ pub(crate) fn cpu_time(cpu: usize, host: &BootstrapHost) -> Option<aluminos_nati
     }))
 }
 struct Wake;
-impl Notify for Wake { fn notify(&self,cpu:usize){arch::smp::notify_cpu(cpu);} }
+impl Notify for Wake {
+    fn notify(&self, cpu: usize) {
+        // WaitDomain has already advanced its own epoch and released its
+        // locks. Do not let the first sender get preempted before the kick.
+        arch::runtime::with_local_interrupts_masked(|| {
+            let kick = HOMES[cpu].with(|home| home.wake_target(cpu));
+            if let Some(target) = kick { arch::smp::notify_cpu(target); }
+        });
+    }
+}
 fn state()->&'static State {
     // SAFETY: one complete release publication before MP release; permanent
     // immutable owners, with synchronization inside Homes and WaitDomain.
@@ -109,14 +188,16 @@ fn require<T,E:core::fmt::Debug>(r:Result<T,E>)->T {
 pub(crate) fn notify_home(cpu: usize) { state().domain.notify_cpu(cpu); }
 pub(crate) fn homes()->&'static Homes<ClockIrq<'static>>{&state().homes}
 pub(crate) fn admitted()->bool {
-    !STATE.load(Ordering::Acquire).is_null() && homes().current().is_ok()
+    !STATE.load(Ordering::Acquire).is_null() && arch::runtime::current_cpu_index().is_some_and(|cpu| {
+        cpu < arch::CPU_CAPACITY && ready_mask() & (1 << cpu) != 0 && homes().current().is_ok()
+    })
 }
 pub(crate) fn dispatcher_stack()->Option<(usize,usize)> {
     let cpu=arch::runtime::current_cpu_index()?;
     if homes().current().ok()?.current_id().get()!=DISPATCHERS[cpu].load(Ordering::Acquire){return None;}
     arch::smp::dispatcher_stack()
 }
-fn install(cpu:usize){
+fn install(cpu:usize) -> u64 {
     let s=state();
     // SAFETY: current admitted fixed CPU, real Host, no foreign execution yet;
     // handlers count only, no context switch or unwind under scheduler locks.
@@ -126,17 +207,21 @@ fn install(cpu:usize){
     require(s.homes.install(scheduler));
     crate::thread_runtime::preemption::register(scheduler);
     DISPATCHERS[cpu].store(scheduler.current_id().get(),Ordering::Release);
+    let generation = checked(bridge::smph_admit(cpu)).generation;
+    HOMES[cpu].with(|home| home.generation = generation);
     READY.fetch_or(1<<cpu,Ordering::Release);
+    generation
 }
 fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     crate::smp_host_probe::secondary(cpu,host,frames);
-    install(cpu);
+    let generation = install(cpu);
     let s=state();let scheduler=require(s.homes.current());
     let mut service = (s.hooks.service)(scheduler, frames);
     loop {
         arch::runtime::sync_cpu_power_profile(cpu);
         let observed=s.domain.epoch(cpu);
         if STOP.load(Ordering::Acquire) { break; }
+        let seen = checked(bridge::smph_observe(cpu, generation)).epoch;
         let mut irq_observed=service.irq_observations();
         let observed_all=irq_observed.merge(crate::completion_event::observations(cpu));
         service.before_run();
@@ -165,11 +250,32 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
             {
                 continue;
             }
-            idle_wait(cpu, host, || { require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed)); });
+            // LocalLock masks IRQs only for arming. Both backends need an
+            // unmasked entry and repeat the domain/device/deadline checks
+            // under their own Host mask immediately before hardware sleep.
+            let armed = HOMES[cpu].with(|home| {
+                if s.domain.epoch(cpu) != observed || !irq_observed.is_current()
+                    || next_deadline.is_some_and(|due| due <= host.now_ns())
+                {
+                    return false;
+                }
+                home.park(cpu, seen)
+            });
+            if armed {
+                idle_wait(cpu, host, || {
+                    let result = arch::smp::idle(host, &s.domain, observed, next_deadline, irq_observed);
+                    // This includes spurious returns, changed final checks and
+                    // failed timer programming. Disarm before reporting errors.
+                    HOMES[cpu].with(|home| home.resume(cpu));
+                    require(result);
+                });
+            }
         }
     }
-    FINISHED.fetch_or(1<<cpu,Ordering::Release);
+    drop(service);
+    READY.fetch_and(!(1 << cpu), Ordering::Release);
     arch::smp::notify_cpu(0);
+    FINISHED.fetch_or(1<<cpu,Ordering::Release);
 }
 /// # Safety
 /// Authentic unreleased MP/Host owners, only CPU0 foreground, no mask, foreign
@@ -218,12 +324,44 @@ pub(crate) fn ready_mask()->u64 {READY.load(Ordering::Acquire)}
 fn online_mask()->u64 {u64::MAX >> (64 - homes().cpu_count())}
 pub(crate) fn stop_joined(){
     assert_eq!(arch::runtime::current_cpu_index(),Some(0));
+    let s = state();
+    let cpus = s.homes.cpu_count();
+    for cpu in 0..cpus {
+        arch::runtime::with_local_interrupts_masked(|| {
+            let close = HOMES[cpu].with(|home| checked(bridge::smph_quiesce(cpu, home.generation)));
+            if close.needs_ipi {
+                // Publish to the architecture's final predicate before the
+                // IPI. The target may still be between arm and masked entry.
+                s.domain.notify_cpu(close.cpu);
+                arch::smp::notify_cpu(close.cpu);
+            }
+        });
+    }
+    // Keep every dispatcher available for existing transfers, including
+    // remote zombie returns. The CPU0 coordinator can itself be a task.
+    let scheduler = require(s.homes.current());
+    let drain_start = s.host.now_ns();
+    while TRANSFERS.load(Ordering::Acquire) != 0
+        || (0..cpus).any(|cpu| s.homes.has_pending(cpu) || s.homes.has_zombies(cpu))
+    {
+        if s.host.now_ns().saturating_sub(drain_start) > 5_000_000_000 {
+            crate::component_runtime::fatal("native SMP transfer drain timeout");
+        }
+        if scheduler.is_task_active() { scheduler.yield_now(); }
+        else { core::hint::spin_loop(); }
+    }
     STOP.store(true,Ordering::Release);
-    for cpu in 1..homes().cpu_count(){state().domain.notify_cpu(cpu);}
     let host=state().host;let start=host.now_ns();
     while FINISHED.load(Ordering::Acquire)!=(online_mask() & !1){
         if host.now_ns().saturating_sub(start)>5_000_000_000{crate::component_runtime::fatal("native SMP join timeout");}
         core::hint::spin_loop();
+    }
+    READY.store(0, Ordering::Release);
+    for cpu in 0..cpus {
+        HOMES[cpu].with(|home| {
+            checked(bridge::smph_retire(cpu, home.generation));
+            home.generation = 0;
+        });
     }
     crate::frame_owner::Frames::drain_prezero_pool();
 }
@@ -245,4 +383,36 @@ pub(crate) fn enter_primary(body: impl FnOnce() -> core::convert::Infallible) ->
     assert_eq!(scheduler.current_id().get(), DISPATCHERS[0].load(Ordering::Acquire));
     (state().hooks.log)(format_args!("AluminOS: SMP-STACK preparing"));
     arch::smp::enter_primary(body, state().hooks.log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_only_while_armed_and_keep_transfers_until_finish() {
+        let cpu = arch::CPU_CAPACITY - 1;
+        let generation = checked(bridge::smph_admit(cpu)).generation;
+        HOMES[cpu].with(|home| {
+            home.generation = generation;
+            let seen = checked(bridge::smph_observe(cpu, generation)).epoch;
+            assert_eq!(home.wake_target(cpu), Some(cpu));
+            assert!(!home.park(cpu, seen));
+            let fresh = checked(bridge::smph_observe(cpu, generation)).epoch;
+            assert!(home.park(cpu, fresh));
+            assert_eq!(home.wake_target(cpu), Some(cpu));
+            assert_eq!(home.wake_target(cpu), None);
+            home.resume(cpu);
+            assert_eq!(home.wake_target(cpu), Some(cpu));
+        });
+        let (owner, ticket) = begin_transfer(cpu).unwrap();
+        assert_eq!(owner, generation);
+        checked(bridge::smph_quiesce(cpu, generation));
+        assert_eq!(begin_transfer(cpu), Err(Error::Busy));
+        assert_eq!(bridge::smph_retire(cpu, generation).status, 2); // BUSY
+        finish_transfer(cpu, generation, ticket);
+        checked(bridge::smph_retire(cpu, generation));
+        HOMES[cpu].with(|home| home.generation = 0);
+        assert_eq!(begin_transfer(cpu), Err(Error::UnknownThread));
+    }
 }

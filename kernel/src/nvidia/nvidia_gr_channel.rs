@@ -1,13 +1,15 @@
 //! Retained command/context storage and asynchronous GR queue progress.
 //! RM channel creation/destruction remains under the firmware queue owner.
 #![deny(unsafe_op_in_unsafe_fn)]
-use super::{Error,RetainedBuffer,gr_context};
+use super::{Error,RetainedBuffer,gr_context,channel,Ledger,Key};
 use aluminos_acpi::host::{Host,HostError};
 use crate::{nvidia_ce as ce,nvidia_gr as gr,nvidia_gpu_vm as vm};
 
 const PENDING_CAPACITY: usize = 32;
 
 pub(super) struct Channel {
+    // Only the disposable, non-retained bring-up probe has no device ledger.
+    epoch:Option<u64>,
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
@@ -38,12 +40,12 @@ impl Channel {
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
         instance:u64,class:gr::Class,probe_compute:bool)->Result<Self,Error> {
-        Self::prepare_with_scratch(device,host,domain,frames,info,method_bytes,instance,class,&[],probe_compute)
+        Self::prepare_with_scratch(device,host,domain,frames,info,method_bytes,instance,class,&[],probe_compute,None)
     }
     pub(super) fn prepare_with_scratch(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
-        instance:u64,class:gr::Class,scratch:&[(u16,u64,u64)],probe_compute:bool)->Result<Self,Error> {
+        instance:u64,class:gr::Class,scratch:&[(u16,u64,u64)],probe_compute:bool,epoch:Option<u64>)->Result<Self,Error> {
         if method_bytes==0 || method_bytes>1<<20 || instance==0 || instance&65535!=0
             || instance.checked_add(8192).is_none_or(|end|end>1<<37) {return Err(HostError::Invalid.into());}
         let allocate=|bytes:usize|->Result<RetainedBuffer,Error> {
@@ -70,7 +72,7 @@ impl Channel {
         let reserved=[vm::Reservation {va:windows.shared,bytes:gr::ComputeWindows::BYTES},
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare_with_scratch(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38,scratch)?;
-        Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
+        Ok(Self {epoch,device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
             probe_alias:None,
             put:0,serial:0,engine_serial:0,issued:0,produced:0,retired:0,pending:core::array::from_fn(|_|None),pending_head:0,pending_len:0,external_busy:false,wake_completion:false,failed:false,windows,
@@ -81,12 +83,18 @@ impl Channel {
         let (count,bytes)=self.context.storage();
         (count+2+self.memory.len(),bytes+self.commands.len() as u64+self.methods.len() as u64+self.memory.iter().map(|m|m.buffer.len() as u64).sum::<u64>())
     }
-    pub(super) fn allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
+    pub(super) fn require_idle(&self)->Result<(),Error> {
         if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        Ok(())
+    }
+    pub(super) fn allocate_memory(&mut self,bytes:u64,alignment:u64,ledger:&mut Ledger)->Result<u64,Error> {
+        self.require_idle()?;
+        ledger.admit(1)?;
         self.memory.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let memory=self.context.allocate_memory(bytes,alignment)?;
         let id=memory.lease.identity();self.memory.push(memory);
         self.failed=true;
+        ledger.import(Key::Bo(id))?;
         let memory=self.memory.last().unwrap();
         // SAFETY: this channel is drained and retains the backing even on error.
         unsafe {self.context.set_ram_binding(&memory.lease,0,&memory.buffer,0,bytes,0,true)?;}
@@ -95,7 +103,7 @@ impl Channel {
     /// CPU pointer is stable until free_memory or channel teardown. Its user
     /// must synchronize host access against GPU commands, like Vulkan mappings.
     pub(super) fn memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         Ok((memory.lease.address(),memory.cpu as *mut u8,memory.buffer.len()))
     }
@@ -105,7 +113,7 @@ impl Channel {
         unsafe {self.attach_vram_sized(physical,bytes,alignment,handle,vm::LeafSize::Small4K)}
     }
     pub(super) unsafe fn attach_vram_sized(&mut self,physical:u64,bytes:u64,alignment:u64,handle:u32,size:vm::LeafSize)->Result<(u64,u64),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         if handle==0 || bytes==0 || (bytes|physical)&(size.bytes()-1)!=0 || alignment<size.bytes() || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
         self.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let (reserved,alignment)=if size==vm::LeafSize::Big64K {
@@ -124,7 +132,8 @@ impl Channel {
     /// The retained owner has revoked all users and owns scrub/tag policy.
     /// Never publish plain and compressed aliases simultaneously.
     pub(super) unsafe fn retag_vram(&mut self,id:u64,kind:u8)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        self.require_idle()?;
+        if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         if kind!=0 && !matches!(kind,8|0xa..=0xe) {return Err(HostError::Invalid.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         if self.vram[index].size!=vm::LeafSize::Big64K || self.vram[index].kind==kind {return Err(HostError::Invalid.into());}
@@ -149,7 +158,7 @@ impl Channel {
     /// Display-owned backing outlives the render VM. Reuse its translation,
     /// but mint a fresh client identity; retired imports stay inaccessible.
     pub(super) unsafe fn acquire_scanout_mapping(&mut self,physical:u64,bytes:u64,handle:u32)->Result<(u64,u64),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         let Some(index)=self.retained_scanout.iter().position(|m|m.physical==physical && m.bytes==bytes && m.handle==handle && m.size==vm::LeafSize::Small4K) else {
             // SAFETY: caller retains this display backing until VM teardown.
             return unsafe {self.attach_vram(physical,bytes,4096,handle)};
@@ -164,7 +173,8 @@ impl Channel {
     /// Caller excludes future GPU references; aliases and pending commands
     /// prevent retirement. Cached translations die with the external VM root.
     pub(super) unsafe fn retain_scanout_mapping(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        self.require_idle()?;
+        if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.retained_scanout.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         self.retained_scanout.push(self.vram.swap_remove(index));Ok(())
@@ -179,9 +189,11 @@ impl Channel {
         self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?.buffer.before_doorbell();Ok(())
     }
     /// RM must free physical backing only after this succeeds.
-    pub(super) unsafe fn detach_vram(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+    pub(super) unsafe fn detach_vram(&mut self,id:u64,ledger:&mut Ledger)->Result<(),Error> {
+        self.require_idle()?;
+        if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        ledger.unpin(Key::Bo(id))?;
         self.failed=true;let m=&self.vram[index];
         unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:m.kind,raw_compressed:m.kind!=0},false,m.size)?;}
         self.invalidate_vm()?;
@@ -198,7 +210,7 @@ impl Channel {
         Ok((m.physical,m.bytes,vm::Aperture::Vram))
     }
     pub(super) fn allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         if kind>6 {return Err(HostError::Invalid.into());}
         let bindings=crate::nvidia_gpu_bindings::Bindings::new(bytes).map_err(|_|HostError::Invalid)?;
         self.views.try_reserve(1).map_err(|_|HostError::NoMemory)?;
@@ -208,7 +220,7 @@ impl Channel {
     /// The caller excludes all concurrent/future users of the affected range.
     /// Existing submissions have drained; both old/new backing stays owned.
     pub(super) unsafe fn bind_view(&mut self,id:u64,offset:u64,bytes:u64,memory:Option<(u64,u64)>)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         let new=if let Some((id,at))=memory {
             Some((id,at,self.backing(id)?.1))
@@ -230,7 +242,7 @@ impl Channel {
         self.views[index].bindings.commit(plan);self.failed=false;Ok(())
     }
     pub(super) unsafe fn free_view(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         if !self.views[index].bindings.entries().is_empty() {return Err(HostError::Denied.into());}
         self.failed=true;
@@ -239,10 +251,11 @@ impl Channel {
         self.views.swap_remove(index);self.failed=false;Ok(())
     }
     /// Caller has released all command references that could be submitted later.
-    pub(super) unsafe fn free_memory(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+    pub(super) unsafe fn free_memory(&mut self,id:u64,ledger:&mut Ledger)->Result<(),Error> {
+        self.require_idle()?;
         if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.memory.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        ledger.unpin(Key::Bo(id))?;
         self.failed=true;
         let memory=&self.memory[index];
         // SAFETY: drained queue and backing retained through unmap/invalidation.
@@ -291,15 +304,15 @@ impl Channel {
     }
     /// An ordered completion submission. Compute waits for shader idle first.
     /// No caller spins here; storage remains immutable until poll completes.
-    pub(super) fn begin_completion(&mut self)->Result<(),Error> {self.begin(&[])}
+    pub(super) fn begin_completion(&mut self,ledger:Option<&Ledger>)->Result<(),Error> {self.begin(&[],ledger)}
 
     pub(super) fn begin_probe(&mut self,index:usize)->Result<(),Error> {
         let pushes=self.compute.as_ref().ok_or(HostError::Invalid)?.pushes(index)?;
-        self.begin_stream(&pushes)
+        self.begin_stream(&pushes,None)
     }
 
     pub(super) fn verify_probe(&self,completed:usize)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
     }
 
@@ -337,7 +350,7 @@ impl Channel {
     }
 
     pub(super) fn recycle_probe_alias(&mut self)->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
+        self.require_idle()?;
         self.failed=true;
         let lease=self.probe_alias.as_ref().ok_or(HostError::Invalid)?;
         let address=lease.address();
@@ -373,33 +386,41 @@ impl Channel {
         Ok(())
     }
     /// Validate every resident command range before publishing any descriptor.
-    pub(super) fn begin_owned_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
-        self.validate_owned_stream(pushes)?;
-        self.begin_stream(pushes)
+    pub(super) fn begin_owned_stream(&mut self,pushes:&[gr::Push],ledger:&Ledger)->Result<(),Error> {
+        self.validate_owned_stream(pushes,ledger)?;
+        self.begin_stream(pushes,Some(ledger))
     }
-    pub(super) fn begin_external_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
-        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
-        if !pushes.is_empty() {self.validate_owned_stream(pushes)?;}
+    pub(super) fn begin_external_stream(&mut self,pushes:&[gr::Push],ledger:&Ledger)->Result<(),Error> {
+        self.require_idle()?;
+        if !pushes.is_empty() {self.validate_owned_stream(pushes,ledger)?;}
         self.external_busy=true;Ok(())
     }
     /// Release only after the external engine fence AND its FIFO drain.
     pub(super) fn end_external_stream(&mut self) {self.external_busy=false;}
-    fn validate_owned_stream(&self,pushes:&[gr::Push])->Result<(),Error> {
+    fn validate_owned_stream(&self,pushes:&[gr::Push],ledger:&Ledger)->Result<(),Error> {
         if pushes.is_empty() || pushes.len()>510 {return Err(HostError::Invalid.into());}
         for push in pushes {
-            if push.bytes==0 || (push.address|u64::from(push.bytes))&3!=0 ||
-                !self.memory.iter().any(|m|push.address.checked_sub(m.lease.address())
-                    .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
-                    .is_some_and(|end|end<=m.lease.bytes())) &&
-                !self.vram.iter().any(|m|push.address.checked_sub(m.lease.address())
-                    .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
-                    .is_some_and(|end|end<=m.bytes)) &&
-                !self.views.iter().any(|v|v.kind==0 && push.address.checked_sub(v.lease.address())
-                    .is_some_and(|offset|v.bindings.covers(offset,u64::from(push.bytes)))) {return Err(HostError::Invalid.into());}
+            let bytes=u64::from(push.bytes);
+            if bytes==0 || (push.address|bytes)&3!=0 {return Err(HostError::Invalid.into());}
+            let inside=|base,size|push.address.checked_sub(base).and_then(|offset|offset.checked_add(bytes)).is_some_and(|end|end<=size);
+            if self.memory.iter().any(|m|inside(m.lease.address(),m.lease.bytes())) {continue;}
+            // A displayed image cannot be command storage, including via an alias.
+            let displayed=|m:&Vram|ledger.displayed(Key::Bo(m.lease.identity())) || ledger.displayed(Key::Pitch(m.physical));
+            if let Some(m)=self.vram.iter().find(|m|inside(m.lease.address(),m.bytes)) {
+                if displayed(m) {return Err(HostError::Denied.into());}
+                continue;
+            }
+            let view=self.views.iter().find(|v|v.kind==0 && push.address.checked_sub(v.lease.address())
+                .is_some_and(|offset|v.bindings.covers(offset,bytes))).ok_or(HostError::Invalid)?;
+            let offset=push.address-view.lease.address();
+            if view.bindings.entries().iter().any(|b|b.offset<offset+bytes && b.offset+b.bytes>offset &&
+                self.vram.iter().any(|m|m.lease.identity()==b.memory && displayed(m))) {
+                return Err(HostError::Denied.into());
+            }
         }
         Ok(())
     }
-    pub(super) fn begin_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<(),Error> {
+    pub(super) fn begin_memory(&mut self,id:u64,offset:usize,bytes:usize,ledger:&Ledger)->Result<(),Error> {
         // Synchronous initializer/scrub callers expect this submission alone.
         if self.pending_len!=0 {return Err(HostError::Denied.into());}
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
@@ -408,13 +429,13 @@ impl Channel {
         }
         let bytes=u32::try_from(bytes).map_err(|_|HostError::Invalid)?;
         let push=gr::Push {address:memory.lease.address()+offset as u64,bytes,incomplete:false,no_prefetch:false};
-        memory.buffer.before_doorbell();self.begin_stream(&[push])
+        memory.buffer.before_doorbell();self.begin_stream(&[push],Some(ledger))
     }
     /// Caller provides commands backed by allocations retained by this owner.
     /// Initialization is completed before accepting external command streams.
-    fn begin_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
+    fn begin_stream(&mut self,pushes:&[gr::Push],ledger:Option<&Ledger>)->Result<(),Error> {
         if self.serial==0 {return Err(HostError::Invalid.into());}
-        self.begin(pushes)
+        self.begin(pushes,ledger)
     }
     /// Capacity is checked under the same serialized owner as begin. False is
     /// recoverable busy: no bytes, references, serial or poison state change.
@@ -427,7 +448,19 @@ impl Channel {
             (self.pending_len!=0 && (self.class!=gr::Class::Graphics || !self.wake_completion)) {return Ok(false);}
         gr::fifo_capacity(self.produced,self.retired,push_count+1).map_err(|_|HostError::Invalid.into())
     }
-    fn begin(&mut self,pushes:&[gr::Push])->Result<(),Error> {
+    pub(super) fn attach_vm(&self,ledger:&Ledger,batch:&channel::Batch)->Result<(),Error> {
+        ledger.attach_vm(batch,|physical|self.vram.iter().any(|m|m.physical==physical))
+    }
+    fn quarantine(&self) {
+        if let Some(epoch)=self.epoch {channel::fault(epoch,channel::GR);}
+    }
+    fn begin(&mut self,pushes:&[gr::Push],ledger:Option<&Ledger>)->Result<(),Error> {
+        if ledger.map(|l|l.epoch)!=self.epoch {return Err(HostError::Invalid.into());}
+        let result=self.publish(pushes,ledger);
+        if result.is_err() && self.failed {self.quarantine();}
+        result
+    }
+    fn publish(&mut self,pushes:&[gr::Push],ledger:Option<&Ledger>)->Result<(),Error> {
         if !self.can_begin(pushes.len())? {return Err(HostError::Denied.into());}
         let slot=(self.pending_head+self.pending_len)%self.pending.len();
         let command_base=slot*Self::COMPLETION_STRIDE;
@@ -465,6 +498,12 @@ impl Channel {
         let count=pushes.len()+1;
         let next=gr::fifo_batch(pushes,completion,self.put,&mut self.entries[..count]).map_err(|_|HostError::Invalid)?;
         let end=self.produced.checked_add(count as u64).ok_or(HostError::Invalid)?;
+        let mut batch=if let Some(ledger)=ledger {
+            let batch=ledger.reserve(channel::GR,self.put,count,serial,command_base,words.len()*4)?;
+            if batch.next!=next {return Err(HostError::Invalid.into());}
+            if !pushes.is_empty() {self.attach_vm(ledger,&batch)?;}
+            Some(batch)
+        }else{None};
         self.failed=true;
         // A new observation may pass several queued boundaries. Reject GET
         // outside our live interval; never require it to equal producer PUT.
@@ -485,11 +524,13 @@ impl Channel {
             }
         }
         self.commands.before_doorbell();
+        if let Some(b)=&mut batch {b.commit()?;}
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,token)?;drop(doorbell);
         self.pending[slot]=Some(Pending {next,end,serial,fenced:false,
             completion:ce::ValueCompletion::new(serial,self.host.now_ns(),2_000_000_000,10_000_000)});
         self.pending_len+=1;self.produced=end;self.put=next;self.issued=serial;
+        if let Some(b)=batch {b.published();}
         self.failed=false;Ok(())
     }
     pub(super) fn poll(&mut self)->Result<bool,Error> {
@@ -501,7 +542,9 @@ impl Channel {
             if !self.observe_engine(slot,&mut pending)? {return Ok(false);}
             let get=self.userd(0x88,None)?;
             let passed=gr::fifo_passed(self.produced,self.retired,pending.end,get).map_err(|_|HostError::Invalid)?;
-            pending.completion.poll(u32::from(passed),self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})
+            let drained=pending.completion.poll(u32::from(passed),self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})?;
+            if drained && let Some(epoch)=self.epoch {channel::complete(epoch,channel::GR,pending.serial,get)?;}
+            Ok(drained)
         })();
         match result {
             Ok(true)=>{
@@ -513,7 +556,7 @@ impl Channel {
                 // Both incomplete and failed receipts retain their command slot.
                 // Failure remains quarantined until requester reset.
                 self.pending[slot]=Some(pending);
-                if other.is_ok() {self.failed=false;}
+                if other.is_ok() {self.failed=false;}else{self.quarantine();}
                 other
             },
         }
@@ -540,6 +583,11 @@ impl Channel {
     }
     /// Engine readiness never authorizes freeing command storage or VM mutation.
     pub(super) fn poll_engine_serial(&mut self,serial:u32)->Result<bool,Error> {
+        let result=self.observe_serial(serial);
+        if result.is_err() && self.failed {self.quarantine();}
+        result
+    }
+    fn observe_serial(&mut self,serial:u32)->Result<bool,Error> {
         if self.failed {return Err(HostError::Denied.into());}
         if serial==0 || serial>self.issued {return Err(HostError::Invalid.into());}
         if serial<=self.engine_serial.max(self.serial) {return Ok(true);}

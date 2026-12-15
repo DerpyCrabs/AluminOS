@@ -9,6 +9,535 @@ use aluminos_scheduler::{Thread, ThreadId};
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+// These callbacks are entered by the serialized filesystem owner. Its one
+// in-flight batch is keyed by the non-wrapping ledger ID, never by JBD2's
+// on-disk sequence. No guard survives a return to the device state machine.
+#[allow(dead_code)]
+pub(crate) mod transaction {
+    use crate::derpl_bridge as core_fs;
+    use aluminos_ext4::Error;
+
+    struct Batch {
+        tid: u64,
+        lease: u64,
+        pin: u64,
+    }
+
+    enum Allocation {
+        Blocks(u64),
+        Inode(u64),
+    }
+
+    struct WorkingSet {
+        batch: Option<Batch>,
+        groups: [Option<u32>; 2],
+        allocations: [Option<Allocation>; 32],
+    }
+
+    static OWNER: spin::Mutex<WorkingSet> = spin::Mutex::new(WorkingSet {
+        batch: None,
+        groups: [None; 2],
+        allocations: [const { None }; 32],
+    });
+
+    impl WorkingSet {
+        fn reserve(&mut self, group: u32, first: u32, blocks: Option<u32>) -> Result<(), Error> {
+            if self.batch.is_some() || core_fs::vj_read().aborted {
+                return Err(Error::State);
+            }
+            let slot = self.groups.iter().position(|g| *g == Some(group))
+                .or_else(|| self.groups.iter().position(Option::is_none))
+                .ok_or(Error::Unsupported)?;
+            let entry = self.allocations.iter_mut().find(|e| e.is_none()).ok_or(Error::Unsupported)?;
+            let ticket = match blocks {
+                Some(len) => core_fs::ee_alloc_blocks(slot as u32, first, len),
+                None => core_fs::ee_alloc_inode(slot as u32, first),
+            };
+            if ticket == 0 {
+                return Err(Error::Corrupt);
+            }
+            self.groups[slot] = Some(group);
+            *entry = Some(if blocks.is_some() { Allocation::Blocks(ticket) } else { Allocation::Inode(ticket) });
+            Ok(())
+        }
+
+        // Counts apply only to the reservation maps. The actual volume counters
+        // continue to come from the checksummed ext4 metadata and its overlay.
+        fn check_maps(&self) -> Result<(), Error> {
+            for (slot, group) in self.groups.iter().enumerate() {
+                if group.is_some() && !core_fs::ee_counts(slot as u32).valid {
+                    return Err(Error::Corrupt);
+                }
+            }
+            Ok(())
+        }
+
+        fn retire(&mut self) -> Result<(), Error> {
+            for entry in &mut self.allocations {
+                let retired = match entry {
+                    Some(Allocation::Blocks(ticket)) => core_fs::ee_free_blocks(*ticket),
+                    Some(Allocation::Inode(ticket)) => core_fs::ee_free_inode(*ticket),
+                    None => continue,
+                };
+                if !retired {
+                    return Err(Error::State);
+                }
+                *entry = None;
+            }
+            self.check_maps()?;
+            self.groups = [None; 2];
+            clear_tree()
+        }
+
+        fn abort(&mut self) {
+            core_fs::vj_io_failure();
+            if let Some(batch) = &mut self.batch {
+                if batch.lease != 0 && core_fs::vj_close(batch.tid, batch.lease) {
+                    batch.lease = 0;
+                }
+                if batch.pin != 0 && core_fs::vj_quarantine(batch.tid, batch.pin, batch.tid) {
+                    batch.pin = 0;
+                }
+            }
+            // Keep the batch identity and indeterminate allocation tickets
+            // quarantined. No local error path can authorize their reuse.
+            let _ = clear_tree();
+        }
+    }
+
+    pub(crate) fn reserve_blocks(group: u32, first: u32, len: u32) -> Result<(), Error> {
+        OWNER.lock().reserve(group, first, Some(len))
+    }
+
+    pub(crate) fn reserve_inode(group: u32, index: u32) -> Result<(), Error> {
+        OWNER.lock().reserve(group, index, None)
+    }
+
+    pub(crate) fn rollback_allocations() -> Result<(), Error> {
+        let mut owner = OWNER.lock();
+        if owner.batch.is_some() || core_fs::vj_read().aborted {
+            return Err(Error::State);
+        }
+        owner.retire()
+    }
+
+    fn clear_tree() -> Result<(), Error> {
+        if core_fs::ee_truncate(0) {
+            let shape = core_fs::ee_validate_invariants();
+            if shape.valid && shape.count == 0 {
+                return Ok(());
+            }
+        }
+        Err(Error::Corrupt)
+    }
+
+    /// Check a complete, ordered set of decoded ext4 mappings. The owner still
+    /// validates disk node addresses and all retained leaves before any free.
+    pub(crate) fn validate_extents(
+        runs: &[(u64, u64, u64, bool)],
+        keep: Option<u64>,
+    ) -> Result<(), Error> {
+        let owner = OWNER.lock();
+        if owner.batch.is_some() || core_fs::vj_read().aborted {
+            return Err(Error::State);
+        }
+        clear_tree()?;
+        let result = check_tree(runs, keep);
+        clear_tree()?;
+        result
+    }
+
+    fn check_tree(runs: &[(u64, u64, u64, bool)], keep: Option<u64>) -> Result<(), Error> {
+        if runs.len() > 16 {
+            return Err(Error::Unsupported);
+        }
+        let mut end = 0;
+        for &(logical, physical, len, unwritten) in runs {
+            if logical < end || !core_fs::ee_insert_run(logical, physical, len, unwritten) {
+                return Err(Error::Corrupt);
+            }
+            end = logical + len;
+        }
+        let shape = core_fs::ee_validate_invariants();
+        if !shape.valid || shape.count as usize != runs.len() {
+            return Err(Error::Corrupt);
+        }
+        // Coalesce representable neighbours before trimming. Never merge
+        // across a hole, a physical discontinuity or an unwritten boundary.
+        for &(logical, physical, len, unwritten) in runs.iter().skip(1) {
+            let left = core_fs::ee_lookup(logical - 1);
+            if left.len != 0 && left.physical + left.len == physical
+                && left.unwritten == unwritten && left.len + len <= 32768 - u64::from(unwritten)
+                && !core_fs::ee_merge_adjacent(left.logical)
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        let limit = keep.unwrap_or(1 << 32);
+        if let Some(cut) = keep {
+            let hit = core_fs::ee_lookup(cut);
+            // At full capacity truncate can trim the last retained run in place.
+            if hit.len != 0 && hit.logical < cut && core_fs::ee_validate_invariants().count < 16
+                && !core_fs::ee_split(cut)
+            {
+                return Err(Error::Corrupt);
+            }
+            if !core_fs::ee_truncate(cut) || core_fs::ee_lookup(cut).len != 0 {
+                return Err(Error::Corrupt);
+            }
+        }
+        for &(logical, physical, len, unwritten) in runs {
+            let got = core_fs::ee_lookup(logical);
+            if logical >= limit {
+                if got.len != 0 { return Err(Error::Corrupt); }
+            } else if got.len == 0 || got.logical > logical || got.unwritten != unwritten
+                || got.physical + (logical - got.logical) != physical
+                || got.logical + got.len < (logical + len).min(limit)
+                || got.logical + got.len > limit
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        core_fs::ee_validate_invariants().valid.then_some(()).ok_or(Error::Corrupt)
+    }
+
+    /// Called once for the admitted, immutable compound metadata batch, before
+    /// issuing the first journal write. Deferred preparation has no such event.
+    pub(crate) fn journal_begin() -> Result<u64, Error> {
+        let mut owner = OWNER.lock();
+        if owner.batch.is_some() { return Err(Error::State); }
+        owner.check_maps()?;
+        let tid = core_fs::vj_start();
+        if tid == 0 { return Err(Error::State); }
+        let lease = core_fs::vj_open(tid);
+        let pin = if lease == 0 { 0 } else { core_fs::vj_dirty(tid, lease, tid) };
+        owner.batch = Some(Batch { tid, lease, pin });
+        if pin == 0 || !core_fs::vj_lock(tid) || !core_fs::vj_close(tid, lease) {
+            owner.abort();
+            return Err(Error::State);
+        }
+        owner.batch.as_mut().unwrap().lease = 0;
+        if !core_fs::vj_begin_commit(tid) {
+            owner.abort();
+            return Err(Error::State);
+        }
+        Ok(tid)
+    }
+
+    pub(crate) fn journal_body_durable(tid: u64) -> Result<(), Error> {
+        core_fs::vj_body_durable(tid).then_some(()).ok_or(Error::State)
+    }
+
+    pub(crate) fn journal_commit_durable(tid: u64) -> Result<(), Error> {
+        let mut owner = OWNER.lock();
+        if !core_fs::vj_commit_durable(tid) { return Err(Error::State); }
+        owner.retire()
+    }
+
+    pub(crate) fn journal_checkpoint(tid: u64) -> Result<(), Error> {
+        let mut owner = OWNER.lock();
+        let batch = owner.batch.as_mut().ok_or(Error::State)?;
+        if batch.tid != tid || !core_fs::vj_unpin(tid, batch.pin, tid) {
+            return Err(Error::State);
+        }
+        batch.pin = 0;
+        if !core_fs::vj_checkpoint(tid) {
+            owner.abort();
+            return Err(Error::State);
+        }
+        owner.batch = None;
+        Ok(())
+    }
+
+    pub(crate) fn journal_abort() {
+        OWNER.lock().abort();
+    }
+
+    pub(super) fn clean() -> bool {
+        let owner = OWNER.lock();
+        let journal = core_fs::vj_read();
+        let tree = core_fs::ee_validate_invariants();
+        !journal.aborted && journal.phase == 0 && journal.handles == 0 && journal.pins == 0
+            && journal.running_tid == journal.checkpointed_tid && owner.batch.is_none()
+            && owner.allocations.iter().all(Option::is_none) && tree.valid && tree.count == 0
+    }
+}
+
+#[allow(unused_imports)]
+pub(crate) use transaction::{
+    journal_abort, journal_begin, journal_body_durable, journal_checkpoint, journal_commit_durable,
+    reserve_blocks, reserve_inode, rollback_allocations, validate_extents,
+};
+
+// The index holds only the Rust identities needed to find opaque ledger
+// tickets. References, dependencies, orphan state and claim serials live in
+// DerpL. Lock order is index -> pending namespace. Neither spans an RPC.
+mod namespace {
+    use crate::{derpl_bridge as vj, file_cache::is_virtual_inode, vfs_cache};
+    use aluminos_ext4::{Error, Metadata};
+    use vfs_cache::{EntryKind, MaterializeStep, VfsPendingError};
+
+    struct Binding {
+        ticket: u64,
+        pending_unlink: bool,
+        virtual_ino: u32,
+        real_ino: u32,
+        generation: u32,
+    }
+
+    struct Index([Option<Binding>; 64]);
+    static INDEX: spin::Mutex<Index> = spin::Mutex::new(Index([const { None }; 64]));
+
+    impl Index {
+        fn find(&self, ino: u32) -> Option<&Binding> {
+            self.0.iter().flatten().find(|b| ino != 0 && (b.virtual_ino == ino || b.real_ino == ino))
+        }
+
+        fn track(&mut self, ino: u32, parent: u64, directory: bool, opened: bool) -> Option<u64> {
+            let slot = self.0.iter_mut().find(|s| s.is_none())?;
+            let ticket = vj::vj_track(ino, parent, directory, opened);
+            if ticket == 0 { return None; }
+            *slot = Some(Binding {
+                ticket,
+                pending_unlink: false,
+                virtual_ino: if is_virtual_inode(ino) { ino } else { 0 },
+                real_ino: if is_virtual_inode(ino) { 0 } else { ino },
+                generation: 0,
+            });
+            Some(ticket)
+        }
+
+        fn unlink(&mut self, ticket: u64) {
+            if let Some(binding) = self.0.iter_mut().flatten().find(|b| b.ticket == ticket) {
+                binding.pending_unlink = true;
+            }
+            self.retire(ticket);
+        }
+
+        fn retire(&mut self, mut ticket: u64) {
+            // An unlinked open child still pins its parent. Finish a delayed
+            // directory removal when the last such child is reaped.
+            while ticket != 0 {
+                let Some(slot) = self.0.iter_mut().find(|s| s.as_ref().is_some_and(|b| b.ticket == ticket))
+                    else { return; };
+                if let Some(binding) = slot && binding.pending_unlink {
+                    if !vj::vj_unlink(ticket) { return; }
+                    binding.pending_unlink = false;
+                }
+                let node = vj::vj_inspect(ticket);
+                if node.ticket == 0 || node.refs != 0 || node.claim != 0 { return; }
+                let removed = if node.orphan {
+                    vj::vj_reap(ticket)
+                } else {
+                    node.real_ino != 0 && vj::vj_forget(ticket)
+                };
+                if !removed { return; }
+                *slot = None;
+                ticket = node.parent;
+            }
+        }
+    }
+
+    pub(crate) struct NodeRef(u64);
+
+    impl NodeRef {
+        pub(crate) fn open(ino: u32, generation: u32) -> Result<Option<Self>, Error> {
+            let _mask = crate::arch::runtime::LocalMask::new();
+            let index = INDEX.lock();
+            let Some(binding) = index.find(ino) else {
+                // A stale virtual cache hit cannot acquire an untracked handle.
+                return if is_virtual_inode(ino) { Err(Error::NotFound) } else { Ok(None) };
+            };
+            if !is_virtual_inode(ino) && binding.generation != generation { return Ok(None); }
+            if !vj::vj_get(binding.ticket) { return Err(Error::NotFound); }
+            Ok(Some(Self(binding.ticket)))
+        }
+
+        pub(crate) fn live_inode(&self) -> Option<u32> {
+            let real = vj::vj_inspect(self.0).real_ino;
+            (real != 0).then_some(real)
+        }
+
+        pub(crate) fn orphan(&self) -> bool {
+            vj::vj_inspect(self.0).orphan
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn pinned_redirect(mount: u64, vino: u32) -> Option<u32> {
+        if mount != super::ACTIVE_MOUNT.load(super::Ordering::Acquire) || !is_virtual_inode(vino) {
+            return None;
+        }
+        let _mask = crate::arch::runtime::LocalMask::new();
+        let index = INDEX.lock();
+        let node = vj::vj_inspect(index.find(vino)?.ticket);
+        (node.refs != 0 && !node.orphan && node.real_ino != 0).then_some(node.real_ino)
+    }
+
+    impl Drop for NodeRef {
+        fn drop(&mut self) {
+            let _mask = crate::arch::runtime::LocalMask::new();
+            let mut index = INDEX.lock();
+            if vj::vj_put(self.0) {
+                index.retire(self.0);
+            } else {
+                vj::vj_io_failure();
+            }
+        }
+    }
+
+    // Reserve room for both identities before entering the cache creation
+    // path. The provisional open pins the redirect through File adoption.
+    pub(crate) fn create_virtual(
+        mount: u64,
+        parent: u32,
+        name: &[u8],
+        directory: bool,
+        create: impl FnOnce() -> Option<Result<Metadata, VfsPendingError>>,
+    ) -> Option<Result<(Metadata, Option<NodeRef>), VfsPendingError>> {
+        let mut index = INDEX.lock();
+        if vj::vj_read().aborted { return Some(Err(VfsPendingError::Denied)); }
+        let parent = vfs_cache::resolve_live_inode(mount, parent);
+        // Capacity pressure can send a new name to the disk path. Do not
+        // bypass an existing deferred name when the ledger fills.
+        if vfs_cache::lookup_virtual_child(mount, parent, name).is_some() {
+            return Some(Err(VfsPendingError::AlreadyExists));
+        }
+        let parent_ticket = match index.find(parent) {
+            Some(b) => b.ticket,
+            None if is_virtual_inode(parent) => return None,
+            None => index.track(parent, 0, true, false)?,
+        };
+        if index.0.iter().all(Option::is_some) {
+            index.retire(parent_ticket);
+            return None;
+        }
+        let meta = match create() {
+            Some(Ok(meta)) => meta,
+            Some(Err(error)) => {
+                index.retire(parent_ticket);
+                return Some(Err(error));
+            }
+            None => {
+                index.retire(parent_ticket);
+                return None;
+            }
+        };
+        let Some(ticket) = index.track(meta.inode, parent_ticket, directory, !directory) else {
+            vj::vj_io_failure();
+            return Some(Err(VfsPendingError::CapacityFull));
+        };
+        Some(Ok((meta, (!directory).then(|| NodeRef(ticket)))))
+    }
+
+    pub(crate) fn remove_virtual(
+        remove: impl FnOnce() -> Option<Result<vfs_cache::RemovedVirtual, VfsPendingError>>,
+    ) -> Option<Result<vfs_cache::RemovedVirtual, VfsPendingError>> {
+        let mut index = INDEX.lock();
+        if vj::vj_read().aborted { return Some(Err(VfsPendingError::Denied)); }
+        let result = remove();
+        if let Some(Ok(removed)) = &result {
+            if let Some(ticket) = index.find(removed.vino).map(|b| b.ticket) {
+                index.unlink(ticket);
+            } else {
+                vj::vj_io_failure();
+            }
+        }
+        result
+    }
+
+    /// The channel alone has the owner's last-alias and generation proof.
+    /// A removed directory entry or rename victim number is insufficient.
+    #[allow(dead_code)]
+    pub(crate) fn last_unlinked(mount: u64, inode: u32, generation: u32) {
+        if mount != super::ACTIVE_MOUNT.load(super::Ordering::Acquire) { return; }
+        let mut index = INDEX.lock();
+        let ticket = if let Some(binding) = index.find(inode) {
+            if binding.generation != generation { return; }
+            binding.ticket
+        } else {
+            // Already-real files use one reference for the entire file-cache
+            // overlay. The session independently owns disk orphan reclamation.
+            let key = crate::file_cache::InodeKey::new(mount, inode);
+            let opened = crate::file_cache::has_open_handles(key);
+            let Some(ticket) = index.track(inode, 0, false, opened) else { return; };
+            let binding = index.0.iter_mut().flatten().find(|b| b.ticket == ticket).unwrap();
+            binding.generation = generation;
+            ticket
+        };
+        index.unlink(ticket);
+    }
+
+    pub(crate) fn release_overlay(inode: u32, generation: u32) {
+        let mut index = INDEX.lock();
+        let Some(binding) = index.find(inode) else { return; };
+        if binding.virtual_ino != 0 || binding.generation != generation { return; }
+        let ticket = binding.ticket;
+        if vj::vj_inspect(ticket).orphan && vj::vj_put(ticket) {
+            index.retire(ticket);
+        }
+    }
+
+    pub(super) fn clean() -> bool {
+        let _mask = crate::arch::runtime::LocalMask::new();
+        INDEX.lock().0.iter().all(Option::is_none)
+    }
+
+    pub(crate) struct MaterializeClaim {
+        ticket: u64,
+        attempt: u64,
+        parent: u64,
+    }
+
+    impl MaterializeClaim {
+        pub(crate) fn new(step: &MaterializeStep) -> Result<Self, Error> {
+            let _mask = crate::arch::runtime::LocalMask::new();
+            let index = INDEX.lock();
+            let binding = index.find(step.vino).ok_or(Error::State)?;
+            let ticket = binding.ticket;
+            let node = vj::vj_inspect(ticket);
+            if node.directory != (step.kind == EntryKind::Directory)
+                || vj::vj_inspect(node.parent).real_ino != step.parent_real_ino
+            {
+                return Err(Error::State);
+            }
+            let attempt = vj::vj_claim(ticket);
+            if attempt == 0 { return Err(Error::State); }
+            Ok(Self { ticket, attempt, parent: node.parent })
+        }
+
+        pub(crate) fn complete(mut self, real: u32, generation: u32) -> Result<(), Error> {
+            let _mask = crate::arch::runtime::LocalMask::new();
+            let mut index = INDEX.lock();
+            let Some(binding) = index.0.iter_mut().flatten().find(|b| b.ticket == self.ticket)
+                else { return Err(Error::State); };
+            if real == 0 || !vj::vj_materialize(self.ticket, self.attempt, real) {
+                // Disk creation succeeded. Never retry under a different inode.
+                vj::vj_io_failure();
+                return Err(Error::State);
+            }
+            self.attempt = 0;
+            binding.real_ino = real;
+            binding.generation = generation;
+            index.retire(self.parent);
+            index.retire(self.ticket);
+            Ok(())
+        }
+    }
+
+    impl Drop for MaterializeClaim {
+        fn drop(&mut self) {
+            if self.attempt != 0 && !vj::vj_materialize(self.ticket, self.attempt, 0) {
+                vj::vj_io_failure();
+            }
+        }
+    }
+}
+
+#[allow(unused_imports)]
+pub(crate) use namespace::{MaterializeClaim, NodeRef, create_virtual, last_unlinked, pinned_redirect, release_overlay, remove_virtual};
+static ACTIVE_MOUNT: AtomicU64 = AtomicU64::new(0);
+
 static DIAG_EXT4_STAGE: AtomicU64 = AtomicU64::new(0);
 static DIAG_EXT4_OPS: AtomicU64 = AtomicU64::new(0);
 static DIAG_IO_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -125,11 +654,31 @@ struct WritebackJob {
     pending: Option<(WbAction, aluminos_ext4::owner::Request)>,
 }
 
+impl Drop for WritebackJob {
+    fn drop(&mut self) {
+        // A terminal owner error can race a ready internal completion. Keep
+        // the failed dirty data and publish errseq even if close never replied.
+        if self.items.iter().any(|item| !item.finished) {
+            let _mask = crate::arch::runtime::LocalMask::new();
+            for item in &mut self.items {
+                if !item.finished { item.error.get_or_insert(aluminos_filesystem::Error::Io); }
+            }
+            self.finish_remaining();
+        }
+    }
+}
+
 impl WritebackJob {
     fn new(plans: alloc::vec::Vec<crate::file_cache::WritebackPlan>) -> Self {
         let mut items = alloc::vec::Vec::new();
-        let _ = items.try_reserve_exact(plans.len());
+        let admitted = items.try_reserve_exact(plans.len()).is_ok();
         for plan in plans {
+            if !admitted {
+                crate::file_cache::finish_writeback_and_recycle(
+                    plan.key, Err(aluminos_filesystem::Error::Io), plan.runs,
+                );
+                continue;
+            }
             let runs_written = plan.runs.is_empty();
             items.push(WbItem {
                 plan,
@@ -394,9 +943,12 @@ impl WritebackJob {
                 }
             }
             WbAction::PreTruncate(idx) | WbAction::FinalTruncate(idx) => {
-                if let Err(e) = reply {
-                    if self.items[idx].error.is_none() {
-                        self.items[idx].error = Some(match e {
+                let item = &mut self.items[idx];
+                if !matches!(reply, Ok(aluminos_ext4::SessionEvent::Truncated { file, size })
+                    if Some(file) == item.file && size == item.max_end)
+                {
+                    if item.error.is_none() {
+                        item.error = Some(match reply.err().unwrap_or(Error::Corrupt) {
                             Error::NoSpace => aluminos_filesystem::Error::NoSpace,
                             Error::Io(aluminos_block::Error::ReadOnly) => {
                                 aluminos_filesystem::Error::ReadOnly
@@ -407,7 +959,9 @@ impl WritebackJob {
                 }
             }
             WbAction::BatchWrite(indices) => match reply {
-                Ok(aluminos_ext4::SessionEvent::WrittenBatch { .. }) => {
+                Ok(aluminos_ext4::SessionEvent::WrittenBatch { bytes })
+                    if indices.iter().flat_map(|&idx| &self.items[idx].plan.runs)
+                        .try_fold(0usize, |total, (_, buf)| total.checked_add(buf.len())) == Some(bytes) => {
                     for idx in indices {
                         let item = &mut self.items[idx];
                         item.runs_written = true;
@@ -454,8 +1008,11 @@ impl WritebackJob {
             },
             WbAction::SingleRun { item: idx, run_idx, run_off, chunk_len } => {
                 let item = &mut self.items[idx];
-                if reply.is_ok() {
-                    let (base, ref buf) = item.plan.runs[run_idx];
+                let (base, ref buf) = item.plan.runs[run_idx];
+                if matches!(reply, Ok(aluminos_ext4::SessionEvent::Written { file, bytes, next })
+                    if Some(file) == item.file && bytes == chunk_len
+                        && base.checked_add((run_off + chunk_len) as u64) == Some(next))
+                {
                     item.max_end = item
                         .max_end
                         .max(base.saturating_add((run_off + chunk_len) as u64));
@@ -489,6 +1046,9 @@ impl WritebackJob {
             }
             WbAction::Close(idx) => {
                 let item = &mut self.items[idx];
+                if !matches!(reply, Ok(aluminos_ext4::SessionEvent::Closed(file)) if Some(file) == item.file) {
+                    item.error.get_or_insert(aluminos_filesystem::Error::Io);
+                }
                 item.file = None;
                 if !item.finished {
                     item.finished = true;
@@ -551,6 +1111,7 @@ enum MatAction {
 /// namespace node (`PendingNode`) into real ext4 using `worker.submit_internal`.
 struct MaterializeJob {
     step: crate::vfs_cache::MaterializeStep,
+    claim: Option<MaterializeClaim>,
     generation: u32,
     parent_file: Option<aluminos_ext4::FileId>,
     create_sent: bool,
@@ -563,14 +1124,16 @@ struct MaterializeJob {
 
 impl MaterializeJob {
     fn new(step: crate::vfs_cache::MaterializeStep) -> Self {
+        let claim = MaterializeClaim::new(&step).ok();
         Self {
+            failed: claim.is_none(),
+            claim,
             step,
             generation: crate::ext4_channel::next_materialize_generation(),
             parent_file: None,
             create_sent: false,
             closed: false,
             committed: false,
-            failed: false,
             in_flight: None,
             pending: None,
         }
@@ -623,8 +1186,9 @@ impl MaterializeJob {
     fn on_reply(&mut self, action: MatAction, reply: Result<aluminos_ext4::SessionEvent, Error>) {
         match action {
             MatAction::OpenParent => match reply {
-                Ok(aluminos_ext4::SessionEvent::Opened(dir_id, _)) => {
+                Ok(aluminos_ext4::SessionEvent::Opened(dir_id, meta)) => {
                     self.parent_file = Some(dir_id);
+                    self.failed = meta.inode != self.step.parent_real_ino || meta.mode & 0xf000 != 0x4000;
                 }
                 Err(e) => {
                     crate::application_runtime::log_line(format_args!(
@@ -638,7 +1202,13 @@ impl MaterializeJob {
                 }
             },
             MatAction::Create => match reply {
-                Ok(aluminos_ext4::SessionEvent::Created { inode: real_ino, .. }) => {
+                Ok(aluminos_ext4::SessionEvent::Created { inode: real_ino, directory }) => {
+                    self.committed = true;
+                    if Some(directory) != self.parent_file || real_ino == 0 {
+                        self.failed = true;
+                        journal_abort();
+                        return;
+                    }
                     let real_meta = crate::ext4_channel::materialize_step_metadata(
                         &self.step,
                         real_ino,
@@ -647,6 +1217,11 @@ impl MaterializeJob {
                     let old_key = crate::file_cache::InodeKey::new(self.step.mount, self.step.vino);
                     let new_key = crate::file_cache::InodeKey::new(self.step.mount, real_ino);
                     crate::file_cache::rekey_inode(old_key, new_key, self.generation);
+                    if self.claim.take().is_none_or(|claim| claim.complete(real_ino, self.generation).is_err()) {
+                        self.failed = true;
+                        journal_abort();
+                        return;
+                    }
                     let fc_gen = if self.step.kind == crate::vfs_cache::EntryKind::Regular {
                         crate::file_cache::inode_generation(new_key)
                     } else {
@@ -658,7 +1233,6 @@ impl MaterializeJob {
                         real_meta,
                         fc_gen,
                     );
-                    self.committed = true;
                 }
                 Err(e) => {
                     crate::application_runtime::log_line(format_args!(
@@ -672,6 +1246,9 @@ impl MaterializeJob {
                 }
             },
             MatAction::CloseParent => {
+                if !matches!(reply, Ok(aluminos_ext4::SessionEvent::Closed(file)) if Some(file) == self.parent_file) {
+                    self.failed = true;
+                }
                 self.parent_file = None;
             }
         }
@@ -679,6 +1256,7 @@ impl MaterializeJob {
 
     fn finish_if_aborted(&mut self) {
         if !self.committed {
+            drop(self.claim.take());
             crate::vfs_cache::abort_materializing(self.step.mount, self.step.vino);
         }
     }
@@ -785,7 +1363,19 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         D: DiagDeviceStats,
     {
         if thread.scheduler_id()!=self.home||self.phase.get()!=Phase::Ready{return Err(Error::State)}
+        let mount = self.channel.mount_id();
+        ACTIVE_MOUNT.compare_exchange(0, mount, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| Error::State)?;
         self.phase.set(Phase::Running);
+        let result = self.run_owner(thread, &mut stopping);
+        if result.is_err() { journal_abort(); }
+        ACTIVE_MOUNT.store(0, Ordering::Release);
+        result
+    }
+
+    fn run_owner(&self, thread: &dyn Thread, stopping: &mut impl FnMut() -> bool) -> Result<(), Error>
+    where D: DiagDeviceStats,
+    {
         let mut blocked_since=None;
         let mut idle_since: Option<u64> = None;
         let mut next_wb_tick: u64 = self.host.now_ns().saturating_add(crate::file_cache::DEFAULT_WRITEBACK_INTERVAL_NS);
@@ -796,6 +1386,7 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         let mut burst=ReadyBurst::default();
         let mut published_streak: usize = 0;
         loop {
+            if crate::derpl_bridge::vj_read().aborted { return Err(Error::State); }
             let observed=self.channel.completion_event().map(|event|event.snapshot());
             // Drive periodic/pressure/shutdown deferred namespace materialization
             // and file_cache group writeback inside the owner task.
@@ -1025,7 +1616,6 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                                 || crate::vfs_cache::has_linked_pending_nodes(Some(mount_id))
                         }
                     {
-                        let _ = crate::derpl_bridge::vj_io_failure();
                         return Err(Error::State);
                     }
                     if uncheckpointed {
@@ -1037,6 +1627,9 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                             idle_since = None;
                             continue;
                         }
+                    }
+                    if uncheckpointed || !transaction::clean() || !namespace::clean() {
+                        return Err(Error::State);
                     }
                     self.channel.seal(thread)?;
                     self.phase.set(Phase::Stopped);return Ok(())
@@ -1326,7 +1919,121 @@ impl<D:BlockDevice> crate::ext4_channel::LocalProgress for Service<'_,D> {
         if self.phase.get()!=Phase::Running{return false}
         let Ok(mut borrowed)=self.worker.try_borrow_mut() else{return false};
         let Some(worker)=borrowed.as_mut() else{return false};
-        if worker.failed(){return false}
+        if worker.failed() || crate::derpl_bridge::vj_read().aborted { return false; }
         self.channel.ready_step(thread,worker)
+    }
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+    use crate::derpl_bridge as fs;
+
+    #[test]
+    fn bounded_tree_and_one_durable_batch() {
+        let mut runs = [(0, 0, 0, false); 16];
+        for (i, run) in runs.iter_mut().enumerate() {
+            *run = (i as u64 * 8, 32 + i as u64 * 8, 5, i % 2 == 0);
+        }
+        validate_extents(&runs, Some(122)).unwrap();
+        runs[4].1 = runs[0].1 + 1;
+        assert_eq!(validate_extents(&runs, None), Err(Error::Corrupt));
+        assert_eq!(fs::ee_validate_invariants().count, 0);
+        validate_extents(&[(0, 30, 2, false), (2, 32, 4, false)], Some(3)).unwrap();
+        assert_eq!(fs::ee_validate_invariants().count, 0);
+
+        let before = fs::ee_counts(0);
+        reserve_blocks(7, 17, 4).unwrap();
+        assert!(reserve_blocks(7, 20, 2).is_err());
+        reserve_inode(32, 17).unwrap();
+        assert!(reserve_inode(8, 1).is_err());
+        rollback_allocations().unwrap();
+        assert_eq!(fs::ee_counts(0).total_free_blocks, before.total_free_blocks);
+        assert_eq!(fs::ee_counts(1).total_free_inodes, before.total_free_inodes);
+
+        reserve_blocks(8, 17, 2).unwrap();
+        let tid = journal_begin().unwrap();
+        assert!(journal_begin().is_err());
+        assert!(rollback_allocations().is_err());
+        assert!(journal_commit_durable(tid).is_err());
+        assert!(journal_checkpoint(tid).is_err());
+        assert_eq!(fs::vj_read().pins, 1);
+        journal_body_durable(tid).unwrap();
+        journal_commit_durable(tid).unwrap();
+        assert_eq!(fs::ee_counts(0).total_free_blocks, before.total_free_blocks);
+        assert!(journal_checkpoint(tid + 1).is_err());
+        journal_checkpoint(tid).unwrap();
+        assert!(transaction::clean());
+    }
+
+    #[test]
+    fn failed_close_and_interrupted_owner_publish_errseq() {
+        use crate::file_cache as cache;
+        for inode in [19, 20] {
+            let key = cache::InodeKey::new(72, inode);
+            let seen = cache::on_open_with_gen_errseq(key, Some(1));
+            cache::truncate(key, 1, 100);
+            let cache::Drain::Flush(plan) = cache::drain_step(key) else { panic!() };
+            let mut job = WritebackJob::new(alloc::vec![plan]);
+            if inode == 19 { job.on_reply(WbAction::Close(0), Err(Error::State)); }
+            drop(job);
+            assert!(!cache::is_writeback_in_flight(key));
+            assert!(matches!(cache::check_errseq(key, seen), Some((_, aluminos_filesystem::Error::Io))));
+            cache::on_close(key);
+            cache::discard(key);
+        }
+    }
+
+    #[test]
+    fn namespace_claim_redirect_and_last_put() {
+        use aluminos_filesystem::vfs_cache::{CachedTimestamp, CompactName, EntryKind, MaterializeStep};
+        let step = MaterializeStep {
+            mount: 42, vino: 0x80000002, parent_real_ino: 2,
+            name: CompactName::from_bytes(b"f"), kind: EntryKind::Regular,
+            mode: 0o100600, uid: 0, gid: 0,
+            ts: CachedTimestamp { seconds: 0, nanoseconds: 0 },
+        };
+        let meta = crate::ext4_channel::materialize_step_metadata(&step, step.vino, 1);
+        let (_, pin) = create_virtual(42, 2, b"f", false, || Some(Ok(meta))).unwrap().unwrap();
+        let alias = NodeRef::open(step.vino, 1).unwrap().unwrap();
+        let claim = MaterializeClaim::new(&step).unwrap();
+        assert!(MaterializeClaim::new(&step).is_err());
+        drop(claim);
+        MaterializeClaim::new(&step).unwrap().complete(16, 5).unwrap();
+        assert_eq!(alias.live_inode(), Some(16));
+        ACTIVE_MOUNT.store(42, Ordering::Release);
+        assert_eq!(pinned_redirect(42, step.vino), Some(16));
+        last_unlinked(42, 16, 4);
+        assert!(!alias.orphan());
+        last_unlinked(42, 16, 5);
+        assert!(alias.orphan());
+        assert_eq!(pinned_redirect(42, step.vino), None);
+        drop(pin);
+        assert!(!namespace::clean());
+        drop(alias);
+        assert!(namespace::clean());
+        let key = crate::file_cache::InodeKey::new(42, 18);
+        crate::file_cache::on_open_with_gen(key, Some(11));
+        crate::file_cache::mark_unlinked_if_gen(key, 11);
+        last_unlinked(42, 18, 11);
+        assert!(!namespace::clean());
+        assert!(crate::file_cache::on_close(key));
+        release_overlay(18, 11);
+        assert!(namespace::clean());
+        ACTIVE_MOUNT.store(0, Ordering::Release);
+
+        let mut dir = meta;
+        dir.inode += 1;
+        dir.mode = 0o40755;
+        create_virtual(42, 2, b"d", true, || Some(Ok(dir))).unwrap().unwrap();
+        let (_, child) = create_virtual(42, dir.inode, b"f", false, || Some(Ok(meta))).unwrap().unwrap();
+        for (vino, kind) in [(meta.inode, EntryKind::Regular), (dir.inode, EntryKind::Directory)] {
+            remove_virtual(|| Some(Ok(crate::vfs_cache::RemovedVirtual {
+                vino, kind, discard_cache_now: false,
+            }))).unwrap().unwrap();
+        }
+        assert!(child.as_ref().unwrap().orphan());
+        drop(child);
+        assert!(namespace::clean());
     }
 }

@@ -5,7 +5,7 @@ use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_display::{self as display,InstanceEntry,BlockLinearSurface};
 
 pub(super) struct Image {
-    pub memory:u64,pub output:usize,context:u32,surface:BlockLinearSurface,entry:InstanceEntry,
+    pub memory:u64,pub output:usize,pub context:u32,surface:BlockLinearSurface,entry:InstanceEntry,
 }
 impl RetainedDisplay {
     /// Registration is outside the frame path. All display pushers must be

@@ -1,6 +1,7 @@
 //! Browser composition over the application-independent native SMP runtime.
 #![forbid(unsafe_code)]
 use alloc::{boxed::Box, sync::Arc};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use aluminos_scheduler::{Scheduler, JoinHandle, Exit};
 use crate::{frame_owner::Frames, thread_runtime::ClockIrq, smp_runtime::{HomeService, Hooks}};
 pub(crate) use crate::smp_runtime::{homes, admitted, dispatcher_stack, notify_home, stop_joined, epoch, primary_idle};
@@ -11,8 +12,22 @@ struct InputWake {
     display:Option<(usize,aluminos_platform::IrqSource)>,
 }
 static INPUT: crate::local_lock::LocalLock<Option<InputWake>> = crate::local_lock::LocalLock::new(None);
-static INPUT_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
-static DISPLAY_HOME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static INPUT_HOME: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DISPLAY_HOME: AtomicUsize = AtomicUsize::new(usize::MAX);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+// One dispatcher pass can select both callbacks. Keep the claim until the
+// last callback returns, including any wake of the executor without a GPU.
+struct InputNotification {
+    owner: &'static crate::browser_owner::BrowserOwner,
+    display: Option<(usize, aluminos_platform::IrqSource)>,
+    wake_input: bool,
+}
+impl Drop for InputNotification {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
 pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>) {
     assert!(!irqs.is_empty());
@@ -22,23 +37,27 @@ pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     INPUT.with(|input| {
         assert!(input.is_none());
         *input=Some(InputWake {owner,irqs,display});
+        INPUT_HOME.store(home, Ordering::Release);
+        DISPLAY_HOME.store(display.map_or(usize::MAX, |(target, _)| target), Ordering::Release);
     });
-    INPUT_HOME.store(home, core::sync::atomic::Ordering::Release);
-    if let Some((target, _)) = display {
-        DISPLAY_HOME.store(target, core::sync::atomic::Ordering::Release);
-    }
     notify_home(home);
     if let Some((target, _)) = display && target != home {
         notify_home(target);
     }
 }
-/// Serialize with the short Rust-only notification. No reference to the owner
-/// leaves this lock; after return a late device IRQ cannot enter its executor.
+/// Close selection under INPUT, then join callbacks without holding its lock
+/// or local mask. A late device IRQ cannot enter the detached executor.
 /// Call before publishing terminal context or stopping native producers.
 pub(crate) fn detach_input() {
-    INPUT_HOME.store(usize::MAX, core::sync::atomic::Ordering::Release);
-    DISPLAY_HOME.store(usize::MAX, core::sync::atomic::Ordering::Release);
-    drop(INPUT.with(Option::take));
+    let detached = INPUT.with(|slot| {
+        INPUT_HOME.store(usize::MAX, Ordering::Release);
+        DISPLAY_HOME.store(usize::MAX, Ordering::Release);
+        slot.take()
+    });
+    while IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    drop(detached);
 }
 struct Services {
     namespace: crate::ext4_smp::Home,
@@ -61,8 +80,8 @@ impl HomeService for Services {
     fn irq_observations(&self) -> aluminos_platform::IrqObservations {
         let mut result:aluminos_platform::IrqObservations=self.irq_observation().into();
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
-        if INPUT_HOME.load(core::sync::atomic::Ordering::Acquire) == home
-            || DISPLAY_HOME.load(core::sync::atomic::Ordering::Acquire) == home
+        if INPUT_HOME.load(Ordering::Acquire) == home
+            || DISPLAY_HOME.load(Ordering::Acquire) == home
         {
             INPUT.with(|input| {
                 let Some(input) = input.as_ref() else { return };
@@ -82,31 +101,26 @@ impl HomeService for Services {
     fn before_run(&mut self) {
         if crate::ext4_smp::active() {self.namespace.before_run();return;}
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
-        if INPUT_HOME.load(core::sync::atomic::Ordering::Acquire) == home
-            || DISPLAY_HOME.load(core::sync::atomic::Ordering::Acquire) == home
+        if INPUT_HOME.load(Ordering::Acquire) == home
+            || DISPLAY_HOME.load(Ordering::Acquire) == home
         {
             let mut delivered=alloc::vec::Vec::new();
-            let mut wake_compositor: Option<&'static crate::browser_owner::BrowserOwner> = None;
-            let mut wake_input: Option<&'static crate::browser_owner::BrowserOwner> = None;
-            INPUT.with(|input| {
+            let notification = INPUT.with(|input| {
                 if let Some(input)=input.as_ref() {
-                    if let Some((target,source))=input.display {
-                        if target==home {
-                            let current=source.observe();
-                            if self.display_seen.is_none_or(|old|!old.is_current())
-                                && !crate::desktop_window::scanout_exclusive()
-                            {
-                                wake_compositor = Some(input.owner);
-                            }
-                            self.display_seen=Some(current);
-                        }
+                    let mut display = input.display;
+                    let mut wake_input = false;
+                    if let Some((target, source)) = display
+                        && target == home && crate::desktop_window::scanout_exclusive()
+                    {
+                        self.display_seen = Some(source.observe());
+                        display = None;
                     }
                     self.input_seen.resize(input.irqs.len(), None);
                     self.input_logged.resize(input.irqs.len(), false);
                     for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
                         let current=irq.observe();
                         if self.input_seen[index].is_none_or(|old|!old.is_current()) {
-                            wake_input = Some(input.owner);
+                            wake_input = true;
                         }
                         self.input_seen[index]=Some(current);
                         let local=irq.delivered();
@@ -115,15 +129,34 @@ impl HomeService for Services {
                             self.input_logged[index]=true;
                         }
                     }
+                    if wake_input || (display.is_some_and(|(target, _)| target == home)
+                        && self.display_seen.is_none_or(|old| !old.is_current()))
+                    {
+                        IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+                        return Some(InputNotification { owner: input.owner, display, wake_input });
+                    }
                 }
+                None
             });
-            if let Some(owner) = wake_compositor { owner.notify_compositor(); }
-            if let Some(owner) = wake_input {
-                // Boost foreground interactive tasks (floor=900, 100 ms) so an
-                // LP-E idling browser or Win64 app promotes to favored P-cores.
-                let until = self.scheduler.now_ns().saturating_add(100_000_000);
-                homes().boost_foreground(900, until);
-                owner.notify_input();
+            if let Some(input) = notification {
+                // IrqSource is a permanent counter. Snapshot before testing
+                // the previous observation so an intervening IRQ stays visible.
+                if let Some((target,source))=input.display {
+                    if target == home {
+                        let current = source.observe();
+                        if self.display_seen.is_none_or(|old| !old.is_current()) {
+                            input.owner.notify_compositor();
+                        }
+                        self.display_seen = Some(current);
+                    }
+                }
+                if input.wake_input {
+                    // Boost foreground interactive tasks (floor=900, 100 ms) so an
+                    // LP-E idling browser or Win64 app promotes to favored P-cores.
+                    let until = self.scheduler.now_ns().saturating_add(100_000_000);
+                    homes().boost_foreground(900, until);
+                    input.owner.notify_input();
+                }
             }
             for (index,id,count,local) in delivered {
                     crate::browser_guest::smp_log(format_args!("AluminOS: INPUT-IRQ DELIVERED device={index} home={home} intid={id} count={count} local={local}"));

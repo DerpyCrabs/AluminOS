@@ -1487,14 +1487,8 @@ pub(crate) fn K32GetProcessMemoryInfo(_proc: u64, counters: u64, cb: u32) -> u32
 }
 
 pub(crate) fn HeapSetInformation(_heap: u64, _class: u32, _info: u64, _len: usize) -> u32 { 1 }
-pub(crate) fn HeapValidate(_heap: u64, _flags: u32, mem: u64) -> u32 {
-    if mem == 0 {
-        return 1;
-    }
-    if crate::derpl_bridge::wh_chunk_lookup(mem) != 0 {
-        return u32::from(crate::win64_heap::size(mem).is_some());
-    }
-    1
+pub(crate) fn HeapValidate(heap: u64, _flags: u32, mem: u64) -> u32 {
+    u32::from(crate::win64_heap::validate(heap, mem))
 }
 pub(crate) fn HeapCompact(_heap: u64, _flags: u32) -> usize { 4096 }
 pub(crate) fn FlushInstructionCache(_proc: u64, _base: u64, _size: usize) -> u32 {
@@ -1548,16 +1542,16 @@ pub(crate) fn PeekNamedPipe(pipe: u64, buf: u64, buf_size: u32, read_out: u64, a
         if crate::win64_multiprocess::is_named_pipe_handle(pipe) {
             let cap = if buf == 0 { 0 } else { (buf_size as usize).min(64 * 1024) };
             let mut tmp = alloc::vec![0u8; cap];
-            let Some(res) = crate::win64_multiprocess::named_pipe_peek(pipe, &mut tmp) else {
+            let Some(res) = crate::win64_multiprocess::named_pipe_peek_message(pipe, &mut tmp) else {
                 return Err(6);
             };
-            let (copied, avail) = res?;
+            let (copied, avail, left) = res?;
             if copied > 0 && buf != 0 {
                 copy(buf, &tmp[..copied]);
             }
             put(read_out, copied as u32);
             put(avail_out, avail.min(u32::MAX as usize) as u32);
-            put(left_out, 0u32);
+            put(left_out, left.min(u32::MAX as usize) as u32);
             return Ok(1);
         }
         let table = PIPES.lock();

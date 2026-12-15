@@ -9,7 +9,7 @@ mod scheduler_sync_ffi {
 }
 
 #[allow(dead_code, non_camel_case_types)]
-mod win64_net_io_ffi {
+pub(crate) mod win64_net_io_ffi {
     include!(concat!(env!("OUT_DIR"), "/win64_net_io_ffi.rs"));
 }
 
@@ -880,6 +880,13 @@ pub(crate) fn vj_epoch_bump(mask: u32) -> bool {
 pub(crate) fn vj_epoch_read() -> VjEpochs {
     vfs_journal_ffi::vj_epoch_read()
 }
+
+#[allow(unused_imports)]
+pub(crate) use vfs_journal_ffi::{
+    vj_begin_commit, vj_body_durable, vj_checkpoint, vj_claim, vj_close, vj_commit_durable,
+    vj_dirty, vj_forget, vj_get, vj_inspect, vj_lock, vj_materialize, vj_open, vj_put,
+    vj_quarantine, vj_reap, vj_start, vj_track, vj_unlink, vj_unpin,
+};
 
 // ============================================================================
 // gpu_fence: IRQ-safe DerpL GPU timeline, fence, BO/scanout & power deadline core

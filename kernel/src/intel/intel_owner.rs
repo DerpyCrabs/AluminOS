@@ -3,6 +3,7 @@
 //! run synchronously on the device home; there is no process-global GPU state.
 #![deny(unsafe_op_in_unsafe_fn)]
 use super::*;
+use crate::derpl_bridge::{self as bridge,ImVa};
 use alloc::{rc::Rc,vec::Vec};
 use core::ffi::c_void;
 const OK:i32=0;const INVALID:i32=1;const NOMEM:i32=2;const BUSY:i32=3;const LOST:i32=4;
@@ -10,14 +11,12 @@ static DIAG_STAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 static DIAG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_PREFIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static DIAG_PENDING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static FAST_POLL_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static FAST_FENCE_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static FAST_BASE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static FAST_POLL_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static FAST_RETIRED: [core::sync::atomic::AtomicU64; 2] = [
-    core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0),
-];
+// A read guard pins the page through the load. The home takes the writer
+// before switching, losing the device or releasing any DMA backing.
+struct FastWindow {
+    epoch:u64, vm:usize, ptr:usize, base:u64, submitted:u64, fence:u64,
+}
+static FAST:spin::RwLock<Option<FastWindow>>=spin::RwLock::new(None);
 static FAST_ACK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 static FAST_ACK_HW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 static FAST_ACK_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -32,11 +31,8 @@ pub(crate) fn idle_power_due(now_ns: u64) -> bool {
 }
 fn fast_poll_disable() {
     use core::sync::atomic::Ordering;
-    FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
-    FAST_POLL_ACTIVE.store(0, Ordering::Release);
-    FAST_FENCE_PTR.store(0, Ordering::Release);
+    *FAST.write()=None;
     FAST_ACK_EPOCH.store(u64::MAX, Ordering::Release);
-    FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
 }
 pub(crate) fn diag_gpu() -> (u64, u64, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;
@@ -87,7 +83,21 @@ impl BrowserScanout {
         if latched? {frame_timestamp_ns(&mut bus,display_timing::Pipe::A).map(Some)} else {Ok(None)}
     }
 }
-pub(super) struct Record{pub(super) token:u64,pub(super) pat:u8,pub(super) buffer:Rc<Buffer>,pub(super) writable:bool,pub(super) address:Option<u64>,pub(super) scanout:Option<u32>}
+pub(super) struct Record {
+    pub(super) token:u64,pub(super) pat:u8,pub(super) buffer:Rc<Buffer>,
+    pub(super) writable:bool,pub(super) address:Option<u64>,
+    tag:u64,
+    va:[Option<ImVa>;2],
+    scanout:Option<ImVa>,
+}
+impl Record {
+    fn unbound(&mut self)->bool {
+        if !self.va.iter().flatten().all(|v|bridge::im_va_release(*v,true)){return false;}
+        self.va=[None;2];
+        self.address=None;
+        true
+    }
+}
 /// Bindings, saved hardware LRC state, and completion numbering retained while
 /// another client uses RCS.
 #[derive(Default)]
@@ -97,6 +107,8 @@ pub struct AddressSpace {
     tree: crate::intel_ppgtt::LiveTree,
     lrc: Option<alloc::boxed::Box<[u8; crate::intel_lrc::CLIENT_STATE_BYTES]>>,
     sequence: u64,
+    zero_va: Option<ImVa>,
+    render_sequence:u64,
 }
 const BATCH_CACHE_SIZE: usize = 32;
 
@@ -120,7 +132,10 @@ pub struct Provider<'a>{
     wake_hold_until:u64,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
     boosted:bool,boost_hold_until:u64,waitboosts:u64,
-    scanout_slots:ggtt::ScanoutSlots,
+    vm:usize, zero_va:Option<ImVa>,
+    render_sequence:u64,
+    receipts:alloc::collections::VecDeque<(u64,u64)>,
+    private_tags:[u64;2],
     consecutive_seals:u8, render_pairs:u64, overlapped_pairs:u64,
     pat0_bytes:u64, pat1_bytes:u64, pat3_bytes:u64,
     align_2m_fallbacks:u64,
@@ -133,7 +148,7 @@ const BOOST_HOLD_NS: u64 = 100_000_000;
 impl<'a> Provider<'a>{
     pub fn new(memory:&'a mut Memory,device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost)->Result<Self,Error>{
-        if !memory.domain.belongs_to(device) || memory.render_lost || !memory.rcs_registered || memory.retirement_attempted {
+        if !memory.domain.belongs_to(device) || memory.render_lost || !memory.ledger.running() || !memory.rcs_registered || memory.retirement_attempted {
             return Err(Error::Io(HostError::Denied));
         }
         let disabled=!memory.scheduled || memory.owner_disabled.is_some();
@@ -170,7 +185,12 @@ impl<'a> Provider<'a>{
         let mut tree = crate::intel_ppgtt::LiveTree::default();
         tree.set_scratch(Some(scratch_tables));
         let route=device.enable_msi(memory.domain)?;
-        let provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
+        let Some(zero_tag)=memory.ledger.register() else{return Err(HostError::NoMemory.into())};
+        let Some(scratch_tag)=memory.ledger.register() else{
+            memory.ledger.reclaim(zero_tag);
+            return Err(HostError::NoMemory.into());
+        };
+        let mut provider=Self{memory,device,host,irq_sources:crate::intel_irq::Interrupts::new(route.binding.count()),route:Some(route),
             interrupts:None,
             records:Vec::new(),next_token:1,
             batch_cache:[usize::MAX;BATCH_CACHE_SIZE],batch_cache_next:0,
@@ -184,11 +204,38 @@ impl<'a> Provider<'a>{
             wake:None,
             wake_hold_until:0,
             base_sequence,client_sequence:0,
-            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,scanout_slots:Default::default(),consecutive_seals:0,render_pairs:0,overlapped_pairs:0,
+            disabled,lost:false,boosted:false,boost_hold_until:0,waitboosts:0,vm:1,zero_va:None,render_sequence:0,receipts:Default::default(),private_tags:[zero_tag,scratch_tag],consecutive_seals:0,render_pairs:0,overlapped_pairs:0,
             pat0_bytes:0,pat1_bytes:0,pat3_bytes:0,align_2m_fallbacks:0,bind_calls:0,bind_fast:0,bind_drains:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
+        drop(bus);
+        if let Some(boot)=provider.memory.boot_va {
+            // Remove the shared diagnostic root before either client can
+            // claim its addresses. Both engines have completed boot work.
+            if provider.rebuild_tree(&[],None)!=OK || !bridge::im_va_release(boot,true) {
+                provider.memory.ledger.poison();
+                return Err(HostError::Denied.into());
+            }
+            provider.memory.boot_va=None;
+            provider.tree.invalidate();
+        }
         Ok(provider)
+    }
+    fn observe_render(&mut self)->Result<(),Error>{
+        let hw=self.memory.rcs_queue.retired_sequence();
+        if self.receipts.front().is_none_or(|&(seq,_)|seq>hw){return Ok(());}
+        let index=self.receipts.iter().position(|&(seq,_)|seq==hw).ok_or(HostError::Denied)?;
+        let fence=self.receipts[index].1;
+        self.memory.ledger.advance(RCS,fence)?;
+        self.receipts.drain(..=index);
+        Ok(())
+    }
+    fn update_fast_window(&self) {
+        let window=self.receipts.back().map(|&(submitted,fence)|FastWindow{
+            epoch:self.memory.ledger.epoch,vm:self.vm,ptr:self.memory.fence.virtual_base(),
+            base:self.base_sequence,submitted,fence,
+        });
+        *FAST.write()=window;
     }
     fn update_idle_power_deadline(&self) {
         publish_idle_power_deadline(
@@ -304,6 +351,7 @@ impl<'a> Provider<'a>{
             r.address.is_some_and(|gpu| {
                 address >= gpu && address - gpu < r.buffer.len() as u64
                     && bytes <= r.buffer.len() as u64 - (address - gpu)
+                    && !self.memory.ledger.pinned(r.tag)
             })
         };
         for &idx in &self.batch_cache {
@@ -321,6 +369,9 @@ impl<'a> Provider<'a>{
     #[track_caller]
     fn fail(&mut self,error:Error)->i32{
         fast_poll_disable();
+        self.memory.ledger.poison();
+        if let Some(queue)=self.memory.ct_queue.as_mut(){queue.quarantine();}
+        if let Some(queue)=self.memory.media_queue.as_mut(){queue.quarantine();}
         let loc = core::panic::Location::caller();
         if matches!(error, Error::Irq(_)) {
             let mut bus = Registers { device: self.device, window: None, base: 0, pending_reads: 0, host: self.host };
@@ -354,12 +405,13 @@ impl<'a> Provider<'a>{
     /// Each client retains its disjoint PPGTT sub-tree in `memory.ppgtt`, so
     /// switching spaces copies and flushes only the 4 KiB PML4 root page.
     pub fn exchange_space(&mut self, other: &mut AddressSpace) -> Result<(), i32> {
-        if self.lost {return Err(LOST);}
+        if self.lost || !self.memory.ledger.running() {return Err(LOST);}
         let queue = &self.memory.rcs_queue;
-        if queue.has_in_flight() {
+        if queue.has_in_flight() || queue.needs_flush() || !self.receipts.is_empty() {
             return Err(BUSY);
         }
         let last = queue.last_sequence().ok_or(INVALID)?;
+        fast_poll_disable();
         if other.tree.scratch().is_none() {
             other.tree.set_scratch(self.tree.scratch());
         }
@@ -389,6 +441,9 @@ impl<'a> Provider<'a>{
             }
         }
         core::mem::swap(&mut self.client_sequence, &mut other.sequence);
+        core::mem::swap(&mut self.render_sequence,&mut other.render_sequence);
+        core::mem::swap(&mut self.zero_va,&mut other.zero_va);
+        self.vm=3-self.vm;
         self.base_sequence = last.saturating_sub(self.client_sequence);
         Ok(())
     }
@@ -448,31 +503,36 @@ impl<'a> Provider<'a>{
     /// consumer receives a fresh token and its PTEs grant read access only.
     /// The caller owns the parked space and has retired producer submissions.
     pub fn import_for_read(&mut self, producer: &AddressSpace, token: u64) -> Result<u64, i32> {
-        if self.lost {return Err(LOST);}
+        if self.lost || !self.memory.ledger.running() {return Err(LOST);}
         let source = producer.records.iter().find(|r| r.token == token && r.writable).ok_or(INVALID)?;
         let token = self.next_token;
         if token == 0 {return Err(NOMEM);}
         self.records.try_reserve(1).map_err(|_| NOMEM)?;
         self.records.push(Record {token, pat:source.pat, buffer:source.buffer.clone(),
-            writable:false, address:None, scanout:None});
+            writable:false, address:None, tag:source.tag,va:[None;2],scanout:None});
         self.next_token=token.checked_add(1).unwrap_or(0);
         Ok(token)
     }
     pub fn scanout_address(&self,address:u64)->Option<u32> {
-        self.records.iter().find(|r|r.address==Some(address))?.scanout
+        self.records.iter().find(|r|r.address==Some(address))?.scanout.map(|v|v.base as u32)
     }
     /// Stable GGTT address for a dedicated ANV scanout allocation. Slots above
     /// the boot mappings permit old and replacement swapchains to coexist.
     pub fn scanout_mapping(&mut self,address:u64,install:bool)->Result<(),i32> {
-        if self.lost {return Err(LOST);}
+        if self.lost || !self.memory.ledger.running() {return Err(LOST);}
         let index=self.records.iter().position(|r|r.address==Some(address)).ok_or(INVALID)?;
         let record=&self.records[index];
         let bytes=record.buffer.len() as u64;
         if bytes==0 || bytes%ggtt::PAGE!=0 {return Err(INVALID);}
-        let base=if install {
+        let tag=record.tag;
+        let lease=if install {
             if record.scanout.is_some(){return Err(BUSY);}
-            self.scanout_slots.available(bytes).ok_or(NOMEM)?
-        } else {record.scanout.ok_or(INVALID)?};
+            self.memory.ledger.scanout(record.token,bytes).ok_or(NOMEM)?
+        } else {
+            if self.memory.ledger.pinned(tag){return Err(BUSY);}
+            record.scanout.ok_or(INVALID)?
+        };
+        let base=lease.base as u32;
         let mapping=ggtt::Mapping{gpu:u64::from(base),dma:record.buffer.address().get(),bytes,pat:2};
         let memory=&mut self.memory;
         let scratch=(!install).then(||memory.scratch.address().get());
@@ -506,8 +566,10 @@ impl<'a> Provider<'a>{
             wake.release(&mut bus).map_err(Error::Wake)
         } else { Ok(()) };
         if let Err(e)=result.and(release){return Err(self.fail(e));}
-        self.scanout_slots.published(base,bytes,install);
-        self.records[index].scanout=install.then_some(base);
+        let ok=if install {memory.ledger.track(base,tag)}
+            else {memory.ledger.untrack(base,tag) && bridge::im_va_release(lease,true)};
+        if !ok{return Err(self.fail(HostError::Denied.into()));}
+        self.records[index].scanout=install.then_some(lease);
         Ok(())
     }
     fn rebuild_tree(&mut self, mappings: &[crate::intel_ppgtt::Mapping], zero: Option<crate::intel_ppgtt::ZeroRange>) -> i32 {
@@ -596,6 +658,11 @@ impl<'a> Provider<'a>{
         }
     }
     pub fn flip_event(&mut self,pipe:usize)->Result<Option<(alloc::sync::Arc<crate::completion_event::Event>,u64)>,Error>{
+        // ANV may already have queued another frame. The conservative
+        // backing set includes every idle swapchain image, so retire it
+        // before arming this flip. Later poll steps do not drain again.
+        if !self.memory.ledger.pending(pipe) && self.memory.rcs_queue.needs_flush()
+            && stream_flush_and_drain(self)!=OK {return Err(HostError::Denied.into());}
         let Some(registration)=self.interrupts.as_ref() else{return Ok(None)};
         let event=registration.interrupt_event();
         let epoch=event.snapshot();
@@ -623,10 +690,19 @@ impl<'a> Provider<'a>{
     }
     pub fn finish(mut self)->Result<(),Error>{
         fast_poll_disable();
-        if self.lost || !self.records.is_empty() || self.zero.is_some(){return Err(Error::Io(HostError::Denied));}
+        if self.memory.rcs_queue.needs_flush() && stream_flush_and_drain(&mut self)!=OK {
+            return Err(HostError::Denied.into());
+        }
+        if self.lost || !self.records.is_empty() || self.zero.is_some() || self.memory.rcs_queue.has_in_flight()
+            || !self.receipts.is_empty() || !self.memory.ledger.running() {return Err(Error::Io(HostError::Denied));}
         if self.render_pairs!=0 {
             crate::application_runtime::output(alloc::format!("AluminOS: Intel GuC waitboosts={} active={} range-mhz={:?}\n",self.waitboosts,self.boosted,self.memory.slpc_range_mhz).as_bytes());
             crate::application_runtime::output(alloc::format!("AluminOS: Intel render pairs={} first-fence-pending-after-second-kick={}\n",self.render_pairs,self.overlapped_pairs).as_bytes());
+        }
+        // Unpublish scratch pointers too, before releasing the two private BOs.
+        self.tree.set_scratch(None);
+        if self.rebuild_tree(&[],None)!=OK || !self.private_tags.iter().all(|&tag|self.memory.ledger.reclaim(tag)) {
+            return Err(HostError::Denied.into());
         }
         self.release_wake()?;
         self.cleanup_irq()?;
@@ -641,6 +717,8 @@ impl<'a> Provider<'a>{
 }
 impl Drop for Provider<'_>{
     fn drop(&mut self){
+        fast_poll_disable();
+        if self.zero_page.is_some(){self.memory.ledger.poison();self.memory.render_lost=true;}
         if self.set_boost(false).is_err(){self.memory.render_lost=true;}
         if self.release_wake().is_err(){self.memory.render_lost=true;}
         if self.cleanup_irq().is_err(){self.memory.render_lost=true;}
@@ -692,7 +770,7 @@ fn sub_pat_bytes(pat0: &mut u64, pat1: &mut u64, pat3: &mut u64, pat: u8, bytes:
 // until release and joined before execute/release; no callback may reenter it.
 unsafe extern "C" fn allocate(context:*mut c_void,bytes:u64,pat:u8,out:*mut Allocation)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
-    if p.lost{return LOST;}
+    if p.lost || !p.memory.ledger.running(){return LOST;}
     let Some(out) = (unsafe { out.cast::<core::mem::MaybeUninit<Allocation>>().as_mut() }) else { return INVALID; };
     let status = allocate_record(p.memory,&mut p.next_token,&mut p.records,&mut p.align_2m_fallbacks,bytes,pat,out);
     if status == OK {
@@ -741,20 +819,21 @@ fn allocate_record(memory:&mut Memory,next_token:&mut u64,records:&mut Vec<Recor
     // Frames::allocate / allocate_wc already zero-initializes every page before
     // returning Pages, so a second full-buffer zero pass over WC/WB memory is redundant.
     let pointer=cpu.as_bytes_mut().as_mut_ptr();
+    let Some(tag)=memory.ledger.register() else{return if memory.ledger.running(){NOMEM}else{LOST}};
     let published = if pat == 0 {
-        match cpu.publish_nonsnooping() { Ok(buf) => buf, Err(_) => return INVALID }
+        match cpu.publish_nonsnooping() { Ok(buf) => buf, Err(_) => {memory.ledger.reclaim(tag);return INVALID;} }
     } else {
         cpu.publish()
     };
     let token=*next_token;*next_token=token.checked_add(1).unwrap_or(0);
-    records.push(Record{token,pat,buffer:Rc::new(published),writable:true,address:None,scanout:None});
+    records.push(Record{token,pat,buffer:Rc::new(published),writable:true,address:None,tag,va:[None;2],scanout:None});
     out.write(Allocation{token,size:bytes,cpu:pointer});
     OK
 }
 unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
-    if p.lost{return LOST;}
-    match unsafe { release_record(&mut p.records,token) } {
+    if p.lost || !p.memory.ledger.running(){return LOST;}
+    match unsafe { release_record(&p.memory.ledger,&mut p.records,token) } {
         Ok((removed, moved_from, pat, bytes, reclaimed)) => {
             batch_cache_on_swap_remove(&mut p.batch_cache, removed, moved_from);
             if reclaimed {
@@ -766,9 +845,10 @@ unsafe extern "C" fn release(context:*mut c_void,token:u64)->i32{
     }
 }
 
-unsafe fn release_record(records: &mut Vec<Record>, token: u64) -> Result<(usize, usize, u8, u64, bool), i32> {
+unsafe fn release_record(ledger:&Ledger,records: &mut Vec<Record>, token: u64) -> Result<(usize, usize, u8, u64, bool), i32> {
     let Some(index)=records.iter().position(|r|r.token==token) else {return Err(INVALID);};
     if records[index].address.is_some(){return Err(BUSY);}
+    if Rc::strong_count(&records[index].buffer)==1 && !ledger.reclaim(records[index].tag){return Err(LOST);}
     let record=records.swap_remove(index);
     let moved_from=records.len();
     let pat=record.pat;
@@ -785,7 +865,7 @@ unsafe fn release_record(records: &mut Vec<Record>, token: u64) -> Result<(usize
 }
 unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pat:u8)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
-    if p.lost{return LOST;}
+    if p.lost || !p.memory.ledger.running(){return LOST;}
     let Some(index)=p.records.iter().position(|r|r.token==token)else{return INVALID;};
     if address==0 || address%4096!=0 || address>=1<<48 ||
         p.records[index].address.is_some() || bytes!=p.records[index].buffer.len() as u64 || pat!=p.records[index].pat{return INVALID;}
@@ -795,6 +875,30 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
             return INVALID;
         }
     }
+    // A zero heap is one retained reservation. Existing BO overlap checks
+    // govern suballocations within it. Lease any portions outside it too.
+    let spans=match p.zero_va {
+        Some(z)=>[(address,end.min(z.base)),(address.max(z.base+z.bytes),end)],
+        None=>[(address,end),(0,0)],
+    };
+    let mut leases=[None;2];
+    for (i,(start,stop)) in spans.into_iter().enumerate() {
+        if start>=stop {continue;}
+        let Some(lease)=p.memory.ledger.claim(p.vm,token,start,stop-start) else {
+            if let Some(v)=leases[0] && !bridge::im_va_release(v,true){return p.fail(HostError::Denied.into());}
+            return NOMEM;
+        };
+        leases[i]=Some(lease);
+    }
+    let result=bind_record(p,index,address,bytes,pat,token);
+    if result==OK {
+        p.records[index].va=leases;
+    } else if result!=LOST && !leases.into_iter().flatten().all(|v|bridge::im_va_release(v,true)) {
+        return p.fail(HostError::Denied.into());
+    }
+    result
+}
+fn bind_record(p:&mut Provider<'_>,index:usize,address:u64,bytes:u64,pat:u8,token:u64)->i32 {
     let mapping = crate::intel_ppgtt::Mapping {
         gpu: address,
         dma: p.records[index].buffer.address().get(),
@@ -875,11 +979,12 @@ unsafe extern "C" fn bind(context:*mut c_void,token:u64,address:u64,bytes:u64,pa
 }
 unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
-    if p.lost{return LOST;}
+    if p.lost || !p.memory.ledger.running(){return LOST;}
     if p.memory.rcs_queue.needs_flush() {
         let status = stream_flush_and_drain(p);
         if status != OK { return status; }
     }
+    if p.memory.rcs_queue.has_in_flight(){return BUSY;}
     let index=match bound_index(&p.records,token,address,bytes){Ok(i)=>i,Err(e)=>return e};
     let result = if p.tree.is_initialized() {
         let root = p.memory.ppgtt.address().get();
@@ -894,7 +999,7 @@ unsafe extern "C" fn unbind(context:*mut c_void,token:u64,address:u64,bytes:u64)
         }
     };
     if result==OK{
-        p.records[index].address=None;
+        if !p.records[index].unbound(){return p.fail(HostError::Denied.into());}
         batch_cache_on_unbind(&mut p.batch_cache, index);
     }
     result
@@ -908,11 +1013,12 @@ fn bound_index(records: &[Record], token: u64, address: u64, bytes: u64) -> Resu
 
 unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,install:bool)->i32{
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
-    if p.lost{return LOST;}
+    if p.lost || !p.memory.ledger.running(){return LOST;}
     if p.memory.rcs_queue.needs_flush() {
         let status = stream_flush_and_drain(p);
         if status != OK { return status; }
     }
+    if p.memory.rcs_queue.has_in_flight(){return BUSY;}
     if install && p.zero.is_some(){return BUSY;}
     if !install && !p.zero.is_some_and(|z|z.gpu==address && z.bytes==bytes){return INVALID;}
     let end=match address.checked_add(bytes){Some(e) if e<=1<<48=>e,_=>return INVALID};
@@ -923,7 +1029,16 @@ unsafe extern "C" fn zero_range(context:*mut c_void,address:u64,bytes:u64,instal
     let zero=if install{Some(crate::intel_ppgtt::ZeroRange{gpu:address,bytes,
         page_dma:p.zero_page.as_ref().unwrap().address().get()})}else{None};
     let mappings=match p.mappings(None){Ok(m)=>m,Err(e)=>return e};
-    let result=p.rebuild_tree(&mappings,zero);if result==OK{p.zero=zero;}result
+    let lease=if install {
+        let Some(v)=p.memory.ledger.claim(p.vm,u64::MAX,address,bytes) else{return NOMEM};
+        v
+    } else if let Some(v)=p.zero_va {v} else{return INVALID};
+    let result=p.rebuild_tree(&mappings,zero);
+    if result!=LOST && (result==OK)!=install && !bridge::im_va_release(lease,true){
+        return p.fail(HostError::Denied.into());
+    }
+    if result==OK {p.zero=zero;p.zero_va=install.then_some(lease);}
+    result
 }
 unsafe extern "C" fn execute(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion)->i32{
     unsafe { execute_engine(context,address,bytes,sequence,out,false,false) }
@@ -933,21 +1048,36 @@ unsafe extern "C" fn execute_video(context:*mut c_void,address:u64,bytes:u64,seq
 }
 unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,out:*mut Completion,video:bool,defer:bool)->i32 {
     let p=unsafe{&mut *context.cast::<Provider<'_>>()};
-    if p.lost{return LOST;}
+    if p.lost || !p.memory.ledger.running(){return LOST;}
     if address==0 || address%8!=0 || sequence==0 || sequence<=p.client_sequence || bytes==0 || bytes%4!=0{return INVALID;}
     if !p.contains_bound_batch(address, bytes){return INVALID;}
     let Some(hardware_sequence)=p.base_sequence.checked_add(sequence)else{return p.fail(Error::Io(HostError::Denied));};
+    if !video {
+        if p.memory.rcs_queue.stream_depth()>=crate::intel_rcs::MAX_STREAM_DEPTH {
+            if let Err(e)=stream_poll_step(p,sequence,false){return p.fail(e);}
+            if p.memory.rcs_queue.stream_depth()>=crate::intel_rcs::MAX_STREAM_DEPTH{return BUSY;}
+        }
+        if p.receipts.try_reserve(1).is_err(){return NOMEM;}
+    }
+    let tags=p.private_tags.into_iter().chain(p.records.iter().filter(|r|r.address.is_some()).map(|r|r.tag));
+    let Some(fence)=p.memory.ledger.submit(if video{VCS}else{RCS},tags) else {
+        return if p.memory.ledger.running(){NOMEM}else{LOST};
+    };
     p.client_sequence=sequence;
     // All admitted batch resources use coherent PAT[3]. This publication
     // barrier orders CPU writes to every resource before the engine kick.
     crate::arch::dma::before_doorbell();
     if video {
-        return match execute_vcs(p.memory,p.device,p.host,address) {
+        return match execute_vcs(p.memory,p.device,p.host,address).and_then(|()|p.memory.ledger.advance(VCS,fence)) {
             Ok(()) => { unsafe { out.write(Completion{sequence,irq_identity:0}); } OK }
             Err(e) => p.fail(e),
         };
     }
-    render_packet(p,Some((address,hardware_sequence)),defer,out)
+    p.receipts.push_back((hardware_sequence,fence));
+    p.render_sequence=sequence;
+    let status=render_packet(p,Some((address,hardware_sequence)),defer,out);
+    if status==OK && defer && out.is_null(){p.update_fast_window();}
+    status
 }
 
 #[cfg(test)]
@@ -1065,7 +1195,8 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         let result=match submission {
             Some((address,sequence)) if defer && out_is_null => {
                 if queue.stream_depth() >= 12 {
-                    let _ = queue.reap_stream_fence(&mut io);
+                    queue.reap_stream_fence(&mut io).map_err(|error|match error{
+                        crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})?;
                 }
                 queue.submit_stream(&mut io,address,0x07400000,sequence).map(|()|None)
             }
@@ -1119,6 +1250,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         result.map_err(|error|match error{
             crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})
     })();
+    if result.is_ok() && let Err(e)=p.observe_render(){return p.fail(e);}
     match result{
         Ok(None) if submission.is_none()=>BUSY,
         Ok(None)=>{
@@ -1164,6 +1296,7 @@ fn stream_poll_step(p: &mut Provider<'_>, target: u64, blocking: bool) -> Result
             crate::intel_rcs::Error::Protocol(e) => Error::Rcs(e),
         })?
     };
+    p.observe_render()?;
     let now = p.host.now_ns();
     {
         use core::sync::atomic::Ordering::Release;
@@ -1181,11 +1314,11 @@ fn stream_poll_step(p: &mut Provider<'_>, target: u64, blocking: bool) -> Result
     if empty {
         p.release_idle_power(now, true)?;
     }
-    Ok((retired_hw.saturating_sub(p.base_sequence), empty))
+    Ok((retired_hw.saturating_sub(p.base_sequence).min(p.render_sequence), empty))
 }
 
 fn stream_flush_and_drain(p: &mut Provider<'_>) -> i32 {
-    if p.lost { return LOST; }
+    if p.lost || !p.memory.ledger.running() { return LOST; }
     let result = (|| {
         let memory = &mut p.memory;
         let mut bus = Registers { device: p.device, window: None, base: 0, pending_reads: 0, host: p.host };
@@ -1214,7 +1347,7 @@ fn stream_flush_and_drain(p: &mut Provider<'_>) -> i32 {
         })?;
         p.disabled = false;
         memory.owner_disabled = None;
-        Ok(())
+        p.observe_render()
     })();
     match result {
         Ok(()) => {
@@ -1233,12 +1366,13 @@ fn stream_flush_and_drain(p: &mut Provider<'_>) -> i32 {
 pub struct ClientSwitch {
     provider: *mut c_void,
     inactive: AddressSpace,
-    retired:[u64;2],
+    epoch:u64,
     active: usize,
 }
 
 pub struct ClientContext {
     switch: *mut ClientSwitch,
+    epoch:u64,
     id: usize,
     dispatch: *mut c_void,
     dispatch_call: Option<DispatchCall>,
@@ -1260,21 +1394,12 @@ impl ClientSwitch {
             tree: inactive_tree,
             ..AddressSpace::default()
         };
-        {
-            use core::sync::atomic::Ordering;
-            FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
-            FAST_FENCE_PTR.store(p.memory.fence.virtual_base(), Ordering::Release);
-            FAST_BASE_SEQ.store(p.base_sequence, Ordering::Release);
-            FAST_RETIRED[0].store(0, Ordering::Release);
-            FAST_RETIRED[1].store(0, Ordering::Release);
-            FAST_POLL_ACTIVE.store(1, Ordering::Release);
-            FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
-        }
-        Self {provider, inactive, retired:[0;2], active: 0}
+        fast_poll_disable();
+        Self {provider, inactive,epoch:p.memory.ledger.epoch,active:0}
     }
 
     pub fn contexts(&mut self) -> [ClientContext; 2] {
-        core::array::from_fn(|id| ClientContext {switch: self, id, dispatch: core::ptr::null_mut(), dispatch_call: None})
+        core::array::from_fn(|id| ClientContext {switch: self, epoch:self.epoch, id, dispatch: core::ptr::null_mut(), dispatch_call: None})
     }
 
     unsafe fn select(&mut self, id: usize) -> Result<*mut c_void, i32> {
@@ -1286,35 +1411,16 @@ impl ClientSwitch {
             if provider.memory.rcs_queue.stream_depth() > 0 || provider.memory.rcs_queue.needs_flush() {
                 let status = stream_flush_and_drain(provider);
                 if status != OK { return Err(status); }
-                let retired_client = provider.memory.rcs_queue.retired_sequence().saturating_sub(provider.base_sequence);
-                if retired_client > self.retired[self.active] {
-                    self.retired[self.active] = retired_client;
-                }
             }
             while provider.memory.rcs_queue.pending_sequence().is_some()
                 || provider.memory.rcs_queue.prefix_sequence().is_some(){
                 let mut completion=Completion::default();
                 let status=render_packet(provider,None,false,&mut completion);
                 if status!=OK && !(status==BUSY && completion.sequence!=0){return Err(status);}
-                if status==OK{self.retired[self.active]=completion.sequence;}
-            }
-            {
-                use core::sync::atomic::Ordering;
-                FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
-                FAST_POLL_ACTIVE.store(0, Ordering::Release);
             }
             if let Err(status)=provider.exchange_space(&mut self.inactive){
                 crate::application_runtime::record(format_args!("Intel address-space switch {} to {} failed status={status}",self.active,id));
-                FAST_POLL_GEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                 return Err(status);
-            }
-            {
-                use core::sync::atomic::Ordering;
-                FAST_RETIRED[self.active].store(self.retired[self.active], Ordering::Release);
-                FAST_BASE_SEQ.store(provider.base_sequence, Ordering::Release);
-                FAST_ACK_EPOCH.store(u64::MAX, Ordering::Release);
-                FAST_POLL_ACTIVE.store(id + 1, Ordering::Release);
-                FAST_POLL_GEN.fetch_add(1, Ordering::AcqRel);
             }
             self.active = id;
         }
@@ -1337,14 +1443,6 @@ impl ClientContext {
         }
     }
 
-    // Called only inside a device-home operation.
-    unsafe fn retired_receipt(&self,seq:u64,out:*mut Completion)->bool {
-        let complete=unsafe{(*self.switch).retired[self.id]};
-        if seq>complete{return false;}
-        unsafe{out.write(Completion{sequence:complete,irq_identity:0x80000001});}
-        true
-    }
-
     pub fn allocated_bytes(&self)->u64 {
         let mut bytes=0;
         unsafe {self.with_switch(c"intel-memory-usage", |switch|{
@@ -1363,7 +1461,7 @@ impl ClientContext {
             let provider = unsafe { &*switch.provider.cast::<Provider<'_>>() };
             provider.scanout_address(address)
         } else {
-            switch.inactive.records.iter().find(|r| r.address == Some(address))?.scanout
+            switch.inactive.records.iter().find(|r| r.address == Some(address))?.scanout.map(|v|v.base as u32)
         }
     }
 
@@ -1399,7 +1497,7 @@ macro_rules! client_operations {
                 let client=unsafe {&*context.cast::<ClientContext>()};
                 unsafe {client.with_switch(c"intel-allocate", |s| {
                     let provider=&mut *s.provider.cast::<Provider<'_>>();
-                    if provider.lost {return LOST;}
+                    if provider.lost || !provider.memory.ledger.running() {return LOST;}
                     let records=if s.active==client.id {&mut provider.records} else {&mut s.inactive.records};
                     let Some(out) = out.cast::<core::mem::MaybeUninit<Allocation>>().as_mut() else { return INVALID; };
                     let status = allocate_record(provider.memory,&mut provider.next_token,records,&mut provider.align_2m_fallbacks,bytes,pat,out);
@@ -1415,8 +1513,8 @@ macro_rules! client_operations {
                 unsafe {client.with_switch(c"intel-release", |s| {
                     if s.active==client.id {return super::release(s.provider,token);}
                     let provider = &mut *s.provider.cast::<Provider<'_>>();
-                    if provider.lost {return LOST;}
-                    match release_record(&mut s.inactive.records,token) {
+                    if provider.lost || !provider.memory.ledger.running() {return LOST;}
+                    match release_record(&provider.memory.ledger,&mut s.inactive.records,token) {
                         Ok((_, _, pat, bytes, reclaimed)) => {
                             if reclaimed {
                                 sub_pat_bytes(&mut provider.pat0_bytes, &mut provider.pat1_bytes, &mut provider.pat3_bytes, pat, bytes);
@@ -1432,14 +1530,17 @@ macro_rules! client_operations {
                 let client=unsafe {&*context.cast::<ClientContext>()};
                 unsafe {client.with_switch(c"intel-unbind", |s| {
                     if s.active==client.id {return super::unbind(s.provider,token,address,bytes);}
-                    if (*s.provider.cast::<Provider<'_>>()).lost {return LOST;}
+                    let provider=&mut *s.provider.cast::<Provider<'_>>();
+                    if provider.lost || !provider.memory.ledger.running() {return LOST;}
                     // exchange_space retired this client and invalidated its
                     // translations before exposing its records as inactive.
                     // Mark the parked tree dirty so the next switch rebuilds it
                     // without retaining stale PTEs for this unbound range.
                     match bound_index(&s.inactive.records,token,address,bytes) {
                         Ok(i)=>{
-                            s.inactive.records[i].address=None;
+                            if !s.inactive.records[i].unbound(){
+                                return provider.fail(HostError::Denied.into());
+                            }
                             s.inactive.tree.invalidate();
                             OK
                         },
@@ -1584,6 +1685,14 @@ pub fn qualify(memory:&mut Memory,device:&'static crate::pci_device::Device<'sta
     switch.inactive = parked;
     unsafe {switch.select(0)}.map_err(|status|Error::Owner{stage:42,status})?;
     let clients = switch.contexts();
+    // Both spaces issued receipt 2, only the restored space issued 3.
+    // The parked client must never inherit the active hardware prefix.
+    let mut result=core::mem::MaybeUninit::uninit();
+    if validate_wait(&provider,Some((&clients[1],&switch)),3,&mut result)!=Some(INVALID)
+        || validate_wait(&provider,Some((&clients[1],&switch)),2,&mut result)!=Some(OK)
+        || validate_wait(&provider,Some((&clients[0],&switch)),3,&mut result).is_some() {
+        return Err(Error::Owner{stage:52,status:LOST});
+    }
     let other = core::ptr::from_ref(&clients[1]).cast_mut().cast();
     let client_ops = &client::OPERATIONS;
     check!(49,(client_ops.release)(other,other_target.token),BUSY);
@@ -1677,55 +1786,58 @@ unsafe extern "C" fn submit_render(dispatch:*mut c_void,address:u64,bytes:u64,se
 unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Completion)->i32 {
     unsafe{poll_for(dispatch,None,receipt,out)}
 }
+fn validate_wait(p:&Provider<'_>,client:Option<(&ClientContext,&ClientSwitch)>,target:u64,
+    out:&mut core::mem::MaybeUninit<Completion>)->Option<i32>{
+    if p.lost || !p.memory.ledger.running(){return Some(LOST);}
+    let parked=if let Some((c,switch))=client {
+        if c.epoch!=p.memory.ledger.epoch || switch.active+1!=p.vm ||
+            !core::ptr::eq(switch.provider.cast_const(),core::ptr::from_ref(p).cast()) {
+            return Some(INVALID);
+        }
+        (switch.active!=c.id).then_some(switch.inactive.render_sequence)
+    } else {None};
+    use crate::intel_rcs::Wait;
+    match crate::intel_rcs::client_wait(target,p.render_sequence,parked) {
+        Wait::Retired(sequence)=>{
+            out.write(Completion{sequence,irq_identity:0x80000001});
+            Some(OK)
+        }
+        Wait::Invalid=>Some(INVALID),
+        Wait::Active=>None,
+    }
+}
+
 unsafe fn poll_for(dispatch:*mut c_void,client:Option<&ClientContext>,receipt:u64,out:*mut Completion)->i32 {
+    if receipt==0 || out.is_null(){return INVALID;}
     unsafe {
-        if let Some(c) = client {
-            use core::sync::atomic::Ordering;
-            let prev_retired = FAST_RETIRED[c.id].load(Ordering::Acquire);
-            if receipt <= prev_retired {
-                out.write(Completion { sequence: prev_retired, irq_identity: 0x80000001 });
-                return OK;
-            }
-            let gen1 = FAST_POLL_GEN.load(Ordering::Acquire);
-            if (gen1 & 1) == 0 && FAST_POLL_ACTIVE.load(Ordering::Acquire) == c.id + 1 {
-                let ptr = FAST_FENCE_PTR.load(Ordering::Acquire);
-                let base = FAST_BASE_SEQ.load(Ordering::Acquire);
-                if ptr != 0 {
-                    let hw = (*(ptr as *const core::sync::atomic::AtomicU64)).load(Ordering::Acquire);
-                    if FAST_POLL_GEN.load(Ordering::Acquire) == gen1
-                        && FAST_POLL_ACTIVE.load(Ordering::Acquire) == c.id + 1
-                    {
-                        let retired = hw.saturating_sub(base);
-                        if retired >= receipt {
-                            let power_pending = IDLE_POWER_DEADLINE_NS.load(Ordering::Acquire) != 0
-                                && (!crate::desktop_window::scanout_exclusive()
-                                    || crate::arch::fast_now_ns().is_some_and(idle_power_due));
-                            if !power_pending {
-                                out.write(Completion { sequence: retired, irq_identity: 0 });
-                                return OK;
-                            }
-                        } else {
-                            let ack_epoch = FAST_ACK_EPOCH.load(Ordering::Acquire);
-                            if ack_epoch != u64::MAX
-                                && hw == FAST_ACK_HW.load(Ordering::Acquire)
-                                && crate::completion_event::service_epoch() == ack_epoch
-                                && crate::arch::fast_now_ns()
-                                    .is_some_and(|now| now.saturating_sub(FAST_ACK_NS.load(Ordering::Acquire)) < 2_000_000)
-                            {
-                                if retired > 0 {
-                                    out.write(Completion { sequence: retired, irq_identity: 0 });
-                                }
-                                return BUSY;
-                            }
-                        }
-                    }
+        if let Some(c)=client && let Some(reader)=FAST.try_read() && let Some(w)=reader.as_ref()
+            && w.epoch==c.epoch && w.vm==c.id+1 && w.ptr!=0 && receipt<=w.submitted-w.base {
+            use core::sync::atomic::Ordering::Acquire;
+            let hw=(*(w.ptr as *const core::sync::atomic::AtomicU64)).load(Acquire);
+            // Only the exact latest publication is cached. Earlier and
+            // skipped samples go through the full receipt map on the home.
+            if hw==w.submitted {
+                crate::arch::dma::acquire();
+                let power_pending=IDLE_POWER_DEADLINE_NS.load(Acquire)!=0
+                    && (!crate::desktop_window::scanout_exclusive()
+                        || crate::arch::fast_now_ns().is_some_and(idle_power_due));
+                if !power_pending && bridge::gf_fence_fast_poll(w.epoch,RCS,w.fence,w.fence)==2 {
+                    out.write(Completion{sequence:hw-w.base,irq_identity:0});
+                    return OK;
+                }
+            } else if hw<w.submitted && hw.saturating_sub(w.base)<receipt {
+                let ack=FAST_ACK_EPOCH.load(Acquire);
+                if ack!=u64::MAX && hw==FAST_ACK_HW.load(Acquire)
+                    && crate::completion_event::service_epoch()==ack
+                    && crate::arch::fast_now_ns().is_some_and(|now|now.saturating_sub(FAST_ACK_NS.load(Acquire))<2_000_000)
+                    && bridge::gf_fence_wait(w.epoch,RCS,w.fence,0)==1 {
+                    return BUSY;
                 }
             }
         }
         on_home_named(dispatch,c"intel-render-poll",|context|{
-            if client.is_some_and(|c|c.retired_receipt(receipt,out)){return OK;}
             let p=&mut *context.cast::<Provider<'_>>();
-            if p.lost { return LOST; }
+            if let Some(status)=validate_wait(p,client.map(|c|(c,&*c.switch)),receipt,&mut *out.cast()) {return status;}
             match stream_poll_step(p, receipt, false) {
                 Ok((retired, empty)) => {
                     if retired >= receipt {
@@ -1747,14 +1859,14 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,target:u64,out:*mut Comp
     unsafe{retire_for(dispatch,None,target,out)}
 }
 unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u64,out:*mut Completion)->i32 {
+    if target==0 || out.is_null(){return INVALID;}
     let mut overall_deadline: Option<u64> = None;
     loop {
         let mut wait = None;
         let mut done_waiting = false;
         let status = unsafe { on_home_named(dispatch, c"intel-render-retire", |context| {
-            if client.is_some_and(|c| c.retired_receipt(target, out)) { return OK; }
             let p = &mut *context.cast::<Provider<'_>>();
-            if p.lost { return LOST; }
+            if let Some(status)=validate_wait(p,client.map(|c|(c,&*c.switch)),target,&mut *out.cast()) {return status;}
             let now = p.host.now_ns();
             let deadline = *overall_deadline.get_or_insert_with(|| now.saturating_add(crate::intel_rcs::TIMEOUT_NS));
             if let Some(registration) = &p.interrupts {
@@ -1771,10 +1883,10 @@ unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u
             }
             match stream_poll_step(p, target, false) {
                 Ok((retired, empty)) => {
-                    if retired >= target || empty {
+                    if retired >= target {
                         out.write(Completion { sequence: retired, irq_identity: if empty { 0x80000001 } else { 0 } });
                         OK
-                    } else if wait.is_some() {
+                    } else if empty {INVALID} else if wait.is_some() {
                         p.boost_wait(BUSY)
                     } else {
                         BUSY
@@ -1793,10 +1905,10 @@ unsafe fn retire_for(dispatch:*mut c_void,client:Option<&ClientContext>,target:u
         if done_waiting { break; }
     }
     unsafe{on_home_named(dispatch,c"intel-render-retire",|context|{
-        if client.is_some_and(|c|c.retired_receipt(target,out)){return OK;}
         let p=&mut *context.cast::<Provider<'_>>();
-        if p.lost { return LOST; }
+        if let Some(status)=validate_wait(p,client.map(|c|(c,&*c.switch)),target,&mut *out.cast()) {return status;}
         match stream_poll_step(p, target, true) {
+            Ok((retired, _)) if retired<target=>INVALID,
             Ok((retired, empty)) => {
                 out.write(Completion { sequence: retired, irq_identity: if empty { 0x80000001 } else { 0 } });
                 OK

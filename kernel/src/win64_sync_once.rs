@@ -266,6 +266,7 @@ pub(crate) fn close_iocp_handle(handle: u64) -> bool {
     let removed = PORTS.with(|ports| ports.remove(&handle));
     if let Some(port) = removed {
         drain_and_destroy_derpl_port(handle);
+        crate::win64_multiprocess::flush_pipe_completions(handle);
         port_events::signal(port.wake);
         port_events::close(port.wake);
         true
@@ -771,8 +772,12 @@ win64_fn! {
             existing_port
         };
         let found = kernel(|_| {
+            let pid = rt::pid();
+            if file_handle != u64::MAX && crate::win64_winsock::is_socket(file_handle) {
+                let exists = PORTS.with(|ports| ports.contains_key(&id));
+                return exists && crate::win64_winsock::bind_port(pid, file_handle, id, completion_key).is_ok();
+            }
             PORTS.with(|ports| {
-                let pid=rt::pid();
                 if file_handle != u64::MAX && ports.values().any(|port|port.keys.contains_key(&(pid,file_handle))) {
                     return false;
                 }
@@ -814,6 +819,7 @@ win64_fn! {
                                 entry.queued = entry.queued.saturating_sub(1);
                             }
                         });
+                        crate::win64_multiprocess::flush_pipe_completions(port);
                         Some((Some((pkt.bytes, pkt.key, pkt.over, pkt.error)), wake, baton_wake))
                     }
                     Err(258) => Some((None, wake, 0)),

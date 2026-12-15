@@ -9,6 +9,15 @@ const PACKET_BYTES:usize=40*4;
 pub const MAX_STREAM_DEPTH:usize=16;
 pub(crate) const TIMEOUT_NS:u64=10_000_000_000;
 const POLLS:usize=10_000_000;
+/// Only the active VM can consult the hardware page. A root switch drains
+/// the outgoing VM, so its saved render prefix is already final.
+#[derive(Debug,PartialEq,Eq)]
+pub(crate) enum Wait { Active, Retired(u64), Invalid }
+pub(crate) fn client_wait(target:u64, active:u64, parked:Option<u64>)->Wait {
+    if target==0 || target>parked.unwrap_or(active) {return Wait::Invalid;}
+    parked.map_or(Wait::Active,Wait::Retired)
+}
+
 pub struct Packet {
     pub start:usize,
     pub padding:core::ops::Range<usize>,
@@ -235,7 +244,14 @@ impl<S> Queue<S> {
         Ok(())
     }
 
-    fn advance_stream(&mut self, fence: u64) {
+    fn advance_stream(&mut self, fence: u64) -> Result<(),Failure> {
+        if fence<=self.sequence {return Ok(());}
+        // Never allow an impossible high sample to become valid merely
+        // because a later submission caught up with it.
+        if !self.stream.iter().any(|slot|slot.sequence==fence) {
+            self.lost=true;
+            return Err(Failure::Sequence);
+        }
         while let Some(front)=self.stream.front() {
             if fence>=front.sequence {
                 let done=self.stream.pop_front().unwrap();
@@ -246,6 +262,7 @@ impl<S> Queue<S> {
                 break;
             }
         }
+        Ok(())
     }
 
     /// Reclaim completed stream slots using only the coherent HWSP fence,
@@ -253,7 +270,7 @@ impl<S> Queue<S> {
     pub fn reap_stream_fence<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<u64,Error<I::Error>> {
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
         let fence=io.fence().map_err(Error::Io)?;
-        self.advance_stream(fence);
+        self.advance_stream(fence).map_err(Error::Protocol)?;
         Ok(self.sequence)
     }
 
@@ -264,7 +281,7 @@ impl<S> Queue<S> {
     pub fn poll_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<u64,Error<I::Error>> {
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
         let mut fence=io.fence().map_err(Error::Io)?;
-        self.advance_stream(fence);
+        self.advance_stream(fence).map_err(Error::Protocol)?;
         let _=io.irq_count().map_err(Error::Io)?;
         let mut acked=false;
         while io.try_acknowledge().map_err(Error::Io)?.is_some() {
@@ -272,7 +289,7 @@ impl<S> Queue<S> {
         }
         if acked && !self.stream.is_empty() {
             fence=io.fence().map_err(Error::Io)?;
-            self.advance_stream(fence);
+            self.advance_stream(fence).map_err(Error::Protocol)?;
         }
         if let Some(front)=self.stream.front() {
             let now=io.now_ns();
@@ -292,13 +309,15 @@ impl<S> Queue<S> {
         Ok(self.sequence)
     }
 
-    /// Wait until `target` (or all in-flight batches) retires from the stream.
+    /// An empty stream cannot complete a future target.
     pub fn retire_stream<I:Io<Scheduled=S>>(&mut self,io:&mut I,target:u64)->Result<u64,Error<I::Error>> {
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
-        if self.sequence>=target || self.stream.is_empty() {return Ok(self.sequence);}
+        if self.sequence>=target {return Ok(self.sequence);}
+        if self.stream_tail_sequence().is_none_or(|last|last<target){return Err(Error::Protocol(Failure::Sequence));}
         loop {
             let retired=self.poll_stream(io)?;
-            if retired>=target || self.stream.is_empty() {return Ok(retired);}
+            if retired>=target {return Ok(retired);}
+            if self.stream.is_empty(){return Err(Error::Protocol(Failure::Sequence));}
             let front=self.stream.front().expect("non-empty stream");
             let deadline=front.start_time.saturating_add(TIMEOUT_NS);
             let slice=io.now_ns().saturating_add(2_000_000_000).min(deadline);
@@ -427,6 +446,36 @@ mod tests {
         assert_eq!(q.retire_stream(&mut io, 1).unwrap(), 1);
         assert_eq!(io.fence_calls, prev_fences);
         assert_eq!(io.irq_count_calls, 0);
+    }
+
+    #[test]
+    fn parked_waits_use_their_own_drained_prefix() {
+        assert_eq!(client_wait(9,12,Some(7)),Wait::Invalid);
+        assert_eq!(client_wait(7,3,Some(7)),Wait::Retired(7));
+        assert_eq!(client_wait(7,7,None),Wait::Active);
+        assert_eq!(client_wait(8,7,None),Wait::Invalid);
+        assert_eq!(client_wait(0,7,Some(7)),Wait::Invalid);
+    }
+
+    #[test]
+    fn only_issued_samples_advance_and_empty_never_covers_future() {
+        let mut q=Queue::default();
+        let mut io=TestStreamIo{fence:0,irqs:0,irq_count_calls:0,try_ack_calls:0,
+            fence_calls:0,advance_on_irq_count:None,clock:0};
+        assert_eq!(q.retire_stream(&mut io,1),Err(Error::Protocol(Failure::Sequence)));
+        for seq in [7,10]{q.submit_stream(&mut io,0x10_0000,0x0740_0000,seq).unwrap();}
+        assert_eq!(q.reap_stream_fence(&mut io),Ok(0));
+        for sample in [11,u64::MAX,9] {
+            let mut bad=Queue::default();
+            for seq in [7,10]{bad.submit_stream(&mut io,0x10_0000,0x0740_0000,seq).unwrap();}
+            io.fence=sample;
+            assert_eq!(bad.reap_stream_fence(&mut io),Err(Error::Protocol(Failure::Sequence)));
+            assert_eq!(bad.stream_depth(),2);
+            assert_eq!(bad.submit_stream(&mut io,0x10_0000,0x0740_0000,11),Err(Error::Protocol(Failure::Lost)));
+        }
+        io.fence=10;
+        assert_eq!(q.retire_stream(&mut io,10),Ok(10));
+        assert_eq!(q.retire_stream(&mut io,11),Err(Error::Protocol(Failure::Sequence)));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! xHCI uses the shared native PCI owner, DMA domain and MSI-X routing.
 //! DeviceBuffer remains permanently retained, including all failed candidates.
 mod cameras;
+mod xhci;
 use alloc::boxed::Box;
 use core::mem::ManuallyDrop;
 use aluminos_acpi::host::Host;
@@ -27,43 +28,109 @@ fn record(args:core::fmt::Arguments<'_>) {
     crate::application_runtime::output(line.as_bytes());
 }
 pub(crate) struct NativeBus {
+    owner: xhci::Owner,
+    vendor: u16,
+    shutting_down: bool,
     host:&'static BootstrapHost,
     backend:Backend,
     memory:ManuallyDrop<DeviceBuffer<'static,'static,'static,'static>>,
 }
+impl NativeBus {
+    fn require_active(&self) -> Result<()> {
+        if self.owner.active() { Ok(()) } else { Err(Error::Controller) }
+    }
+
+    fn fault(&mut self, operation: &'static str, offset: usize) -> Error {
+        self.owner.quarantine();
+        Error::Adapter(operation, offset)
+    }
+
+    fn check_capture_stop(&mut self, result: Result<()>) {
+        // A stale generation was already removed by a successful Disable Slot.
+        // Every other failed stop leaves the recording and its DMA outstanding.
+        if !matches!(result, Ok(()) | Err(Error::Disconnected)) {
+            self.owner.quarantine();
+        }
+    }
+
+    fn reset_owner(&mut self) -> Result<()> {
+        // Use the same HCRST, Intel post-reset delay and CNR checks as PCI
+        // admission. HCHalted on its own does not retire the verified leases.
+        struct Registers<'a>(&'a mut Backend);
+        impl crate::pci_device::Configuration for Registers<'_> {
+            fn read(&mut self, offset: usize, short: bool) -> aluminos_acpi::host::Result<u32> {
+                if short { return Err(aluminos_acpi::host::HostError::Unsupported); }
+                self.0.bar_read(0, offset as u64, Width::U32)
+                    .map(|value| value as u32).map_err(|_| aluminos_acpi::host::HostError::Mapping)
+            }
+            fn write(&mut self, offset: usize, short: bool, value: u32) -> aluminos_acpi::host::Result<()> {
+                if short { return Err(aluminos_acpi::host::HostError::Unsupported); }
+                self.0.bar_write(0, offset as u64, Width::U32, u64::from(value))
+                    .map_err(|_| aluminos_acpi::host::HostError::Mapping)
+            }
+        }
+        crate::pci_device::reset_xhci(&mut Registers(&mut self.backend), self.vendor, || Ok(self.host.now_ns()))
+            .map_err(backend)?;
+        self.acquire();
+        self.owner.reset_confirmed()
+    }
+}
+impl Drop for NativeBus {
+    fn drop(&mut self) {
+        // Enumeration can fail after starting DMA, before there is a NativeUsb
+        // to shut down. Never release a claim on an unconfirmed reset.
+        if !self.shutting_down {
+            self.owner.quarantine();
+            let _ = self.reset_owner();
+        }
+    }
+}
+
 impl Bus for NativeBus {
     fn timeout(&self, operation: &'static str, location: usize, detail: u32) -> Error {
         Error::HardwareTimeout(operation, location, detail)
     }
     fn base(&self)->u64 {self.memory.address().get()}
-    fn read_reg(&mut self,offset:usize)->Result<u32> {self.backend.bar_read(0,offset as u64,Width::U32).map(|v|v as u32).map_err(|_|Error::Adapter("read",offset))}
-    fn write_reg(&mut self,offset:usize,value:u32)->Result<()> {self.backend.bar_write(0,offset as u64,Width::U32,u64::from(value)).map_err(|_|Error::Adapter("register-write",offset))}
+    fn read_reg(&mut self,offset:usize)->Result<u32> {
+        if !self.shutting_down { self.require_active()?; }
+        self.backend.bar_read(0,offset as u64,Width::U32).map(|v|v as u32)
+            .map_err(|_| self.fault("read", offset))
+    }
+    fn write_reg(&mut self,offset:usize,value:u32)->Result<()> {
+        if !self.shutting_down { self.require_active()?; }
+        self.backend.bar_write(0,offset as u64,Width::U32,u64::from(value))
+            .map_err(|_| self.fault("register-write", offset))
+    }
     fn read_word(&mut self,offset:usize)->Result<u32> {
+        self.require_active()?;
         // SAFETY: the protocol reads bounded, aligned coherent fields. Event
         // payloads are read only after their cycle bit and DMA acquire.
-        unsafe { self.memory.read_u32(offset) }.map_err(|_| Error::Adapter("read", offset))
+        unsafe { self.memory.read_u32(offset) }.map_err(|_| self.fault("read", offset))
     }
     fn write_word(&mut self,offset:usize,value:u32)->Result<()> {
+        self.require_active()?;
         // SAFETY: only CPU-owned contexts/TRBs are written; cycle publication
         // hands ring entries to hardware after all other fields are complete.
-        unsafe { self.memory.write_u32(offset, value) }.map_err(|_| Error::Adapter("write", offset))
+        unsafe { self.memory.write_u32(offset, value) }.map_err(|_| self.fault("write", offset))
     }
     fn read_bytes(&mut self,offset:usize,output:&mut[u8])->Result<()> {
+        self.require_active()?;
         // USB descriptors have byte lengths (e.g. 9 and 18), unlike virtio's
         // word-aligned bulk payload API. The entire dedicated scratch/report
         // buffer is CPU-owned after completion, including the final halfword.
         for (i,chunk) in output.chunks_mut(2).enumerate() {
             // SAFETY: completion returned this aligned buffer to the driver;
             // DeviceBuffer checks the complete halfword against retained pages.
-            let word=unsafe{self.memory.read_u16(offset+i*2)}.map_err(|_|Error::Adapter("payload-read",offset))?;
+            let word=unsafe{self.memory.read_u16(offset+i*2)}.map_err(|_|self.fault("payload-read",offset))?;
             chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
         }
         Ok(())
     }
     fn write_bytes(&mut self,offset:usize,input:&[u8])->Result<()> {
+        self.require_active()?;
         // SAFETY: initialization or a completed Disable Slot precedes reuse.
         if input.len()%4==0 {
-            return unsafe{self.memory.write_owned_payload(offset,input)}.map_err(|_|Error::Adapter("payload-write",offset));
+            return unsafe{self.memory.write_owned_payload(offset,input)}.map_err(|_|self.fault("payload-write",offset));
         }
         // Control OUT reports may contain a single byte. The aligned scratch
         // buffer is CPU-owned here; preserve a trailing neighbouring byte.
@@ -71,10 +138,10 @@ impl Bus for NativeBus {
             let at=offset+i*2;
             let high=if chunk.len()==2 {chunk[1]} else {
                 // SAFETY: the complete scratch halfword is retained and owned.
-                (unsafe{self.memory.read_u16(at)}.map_err(backend)?>>8) as u8
+                (unsafe{self.memory.read_u16(at)}.map_err(|_|self.fault("payload-read",at))?>>8) as u8
             };
             // SAFETY: checked, aligned halfword of the CPU-owned scratch area.
-            unsafe{self.memory.write_u16(at,u16::from_le_bytes([chunk[0],high]))}.map_err(backend)?;
+            unsafe{self.memory.write_u16(at,u16::from_le_bytes([chunk[0],high]))}.map_err(|_|self.fault("payload-write",at))?;
         }
         Ok(())
     }
@@ -91,6 +158,9 @@ impl Bus for NativeBus {
         record(format_args!("USB discovery stage={stage} slot={slot} port={port} error={error:?}"));
     }
     fn failed_event(&mut self,event:aluminos_usb::ring::Trb) {
+        // Failed commands include Stop, Set Dequeue and endpoint drop. A
+        // class-specific transfer error can still have a recovery path.
+        if event.kind() == 33 { self.owner.quarantine(); }
         record(format_args!("USB xHCI event rejected kind={} slot={} endpoint={} code={} trb={:#x} residual={}",event.kind(),event.slot(),event.endpoint(),event.completion(),event.parameter,event.status & 0x00ff_ffff));
     }
     fn hid_report_rejected(&mut self,slot:u8,endpoint:u8,completion:u8,bytes:&[u8]) {record(format_args!("USB HID rejected slot={slot} endpoint={endpoint} completion={completion} bytes={bytes:02x?}"));}
@@ -180,12 +250,19 @@ pub(crate) struct NativeUsb {
 }
 pub(crate) fn initialize(host:&'static BootstrapHost,mut transport:Backend,has_msix:bool)->Result<NativeUsb> {
     let _mask=Mask::new(host);
+    let mut owner = xhci::Owner::claim()?;
     let device = transport.device();
+    let vendor = device.config_read(0, aluminos_acpi::host::Width::U16).map_err(backend)? as u16;
     let source=Some(transport.service_source().map_err(|_|Error::Adapter("irq-source",0))?);
     let memory=ManuallyDrop::new(transport.allocate_dma(MEMORY_BYTES).map_err(|_|Error::Adapter("allocation",MEMORY_BYTES))?);
-    transport.enable_dma().map_err(|_|Error::Adapter("bus-master",0))?;
+    // PCI claim completed HCRST. The new zero-filled DMA arena starts with
+    // the event segment followed by the command segment.
+    let events = memory.address().get();
+    owner.open(events.checked_add(4096).ok_or(Error::Bounds)?, events)?;
+    let mut bus = NativeBus { owner, vendor, shutting_down: false, host, backend: transport, memory };
+    bus.backend.enable_dma().map_err(|_|Error::Adapter("bus-master",0))?;
     let selection=match NETWORK_SELECTION.load(core::sync::atomic::Ordering::Acquire){1=>aluminos_usb::ethernet::Selection::Cdc,2=>aluminos_usb::ethernet::Selection::Rndis,_=>aluminos_usb::ethernet::Selection::Auto};
-    let mut controller=Box::new(Controller::from_reset_handoff(NativeBus{host,backend:transport,memory},selection)?);
+    let mut controller=Box::new(Controller::from_reset_handoff(bus,selection)?);
     let mut storage=aluminos_usb::storage_service::Storage::default();storage.refresh(&mut controller)?;
     let last_counts=controller.counts();
     let snapshot_index = DEVICES.with(|devices| {
@@ -379,7 +456,8 @@ impl NativeUsb {
         if let Some(token) = sample.session { cameras::aluminos_camera_v1_close(token); }
         let elapsed = self.host.now_ns() - sample.began;
         let stopped = self.controller.stop_capture(sample.id);
-        if sample.restore_dynamic_rate {
+        self.controller.bus_mut().check_capture_stop(stopped);
+        if stopped.is_ok() && sample.restore_dynamic_rate {
             let restored = self.controller.set_dynamic_frame_rate(sample.id, true);
             record(format_args!("USB camera exposure dynamic-rate restore={restored:?}"));
         }
@@ -417,6 +495,7 @@ impl NativeUsb {
         }
         if failure.is_some() || self.host.now_ns()>=sample.deadline {
             let stopped=self.controller.stop_capture(sample.id);
+            self.controller.bus_mut().check_capture_stop(stopped);
             record(format_args!("USB microphone samples={} peak={} error={failure:?} stop={stopped:?}",sample.samples,sample.peak));
             self.level=None;
         }
@@ -469,6 +548,7 @@ impl NativeUsb {
         let host=self.host;
         let controller=&mut self.controller;
         controller.refresh_ports().map_err(|error| {
+            controller.bus_mut().owner.quarantine();
             let _ = writeln!(console,"AluminOS: USB boot discovery failed {error:?}");
             "USB boot discovery"
         })?;
@@ -607,8 +687,14 @@ impl NativeUsb {
     pub(crate) fn shutdown(&mut self)->Result<()> {
         cameras::remove_owner(self.snapshot_index);
         let _mask=Mask::new(self.host);
-        self.finish_camera(Ok(0));
-        self.controller.shutdown()?;self.storage.close();
+        if self.controller.bus_mut().owner.active() { self.finish_camera(Ok(0)); }
+        if !self.controller.bus_mut().owner.released() {
+            self.controller.bus_mut().shutting_down = true;
+            self.controller.bus_mut().owner.quarantine();
+            self.controller.shutdown()?;
+            self.controller.bus_mut().reset_owner()?;
+        }
+        self.storage.close();
         {if let Some((s,_))=&mut self.network{s.close(&mut self.controller)?;}self.network=None;if let Some((s,_))=&mut self.audio{s.close(&mut self.controller)?;}self.audio=None;self.publisher=None;}
         record(format_args!("usb-shutdown completed"));
         Ok(())
@@ -680,8 +766,10 @@ impl InputSource for NativeUsb {
                 self.last_pen=Some((pressure,eraser));
             }
         }
-        self.poll_microphone_level();
-        self.poll_camera_frame();
+        if result.is_err() { self.controller.bus_mut().owner.quarantine(); }
+        if self.controller.bus_mut().owner.active() { self.poll_microphone_level(); }
+        if self.controller.bus_mut().owner.active() { self.poll_camera_frame(); }
+        let result = result.and_then(|n| self.controller.bus_mut().require_active().map(|()| n).map_err(input_error));
         let counts=self.controller.counts();
         let requested = REQUEST.load(core::sync::atomic::Ordering::Acquire);
         if requested != self.snapshot_request || counts != self.last_counts || result.is_err() {

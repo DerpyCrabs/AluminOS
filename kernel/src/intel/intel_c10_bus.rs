@@ -487,17 +487,28 @@ impl<'a, B: Bus> Phy<'a, B> {
         self.next_frame()
     }
 
+    #[cfg_attr(not(test),allow(dead_code))]
     pub fn present_primary(&mut self, timings: super::intel_display_timing::Timings)
         -> Result<(u32,u32,[[[u32;3];2];3]), Error<B::Fault>> {
+        self.present_primary_with_pins(timings,|_|Some(()),|_,_|true)
+    }
+
+    pub(crate) fn present_primary_with_pins<T>(&mut self, timings: super::intel_display_timing::Timings,
+        pin:impl Fn(u32)->Option<T>, ack:impl Fn(T,u32)->bool)
+        -> Result<(u32,u32,[[[u32;3];2];3]), Error<B::Fault>> {
         use super::intel_display_timing::SCANOUT_GGTT;
+        let flip=pin(SCANOUT_GGTT).ok_or(Error::Active)?;
         let first = self.arm_primary(timings)?;
+        if !ack(flip,SCANOUT_GGTT){return Err(Error::Active);}
         let mut crc = [[[0;3];2];3];
         crc[0] = self.sample_crc()?;
         for (address, sample) in [super::intel_display_timing::SECOND_SCANOUT_GGTT, SCANOUT_GGTT].into_iter().zip(&mut crc[1..]) {
             for _ in 0..360 { self.next_frame()?; }
+            let flip=pin(address).ok_or(Error::Active)?;
             self.bus.write(0x7019c, address).map_err(Error::Io)?;
             self.wait_for(0x701ac, 0xfffff000, address, 75_000_000)?;
             self.next_frame()?;
+            if !ack(flip,address){return Err(Error::Active);}
             *sample = self.sample_crc()?;
         }
         let last = self.next_frame()?;

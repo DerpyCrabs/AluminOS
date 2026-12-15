@@ -8,6 +8,8 @@ impl RetainedDisplay {
         if self.control.failed || bytes==0 || bytes&4095!=0 || alignment<4096 || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
         let rounded=bytes.checked_add(65535).ok_or(HostError::Invalid)?&!65535;
         let pool=self.cpu_vram.as_mut().filter(|p|p.live).ok_or(HostError::Unsupported)?;
+        self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.require_idle()?;
+        self.copy.ledger.admit(1)?;
         pool.allocations.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let lease=pool.space.allocate(rounded,alignment.max(65536),pool.physical..pool.physical+pool.plan.bytes,None)
             .map_err(|_|HostError::NoMemory)?;
@@ -19,6 +21,7 @@ impl RetainedDisplay {
         // outlive every child. Failure retains its suballocation until reset.
         let (id,va)=unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.attach_vram_sized(
             physical,bytes,alignment,pool.handle,crate::nvidia_gpu_vm::LeafSize::Small4K)?};
+        self.copy.ledger.import(Key::Bo(id))?;
         pool.allocations.last_mut().unwrap().id=id;
         self.control.failed=false;Ok((id,va,cpu))
     }
@@ -28,8 +31,9 @@ impl RetainedDisplay {
         let Some(pool)=self.cpu_vram.as_mut() else {return Ok(false);};
         let Some(index)=pool.allocations.iter().position(|a|a.id==id) else {return Ok(false);};
         if id==0 || !pool.live {return Err(HostError::Denied.into());}
+        self.render.as_ref().ok_or(HostError::Invalid)?.channel.require_idle()?;
         self.control.failed=true;
-        unsafe {self.render.as_mut().ok_or(HostError::Invalid)?.channel.detach_vram(id)?;}
+        unsafe {self.render.as_mut().ok_or(HostError::Invalid)?.channel.detach_vram(id,&mut self.copy.ledger)?;}
         let allocation=pool.allocations.swap_remove(index);
         pool.space.release(&allocation.lease).map_err(|_|HostError::Invalid)?;
         self.control.failed=false;Ok(true)

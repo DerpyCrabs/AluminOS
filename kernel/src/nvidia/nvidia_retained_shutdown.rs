@@ -124,6 +124,17 @@ impl RetainedDisplay {
                 PresentProgress::Pending=>core::hint::spin_loop(),PresentProgress::Complete(_)=>{},
             }
         }
+        // A pending presentation can still need its CE submit or scanout
+        // pin. Finish it before stopping admission under the consumed owner.
+        self.copy.ledger.stop()?;
+        self.drain_video_queue()?;
+        if let Some(render)=&mut self.render {
+            if let Some(serial)=render.channel.pending_serial() {
+                while !render.channel.poll_serial(serial)? {core::hint::spin_loop();}
+            }
+            render.channel.require_idle()?;
+        }
+        if self.copy.failed || self.copy.pending.is_some() {return Err(HostError::Denied.into());}
         self.control.finish(device,host)?;
         *phase=Phase::Blank;
         if let Some(retirement)=self.audio_retirement.take() {self.audio=Some(retirement.stop().map_err(Error::Hda)?);}
@@ -135,6 +146,7 @@ impl RetainedDisplay {
             }
         }
         self.blank_outputs()?;
+        self.copy.ledger.retire_blanked()?;
         *phase=Phase::Objects;
         self.close_render()?;
         for i in 0..self.shutdown.routes.len() {
@@ -210,6 +222,9 @@ impl RetainedDisplay {
         niso.write32(0xc40,high)?;niso.write32(0xc10,0)?;
         if niso.read32(0xc10)?!=0 || niso.read32(0xc40)?!=high {return Err(HostError::Mapping.into());}drop(niso);
         if device.config_read(4,aluminos_acpi::host::Width::U16)?&7!=2 {return Err(HostError::Denied.into());}
+        // FLR, fresh boot, stale flush pointer removal and PCI bus-master
+        // disable have all been observed. Only now cancel and unpin storage.
+        self.copy.ledger.finish_fenced()?;
         *phase=Phase::Reclaim;
         let mut buffers=self._backing;
         buffers.extend([restore,unload_image,self.control.queues,self.notifier,self.display_instance,self._core.push,

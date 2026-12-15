@@ -431,10 +431,6 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { let id = self.ensure_id()?; self.channel.read_directory(self.thread, id, cursor) }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { let id = self.ensure_id()?; self.channel.read_at(self.thread, id, offset, output) }
     pub fn read_at_owned(&self, offset: u64, length: usize) -> Result<aluminos_block::ReadBuffer, Error> { let id = self.ensure_id()?; self.channel.read_at_owned(self.thread, id, offset, length) }
-    pub fn relative_metadata_checked(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
-        let dir_id = self.ensure_id()?;
-        self.channel.path_metadata_checked(self.thread,Some(dir_id),path,follow,access)
-    }
     pub fn relative_metadata_checked_meta(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<(Metadata, bool),(Error, bool)>{
         let dir_id = self.ensure_id().map_err(|e| (e, false))?;
         self.channel.path_metadata_checked_meta(self.thread,Some(dir_id),path,follow,access)
@@ -641,9 +637,11 @@ impl<'a> Channel<'a> {
         if matches!(reply, Ok(SessionEvent::Unlinked { .. } | SessionEvent::Renamed { .. })) {
             if let Some((inode, generation)) = meta.last_unlinked {
                 let _mask = Mask::new(self.host);
-                crate::file_cache::mark_unlinked_if_gen(
-                    crate::file_cache::InodeKey::new(self.mount_id, inode), generation,
-                );
+                let key = crate::file_cache::InodeKey::new(self.mount_id, inode);
+                crate::file_cache::mark_unlinked_if_gen(key, generation);
+                if crate::file_cache::is_unlinked(key) || crate::file_cache::known_logical_size(key).is_none() {
+                    crate::ext4_service::last_unlinked(self.mount_id, inode, generation);
+                }
             }
         }
         (reply, meta)
@@ -1041,6 +1039,14 @@ impl<'a> Channel<'a> {
         thread: &dyn Thread,
         step: &crate::vfs_cache::MaterializeStep,
     ) -> Result<u32, Error> {
+        let claim = match crate::ext4_service::MaterializeClaim::new(step) {
+            Ok(claim) => claim,
+            Err(err) => {
+                let _mask = Mask::new(self.host);
+                crate::vfs_cache::abort_materializing(self.mount_id, step.vino);
+                return Err(err);
+            }
+        };
         let generation = next_materialize_generation();
         let created = (|| {
             let name_str = core::str::from_utf8(step.name.as_bytes()).map_err(|_| Error::Unsupported)?;
@@ -1057,6 +1063,7 @@ impl<'a> Channel<'a> {
                 let old_key = crate::file_cache::InodeKey::new(self.mount_id, step.vino);
                 let new_key = crate::file_cache::InodeKey::new(self.mount_id, real_ino);
                 crate::file_cache::rekey_inode(old_key, new_key, generation);
+                claim.complete(real_ino, generation)?;
                 let fc_gen = if step.kind == crate::vfs_cache::EntryKind::Regular {
                     crate::file_cache::inode_generation(new_key)
                 } else {
@@ -1066,6 +1073,7 @@ impl<'a> Channel<'a> {
                 Ok(real_ino)
             }
             Err(err) => {
+                drop(claim);
                 let _mask = Mask::new(self.host);
                 crate::vfs_cache::abort_materializing(self.mount_id, step.vino);
                 Err(err)
@@ -1092,7 +1100,8 @@ impl<'a> Channel<'a> {
                     return Ok(real_ino);
                 }
                 crate::vfs_cache::MaterializeTarget::UnlinkedOrMissing => {
-                    return Err(Error::NotFound);
+                    return crate::ext4_service::pinned_redirect(self.mount_id, target_vino)
+                        .ok_or(Error::NotFound);
                 }
                 crate::vfs_cache::MaterializeTarget::BusyWait => {
                     thread.yield_now();

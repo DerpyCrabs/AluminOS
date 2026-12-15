@@ -26,6 +26,11 @@ pub(super) fn changed() {
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
+pub(super) fn retire_process(pid: u32) {
+    LOOKUPS.lock().retain(|&(owner, _), _| owner != pid);
+    ADDRESS_WATCHES.lock().retain(|&(owner, _), _| owner != pid);
+}
+
 pub(super) fn reset() {
     LOOKUPS.lock().clear();
     ADDRESS_WATCHES.lock().clear();

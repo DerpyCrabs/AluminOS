@@ -174,7 +174,7 @@ impl RetainedDisplay {
             scratch.push((region.id,physical,bytes));
         }
         let mut channel=gr_channel::Channel::prepare_with_scratch(self.copy.device,self.copy.host,self.shutdown.domain,self.shutdown.frames,
-            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics,&scratch,false)?;
+            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics,&scratch,false,Some(self.copy.ledger.epoch))?;
         bind_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
             &mut self.control.sequence,client,device,VA,channel.root())?;
         let mut params=[0u8;28];params[8..12].copy_from_slice(&VA.to_le_bytes());params[12..16].copy_from_slice(&wire::ChannelEngine::Graphics.rm_type().to_le_bytes());
@@ -253,7 +253,7 @@ impl RetainedDisplay {
     }
     pub fn render_allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
-        self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_memory(bytes,alignment)
+        self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_memory(bytes,alignment,&mut self.copy.ledger)
     }
     pub fn render_allocate_vram(&mut self,bytes:u64,alignment:u64)->Result<(u64,u64),Error> {
         self.render_allocate_vram_sized(bytes,alignment,crate::nvidia_gpu_vm::LeafSize::Small4K)
@@ -305,6 +305,10 @@ impl RetainedDisplay {
     }
     fn render_allocate_vram_backing(&mut self,bytes:u64,alignment:u64,size:crate::nvidia_gpu_vm::LeafSize,kind:u8)->Result<(u64,u64),Error> {
         if bytes==0 || bytes&(size.bytes()-1)!=0 || alignment<size.bytes() || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        render.channel.require_idle()?;
+        // Reserve headroom for the first compressed-allocation scrub command.
+        self.copy.ledger.admit(1+usize::from(kind!=0 && render.scrub_commands.is_none()))?;
         // Synchronous RM allocation shares the queue with asynchronous display
         // demand. Retire that response before taking a sequence or heap lease.
         // This does not wait for another output to finish scanning out.
@@ -326,6 +330,7 @@ impl RetainedDisplay {
         // SAFETY: this owner retains the RM handle through every mapping and
         // quarantines it until reset if attach/invalidate fails.
         let result=unsafe {self.render.as_mut().unwrap().channel.attach_vram_sized(physical,bytes,alignment,handle,size)}?;
+        self.copy.ledger.import(Key::Bo(result.0))?;
         self.control.failed=false;Ok(result)
     }
     pub(super) fn render_legacy_output_acquired(&self,index:usize)->bool {
@@ -333,7 +338,7 @@ impl RetainedDisplay {
     }
     pub(super) fn render_direct_allocation(&self,id:u64)->Result<(u64,u64),Error> {
         let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
-        if render.channel.pending_serial().is_some() {return Err(HostError::Denied.into());}
+        render.channel.require_idle()?;
         let handle=render.channel.vram_handle(id).ok_or(HostError::Invalid)?;
         if !render.vram.iter().any(|(h,_)|*h==handle) {return Err(HostError::Invalid.into());}
         let (_,bytes,kind)=render.channel.vram_extent(id).ok_or(HostError::Invalid)?;
@@ -369,6 +374,7 @@ impl RetainedDisplay {
         let slot=output.current^1;
         let (physical,bytes)=output.extents[slot];let handle=output.memory_handles[slot];
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        render.channel.require_idle()?;
         render.scanout.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         self.control.failed=true;
         // SAFETY: RetainedDisplay owns the RM registration and physical range;
@@ -461,7 +467,7 @@ impl RetainedDisplay {
         let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
         let p=render.pools.iter().position(|p|p.token==token).ok_or(HostError::Invalid)?;
         let pool=&render.pools[p];let slot=slot as usize;
-        if render.channel.pending_serial().is_some() {return Err(HostError::Denied.into());}
+        render.channel.require_idle()?;
         if slot>=pool.imports.len() || pool.imports[slot].is_some() || pool.lease.is_some() {return Err(HostError::Invalid.into());}
         let output=&self.outputs[pool.output];
         if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
@@ -536,7 +542,7 @@ impl RetainedDisplay {
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         // A canceled write grant cannot outlive a still-executing producer.
         // This teardown path is conservative across unrelated GR submissions.
-        if render.channel.pending_serial().is_some() {return Err(HostError::Denied.into());}
+        render.channel.require_idle()?;
         let pool=render.pools.iter_mut().find(|p|p.lease.is_some_and(|l|l.token==token)).ok_or(HostError::Invalid)?;
         pool.cancel(token).map_err(pool_error)
     }
@@ -587,7 +593,7 @@ impl RetainedDisplay {
                 if result.is_err() {self.control.failed=true;}
                 result?;
             }
-            unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
+            unsafe {self.render.as_mut().unwrap().channel.detach_vram(id,&mut self.copy.ledger)?;}
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
             let render=self.render.as_mut().unwrap();
             let index=render.vram.iter().position(|(h,_)|*h==handle).ok_or(HostError::Invalid)?;
@@ -596,12 +602,12 @@ impl RetainedDisplay {
             publish_budget(&render.heap);return Ok(());
         }
         // SAFETY: pass the caller's lifetime guarantee to the retained channel.
-        unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_memory(id)}
+        unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_memory(id,&mut self.copy.ledger)}
     }
     pub fn render_begin_completion(&mut self)->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
-        render.channel.begin_completion()?;
+        render.channel.begin_completion(Some(&self.copy.ledger))?;
         render.channel.pending_serial().ok_or(HostError::Invalid.into())
     }
     pub fn render_completion(&mut self)->Result<u32,Error> {
@@ -614,7 +620,7 @@ impl RetainedDisplay {
     pub unsafe fn render_submit_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
-        render.channel.begin_memory(id,offset,bytes)?;
+        render.channel.begin_memory(id,offset,bytes,&self.copy.ledger)?;
         while !render.channel.poll()? {core::hint::spin_loop();}
         Ok(render.channel.completed())
     }
@@ -637,7 +643,7 @@ impl RetainedDisplay {
     pub unsafe fn render_begin_commands(&mut self,pushes:&[crate::nvidia_gr::Push])->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
-        render.channel.begin_owned_stream(pushes)?;
+        render.channel.begin_owned_stream(pushes,&self.copy.ledger)?;
         render.channel.pending_serial().ok_or(HostError::Invalid.into())
     }
     /// One observation of all participating engine fences plus FIFO drain.
@@ -649,7 +655,7 @@ impl RetainedDisplay {
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial);
         if let Err(ref err) = result && !matches!(err, Error::Host(HostError::Invalid)) {
-            self.report_engine_fault()?;
+            self.report_engine_fault(err);
         }
         result
     }
@@ -657,7 +663,7 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.progress();
-        if result.is_err() {self.report_engine_fault()?;}
+        if let Err(ref err)=result {self.report_engine_fault(err);}
         result
     }
     pub fn render_poll_engine_commands(&mut self,serial:u32)->Result<bool,Error> {
@@ -667,25 +673,14 @@ impl RetainedDisplay {
         self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_engine_serial(serial);
         if let Err(ref err) = result && !matches!(err, Error::Host(HostError::Invalid)) {
-            self.report_engine_fault()?;
+            self.report_engine_fault(err);
         }
         result
     }
-    pub(super) fn report_engine_fault(&mut self)->Result<(),Error> {
-        // The channel is already quarantined. Observe any queued firmware
-        // fault event once; never resume work after consuming this evidence.
-        let mut core=super::Falcon {bar:self.copy.device.bar_window(0,0x110000,4096)?,host:self.copy.host};
-        let reply=super::queue_try_receive(&mut core,&mut self.control.queues,&mut self.control.rx);
-        match reply {
-            Ok(Some(packet))=>{
-                let mut words=[0u32;24];
-                for (word,bytes) in words.iter_mut().zip(packet.chunks_exact(4)) {*word=u32::from_le_bytes(bytes.try_into().unwrap());}
-                render_diagnostic(format_args!("gpu-fault firmware={words:x?}"));
-            },
-            Ok(None)=>render_diagnostic(format_args!("gpu-fault firmware=empty")),
-            Err(error)=>render_diagnostic(format_args!("gpu-fault firmware-error={error:?}")),
-        }
-        Ok(())
+    pub(super) fn report_engine_fault(&self,error:&Error) {
+        // Only the control owner may consume RX. The head can still be a
+        // performance renewal reply while an independent engine is faulted.
+        render_diagnostic(format_args!("gpu-fault {error:?}"));
     }
 
     pub fn qualify_render_outputs(&mut self)->Result<(usize,u32),Error> {
@@ -740,6 +735,37 @@ impl RetainedDisplay {
     }
 
     pub fn qualify_render_memory(&mut self)->Result<(),Error> {
+        // Leave an actual performance reply at RX while querying invalid
+        // receipts. Only the matching control transaction may consume it.
+        let device=self.copy.device;let host=self.copy.host;
+        self.control.finish(device,host)?;
+        self.control.demand=Default::default();
+        self.control.begin_active(device,host)?;
+        let rx=self.control.rx;
+        {
+            let mut registers=device.bar_window(0,0x110000,4096)?;
+            let mut reply=crate::nvidia_ce::ValueCompletion::new(1,host.now_ns(),5_000_000_000,10_000_000);
+            loop {
+                let ready=wire::occupied(registers.read32(0xc80)?,rx).map_err(Error::GspInit)?;
+                if reply.poll(ready,host.now_ns()).map_err(|_|HostError::Timeout)? {break;}
+                core::hint::spin_loop();
+            }
+        }
+        if !matches!(self.render_poll_commands(0),Err(Error::Host(HostError::Invalid)))
+            || !matches!(self.render_poll_engine_commands(0),Err(Error::Host(HostError::Invalid)))
+            || self.control.rx!=rx {return Err(HostError::Invalid.into());}
+        self.control.finish(device,host)?;
+        if self.control.rx!=rx.wrapping_add(1) {return Err(HostError::Invalid.into());}
+
+        // A busy VM must reject the request before taking a handle or extent.
+        let capacity=self.render_vram_capacity()?;
+        let handle=self.render.as_ref().ok_or(HostError::Invalid)?.next_vram;
+        let serial=self.render_begin_completion()?;
+        if !matches!(self.render_allocate_vram(65536,65536),Err(Error::Host(HostError::Denied)))
+            || self.render_vram_capacity()?!=capacity || self.render.as_ref().ok_or(HostError::Invalid)?.next_vram!=handle {
+            return Err(HostError::Invalid.into());
+        }
+        while !self.render_poll_commands(serial)? {core::hint::spin_loop();}
         for bytes in [4096,12288,69632].into_iter().cycle().take(12) {
             let id=self.render_allocate_memory(bytes,65536)?;
             let (va,cpu,len)=self.render_memory_map(id)?;
@@ -963,6 +989,7 @@ impl RetainedDisplay {
         // Open pools retain output exclusivity even after their imports retire.
         // No firmware/channel teardown may silently abandon that ownership.
         if self.render_scanout_acquired() || self.cpu_vram.as_ref().is_some_and(|p|!p.allocations.is_empty()) {return Err(HostError::Denied.into());}
+        self.render.as_ref().ok_or(HostError::Invalid)?.channel.require_idle()?;
         self.close_video_queue()?;
         self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
         for (parent,object) in [(CHANNEL,COPY),(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
