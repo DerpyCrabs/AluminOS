@@ -802,7 +802,7 @@ fn fuzz_migration_wake_park_steal_exit_invariants() {
                         let Some(crate::Current::Mig(mut m)) = c.current.take() else { panic!() };
                         s.queues.get().unwrap().with_rq(cpu, t_now, |rq| {
                             let mut ent = rq.finish_curr(false).unwrap();
-                            rq.yield_entity(&mut ent);
+                            rq.yield_entity(&mut ent, t_now);
                             m.entity = ent;
                             m.set_state(State::Ready);
                             rq.enqueue(RqItem::Mig(m), ent, false);

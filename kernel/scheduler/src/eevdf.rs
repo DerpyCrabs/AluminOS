@@ -269,7 +269,17 @@ impl<T> RunQueue<T> {
     /// Cooperative `yield_now`: relinquish positive virtual lag and push
     /// `entity`'s deadline behind queued Fair peers so a peer runs next
     /// immediately rather than spinning through the rest of `entity`'s slice.
-    pub fn yield_entity(&self, entity: &mut SchedEntity) {
+    /// For `Critical` tasks, relinquish the remainder of the current critical
+    /// budget window so a spinning RT/Critical waiter cannot priority-invert
+    /// and starve a `Fair` lock holder queued on the same CPU.
+    pub fn yield_entity(&mut self, entity: &mut SchedEntity, now_ns: u64) {
+        if entity.sched_class() == SchedClass::Critical {
+            if !self.entries.is_empty() {
+                self.critical_window_start_ns = now_ns;
+                self.critical_used_ns = CRITICAL_BUDGET_NS;
+            }
+            return;
+        }
         if entity.sched_class() != SchedClass::Fair {
             return;
         }

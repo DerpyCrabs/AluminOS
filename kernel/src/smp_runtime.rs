@@ -237,7 +237,7 @@ fn install(cpu:usize) {
     let s=state();
     // SAFETY: current admitted fixed CPU, real Host, no foreign execution yet;
     // handlers count only, no context switch or unwind under scheduler locks.
-    let scheduler=require(unsafe{Scheduler::new_on_cpu(ClockIrq::new(s.host),256,s.domain.clone(),cpu)});
+    let scheduler=require(unsafe{Scheduler::new_on_cpu(ClockIrq::new(s.host),1024,s.domain.clone(),cpu)});
     // SAFETY: preserve pinning by retaining the allocation permanently.
     let scheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
     require(s.homes.install(scheduler));
@@ -317,10 +317,10 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
 pub(crate) unsafe fn start(prepared:arch::smp::Prepared,host:&'static BootstrapHost,hooks:Hooks)->Result<arch::smp::Running, &'static str> {
     let cpus=prepared.cpu_count();
     crate::HEAP.enable_cpu_slabs(cpus);
-    let domain=WaitDomain::new(2048,cpus,Arc::new(Wake)).map_err(|_|"wait domain")?;
+    let domain=WaitDomain::new(4096,cpus,Arc::new(Wake)).map_err(|_|"wait domain")?;
     // SAFETY: fixed architecture CPU identity, counter-only IRQs never call
     // Homes; every scheduler remains pinned and only its home dereferences it.
-    let homes=unsafe{Homes::new(domain.clone(),256,arch::runtime::current_cpu_index)}.map_err(|_|"homes")?;
+    let homes=unsafe{Homes::new(domain.clone(),1024,arch::runtime::current_cpu_index)}.map_err(|_|"homes")?;
     let s=Box::leak(Box::new(State{hooks,host,homes,domain,primary:spin::Once::new()}));
     assert!(STATE.compare_exchange(ptr::null_mut(),s,Ordering::Release,Ordering::Relaxed).is_ok());
     (hooks.log)(format_args!("AluminOS: SMP BEGIN cpus={cpus}"));

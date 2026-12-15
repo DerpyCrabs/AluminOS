@@ -21,7 +21,7 @@ use smoltcp::{
 };
 
 /// Explicit bounded-policy defaults; Network::new has no such admission quota.
-pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_CONNECTIONS: usize = 1024;
 pub const MAX_UDP_SOCKETS: usize = 64;
 const UDP_PACKET_SLOTS: usize = 32;
 const UDP_BUFFER_BYTES: usize = 64 * 1024;

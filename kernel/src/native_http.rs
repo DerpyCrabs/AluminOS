@@ -309,27 +309,43 @@ impl Worker {
                     if standby.owns(*key) { engine = standby; }
                 }
             }
-            match operation {
+            let op_err = match operation {
                 Operation::Cancel(key) => engine.cancel(key),
                 Operation::Allow(key) => engine.allow_destination(key),
                 Operation::Pause(key, paused) => engine.pause_response(key, paused),
-                Operation::Control => owned.engine.network_mut().poll(&mut owned.net, now).map_err(|_| aluminos_http::engine::Error::Failed),
+                Operation::Control => owned.engine.network_mut().poll(&mut owned.net, now).map_err(|e| {
+                    crate::application_runtime::log_line(format_args!("AluminOS: network-owner-err stage=control-poll err={e:?}"));
+                    aluminos_http::engine::Error::Failed
+                }),
                 Operation::Poll => owned.engine.poll(&mut owned.net, now),
                 Operation::Panic => {
                     panic!("injected real HTTP owner failure");
                 }
-            }.map_err(|_| Failed)?;
+            };
+            if let Err(e) = op_err {
+                crate::application_runtime::log_line(format_args!("AluminOS: network-owner-err stage=op err={e:?}"));
+                return Err(Failed);
+            }
             let winsock_due = crate::win64_winsock::drive_network(owned.engine.network_mut(), now);
             let linux_net_due = crate::linux_runtime::drive_network(owned.engine.network_mut(), now);
             if matches!(operation, Operation::Control | Operation::Poll)
                 && (winsock_due == Some(now) || linux_net_due == Some(now))
             {
-                owned.engine.network_mut().poll(&mut owned.net, now).map_err(|_| Failed)?;
+                if let Err(e) = owned.engine.network_mut().poll(&mut owned.net, now) {
+                    crate::application_runtime::log_line(format_args!("AluminOS: network-owner-err stage=poll2 err={e:?}"));
+                    return Err(Failed);
+                }
             }
-            owned.poll_at = owned.engine.poll_at(now).map_err(|_| Failed)?;
+            owned.poll_at = owned.engine.poll_at(now).map_err(|e| {
+                crate::application_runtime::log_line(format_args!("AluminOS: network-owner-err stage=engine-poll-at err={e:?}"));
+                Failed
+            })?;
             owned.poll_at = owned.poll_at.into_iter().chain(winsock_due).chain(linux_net_due).min();
             if owned.engine.network_mut().needs_background_poll() {
-                let next = owned.engine.network_mut().poll_at(now).map_err(|_| Failed)?;
+                let next = owned.engine.network_mut().poll_at(now).map_err(|e| {
+                    crate::application_runtime::log_line(format_args!("AluminOS: network-owner-err stage=bg-poll-at err={e:?}"));
+                    Failed
+                })?;
                 owned.poll_at = owned.poll_at.into_iter().chain(next).min();
             }
             { owned.poll_at = owned.poll_at.into_iter().chain(secondary_deadline).min(); }
@@ -341,7 +357,10 @@ impl Worker {
         crate::usb_device::flush_owner_wakes();
         crate::wifi_network::flush();
         crate::browser_guest::flush_foreground_wake();
-        let result=result.map_err(|_| Failed)?;
+        let result = result.map_err(|_| {
+            crate::application_runtime::log_line(format_args!("AluminOS: network-owner-err stage=run-owned-panic"));
+            Failed
+        })?;
         let mut owned = result?;
         let config = owned.engine.network_mut().ipv4_configuration();
         let dns = owned.engine.network_mut().dns_server().or_else(|| {

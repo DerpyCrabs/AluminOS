@@ -488,7 +488,10 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         let capacity = channel.ws.with(|ws| WS_SLOTS.saturating_sub(ws.events.len() + ws.leases));
         let result = match worker.drive_ws(scheduler, action, capacity) {
             Ok(events) => events,
-            Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+            Err(err) => {
+                crate::application_runtime::log_line(format_args!("AluminOS: network-owner-exit stage=drive_ws err={err:?}"));
+                drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42);
+            }
         };
         let ws_published = !result.is_empty();
         channel.ws.with(|ws| {
@@ -499,7 +502,10 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         });
         let result = match worker.drive(scheduler) {
             Ok(result) => result,
-            Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+            Err(err) => {
+                crate::application_runtime::log_line(format_args!("AluminOS: network-owner-exit stage=drive err={err:?}"));
+                drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42);
+            }
         };
         // Persist terminal faults AFTER driving ControlServer so `journal`/`reboot`
         // RPCs are served immediately even if ext4/NVMe is slow or contended.
@@ -537,7 +543,10 @@ fn run(job: Job, scheduler: &Scheduler<'_, ClockIrq<'_>>, thread: &dyn Thread) -
         match worker.prepare_wait(background || (!result.blocked && !worker.quiescent())) {
             Ok(true) => { thread.yield_now(); continue; }
             Ok(false) => (),
-            Err(_) => { drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42); }
+            Err(err) => {
+                crate::application_runtime::log_line(format_args!("AluminOS: network-owner-exit stage=prepare_wait err={err:?}"));
+                drop(worker); channel.worker_failed(); channel.finished.store(true, Ordering::Release); channel.notify_finished(); return Exit(42);
+            }
         }
         thread.wait(&channel.token, deadline, &mut || channel.epoch.load(Ordering::Acquire) == observed
             && irq_observed.is_none_or(|irq| irq.is_current()));

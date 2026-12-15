@@ -553,3 +553,24 @@ fn critical_class_budget_prevents_fair_starvation() {
     let (second, _) = rq.pick_next(950_000).unwrap();
     assert_eq!(second, 1);
 }
+
+#[test]
+fn critical_yield_relinquishes_window_to_fair_peer() {
+    let mut rq: RunQueue<usize> = RunQueue::with_capacity(4);
+    let mut crit = SchedEntity::new(Affinity::Pinned(0), 0, 0);
+    crit.set_class(SchedClass::Critical, -20);
+    let fair = SchedEntity::new(Affinity::Pinned(0), 0, 0);
+    rq.enqueue(0, crit, false);
+    rq.enqueue(1, fair, false);
+
+    // Critical task 0 runs for only 2 us and calls yield_now() (e.g. spinning on a lock
+    // held by Fair task 1). Yielding must immediately open the floor to Fair task 1.
+    let (first, _) = rq.pick_next(100_000).unwrap();
+    assert_eq!(first, 0);
+    let mut crit_back = rq.finish_dispatch(2_000, 102_000, 1024, 1024, false).unwrap();
+    rq.yield_entity(&mut crit_back, 102_000);
+    rq.enqueue(0, crit_back, false);
+
+    let (second, _) = rq.pick_next(102_000).unwrap();
+    assert_eq!(second, 1, "yielding Critical task must not starve queued Fair peer");
+}

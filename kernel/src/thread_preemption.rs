@@ -50,6 +50,8 @@ pub(crate) fn register(scheduler:&'static Local) {
     unsafe {arch::preemption::install(&HOOKS);}
 }
 
+const MIN_TIMER_ARM_NS: u64 = 100_000;
+
 pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
     if let Some(cpu)=arch::runtime::current_cpu_index() {
         arch::runtime::sync_cpu_power_profile(cpu);
@@ -69,6 +71,10 @@ pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
         if arch::runtime::needs_power_promotion_tick(cpu) {
             d = d.min(now.saturating_add(2_000_000));
         }
+        // Never program an already-expired TSC deadline (e.g. when a timed waiter
+        // expired between dispatch and timer arm): guarantee forward task progress
+        // instead of entering a 0-ns immediate-fire LAPIC timer IRQ storm.
+        d = d.max(now.saturating_add(MIN_TIMER_ARM_NS));
         ARMED_DEADLINE[cpu].store(d, Ordering::Relaxed);
         Some(d)
     } else {
@@ -91,6 +97,7 @@ pub(crate) fn rearm_timer(host: &BootstrapHost) {
         let cap = now.saturating_add(2_000_000);
         desired = Some(desired.map_or(cap, |d| d.min(cap)));
     }
+    desired = desired.map(|d| d.max(now.saturating_add(MIN_TIMER_ARM_NS)));
     if armed == 0 || now >= armed || desired.is_some_and(|d| d < armed) {
         ARMED_DEADLINE[cpu].store(desired.unwrap_or(0), Ordering::Relaxed);
         host.scheduler_deadline(desired).expect("scheduler timer ownership");

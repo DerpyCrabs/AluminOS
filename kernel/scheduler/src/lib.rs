@@ -1599,7 +1599,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             q.with_rq(cpu, returned_ns, |rq| {
                                 let ent = rq.finish_dispatch(delta, returned_ns, cap, freq_q10, voluntary_sleep).map(|mut e| {
                                     if state == State::Ready && yielded {
-                                        rq.yield_entity(&mut e);
+                                        rq.yield_entity(&mut e, returned_ns);
                                     }
                                     e
                                 });
@@ -1617,7 +1617,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                             }
                             let ent = c.local_rq.finish_curr(voluntary_sleep).map(|mut e| {
                                 if state == State::Ready && yielded {
-                                    c.local_rq.yield_entity(&mut e);
+                                    c.local_rq.yield_entity(&mut e, returned_ns);
                                 }
                                 e
                             });
@@ -1651,7 +1651,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
                         q.with_rq(cpu, returned_ns, |rq| {
                             if let Some(mut ent) = rq.finish_dispatch(delta, returned_ns, cap, freq_q10, voluntary_sleep) {
                                 if state == State::Ready && yielded {
-                                    rq.yield_entity(&mut ent);
+                                    rq.yield_entity(&mut ent, returned_ns);
                                 }
                                 m.entity = ent;
                             }
